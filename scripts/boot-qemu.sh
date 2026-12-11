@@ -40,6 +40,18 @@ chmod 0600 "$STAGE/etc/kiri/pki/node.key"
 SIZE=$(du -h "$DIST/initramfs.cpio" | awk '{print $1}')
 echo "==> Built $DIST/initramfs.cpio ($SIZE)"
 
+STATE_IMG="$DIST/state.img"
+MKFS_EXT4="$(command -v mkfs.ext4 || echo /opt/homebrew/opt/e2fsprogs/sbin/mkfs.ext4)"
+DRIVE_ARGS=()
+if [[ ! -f "$STATE_IMG" && -x "$MKFS_EXT4" ]]; then
+  echo "==> Creating 64 MiB persistent ext4 state disk ($STATE_IMG)"
+  truncate -s 64M "$STATE_IMG"
+  "$MKFS_EXT4" -q -L kiri-state "$STATE_IMG"
+fi
+if [[ -f "$STATE_IMG" ]]; then
+  DRIVE_ARGS=(-drive "file=$STATE_IMG,format=raw,if=virtio")
+fi
+
 if [[ "${BUILD_ONLY:-0}" == "1" ]]; then
   exit 0
 fi
@@ -56,5 +68,6 @@ exec qemu-system-aarch64 \
   -display none -serial none \
   -chardev stdio,id=con \
   -device virtio-serial-pci -device virtconsole,chardev=con \
+  "${DRIVE_ARGS[@]}" \
   -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${PORT}-:7443" \
   -device virtio-net-pci,netdev=net0

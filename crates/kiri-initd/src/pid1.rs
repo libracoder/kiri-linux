@@ -117,9 +117,33 @@ mod imp {
         Ok(())
     }
 
-    pub fn bootstrap_early() {
+    pub fn mount_state_disk() -> bool {
         if std::process::id() != 1 {
-            return;
+            return false;
+        }
+        let dev = "/dev/vda";
+        if !std::path::Path::new(dev).exists() {
+            return false;
+        }
+        let target = "/var/lib/kiri";
+        let _ = fs::create_dir_all(target);
+        let c_src = CString::new(dev).unwrap();
+        let c_tgt = CString::new(target).unwrap();
+        let c_fs = CString::new("ext4").unwrap();
+        // SAFETY: valid NUL-terminated C strings passed to Linux mount(2).
+        let rc = unsafe { libc::mount(c_src.as_ptr(), c_tgt.as_ptr(), c_fs.as_ptr(), 0, ptr::null()) };
+        if rc == 0 {
+            eprintln!("pid1: mounted persistent state disk {dev} at {target} (ext4)");
+            true
+        } else {
+            eprintln!("pid1: state disk {dev} mount skipped: {}", std::io::Error::last_os_error());
+            false
+        }
+    }
+
+    pub fn bootstrap_early() -> bool {
+        if std::process::id() != 1 {
+            return false;
         }
         eprintln!("kiri-initd: booting as PID 1 (no systemd, no sshd, no shell)");
         mount_fs("proc", "/proc", "proc", 0);
@@ -127,6 +151,7 @@ mod imp {
         mount_fs("devtmpfs", "/dev", "devtmpfs", 0);
         mount_fs("tmpfs", "/run", "tmpfs", 0);
         mount_fs("tmpfs", "/tmp", "tmpfs", 0);
+        let state_mounted = mount_state_disk();
 
         // Always bring up loopback
         if let Err(e) = configure_iface("lo", Ipv4Addr::LOCALHOST, Ipv4Addr::new(255, 0, 0, 0)) {
@@ -142,6 +167,7 @@ mod imp {
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
         });
+        state_mounted
     }
 
     pub fn apply_network_and_hostname(cfg: &NodeConfig) {
@@ -173,7 +199,9 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use kiri_node_config::NodeConfig;
-    pub fn bootstrap_early() {}
+    pub fn bootstrap_early() -> bool {
+        false
+    }
     pub fn apply_network_and_hostname(_cfg: &NodeConfig) {}
 }
 

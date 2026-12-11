@@ -55,6 +55,26 @@ pub struct WorkloadStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceTelemetry {
+    pub name: String,
+    pub operstate: String,
+    pub mac: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostTelemetry {
+    pub kernel_version: String,
+    pub arch: String,
+    pub uptime_secs: u64,
+    pub load_avg: [f32; 3],
+    pub cpu_cores: usize,
+    pub mem_total_kib: u64,
+    pub mem_available_kib: u64,
+    pub state_disk_mounted: bool,
+    pub interfaces: Vec<InterfaceTelemetry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeStatus {
     pub hostname: String,
     pub image: String,
@@ -63,6 +83,7 @@ pub struct NodeStatus {
     pub config_revision: u64,
     pub ssh_enabled: bool,
     pub break_glass_available: bool,
+    pub telemetry: HostTelemetry,
     pub workloads: Vec<WorkloadStatus>,
 }
 

@@ -4,6 +4,7 @@
 //! enforces A/B rootfs rollback on lost connectivity, and serves `kiri-node-proto`.
 
 mod pid1;
+mod telemetry;
 
 use kiri_node_config::NodeConfig;
 use kiri_node_proto::{BootState, NodeStatus, Request, Response, Slot, WorkloadStatus, read_frame, tls, write_frame};
@@ -26,6 +27,8 @@ pub struct NodeEngine {
     pub revision: u64,
     pub active_slot: Slot,
     pub boot_state: BootState,
+    pub state_dir: Option<PathBuf>,
+    pub state_disk_mounted: bool,
 }
 
 impl NodeEngine {
@@ -36,7 +39,30 @@ impl NodeEngine {
             revision: 1,
             active_slot: Slot::A,
             boot_state: BootState::Committed,
+            state_dir: None,
+            state_disk_mounted: false,
         }
+    }
+
+    pub fn with_state_dir(mut self, dir: PathBuf, disk_mounted: bool) -> Self {
+        self.state_dir = Some(dir);
+        self.state_disk_mounted = disk_mounted;
+        self
+    }
+
+    fn persist_config(&self) {
+        let Some(dir) = &self.state_dir else { return };
+        if fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        if let Ok(toml_str) = self.config.to_toml_string() {
+            let tmp = dir.join("node.toml.tmp");
+            let dst = dir.join("node.toml");
+            if fs::write(&tmp, toml_str).is_ok() {
+                let _ = fs::rename(&tmp, &dst);
+            }
+        }
+        let _ = fs::write(dir.join("revision"), self.revision.to_string());
     }
 
     pub fn status(&self) -> NodeStatus {
@@ -74,6 +100,7 @@ impl NodeEngine {
             config_revision: self.revision,
             ssh_enabled: false,
             break_glass_available: self.config.debug.break_glass_enabled,
+            telemetry: telemetry::collect(self.state_disk_mounted),
             workloads,
         }
     }
@@ -122,6 +149,7 @@ impl NodeEngine {
                     }
                     self.config = desired;
                     self.revision += 1;
+                    self.persist_config();
                 }
                 Response::Applied {
                     revision: self.revision,
@@ -175,7 +203,7 @@ fn serve_stream<S: Read + Write>(mut stream: S, engine: Arc<Mutex<NodeEngine>>) 
 }
 
 fn main() {
-    pid1::bootstrap_early();
+    let state_disk_mounted = pid1::bootstrap_early();
 
     let is_pid1 = std::process::id() == 1;
     let mut args = std::env::args().skip(1);
@@ -183,6 +211,7 @@ fn main() {
     let mut socket_path: Option<PathBuf> = None;
     let mut listen_addr: Option<String> = if is_pid1 { Some("0.0.0.0:7443".to_string()) } else { None };
     let mut pki_dir: Option<PathBuf> = if is_pid1 { Some(PathBuf::from("/etc/kiri/pki")) } else { None };
+    let state_dir: Option<PathBuf> = if state_disk_mounted { Some(PathBuf::from("/var/lib/kiri/state")) } else { None };
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -215,8 +244,10 @@ fn main() {
         socket_path = Some(PathBuf::from("/tmp/kiri-node.sock"));
     }
 
-    let raw = fs::read_to_string(&config_path).unwrap_or_else(|e| {
-        eprintln!("failed to read {}: {e}", config_path.display());
+    let persisted_cfg = state_dir.as_ref().map(|d| d.join("node.toml")).filter(|p| p.exists());
+    let effective_cfg_path = persisted_cfg.as_ref().unwrap_or(&config_path);
+    let raw = fs::read_to_string(effective_cfg_path).unwrap_or_else(|e| {
+        eprintln!("failed to read {}: {e}", effective_cfg_path.display());
         std::process::exit(1);
     });
     let cfg = NodeConfig::parse_toml(&raw).unwrap_or_else(|e| {
@@ -226,7 +257,17 @@ fn main() {
     pid1::apply_network_and_hostname(&cfg);
 
     let hostname = cfg.node.hostname.clone();
-    let engine = Arc::new(Mutex::new(NodeEngine::new(cfg)));
+    let mut engine_inner = NodeEngine::new(cfg);
+    if let Some(dir) = state_dir {
+        if let Ok(rev_str) = fs::read_to_string(dir.join("revision"))
+            && let Ok(rev) = rev_str.trim().parse::<u64>()
+        {
+            engine_inner.revision = rev;
+        }
+        engine_inner = engine_inner.with_state_dir(dir, state_disk_mounted);
+        engine_inner.persist_config();
+    }
+    let engine = Arc::new(Mutex::new(engine_inner));
     let mut handles = Vec::new();
 
     if let Some(addr) = listen_addr {
