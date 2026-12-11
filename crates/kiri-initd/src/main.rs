@@ -11,6 +11,7 @@ mod telemetry;
 use container::ContainerManager;
 use kiri_node_config::NodeConfig;
 use kiri_node_proto::{BootState, NodeStatus, Request, Response, Slot, WorkloadStatus, read_frame, tls, write_frame};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -23,6 +24,12 @@ fn now_epoch_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+#[derive(Debug, Clone)]
+pub struct BreakGlassSession {
+    pub expires_epoch_secs: u64,
+    pub reason: String,
+}
+
 #[derive(Debug)]
 pub struct NodeEngine {
     pub config: NodeConfig,
@@ -30,15 +37,18 @@ pub struct NodeEngine {
     pub revision: u64,
     pub active_slot: Slot,
     pub boot_state: BootState,
+    pub store_root: PathBuf,
     pub state_dir: Option<PathBuf>,
     pub state_disk_mounted: bool,
     pub execute_workloads: bool,
     pub containers: ContainerManager,
+    pub break_glass_sessions: BTreeMap<String, BreakGlassSession>,
 }
 
 impl NodeEngine {
     pub fn new(config: NodeConfig) -> Self {
-        let mut containers = ContainerManager::new(PathBuf::from("/tmp/kiri"));
+        let store_root = PathBuf::from("/tmp/kiri");
+        let mut containers = ContainerManager::new(store_root.clone());
         containers.reconcile(&config.workloads.containers, false);
         Self {
             config,
@@ -46,20 +56,42 @@ impl NodeEngine {
             revision: 1,
             active_slot: Slot::A,
             boot_state: BootState::Committed,
+            store_root,
             state_dir: None,
             state_disk_mounted: false,
             execute_workloads: false,
             containers,
+            break_glass_sessions: BTreeMap::new(),
         }
     }
 
     pub fn with_runtime(mut self, store_root: PathBuf, state_dir: Option<PathBuf>, disk_mounted: bool, execute: bool) -> Self {
+        self.store_root = store_root.clone();
         self.state_dir = state_dir;
         self.state_disk_mounted = disk_mounted;
         self.execute_workloads = execute;
         self.containers = ContainerManager::new(store_root);
         self.containers.reconcile(&self.config.workloads.containers, execute);
         self
+    }
+
+    fn append_audit(&self, entry: &str) {
+        let audit_dir = self.store_root.join("audit");
+        let _ = fs::create_dir_all(&audit_dir);
+        let path = audit_dir.join("break-glass.log");
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "[{}] {entry}", now_epoch_secs());
+        }
+    }
+
+    fn read_audit(&self, tail: usize) -> Vec<String> {
+        let path = self.store_root.join("audit").join("break-glass.log");
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+        let start = lines.len().saturating_sub(tail.max(1));
+        lines[start..].to_vec()
     }
 
     fn persist_config(&self) {
@@ -196,12 +228,47 @@ impl NodeEngine {
                     };
                 }
                 let capped = ttl_secs.clamp(60, self.config.debug.max_ttl_secs);
-                let session_id = format!("bg-{}-{}", self.config.node.hostname, now_epoch_secs());
+                let now = now_epoch_secs();
+                let session_id = format!("bg-{}-{now}", self.config.node.hostname);
+                self.break_glass_sessions.insert(
+                    session_id.clone(),
+                    BreakGlassSession {
+                        expires_epoch_secs: now.saturating_add(capped),
+                        reason: reason.clone(),
+                    },
+                );
+                self.append_audit(&format!("OPEN session={session_id} ttl={capped}s reason={reason:?}"));
                 Response::BreakGlassGranted {
                     session_id,
                     expires_in_secs: capped,
                 }
             }
+            Request::ExecBreakGlass { session_id, command } => {
+                let now = now_epoch_secs();
+                let Some(sess) = self.break_glass_sessions.get(&session_id).cloned() else {
+                    return Response::Error {
+                        message: format!("unknown break-glass session '{session_id}'"),
+                    };
+                };
+                if now >= sess.expires_epoch_secs {
+                    self.break_glass_sessions.remove(&session_id);
+                    self.append_audit(&format!("EXPIRED session={session_id}"));
+                    return Response::Error {
+                        message: format!("break-glass session '{session_id}' has expired"),
+                    };
+                }
+                match self.containers.exec_break_glass(&command) {
+                    Ok((exit_code, stdout, stderr)) => {
+                        self.append_audit(&format!("EXEC session={session_id} exit={exit_code} cmd={command:?} reason={:?}", sess.reason));
+                        Response::BreakGlassOutput { exit_code, stdout, stderr }
+                    }
+                    Err(message) => {
+                        self.append_audit(&format!("EXEC_ERR session={session_id} cmd={command:?} err={message:?}"));
+                        Response::Error { message }
+                    }
+                }
+            }
+            Request::GetAuditLog { tail } => Response::AuditLog { lines: self.read_audit(tail) },
             Request::GetLogs { name, tail } => match self.containers.read_logs(&name, tail) {
                 Ok(lines) => Response::Logs { name, lines },
                 Err(message) => Response::Error { message },
@@ -287,6 +354,18 @@ fn main() {
     engine_inner.persist_config();
     let engine = Arc::new(Mutex::new(engine_inner));
     let mut handles = Vec::new();
+
+    // Background supervisor: restarts crashed containers per RestartPolicy and checks rollback watchdog.
+    if is_pid1 {
+        let sup = Arc::clone(&engine);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let mut guard = sup.lock().unwrap();
+            let exec = guard.execute_workloads;
+            guard.check_watchdog(now_epoch_secs());
+            guard.containers.supervise(exec);
+        });
+    }
 
     if let Some(addr) = listen_addr {
         let dir = pki_dir.unwrap_or_else(|| {

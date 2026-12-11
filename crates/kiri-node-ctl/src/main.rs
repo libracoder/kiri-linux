@@ -47,7 +47,9 @@ fn print_usage() {
   kiri-node apply <file.toml> [--dry-run] [--addr ... --pki-dir ... | --socket ...]
   kiri-node confirm [--addr ... --pki-dir ... | --socket ...]
   kiri-node logs <container> [--tail 50] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node break-glass --reason <text> [--ttl 900] [--addr ... --pki-dir ... | --socket ...]"
+  kiri-node break-glass --reason <text> [--ttl 900] [--addr ... --pki-dir ... | --socket ...]
+  kiri-node exec --session <id> [--addr ... --pki-dir ... | --socket ...] -- <cmd...>
+  kiri-node audit [--tail 50] [--addr ... --pki-dir ... | --socket ...]"
     );
 }
 
@@ -72,13 +74,19 @@ fn run() -> Result<(), String> {
     let mut sans: Vec<String> = Vec::new();
     let mut dry_run = false;
     let mut reason = String::new();
+    let mut session_id = String::new();
     let mut ttl_secs: u64 = 900;
     let mut tail: usize = 50;
     let mut pos: Vec<&str> = Vec::new();
+    let mut exec_cmd: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--" => {
+                exec_cmd = args[i + 1..].to_vec();
+                break;
+            }
             "--socket" if i + 1 < args.len() => {
                 socket = args[i + 1].clone();
                 i += 2;
@@ -101,6 +109,10 @@ fn run() -> Result<(), String> {
             }
             "--reason" if i + 1 < args.len() => {
                 reason = args[i + 1].clone();
+                i += 2;
+            }
+            "--session" if i + 1 < args.len() => {
+                session_id = args[i + 1].clone();
                 i += 2;
             }
             "--ttl" if i + 1 < args.len() => {
@@ -203,6 +215,45 @@ fn run() -> Result<(), String> {
             let resp = send(&target, &Request::OpenBreakGlass { ttl_secs, reason })?;
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             Ok(())
+        }
+        ["exec"] => {
+            if session_id.is_empty() || exec_cmd.is_empty() {
+                return Err("usage: kiri-node exec --session <id> -- <command...>".into());
+            }
+            let resp = send(&target, &Request::ExecBreakGlass { session_id, command: exec_cmd })?;
+            match resp {
+                Response::BreakGlassOutput { exit_code, stdout, stderr } => {
+                    if !stdout.is_empty() {
+                        print!("{stdout}");
+                    }
+                    if !stderr.is_empty() {
+                        eprint!("{stderr}");
+                    }
+                    if exit_code != 0 {
+                        std::process::exit(exit_code);
+                    }
+                    Ok(())
+                }
+                other => {
+                    println!("{}", serde_json::to_string_pretty(&other).unwrap());
+                    Ok(())
+                }
+            }
+        }
+        ["audit"] => {
+            let resp = send(&target, &Request::GetAuditLog { tail })?;
+            match resp {
+                Response::AuditLog { lines } => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                    Ok(())
+                }
+                other => {
+                    println!("{}", serde_json::to_string_pretty(&other).unwrap());
+                    Ok(())
+                }
+            }
         }
         _ => {
             print_usage();

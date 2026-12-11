@@ -107,6 +107,13 @@ pub enum Request {
         ttl_secs: u64,
         reason: String,
     },
+    ExecBreakGlass {
+        session_id: String,
+        command: Vec<String>,
+    },
+    GetAuditLog {
+        tail: usize,
+    },
     GetLogs {
         name: String,
         tail: usize,
@@ -134,6 +141,14 @@ pub enum Response {
     BreakGlassGranted {
         session_id: String,
         expires_in_secs: u64,
+    },
+    BreakGlassOutput {
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+    },
+    AuditLog {
+        lines: Vec<String>,
     },
     Logs {
         name: String,
