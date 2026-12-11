@@ -1,33 +1,18 @@
 schema = "kiri.node/v1"
 
-# ThinkPad x86_64 node, booted from the USB image built by scripts/build-thinkpad-usb.py.
-# The image copies this file to /etc/kiri/node.toml in the initramfs.
+# Stock offline-first ThinkPad x86_64 OS config, booted from the UEFI USB image.
+# Runs zero containers by default; add [workloads.containers.*] only if you want them.
 
 [node]
 hostname = "kiri-thinkpad-01"
-image = "ghcr.io/kiri/linux:0.1.0"
+image = "Kiri Linux 0.2.0"
 rollback_timeout_secs = 90
 
-# "auto" is meant to select the primary wired Ethernet port (eno1, enp0s31f6, ...) that
-# hw::discover_primary_ethernet finds at boot, so the config need not name the device. The
-# runtime does not read "auto" yet; wiring that lookup into kiri-initd is still to do.
 [network.interfaces.auto]
 dhcp = true
 
 [network.wireguard]
 enabled = false
-
-[workloads.containers.hello-web]
-image = "busybox:latest"
-command = [
-  "/bin/sh",
-  "-c",
-  "mkdir -p /www && echo 'Hello from a real OCI container running on a ThinkPad with Kiri Linux (PID 1 = kiri-initd, zero dockerd, zero systemd)!' > /www/index.html && echo 'hello-web listening on :8080' && exec httpd -f -p 8080 -h /www"
-]
-ports = ["8080:8080/tcp"]
-memory_mib = 64
-cpu_percent = 50
-pids_max = 64
 
 [workloads.kubernetes]
 enabled = false

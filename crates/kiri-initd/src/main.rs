@@ -8,6 +8,8 @@ mod cgroup;
 mod console;
 mod container;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod desktop;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod dhcp;
 mod ebpf;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -615,8 +617,16 @@ fn main() {
         None
     };
 
+    let desktop_cfg = engine_inner.config.desktop.clone();
     let engine = Arc::new(Mutex::new(engine_inner));
     let mut handles = Vec::new();
+
+    // Start the zero-systemd Desktop supervisor immediately when [desktop] enabled = true.
+    let desktop_active = if is_pid1 {
+        desktop::start_supervisor(desktop_cfg, active_slot, store_root)
+    } else {
+        false
+    };
 
     // Background boot worker + supervisor: syncs SNTP clock, starts workloads, then supervises every 2s.
     if is_pid1 {
@@ -660,7 +670,11 @@ fn main() {
                     guard.k3s.supervise(exec);
                     guard.status()
                 };
-                console::draw_tty0(&status);
+                if desktop_active {
+                    desktop::write_live_telemetry(&status);
+                } else {
+                    console::draw_tty0(&status);
+                }
             }
         });
     }

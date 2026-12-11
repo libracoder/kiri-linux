@@ -48,7 +48,7 @@ pub fn render_hud(status: &NodeStatus, primary_ip: Option<Ipv4Addr>) -> String {
 
     out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
 
-    let ip_str = primary_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "acquiring...".to_string());
+    let ip_str = primary_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "offline (no link)".to_string());
     let mem_total_mib = status.telemetry.mem_total_kib / 1024;
     let mem_used_mib = status.telemetry.mem_total_kib.saturating_sub(status.telemetry.mem_available_kib) / 1024;
     let disk_state = if status.telemetry.state_disk_mounted {
@@ -57,21 +57,19 @@ pub fn render_hud(status: &NodeStatus, primary_ip: Option<Ipv4Addr>) -> String {
         format!("{amber}ephemeral (RAM only){reset}")
     };
 
-    out.push_str(&format!("  {amber}|{reset} {bold}CONTROL & NETWORK{reset}\n"));
+    out.push_str(&format!("  {amber}|{reset} {bold}SYSTEM & NETWORK{reset}\n"));
+    out.push_str(&format!("  {amber}|{reset}   OS Release   : {} (rev {})\n", status.image, status.config_revision));
     out.push_str(&format!("  {amber}|{reset}   IPv4 Address : {cyan}{ip_str}{reset}\n"));
-    out.push_str(&format!("  {amber}|{reset}   mTLS API     : {amber}mtls://{ip_str}:7443{reset}\n"));
-    out.push_str(&format!("  {amber}|{reset}   OS Image     : {} (rev {})\n", status.image, status.config_revision));
+    out.push_str(&format!("  {amber}|{reset}   Control API  : {amber}mtls://{ip_str}:7443{reset}\n"));
     out.push_str(&format!("  {amber}|{reset}   State Disk   : {disk_state}\n"));
     out.push_str(&format!(
         "  {amber}|{reset}   Resources    : {} vCPU  |  {} / {} MiB RAM  |  uptime {}s\n",
         status.telemetry.cpu_cores, mem_used_mib, mem_total_mib, status.telemetry.uptime_secs
     ));
-    out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
-    out.push_str(&format!("  {amber}|{reset} {bold}WORKLOADS & eBPF TELEMETRY{reset}\n"));
 
-    if status.workloads.is_empty() {
-        out.push_str(&format!("  {amber}|{reset}   {dim}(no workloads configured){reset}\n"));
-    } else {
+    if !status.workloads.is_empty() {
+        out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
+        out.push_str(&format!("  {amber}|{reset} {bold}WORKLOADS & eBPF TELEMETRY{reset}\n"));
         for w in &status.workloads {
             let state_col = if w.state == "running" { green } else { amber };
             out.push_str(&format!(

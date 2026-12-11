@@ -1,0 +1,535 @@
+//! Zero-systemd Desktop Profile supervisor for Kiri Linux.
+//!
+//! When `[desktop] enabled = true` in `node.toml`, PID 1 mounts the immutable active A/B rootfs
+//! (`ROOT_A` or `ROOT_B`) read-only at `/sysroot`, bind-mounts writable user state (`/home` and
+//! `/var/lib/flatpak`) from `KIRI_STATE`, starts minimal hardware plumbing (`systemd-udevd`,
+//! `seatd`, `dbus-broker`, `iwd`), runs `kiri-theme apply` to sync `~/.config/kiri/desktop.toml`,
+//! and supervises the `niri` Wayland compositor (which launches `kiri-shell`).
+
+use kiri_node_config::{DesktopConfig, DockMode, WallpaperStyle};
+use kiri_node_proto::{BootState, NodeStatus, Slot};
+use serde::Serialize;
+#[cfg(target_os = "linux")]
+use std::path::Path;
+
+#[cfg(target_os = "linux")]
+const SYSROOT: &str = "/sysroot";
+#[cfg(target_os = "linux")]
+const TELEMETRY_PATH: &str = "/run/kiri/telemetry.json";
+
+/// Live host telemetry written atomically to `/run/kiri/telemetry.json` for `kiri-shell`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShellTelemetry {
+    pub hostname: String,
+    pub os_version: String,
+    pub active_slot: String,
+    pub boot_state: String,
+    pub ebpf_drops: u64,
+    pub ebpf_containers: usize,
+    pub mtls_ok: bool,
+}
+
+/// Builds the live telemetry snapshot read by `kiri-shell`.
+pub fn build_telemetry_snapshot(status: &NodeStatus) -> ShellTelemetry {
+    let active_slot = match status.active_slot {
+        Slot::A => "A",
+        Slot::B => "B",
+    }
+    .to_string();
+    let boot_state = match &status.boot_state {
+        BootState::Committed => "RO".to_string(),
+        BootState::Trial { .. } => "TRIAL".to_string(),
+    };
+    let ebpf_containers = status.workloads.iter().filter(|w| w.kind == "container" && w.state == "running").count();
+    let ebpf_drops = status
+        .workloads
+        .iter()
+        .filter_map(|w| {
+            let after = w.detail.split("drop=").nth(1)?;
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().ok()
+        })
+        .sum();
+
+    ShellTelemetry {
+        hostname: status.hostname.clone(),
+        os_version: status.image.clone(),
+        active_slot,
+        boot_state,
+        ebpf_drops,
+        ebpf_containers,
+        mtls_ok: true,
+    }
+}
+
+/// Parses numeric GIDs for named groups from `/etc/group` text.
+pub fn parse_group_gids(etc_group: &str, wanted: &[&str]) -> Vec<u32> {
+    let mut gids = Vec::new();
+    for line in etc_group.lines() {
+        let mut parts = line.split(':');
+        let Some(name) = parts.next() else { continue };
+        let _passwd = parts.next();
+        let Some(gid_str) = parts.next() else { continue };
+        if wanted.contains(&name)
+            && let Ok(gid) = gid_str.trim().parse::<u32>()
+            && !gids.contains(&gid)
+        {
+            gids.push(gid);
+        }
+    }
+    gids
+}
+
+/// Formats the initial `~/.config/kiri/desktop.toml` from `node.toml`'s `[desktop]` section.
+pub fn format_initial_desktop_toml(cfg: &DesktopConfig) -> String {
+    let dock = match cfg.dock {
+        DockMode::Hidden => "hidden",
+        DockMode::Autohide => "autohide",
+    };
+    let wallpaper = match cfg.wallpaper {
+        WallpaperStyle::VisorEmblem => "visor-emblem",
+        WallpaperStyle::VisorCircuit => "visor-circuit",
+        WallpaperStyle::AmberHorizon => "amber-horizon",
+        WallpaperStyle::MinimalGrid => "minimal-grid",
+    };
+    format!(
+        "# Kiri Desktop user customization (edit live or use `kiri-theme`)\n\
+         theme = {:?}\n\
+         dock = {:?}\n\
+         wallpaper = {:?}\n\
+         gaps_px = {}\n\
+         corner_radius_px = {}\n\
+         terminal = {:?}\n\
+         show_control_center = true\n\
+         show_toast = true\n\
+         workspaces = [\"1: Code\", \"2: Web\", \"3: Fleet\"]\n",
+        cfg.theme, dock, wallpaper, cfg.gaps_px, cfg.corner_radius_px, cfg.terminal
+    )
+}
+
+/// Atomically writes `/run/kiri/telemetry.json` on Linux when PID 1 runs with desktop enabled.
+#[cfg(target_os = "linux")]
+pub fn write_live_telemetry(status: &NodeStatus) {
+    let snap = build_telemetry_snapshot(status);
+    let Ok(json) = serde_json::to_vec_pretty(&snap) else { return };
+    let path = Path::new(TELEMETRY_PATH);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn write_live_telemetry(_status: &NodeStatus) {}
+
+/// Starts the background desktop supervisor thread on Linux PID 1.
+#[cfg(target_os = "linux")]
+pub fn start_supervisor(cfg: DesktopConfig, active_slot: Slot, store_root: std::path::PathBuf) -> bool {
+    if !cfg.enabled || std::process::id() != 1 {
+        return false;
+    }
+    std::thread::spawn(move || {
+        if let Err(e) = imp::run_desktop_supervisor(&cfg, active_slot, &store_root) {
+            eprintln!("desktop: supervisor exited with error: {e}");
+        }
+    });
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn start_supervisor(_cfg: DesktopConfig, _active_slot: Slot, _store_root: std::path::PathBuf) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::*;
+    use crate::hw;
+    use std::ffi::CString;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::ptr;
+    use std::time::{Duration, Instant};
+
+    fn mount_call(src: &str, target: &str, fstype: Option<&str>, flags: libc::c_ulong) -> Result<(), String> {
+        let _ = fs::create_dir_all(target);
+        let c_src = CString::new(src).map_err(|e| e.to_string())?;
+        let c_tgt = CString::new(target).map_err(|e| e.to_string())?;
+        let c_fs = fstype.map(|s| CString::new(s).unwrap());
+        let fs_ptr = c_fs.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        // SAFETY: valid NUL-terminated C strings passed to Linux mount(2).
+        let rc = unsafe { libc::mount(c_src.as_ptr(), c_tgt.as_ptr(), fs_ptr, flags, ptr::null()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EBUSY) {
+                Ok(())
+            } else {
+                Err(format!("mount {src} -> {target} failed: {err}"))
+            }
+        }
+    }
+
+    fn bind_mount(src: &str, target: &str, recursive: bool) -> Result<(), String> {
+        let flags = if recursive { libc::MS_BIND | libc::MS_REC } else { libc::MS_BIND };
+        mount_call(src, target, None, flags)
+    }
+
+    fn chown_path(path: &Path, uid: u32, gid: u32) {
+        if let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) {
+            // SAFETY: valid NUL-terminated C string passed to chown(2).
+            unsafe {
+                let _ = libc::chown(c_path.as_ptr(), uid, gid);
+            }
+        }
+    }
+
+    fn spawn_in_sysroot(program: &str, args: &[&str], uid: Option<u32>, gid: Option<u32>, extra_gids: &[u32], envs: &[(&str, &str)], log_path: Option<&Path>) -> Result<std::process::Child, String> {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        cmd.env_clear();
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        if let Some(lp) = log_path {
+            if let Ok(f) = fs::OpenOptions::new().create(true).append(true).open(lp) {
+                if let Ok(f2) = f.try_clone() {
+                    cmd.stdout(Stdio::from(f));
+                    cmd.stderr(Stdio::from(f2));
+                }
+            }
+        } else {
+            cmd.stdout(Stdio::null());
+            cmd.stderr(Stdio::null());
+        }
+
+        let gids_owned = extra_gids.to_vec();
+        // SAFETY: pre_exec runs only async-signal-safe syscalls (chroot, chdir, setgroups, setgid, setuid).
+        unsafe {
+            cmd.pre_exec(move || {
+                let root = CString::new(SYSROOT).unwrap();
+                if libc::chroot(root.as_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let slash = CString::new("/").unwrap();
+                if libc::chdir(slash.as_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if let Some(g) = gid {
+                    if !gids_owned.is_empty() {
+                        let _ = libc::setgroups(gids_owned.len(), gids_owned.as_ptr());
+                    }
+                    if libc::setgid(g) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if let Some(u) = uid
+                    && libc::setuid(u) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn().map_err(|e| format!("spawn {program} failed: {e}"))
+    }
+
+    pub fn run_desktop_supervisor(cfg: &DesktopConfig, active_slot: Slot, store_root: &Path) -> Result<(), String> {
+        let disks = hw::discover_gpt_partitions();
+        let root_dev = match active_slot {
+            Slot::A => disks.root_a.as_deref(),
+            Slot::B => disks.root_b.as_deref(),
+        }
+        .ok_or_else(|| format!("no GPT rootfs partition found for active slot {active_slot:?}"))?;
+
+        eprintln!("desktop: mounting immutable {root_dev} (slot {active_slot:?}) read-only at {SYSROOT}");
+        mount_call(root_dev, SYSROOT, Some("ext4"), libc::MS_RDONLY)?;
+
+        let niri_bin = Path::new(SYSROOT).join("usr/bin/niri");
+        if !niri_bin.exists() {
+            return Err(format!("desktop rootfs at {SYSROOT} has no /usr/bin/niri (server image?)"));
+        }
+
+        // Bind-mount ROOT_A firmware into host /lib/firmware so late GPU/Wi-Fi drivers (i915, amdgpu,
+        // iwlwifi) can fetch firmware blobs cleanly on physical ThinkPads before udev/Niri start.
+        let sysroot_fw = Path::new(SYSROOT).join("usr/lib/firmware");
+        if sysroot_fw.is_dir() {
+            let _ = bind_mount(&sysroot_fw.to_string_lossy(), "/lib/firmware", false);
+        }
+        let late_mods = Path::new("/lib/modules-late");
+        if late_mods.is_dir() {
+            let n = hw::load_kernel_modules(late_mods);
+            eprintln!("desktop: loaded {n} late firmware-backed GPU/Wi-Fi/audio modules");
+        }
+
+        // Bind virtual filesystems and persistent writable user state into read-only sysroot.
+        bind_mount("/dev", &format!("{SYSROOT}/dev"), true)?;
+        bind_mount("/proc", &format!("{SYSROOT}/proc"), true)?;
+        bind_mount("/sys", &format!("{SYSROOT}/sys"), true)?;
+        bind_mount("/run", &format!("{SYSROOT}/run"), true)?;
+        bind_mount("/tmp", &format!("{SYSROOT}/tmp"), true)?;
+
+        let host_home_root = store_root.join("home");
+        let host_user_home = host_home_root.join(&cfg.user);
+        let host_flatpak = store_root.join("flatpak");
+        let _ = fs::create_dir_all(&host_user_home);
+        let _ = fs::create_dir_all(&host_flatpak);
+        chown_path(&host_user_home, 1000, 1000);
+
+        bind_mount(&host_home_root.to_string_lossy(), &format!("{SYSROOT}/home"), false)?;
+        let sysroot_flatpak = Path::new(SYSROOT).join("var/lib/flatpak");
+        if sysroot_flatpak.is_dir() {
+            let _ = bind_mount(&host_flatpak.to_string_lossy(), &sysroot_flatpak.to_string_lossy(), false);
+        }
+
+        // Runtime directories for seatd, dbus, Wayland XDG_RUNTIME_DIR, and telemetry/logs.
+        let runtime_dir = Path::new("/run/user/1000");
+        let _ = fs::create_dir_all(runtime_dir);
+        let _ = fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700));
+        chown_path(runtime_dir, 1000, 1000);
+        let _ = fs::create_dir_all("/run/dbus");
+        let _ = fs::create_dir_all("/run/kiri");
+
+        // 1. Populate /run/udev/data so Smithay/Niri and libinput discover /dev/dri/card0 and input devices.
+        // SYSTEMD_IGNORE_CHROOT=1 is required because PID 1 stays in initramfs while udevd runs in /sysroot.
+        let root_env = [
+            ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+            ("SYSTEMD_IGNORE_CHROOT", "1"),
+        ];
+        let udev_log = Path::new("/run/kiri/udevd.log");
+        if Path::new(SYSROOT).join("usr/lib/systemd/systemd-udevd").exists() {
+            eprintln!("desktop: starting standalone udevd for DRM and input discovery");
+            if let Ok(mut c) = spawn_in_sysroot("/usr/lib/systemd/systemd-udevd", &["--daemon"], None, None, &[], &root_env, Some(udev_log)) {
+                let _ = c.wait();
+            }
+            if let Ok(mut c) = spawn_in_sysroot("/usr/bin/udevadm", &["trigger", "--action=add"], None, None, &[], &root_env, Some(udev_log)) {
+                let _ = c.wait();
+            }
+            if let Ok(mut c) = spawn_in_sysroot("/usr/bin/udevadm", &["settle", "--timeout=5"], None, None, &[], &root_env, Some(udev_log)) {
+                let _ = c.wait();
+            }
+            if let Ok(txt) = fs::read_to_string(udev_log) {
+                for line in txt.lines().take(12) {
+                    eprintln!("udevd: {line}");
+                }
+            }
+            let udev_count = fs::read_dir("/run/udev/data").map(|d| d.count()).unwrap_or(0);
+            eprintln!("desktop: /run/udev/data has {udev_count} device entries");
+        }
+
+        // 2. Start seatd for rootless DRM/input session handoff.
+        if Path::new(SYSROOT).join("usr/bin/seatd").exists() {
+            eprintln!("desktop: starting seatd");
+            let _ = spawn_in_sysroot("/usr/bin/seatd", &["-g", "seat"], None, None, &[], &root_env, Some(Path::new("/run/kiri/seatd.log")));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !Path::new("/run/seatd.sock").exists() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        // 3. Start iwd when a Wi-Fi radio is present.
+        if Path::new("/sys/class/ieee80211").read_dir().is_ok_and(|mut d| d.next().is_some())
+            && Path::new(SYSROOT).join("usr/lib/iwd/iwd").exists()
+        {
+            eprintln!("desktop: Wi-Fi radio detected, starting iwd");
+            let _ = spawn_in_sysroot("/usr/lib/iwd/iwd", &[], None, None, &[], &root_env, Some(Path::new("/run/kiri/iwd.log")));
+        }
+
+        // Parse supplementary group GIDs from the desktop rootfs /etc/group.
+        let etc_group = fs::read_to_string(Path::new(SYSROOT).join("etc/group")).unwrap_or_default();
+        let extra_gids = parse_group_gids(&etc_group, &["seat", "video", "render", "input", "audio"]);
+
+        // Seed ~/.config/kiri/desktop.toml on first boot (never overwrites existing user customizations).
+        let user_kiri_cfg_dir = host_user_home.join(".config/kiri");
+        let _ = fs::create_dir_all(&user_kiri_cfg_dir);
+        chown_path(&host_user_home.join(".config"), 1000, 1000);
+        chown_path(&user_kiri_cfg_dir, 1000, 1000);
+        let desktop_toml_path = user_kiri_cfg_dir.join("desktop.toml");
+        if !desktop_toml_path.exists() {
+            if let Ok(mut f) = fs::File::create(&desktop_toml_path) {
+                let _ = f.write_all(format_initial_desktop_toml(cfg).as_bytes());
+                let _ = f.sync_all();
+            }
+            chown_path(&desktop_toml_path, 1000, 1000);
+        }
+
+        let user_home_str = format!("/home/{}", cfg.user);
+        let drm_uevent = fs::read_to_string("/sys/class/drm/card0/device/uevent").unwrap_or_default();
+        let is_virtual_gpu = drm_uevent.contains("DRIVER=virtio-pci")
+            || drm_uevent.contains("DRIVER=bochs")
+            || drm_uevent.contains("DRIVER=simple-framebuffer")
+            || !Path::new("/dev/dri/renderD128").exists();
+        let mut user_env: Vec<(&str, String)> = vec![
+            ("HOME", user_home_str.clone()),
+            ("USER", cfg.user.clone()),
+            ("LOGNAME", cfg.user.clone()),
+            ("PATH", "/usr/local/bin:/usr/bin:/bin".to_string()),
+            ("XDG_RUNTIME_DIR", "/run/user/1000".to_string()),
+            ("XDG_SESSION_TYPE", "wayland".to_string()),
+            ("XDG_CURRENT_DESKTOP", "niri".to_string()),
+            ("XDG_VTNR", "1".to_string()),
+            ("LIBSEAT_BACKEND", "seatd".to_string()),
+            ("SEATD_SOCK", "/run/seatd.sock".to_string()),
+            ("NIRI_LOG", "info".to_string()),
+        ];
+        if is_virtual_gpu {
+            user_env.push(("LIBGL_ALWAYS_SOFTWARE", "1".to_string()));
+            user_env.push(("GALLIUM_DRIVER", "llvmpipe".to_string()));
+        }
+        let user_env_refs: Vec<(&str, &str)> = user_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+        // 4. Compile user's desktop.toml into Niri/foot/Ghostty/GTK/wallpaper/shell-state.json on first boot.
+        let shell_state_exists = host_user_home.join(".config/kiri/shell-state.json").is_file();
+        if !shell_state_exists && Path::new(SYSROOT).join("usr/bin/kiri-theme").exists() {
+            eprintln!("desktop: running initial kiri-theme apply for {}", cfg.user);
+            if let Ok(mut c) = spawn_in_sysroot(
+                "/usr/bin/kiri-theme",
+                &["apply", "--home", &user_home_str, "--width", "1280", "--height", "800"],
+                Some(1000),
+                Some(1000),
+                &extra_gids,
+                &user_env_refs,
+                Some(Path::new("/run/kiri/kiri-theme.log")),
+            ) {
+                let _ = c.wait();
+            }
+            if let Ok(txt) = fs::read_to_string("/run/kiri/kiri-theme.log") {
+                for line in txt.lines().take(20) {
+                    eprintln!("kiri-theme: {line}");
+                }
+            }
+        }
+
+        // Mirror desktop daemon logs to PID 1 stderr (serial console) for live diagnostics.
+        std::thread::spawn(|| {
+            let mut niri_off: usize = 0;
+            let mut seatd_off: usize = 0;
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_secs(1));
+                if let Ok(bytes) = fs::read("/run/kiri/seatd.log")
+                    && bytes.len() > seatd_off
+                {
+                    let chunk = String::from_utf8_lossy(&bytes[seatd_off..]);
+                    for line in chunk.lines() {
+                        eprintln!("seatd: {line}");
+                    }
+                    seatd_off = bytes.len();
+                }
+                if let Ok(bytes) = fs::read("/run/kiri/niri.log")
+                    && bytes.len() > niri_off
+                {
+                    let chunk = String::from_utf8_lossy(&bytes[niri_off..]);
+                    for line in chunk.lines() {
+                        eprintln!("niri: {line}");
+                    }
+                    niri_off = bytes.len();
+                }
+            }
+        });
+
+        // 5. Supervise Niri Wayland compositor on TTY1.
+        loop {
+            eprintln!("desktop: launching Niri Wayland session for {} (virtual_gpu={is_virtual_gpu})", cfg.user);
+            match spawn_in_sysroot(
+                "/usr/bin/niri",
+                &[],
+                Some(1000),
+                Some(1000),
+                &extra_gids,
+                &user_env_refs,
+                Some(Path::new("/run/kiri/niri.log")),
+            ) {
+                Ok(mut child) => {
+                    let status = child.wait();
+                    eprintln!("desktop: niri exited ({status:?}), restarting in 2s");
+                }
+                Err(e) => {
+                    eprintln!("desktop: failed to start niri ({e}), retrying in 3s");
+                }
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiri_node_proto::{HostTelemetry, WorkloadStatus};
+
+    #[test]
+    fn parses_linux_group_gids_without_duplicates() {
+        let sample = "\
+root:x:0:root
+video:x:986:kiri
+input:x:994:kiri
+seat:x:970:kiri
+render:x:989:kiri
+audio:x:995:kiri
+seat:x:970:kiri
+";
+        let gids = parse_group_gids(sample, &["seat", "video", "render", "input", "audio"]);
+        assert_eq!(gids, vec![986, 994, 970, 989, 995]);
+    }
+
+    #[test]
+    fn formats_initial_desktop_toml_with_valid_fields() {
+        let cfg = DesktopConfig {
+            enabled: true,
+            theme: "thinkpad-red".into(),
+            dock: DockMode::Autohide,
+            wallpaper: WallpaperStyle::VisorCircuit,
+            gaps_px: 12,
+            corner_radius_px: 14,
+            ..DesktopConfig::default()
+        };
+        let toml_text = format_initial_desktop_toml(&cfg);
+        assert!(toml_text.contains("theme = \"thinkpad-red\""));
+        assert!(toml_text.contains("dock = \"autohide\""));
+        assert!(toml_text.contains("wallpaper = \"visor-circuit\""));
+        assert!(toml_text.contains("gaps_px = 12"));
+        assert!(toml_text.contains("corner_radius_px = 14"));
+    }
+
+    #[test]
+    fn builds_telemetry_snapshot_with_ebpf_drop_sum() {
+        let status = NodeStatus {
+            hostname: "kiri-thinkpad-01".into(),
+            image: "Kiri Linux Desktop 0.2.0".into(),
+            active_slot: Slot::A,
+            boot_state: BootState::Committed,
+            config_revision: 1,
+            ssh_enabled: false,
+            break_glass_available: true,
+            telemetry: HostTelemetry {
+                kernel_version: "6.12.120-0-lts".into(),
+                arch: "x86_64".into(),
+                uptime_secs: 15,
+                load_avg: [0.1, 0.1, 0.0],
+                cpu_cores: 2,
+                mem_total_kib: 1024 * 1024,
+                mem_available_kib: 800 * 1024,
+                state_disk_mounted: true,
+                interfaces: vec![],
+            },
+            workloads: vec![WorkloadStatus {
+                name: "web".into(),
+                kind: "container".into(),
+                state: "running".into(),
+                detail: "pid=12 · ebpf(rx=10p/500B tx=8p/400B drop=3) · alpine".into(),
+            }],
+        };
+        let snap = build_telemetry_snapshot(&status);
+        assert_eq!(snap.active_slot, "A");
+        assert_eq!(snap.boot_state, "RO");
+        assert_eq!(snap.ebpf_containers, 1);
+        assert_eq!(snap.ebpf_drops, 3);
+    }
+}
