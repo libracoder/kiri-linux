@@ -1,0 +1,18 @@
+[package]
+name = "kiri-node-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kiri-node"
+path = "src/main.rs"
+
+[dependencies]
+kiri-node-config = { path = "../kiri-node-config" }
+kiri-node-proto = { path = "../kiri-node-proto" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

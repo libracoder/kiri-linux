@@ -1,0 +1,414 @@
+//! Versioned declarative node configuration (`kiri.node/v1`), validation, secret redaction,
+//! and semantic diffing.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+pub const SCHEMA_V1: &str = "kiri.node/v1";
+pub const REDACTED: &str = "<redacted>";
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to parse TOML config: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("failed to serialize TOML config: {0}")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("config validation failed:\n{}", .0.join("\n"))]
+    Validation(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeConfig {
+    pub schema: String,
+    pub node: NodeMeta,
+    #[serde(default)]
+    pub network: NetworkConfig,
+    #[serde(default)]
+    pub workloads: WorkloadsConfig,
+    #[serde(default)]
+    pub debug: DebugConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeMeta {
+    pub hostname: String,
+    /// Signed OCI image reference (e.g. `ghcr.io/kiri/linux:0.1.0@sha256:...`).
+    pub image: String,
+    /// Rollback watchdog timeout in seconds for upgrades and network changes.
+    #[serde(default = "default_rollback_timeout")]
+    pub rollback_timeout_secs: u64,
+}
+
+fn default_rollback_timeout() -> u64 {
+    90
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    #[serde(default)]
+    pub interfaces: BTreeMap<String, InterfaceConfig>,
+    #[serde(default)]
+    pub wireguard: WireGuardConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceConfig {
+    #[serde(default)]
+    pub dhcp: bool,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    #[serde(default)]
+    pub gateway: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGuardConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub private_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkloadsConfig {
+    #[serde(default)]
+    pub containers: BTreeMap<String, ContainerWorkload>,
+    #[serde(default)]
+    pub vms: BTreeMap<String, VmWorkload>,
+    #[serde(default)]
+    pub kubernetes: KubernetesWorkload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerWorkload {
+    pub image: String,
+    #[serde(default)]
+    pub ports: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub restart: RestartPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmWorkload {
+    pub image: String,
+    pub vcpus: u32,
+    pub memory_mib: u64,
+    #[serde(default = "default_disk_gib")]
+    pub disk_gib: u64,
+    #[serde(default)]
+    pub autostart: bool,
+}
+
+fn default_disk_gib() -> u64 {
+    20
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartPolicy {
+    #[default]
+    Always,
+    OnFailure,
+    Never,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KubernetesWorkload {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugConfig {
+    /// Allow signed, time-boxed, audited break-glass debug sessions.
+    #[serde(default = "default_true")]
+    pub break_glass_enabled: bool,
+    /// Maximum allowed TTL in seconds for any break-glass session.
+    #[serde(default = "default_max_ttl")]
+    pub max_ttl_secs: u64,
+}
+
+impl Default for DebugConfig {
+    fn default() -> Self {
+        Self {
+            break_glass_enabled: true,
+            max_ttl_secs: default_max_ttl(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_ttl() -> u64 {
+    900
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffItem {
+    pub op: DiffOp,
+    pub path: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffOp {
+    Add,
+    Remove,
+    Change,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigDiff {
+    pub items: Vec<DiffItem>,
+    pub reboot_required: bool,
+    pub rollback_armed: bool,
+}
+
+impl ConfigDiff {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+impl NodeConfig {
+    pub fn parse_toml(raw: &str) -> Result<Self, ConfigError> {
+        let cfg: Self = toml::from_str(raw)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Returns a clone with all write-only secrets replaced by `<redacted>`.
+    pub fn redacted(&self) -> Self {
+        let mut out = self.clone();
+        if out.network.wireguard.private_key.is_some() {
+            out.network.wireguard.private_key = Some(REDACTED.to_string());
+        }
+        for c in out.workloads.containers.values_mut() {
+            for (k, v) in c.env.iter_mut() {
+                let upper = k.to_ascii_uppercase();
+                if upper.contains("SECRET") || upper.contains("TOKEN") || upper.contains("PASSWORD") || upper.contains("KEY") {
+                    *v = REDACTED.to_string();
+                }
+            }
+        }
+        out
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let mut errors = Vec::new();
+        if self.schema != SCHEMA_V1 {
+            errors.push(format!("unsupported schema '{}'; expected '{SCHEMA_V1}'", self.schema));
+        }
+        if self.node.hostname.trim().is_empty() {
+            errors.push("node.hostname must not be empty".to_string());
+        }
+        if self.node.image.trim().is_empty() {
+            errors.push("node.image must not be empty".to_string());
+        }
+        if self.node.rollback_timeout_secs < 15 {
+            errors.push("node.rollback_timeout_secs must be at least 15 seconds".to_string());
+        }
+        for (name, iface) in &self.network.interfaces {
+            if !iface.dhcp && iface.addresses.is_empty() {
+                errors.push(format!("network.interfaces.{name}: static interface requires at least one CIDR address"));
+            }
+            for addr in &iface.addresses {
+                if !addr.contains('/') {
+                    errors.push(format!("network.interfaces.{name}: address '{addr}' must be in CIDR notation (e.g. 10.0.0.10/24)"));
+                }
+            }
+        }
+        if self.network.wireguard.enabled && self.network.wireguard.endpoint.as_deref().unwrap_or("").is_empty() {
+            errors.push("network.wireguard.endpoint is required when wireguard is enabled".to_string());
+        }
+        for (name, c) in &self.workloads.containers {
+            if c.image.trim().is_empty() {
+                errors.push(format!("workloads.containers.{name}.image must not be empty"));
+            }
+        }
+        for (name, vm) in &self.workloads.vms {
+            if vm.image.trim().is_empty() {
+                errors.push(format!("workloads.vms.{name}.image must not be empty"));
+            }
+            if vm.vcpus == 0 {
+                errors.push(format!("workloads.vms.{name}.vcpus must be >= 1"));
+            }
+            if vm.memory_mib < 128 {
+                errors.push(format!("workloads.vms.{name}.memory_mib must be >= 128"));
+            }
+        }
+        if self.debug.max_ttl_secs == 0 || self.debug.max_ttl_secs > 3600 {
+            errors.push("debug.max_ttl_secs must be between 1 and 3600".to_string());
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError::Validation(errors))
+        }
+    }
+
+    /// Computes a semantic diff from `self` (current) to `desired`.
+    pub fn diff(&self, desired: &Self) -> ConfigDiff {
+        let mut out = ConfigDiff::default();
+
+        if self.node.hostname != desired.node.hostname {
+            out.items.push(DiffItem {
+                op: DiffOp::Change,
+                path: "node.hostname".into(),
+                summary: format!("{} -> {}", self.node.hostname, desired.node.hostname),
+            });
+        }
+        if self.node.image != desired.node.image {
+            out.reboot_required = true;
+            out.rollback_armed = true;
+            out.items.push(DiffItem {
+                op: DiffOp::Change,
+                path: "node.image".into(),
+                summary: format!("{} -> {} (A/B slot upgrade)", self.node.image, desired.node.image),
+            });
+        }
+        if self.network != desired.network {
+            out.rollback_armed = true;
+            out.items.push(DiffItem {
+                op: DiffOp::Change,
+                path: "network".into(),
+                summary: "network configuration changed (rollback timer armed)".into(),
+            });
+        }
+
+        diff_map(&self.workloads.containers, &desired.workloads.containers, "workloads.containers", &mut out.items);
+        diff_map(&self.workloads.vms, &desired.workloads.vms, "workloads.vms", &mut out.items);
+
+        if self.workloads.kubernetes != desired.workloads.kubernetes {
+            out.items.push(DiffItem {
+                op: DiffOp::Change,
+                path: "workloads.kubernetes".into(),
+                summary: format!("enabled: {} -> {}", self.workloads.kubernetes.enabled, desired.workloads.kubernetes.enabled),
+            });
+        }
+        if self.debug != desired.debug {
+            out.items.push(DiffItem {
+                op: DiffOp::Change,
+                path: "debug".into(),
+                summary: format!(
+                    "break_glass_enabled: {} -> {}, max_ttl_secs: {} -> {}",
+                    self.debug.break_glass_enabled, desired.debug.break_glass_enabled, self.debug.max_ttl_secs, desired.debug.max_ttl_secs
+                ),
+            });
+        }
+
+        out
+    }
+}
+
+fn diff_map<T: PartialEq>(current: &BTreeMap<String, T>, desired: &BTreeMap<String, T>, prefix: &str, items: &mut Vec<DiffItem>) {
+    for (k, v) in desired {
+        match current.get(k) {
+            None => items.push(DiffItem {
+                op: DiffOp::Add,
+                path: format!("{prefix}.{k}"),
+                summary: format!("create {k}"),
+            }),
+            Some(old) if old != v => items.push(DiffItem {
+                op: DiffOp::Change,
+                path: format!("{prefix}.{k}"),
+                summary: format!("update {k}"),
+            }),
+            Some(_) => {}
+        }
+    }
+    for k in current.keys() {
+        if !desired.contains_key(k) {
+            items.push(DiffItem {
+                op: DiffOp::Remove,
+                path: format!("{prefix}.{k}"),
+                summary: format!("remove {k}"),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+schema = "kiri.node/v1"
+
+[node]
+hostname = "edge-01"
+image = "ghcr.io/kiri/linux:0.1.0"
+
+[network.interfaces.eth0]
+dhcp = false
+addresses = ["10.42.0.11/24"]
+gateway = "10.42.0.1"
+
+[network.wireguard]
+enabled = true
+endpoint = "hub.runkiri.com:51820"
+private_key = "super-secret-wg-key"
+
+[workloads.containers.ingress]
+image = "ghcr.io/kiri/proxy:0.4.0"
+ports = ["443:443/tcp"]
+
+[workloads.containers.ingress.env]
+API_TOKEN = "tok_12345"
+LOG_LEVEL = "info"
+
+[workloads.vms.db-replica]
+image = "ghcr.io/kiri/vm-debian:12"
+vcpus = 4
+memory_mib = 8192
+disk_gib = 80
+autostart = true
+"#;
+
+    #[test]
+    fn parses_validates_and_redacts_secrets() {
+        let cfg = NodeConfig::parse_toml(SAMPLE).expect("valid config");
+        let safe = cfg.redacted();
+        assert_eq!(safe.network.wireguard.private_key.as_deref(), Some(REDACTED));
+        assert_eq!(safe.workloads.containers["ingress"].env["API_TOKEN"], REDACTED);
+        assert_eq!(safe.workloads.containers["ingress"].env["LOG_LEVEL"], "info");
+    }
+
+    #[test]
+    fn semantic_diff_arms_rollback_on_image_upgrade() {
+        let a = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let mut b = a.clone();
+        b.node.image = "ghcr.io/kiri/linux:0.2.0".into();
+        let d = a.diff(&b);
+        assert!(d.reboot_required);
+        assert!(d.rollback_armed);
+        assert_eq!(d.items.len(), 1);
+        assert_eq!(d.items[0].path, "node.image");
+    }
+
+    #[test]
+    fn rejects_invalid_vm_resources() {
+        let mut cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        cfg.workloads.vms.get_mut("db-replica").unwrap().vcpus = 0;
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("vcpus must be >= 1"));
+    }
+}

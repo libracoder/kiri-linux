@@ -1,0 +1,7 @@
+/target
+/dist
+*.img
+*.raw
+*.qcow2
+*.erofs
+.DS_Store

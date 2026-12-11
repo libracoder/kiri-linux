@@ -1,0 +1,296 @@
+//! `kiri-initd`: Rust PID 1 / node daemon for Kiri Linux.
+//!
+//! Supervises declarative workloads (OCI containers, KVM VMs via `kiri-vmm`, optional Kubernetes),
+//! enforces A/B rootfs rollback on lost connectivity, and serves `kiri-node-proto`.
+
+use kiri_node_config::NodeConfig;
+use kiri_node_proto::{BootState, NodeStatus, Request, Response, Slot, WorkloadStatus, read_frame, write_frame};
+use std::fs;
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[derive(Debug)]
+pub struct NodeEngine {
+    pub config: NodeConfig,
+    pub previous_config: Option<NodeConfig>,
+    pub revision: u64,
+    pub active_slot: Slot,
+    pub boot_state: BootState,
+}
+
+impl NodeEngine {
+    pub fn new(config: NodeConfig) -> Self {
+        Self {
+            config,
+            previous_config: None,
+            revision: 1,
+            active_slot: Slot::A,
+            boot_state: BootState::Committed,
+        }
+    }
+
+    pub fn status(&self) -> NodeStatus {
+        let mut workloads = Vec::new();
+        for (name, c) in &self.config.workloads.containers {
+            workloads.push(WorkloadStatus {
+                name: name.clone(),
+                kind: "container".into(),
+                state: "running".into(),
+                detail: c.image.clone(),
+            });
+        }
+        for (name, vm) in &self.config.workloads.vms {
+            workloads.push(WorkloadStatus {
+                name: name.clone(),
+                kind: "vm".into(),
+                state: if vm.autostart { "running".into() } else { "stopped".into() },
+                detail: format!("{} vCPU · {} MiB · {}", vm.vcpus, vm.memory_mib, vm.image),
+            });
+        }
+        if self.config.workloads.kubernetes.enabled {
+            workloads.push(WorkloadStatus {
+                name: "kubernetes".into(),
+                kind: "k8s".into(),
+                state: "running".into(),
+                detail: self.config.workloads.kubernetes.role.clone().unwrap_or_else(|| "node".into()),
+            });
+        }
+
+        NodeStatus {
+            hostname: self.config.node.hostname.clone(),
+            image: self.config.node.image.clone(),
+            active_slot: self.active_slot,
+            boot_state: self.boot_state.clone(),
+            config_revision: self.revision,
+            ssh_enabled: false,
+            break_glass_available: self.config.debug.break_glass_enabled,
+            workloads,
+        }
+    }
+
+    /// Checks whether a trial boot or network transaction has exceeded its watchdog deadline and rolls back.
+    pub fn check_watchdog(&mut self, now_secs: u64) -> bool {
+        if let BootState::Trial { deadline_epoch_secs, .. } = self.boot_state
+            && now_secs >= deadline_epoch_secs
+        {
+            self.active_slot = self.active_slot.other();
+            if let Some(prev) = self.previous_config.take() {
+                self.config = prev;
+            }
+            self.boot_state = BootState::Committed;
+            return true;
+        }
+        false
+    }
+
+    pub fn handle(&mut self, req: Request) -> Response {
+        self.check_watchdog(now_epoch_secs());
+
+        match req {
+            Request::GetStatus => Response::Status(self.status()),
+            Request::GetConfig => Response::Config(self.config.redacted()),
+            Request::DiffConfig { desired } => match desired.validate() {
+                Ok(()) => Response::Diff(self.config.diff(&desired)),
+                Err(e) => Response::Error { message: e.to_string() },
+            },
+            Request::ApplyConfig { desired, dry_run } => {
+                if let Err(e) = desired.validate() {
+                    return Response::Error { message: e.to_string() };
+                }
+                let diff = self.config.diff(&desired);
+                if !dry_run && !diff.is_empty() {
+                    let timeout = desired.node.rollback_timeout_secs;
+                    if diff.rollback_armed {
+                        self.previous_config = Some(self.config.clone());
+                        if diff.reboot_required {
+                            self.active_slot = self.active_slot.other();
+                        }
+                        self.boot_state = BootState::Trial {
+                            staged_image: desired.node.image.clone(),
+                            deadline_epoch_secs: now_epoch_secs().saturating_add(timeout),
+                        };
+                    }
+                    self.config = desired;
+                    self.revision += 1;
+                }
+                Response::Applied {
+                    revision: self.revision,
+                    diff,
+                    dry_run,
+                }
+            }
+            Request::ConfirmTransaction => {
+                self.boot_state = BootState::Committed;
+                self.previous_config = None;
+                Response::Confirmed { active_slot: self.active_slot }
+            }
+            Request::StageUpgrade { oci_ref } => {
+                let target_slot = self.active_slot.other();
+                self.previous_config = Some(self.config.clone());
+                self.boot_state = BootState::Trial {
+                    staged_image: oci_ref.clone(),
+                    deadline_epoch_secs: now_epoch_secs().saturating_add(self.config.node.rollback_timeout_secs),
+                };
+                Response::UpgradeStaged { target_slot, oci_ref }
+            }
+            Request::OpenBreakGlass { ttl_secs, reason } => {
+                if !self.config.debug.break_glass_enabled {
+                    return Response::Error {
+                        message: "break-glass debugging is disabled by node policy".into(),
+                    };
+                }
+                if reason.trim().is_empty() {
+                    return Response::Error {
+                        message: "break-glass session requires a non-empty audit reason".into(),
+                    };
+                }
+                let capped = ttl_secs.clamp(60, self.config.debug.max_ttl_secs);
+                let session_id = format!("bg-{}-{}", self.config.node.hostname, now_epoch_secs());
+                Response::BreakGlassGranted {
+                    session_id,
+                    expires_in_secs: capped,
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut config_path = PathBuf::from("examples/edge-node.toml");
+    let mut socket_path = PathBuf::from("/tmp/kiri-node.sock");
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--config" => {
+                if let Some(p) = args.next() {
+                    config_path = PathBuf::from(p);
+                }
+            }
+            "--socket" => {
+                if let Some(p) = args.next() {
+                    socket_path = PathBuf::from(p);
+                }
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let raw = fs::read_to_string(&config_path).unwrap_or_else(|e| {
+        eprintln!("failed to read {}: {e}", config_path.display());
+        std::process::exit(1);
+    });
+    let cfg = NodeConfig::parse_toml(&raw).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+
+    let _ = fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path).unwrap_or_else(|e| {
+        eprintln!("failed to bind {}: {e}", socket_path.display());
+        std::process::exit(1);
+    });
+
+    let hostname = cfg.node.hostname.clone();
+    let engine = Arc::new(Mutex::new(NodeEngine::new(cfg)));
+    eprintln!("kiri-initd listening on {} (node={hostname}, slot=A, ssh=disabled)", socket_path.display());
+
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            while let Ok(req) = read_frame::<_, Request>(&mut stream) {
+                let resp = engine.lock().unwrap().handle(req);
+                if write_frame(&mut stream, &resp).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cfg() -> NodeConfig {
+        NodeConfig::parse_toml(
+            r#"
+schema = "kiri.node/v1"
+
+[node]
+hostname = "kiri-node-01"
+image = "ghcr.io/kiri/linux:0.1.0"
+rollback_timeout_secs = 60
+
+[workloads.containers.web]
+image = "nginx:alpine"
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn watchdog_rolls_back_unconfirmed_upgrade() {
+        let mut engine = NodeEngine::new(sample_cfg());
+        let mut upgraded = sample_cfg();
+        upgraded.node.image = "ghcr.io/kiri/linux:0.2.0".into();
+
+        let resp = engine.handle(Request::ApplyConfig {
+            desired: upgraded,
+            dry_run: false,
+        });
+        assert!(matches!(resp, Response::Applied { revision: 2, .. }));
+        assert_eq!(engine.active_slot, Slot::B);
+        assert!(matches!(engine.boot_state, BootState::Trial { .. }));
+
+        // Simulate watchdog expiry far in the future.
+        assert!(engine.check_watchdog(u64::MAX));
+        assert_eq!(engine.active_slot, Slot::A);
+        assert_eq!(engine.config.node.image, "ghcr.io/kiri/linux:0.1.0");
+        assert_eq!(engine.boot_state, BootState::Committed);
+    }
+
+    #[test]
+    fn confirm_transaction_commits_new_slot() {
+        let mut engine = NodeEngine::new(sample_cfg());
+        let mut upgraded = sample_cfg();
+        upgraded.node.image = "ghcr.io/kiri/linux:0.2.0".into();
+
+        let _ = engine.handle(Request::ApplyConfig {
+            desired: upgraded,
+            dry_run: false,
+        });
+        let resp = engine.handle(Request::ConfirmTransaction);
+        assert!(matches!(resp, Response::Confirmed { active_slot: Slot::B }));
+        assert_eq!(engine.boot_state, BootState::Committed);
+    }
+
+    #[test]
+    fn break_glass_requires_reason_and_caps_ttl() {
+        let mut engine = NodeEngine::new(sample_cfg());
+        let denied = engine.handle(Request::OpenBreakGlass {
+            ttl_secs: 300,
+            reason: "   ".into(),
+        });
+        assert!(matches!(denied, Response::Error { .. }));
+
+        let granted = engine.handle(Request::OpenBreakGlass {
+            ttl_secs: 7200,
+            reason: "INC-101 network debug".into(),
+        });
+        match granted {
+            Response::BreakGlassGranted { expires_in_secs, .. } => assert_eq!(expires_in_secs, 900),
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+}

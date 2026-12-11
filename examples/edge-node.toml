@@ -1,0 +1,34 @@
+schema = "kiri.node/v1"
+
+[node]
+hostname = "kiri-node-01"
+image = "ghcr.io/kiri/linux:0.1.0"
+rollback_timeout_secs = 90
+
+[network.interfaces.eth0]
+dhcp = false
+addresses = ["10.42.0.11/24"]
+gateway = "10.42.0.1"
+
+[network.wireguard]
+enabled = true
+endpoint = "hub.runkiri.com:51820"
+address = "100.96.0.31/32"
+
+[workloads.containers.ingress]
+image = "ghcr.io/kiri/proxy:0.4.0"
+ports = ["443:443/tcp"]
+
+[workloads.vms.db-replica]
+image = "ghcr.io/kiri/vm-debian:12"
+vcpus = 4
+memory_mib = 8192
+disk_gib = 80
+autostart = true
+
+[workloads.kubernetes]
+enabled = false
+
+[debug]
+break_glass_enabled = true
+max_ttl_secs = 900

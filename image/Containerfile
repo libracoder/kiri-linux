@@ -1,0 +1,13 @@
+# Example Kiri Linux OCI node image definition (no hosted Image Factory required).
+# Build with `kiri build` or `docker build` and push to any OCI registry.
+
+FROM scratch AS base
+LABEL org.opencontainers.image.title="Kiri Linux"
+LABEL org.opencontainers.image.description="Immutable, API-driven Linux workload host in Rust"
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+
+# Future stages will assemble:
+# - Signed Linux kernel (virtio-first)
+# - Static Rust `kiri-initd` binary as /sbin/init (PID 1)
+# - Optional OCI system extension layers (e.g. ZFS, GPU drivers, Tailscale)
+# - Flattened into a read-only A/B erofs image
