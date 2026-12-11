@@ -4,8 +4,10 @@
 //! enforces A/B rootfs rollback on lost connectivity, and serves `kiri-node-proto`.
 
 use kiri_node_config::NodeConfig;
-use kiri_node_proto::{BootState, NodeStatus, Request, Response, Slot, WorkloadStatus, read_frame, write_frame};
+use kiri_node_proto::{BootState, NodeStatus, Request, Response, Slot, WorkloadStatus, read_frame, tls, write_frame};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -161,10 +163,21 @@ impl NodeEngine {
     }
 }
 
+fn serve_stream<S: Read + Write>(mut stream: S, engine: Arc<Mutex<NodeEngine>>) {
+    while let Ok(req) = read_frame::<_, Request>(&mut stream) {
+        let resp = engine.lock().unwrap().handle(req);
+        if write_frame(&mut stream, &resp).is_err() {
+            break;
+        }
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut config_path = PathBuf::from("examples/edge-node.toml");
-    let mut socket_path = PathBuf::from("/tmp/kiri-node.sock");
+    let mut socket_path: Option<PathBuf> = None;
+    let mut listen_addr: Option<String> = None;
+    let mut pki_dir: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -175,7 +188,15 @@ fn main() {
             }
             "--socket" => {
                 if let Some(p) = args.next() {
-                    socket_path = PathBuf::from(p);
+                    socket_path = Some(PathBuf::from(p));
+                }
+            }
+            "--listen" => {
+                listen_addr = args.next();
+            }
+            "--pki-dir" => {
+                if let Some(p) = args.next() {
+                    pki_dir = Some(PathBuf::from(p));
                 }
             }
             other => {
@@ -183,6 +204,10 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    if socket_path.is_none() && listen_addr.is_none() {
+        socket_path = Some(PathBuf::from("/tmp/kiri-node.sock"));
     }
 
     let raw = fs::read_to_string(&config_path).unwrap_or_else(|e| {
@@ -194,27 +219,58 @@ fn main() {
         std::process::exit(1);
     });
 
-    let _ = fs::remove_file(&socket_path);
-    let listener = UnixListener::bind(&socket_path).unwrap_or_else(|e| {
-        eprintln!("failed to bind {}: {e}", socket_path.display());
-        std::process::exit(1);
-    });
-
     let hostname = cfg.node.hostname.clone();
     let engine = Arc::new(Mutex::new(NodeEngine::new(cfg)));
-    eprintln!("kiri-initd listening on {} (node={hostname}, slot=A, ssh=disabled)", socket_path.display());
+    let mut handles = Vec::new();
 
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        let engine = Arc::clone(&engine);
-        std::thread::spawn(move || {
-            while let Ok(req) = read_frame::<_, Request>(&mut stream) {
-                let resp = engine.lock().unwrap().handle(req);
-                if write_frame(&mut stream, &resp).is_err() {
-                    break;
-                }
-            }
+    if let Some(addr) = listen_addr {
+        let dir = pki_dir.unwrap_or_else(|| {
+            eprintln!("--pki-dir is required when --listen is set");
+            std::process::exit(2);
         });
+        let server_cfg = tls::server_config_from_dir(&dir).unwrap_or_else(|e| {
+            eprintln!("failed to load mTLS PKI from {}: {e}", dir.display());
+            std::process::exit(1);
+        });
+        let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
+            eprintln!("failed to bind mTLS listener on {addr}: {e}");
+            std::process::exit(1);
+        });
+        eprintln!("kiri-initd listening on mtls://{addr} (node={hostname}, slot=A, ssh=disabled)");
+        let eng = Arc::clone(&engine);
+        handles.push(std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(tcp) = stream else { continue };
+                let eng = Arc::clone(&eng);
+                let sc = Arc::clone(&server_cfg);
+                std::thread::spawn(move || {
+                    if let Ok(conn) = rustls::ServerConnection::new(sc) {
+                        serve_stream(rustls::StreamOwned::new(conn, tcp), eng);
+                    }
+                });
+            }
+        }));
+    }
+
+    if let Some(sock) = socket_path {
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap_or_else(|e| {
+            eprintln!("failed to bind {}: {e}", sock.display());
+            std::process::exit(1);
+        });
+        eprintln!("kiri-initd listening on unix://{} (node={hostname}, slot=A, ssh=disabled)", sock.display());
+        let eng = Arc::clone(&engine);
+        handles.push(std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let eng = Arc::clone(&eng);
+                std::thread::spawn(move || serve_stream(stream, eng));
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
     }
 }
 

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 kiri-node-config = { path = "../kiri-node-config" }
 kiri-node-proto = { path = "../kiri-node-proto" }
+rustls.workspace = true
 serde_json.workspace = true
 
 [lints]

@@ -1,6 +1,8 @@
 //! Transport-agnostic framed control protocol between `kiri-initd` (PID 1) and clients
 //! (`kiri-node` CLI, Kiri Deck, and Kiri Cloud). Works over Unix sockets, vsock, or mTLS/TCP.
 
+pub mod tls;
+
 use kiri_node_config::{ConfigDiff, NodeConfig};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};

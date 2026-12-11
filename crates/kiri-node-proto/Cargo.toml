@@ -7,6 +7,9 @@ publish.workspace = true
 
 [dependencies]
 kiri-node-config = { path = "../kiri-node-config" }
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
