@@ -95,7 +95,25 @@ pub struct ContainerWorkload {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub restart: RestartPolicy,
+    /// Memory limit in MiB, enforced through the container cgroup's `memory.max`.
+    #[serde(default)]
+    pub memory_mib: Option<u64>,
+    /// CPU limit in percent of one core (100 = one full core), enforced through `cpu.max`.
+    #[serde(default)]
+    pub cpu_percent: Option<u32>,
+    /// Maximum number of processes and threads, enforced through `pids.max`.
+    #[serde(default)]
+    pub pids_max: Option<u32>,
+    /// Skip capability dropping and the default seccomp filter. Use only for trusted workloads.
+    #[serde(default)]
+    pub privileged: bool,
+    /// Remount the container root filesystem read-only.
+    #[serde(default)]
+    pub read_only_rootfs: bool,
 }
+
+/// Largest accepted `cpu_percent`: 10000 is 100 cores.
+pub const MAX_CPU_PERCENT: u32 = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmWorkload {
@@ -244,6 +262,17 @@ impl NodeConfig {
         for (name, c) in &self.workloads.containers {
             if c.image.trim().is_empty() {
                 errors.push(format!("workloads.containers.{name}.image must not be empty"));
+            }
+            if c.memory_mib == Some(0) {
+                errors.push(format!("workloads.containers.{name}.memory_mib must be >= 1"));
+            }
+            if matches!(c.cpu_percent, Some(p) if p == 0 || p > MAX_CPU_PERCENT) {
+                errors.push(format!(
+                    "workloads.containers.{name}.cpu_percent must be between 1 and {MAX_CPU_PERCENT} (100 = one core)"
+                ));
+            }
+            if c.pids_max == Some(0) {
+                errors.push(format!("workloads.containers.{name}.pids_max must be >= 1"));
             }
         }
         for (name, vm) in &self.workloads.vms {
@@ -404,6 +433,57 @@ autostart = true
         assert!(d.rollback_armed);
         assert_eq!(d.items.len(), 1);
         assert_eq!(d.items[0].path, "node.image");
+    }
+
+    #[test]
+    fn container_resource_and_security_fields_default_when_absent() {
+        let cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let ingress = &cfg.workloads.containers["ingress"];
+        assert_eq!(ingress.memory_mib, None);
+        assert_eq!(ingress.cpu_percent, None);
+        assert_eq!(ingress.pids_max, None);
+        assert!(!ingress.privileged);
+        assert!(!ingress.read_only_rootfs);
+    }
+
+    #[test]
+    fn parses_container_resource_and_security_fields() {
+        let raw = format!(
+            "{SAMPLE}\n[workloads.containers.worker]\nimage = \"busybox:1.36\"\nmemory_mib = 256\ncpu_percent = 50\npids_max = 64\nread_only_rootfs = true\n"
+        );
+        let cfg = NodeConfig::parse_toml(&raw).expect("valid config");
+        let worker = &cfg.workloads.containers["worker"];
+        assert_eq!(worker.memory_mib, Some(256));
+        assert_eq!(worker.cpu_percent, Some(50));
+        assert_eq!(worker.pids_max, Some(64));
+        assert!(worker.read_only_rootfs);
+        assert!(!worker.privileged);
+    }
+
+    #[test]
+    fn rejects_zero_container_limits() {
+        let mut cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let ingress = cfg.workloads.containers.get_mut("ingress").unwrap();
+        ingress.memory_mib = Some(0);
+        ingress.cpu_percent = Some(0);
+        ingress.pids_max = Some(0);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("workloads.containers.ingress.memory_mib must be >= 1"), "{err}");
+        assert!(err.contains("workloads.containers.ingress.cpu_percent must be between 1 and 10000"), "{err}");
+        assert!(err.contains("workloads.containers.ingress.pids_max must be >= 1"), "{err}");
+    }
+
+    #[test]
+    fn rejects_cpu_percent_above_range_and_accepts_bounds() {
+        let mut cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let ingress = cfg.workloads.containers.get_mut("ingress").unwrap();
+        ingress.cpu_percent = Some(10_001);
+        assert!(cfg.validate().unwrap_err().to_string().contains("cpu_percent"));
+        let ingress = cfg.workloads.containers.get_mut("ingress").unwrap();
+        ingress.cpu_percent = Some(1);
+        assert!(cfg.validate().is_ok());
+        cfg.workloads.containers.get_mut("ingress").unwrap().cpu_percent = Some(10_000);
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

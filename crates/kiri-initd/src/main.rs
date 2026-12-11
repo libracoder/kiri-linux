@@ -3,14 +3,20 @@
 //! Supervises declarative workloads (OCI containers, KVM VMs via `kiri-vmm`, optional Kubernetes),
 //! enforces A/B rootfs rollback on lost connectivity, and serves `kiri-node-proto`.
 
+mod ab;
+mod cgroup;
 mod container;
+mod k3s;
 mod oci;
 mod pid1;
+mod seccomp;
 mod telemetry;
 
+use ab::AbManager;
 use container::ContainerManager;
+use k3s::K3sManager;
 use kiri_node_config::NodeConfig;
-use kiri_node_proto::{BootState, NodeStatus, Request, Response, Slot, WorkloadStatus, read_frame, tls, write_frame};
+use kiri_node_proto::{BootState, ClientRole, NodeStatus, Request, Response, Slot, WorkloadStatus, rbac, read_frame, tls, write_frame};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -42,7 +48,11 @@ pub struct NodeEngine {
     pub state_disk_mounted: bool,
     pub execute_workloads: bool,
     pub containers: ContainerManager,
+    pub k3s: K3sManager,
+    pub ab: Option<AbManager>,
     pub break_glass_sessions: BTreeMap<String, BreakGlassSession>,
+    pub live_tls: Option<Arc<tls::LiveServerTls>>,
+    pub pki_persist_dir: Option<PathBuf>,
 }
 
 impl NodeEngine {
@@ -50,6 +60,8 @@ impl NodeEngine {
         let store_root = PathBuf::from("/tmp/kiri");
         let mut containers = ContainerManager::new(store_root.clone());
         containers.reconcile(&config.workloads.containers, false);
+        let mut k3s = K3sManager::new(store_root.clone(), config.node.hostname.clone());
+        k3s.reconcile(&config.workloads.kubernetes, &config.node.hostname, false);
         Self {
             config,
             previous_config: None,
@@ -61,18 +73,43 @@ impl NodeEngine {
             state_disk_mounted: false,
             execute_workloads: false,
             containers,
+            k3s,
+            ab: None,
             break_glass_sessions: BTreeMap::new(),
+            live_tls: None,
+            pki_persist_dir: None,
         }
     }
 
-    pub fn with_runtime(mut self, store_root: PathBuf, state_dir: Option<PathBuf>, disk_mounted: bool, execute: bool) -> Self {
+    pub fn with_runtime(mut self, store_root: PathBuf, state_dir: Option<PathBuf>, boot_dir: PathBuf, disk_mounted: bool, execute: bool) -> Self {
         self.store_root = store_root.clone();
         self.state_dir = state_dir;
         self.state_disk_mounted = disk_mounted;
         self.execute_workloads = execute;
-        self.containers = ContainerManager::new(store_root);
+        self.containers = ContainerManager::new(store_root.clone());
+        self.k3s = K3sManager::new(store_root, self.config.node.hostname.clone());
+        // Load persistent A/B boot metadata, evaluate trial-boot watchdog, and mount active read-only slot.
+        let mut ab = AbManager::load_or_init(boot_dir, &self.config.node.image);
+        let rolled_back = ab.on_boot();
+        self.active_slot = ab.active_slot();
+        if !ab.active_image().is_empty() {
+            self.config.node.image = ab.active_image().to_string();
+        }
+        if ab.is_trial() {
+            self.boot_state = BootState::Trial {
+                staged_image: ab.active_image().to_string(),
+                deadline_epoch_secs: now_epoch_secs().saturating_add(self.config.node.rollback_timeout_secs),
+            };
+        } else {
+            self.boot_state = BootState::Committed;
+        }
+        if rolled_back {
+            self.append_audit(&format!("AB_BOOT_ROLLBACK slot={:?} image={:?}", self.active_slot, self.config.node.image));
+        }
+        self.ab = Some(ab);
         // Mark workloads configured immediately; actual pulls/starts run asynchronously after listeners bind.
         self.containers.reconcile(&self.config.workloads.containers, false);
+        self.k3s.reconcile(&self.config.workloads.kubernetes, &self.config.node.hostname, false);
         self
     }
 
@@ -82,6 +119,7 @@ impl NodeEngine {
         let path = audit_dir.join("break-glass.log");
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "[{}] {entry}", now_epoch_secs());
+            let _ = f.sync_all();
         }
     }
 
@@ -103,11 +141,26 @@ impl NodeEngine {
         if let Ok(toml_str) = self.config.to_toml_string() {
             let tmp = dir.join("node.toml.tmp");
             let dst = dir.join("node.toml");
-            if fs::write(&tmp, toml_str).is_ok() {
+            if let Ok(mut f) = fs::File::create(&tmp)
+                && f.write_all(toml_str.as_bytes()).is_ok()
+                && f.sync_all().is_ok()
+            {
+                drop(f);
                 let _ = fs::rename(&tmp, &dst);
+                if let Ok(d) = fs::File::open(dir) {
+                    let _ = d.sync_all();
+                }
             }
         }
-        let _ = fs::write(dir.join("revision"), self.revision.to_string());
+        let rev_tmp = dir.join("revision.tmp");
+        let rev_dst = dir.join("revision");
+        if let Ok(mut f) = fs::File::create(&rev_tmp)
+            && f.write_all(self.revision.to_string().as_bytes()).is_ok()
+            && f.sync_all().is_ok()
+        {
+            drop(f);
+            let _ = fs::rename(&rev_tmp, &rev_dst);
+        }
     }
 
     pub fn status(&mut self) -> NodeStatus {
@@ -128,13 +181,8 @@ impl NodeEngine {
                 detail: format!("{} vCPU · {} MiB · {}", vm.vcpus, vm.memory_mib, vm.image),
             });
         }
-        if self.config.workloads.kubernetes.enabled {
-            workloads.push(WorkloadStatus {
-                name: "kubernetes".into(),
-                kind: "k8s".into(),
-                state: "running".into(),
-                detail: self.config.workloads.kubernetes.role.clone().unwrap_or_else(|| "node".into()),
-            });
+        if let Some(k8s) = self.k3s.status() {
+            workloads.push(k8s);
         }
 
         NodeStatus {
@@ -155,7 +203,16 @@ impl NodeEngine {
         if let BootState::Trial { deadline_epoch_secs, .. } = self.boot_state
             && now_secs >= deadline_epoch_secs
         {
-            self.active_slot = self.active_slot.other();
+            if let Some(ab) = self.ab.as_mut() {
+                if let Ok((slot, img)) = ab.rollback() {
+                    self.active_slot = slot;
+                    if !img.is_empty() {
+                        self.config.node.image = img;
+                    }
+                }
+            } else {
+                self.active_slot = self.active_slot.other();
+            }
             if let Some(prev) = self.previous_config.take() {
                 self.config = prev;
             }
@@ -166,7 +223,20 @@ impl NodeEngine {
     }
 
     pub fn handle(&mut self, req: Request) -> Response {
+        self.handle_as(ClientRole::Admin, "local", req)
+    }
+
+    pub fn handle_as(&mut self, role: ClientRole, client_cn: &str, req: Request) -> Response {
         self.check_watchdog(now_epoch_secs());
+
+        if !role.permits(&req) {
+            let op = rbac::op_name(&req);
+            let need = rbac::required_role_description(&req);
+            self.append_audit(&format!("RBAC_DENY cn={client_cn:?} role={role} op={op} required={need:?}"));
+            return Response::Error {
+                message: format!("permission denied: role '{role}' cannot execute '{op}' (requires {need})"),
+            };
+        }
 
         match req {
             Request::GetStatus => Response::Status(self.status()),
@@ -185,7 +255,13 @@ impl NodeEngine {
                     if diff.rollback_armed {
                         self.previous_config = Some(self.config.clone());
                         if diff.reboot_required {
-                            self.active_slot = self.active_slot.other();
+                            if let Some(ab) = self.ab.as_mut() {
+                                if let Ok((slot, _)) = ab.stage_upgrade(&desired.node.image, None) {
+                                    self.active_slot = slot;
+                                }
+                            } else {
+                                self.active_slot = self.active_slot.other();
+                            }
                         }
                         self.boot_state = BootState::Trial {
                             staged_image: desired.node.image.clone(),
@@ -196,6 +272,7 @@ impl NodeEngine {
                     self.revision += 1;
                     self.persist_config();
                     self.containers.reconcile(&self.config.workloads.containers, self.execute_workloads);
+                    self.k3s.reconcile(&self.config.workloads.kubernetes, &self.config.node.hostname, self.execute_workloads);
                 }
                 Response::Applied {
                     revision: self.revision,
@@ -204,12 +281,30 @@ impl NodeEngine {
                 }
             }
             Request::ConfirmTransaction => {
+                if let Some(ab) = self.ab.as_mut() {
+                    match ab.confirm() {
+                        Ok(slot) => self.active_slot = slot,
+                        Err(e) => return Response::Error { message: e },
+                    }
+                }
                 self.boot_state = BootState::Committed;
                 self.previous_config = None;
+                self.append_audit(&format!("CONFIRM_TX cn={client_cn:?} slot={:?}", self.active_slot));
                 Response::Confirmed { active_slot: self.active_slot }
             }
             Request::StageUpgrade { oci_ref } => {
-                let target_slot = self.active_slot.other();
+                let target_slot = if let Some(ab) = self.ab.as_mut() {
+                    match ab.stage_upgrade(&oci_ref, None) {
+                        Ok((slot, sha)) => {
+                            self.active_slot = slot;
+                            self.append_audit(&format!("STAGE_UPGRADE cn={client_cn:?} slot={slot:?} ref={oci_ref:?} sha256={sha}"));
+                            slot
+                        }
+                        Err(e) => return Response::Error { message: e },
+                    }
+                } else {
+                    self.active_slot.other()
+                };
                 self.previous_config = Some(self.config.clone());
                 self.boot_state = BootState::Trial {
                     staged_image: oci_ref.clone(),
@@ -270,21 +365,118 @@ impl NodeEngine {
                 }
             }
             Request::GetAuditLog { tail } => Response::AuditLog { lines: self.read_audit(tail) },
-            Request::GetLogs { name, tail } => match self.containers.read_logs(&name, tail) {
-                Ok(lines) => Response::Logs { name, lines },
+            Request::GetLogs { name, tail } => {
+                let res = if name == "kubernetes" || name == "k3s" {
+                    self.k3s.read_logs(tail)
+                } else {
+                    self.containers.read_logs(&name, tail)
+                };
+                match res {
+                    Ok(lines) => Response::Logs { name, lines },
+                    Err(message) => Response::Error { message },
+                }
+            }
+            Request::RotateCerts {
+                ca_cert_pem,
+                node_cert_pem,
+                node_key_pem,
+            } => {
+                let Some(live_tls) = self.live_tls.clone() else {
+                    return Response::Error {
+                        message: "mTLS listener is not active on this node".into(),
+                    };
+                };
+                let res = if let Some(dir) = &self.pki_persist_dir {
+                    live_tls.persist_and_rotate(dir, ca_cert_pem.as_deref(), &node_cert_pem, &node_key_pem)
+                } else if let Some(ca) = ca_cert_pem.as_deref() {
+                    live_tls.rotate_from_pem(ca, &node_cert_pem, &node_key_pem)
+                } else {
+                    return Response::Error {
+                        message: "ca_cert_pem is required when no persistent PKI directory is configured".into(),
+                    };
+                };
+                match res {
+                    Ok(()) => {
+                        self.append_audit(&format!("CERT_ROTATE cn={client_cn:?} role={role}"));
+                        Response::CertsRotated
+                    }
+                    Err(e) => {
+                        self.append_audit(&format!("CERT_ROTATE_ERR cn={client_cn:?} err={e:?}"));
+                        Response::Error { message: e.to_string() }
+                    }
+                }
+            }
+            Request::GetKubeconfig => match self.k3s.read_kubeconfig() {
+                Ok(kubeconfig) => Response::Kubeconfig { kubeconfig },
                 Err(message) => Response::Error { message },
             },
+            Request::Rollback => {
+                if let Some(ab) = self.ab.as_mut() {
+                    match ab.rollback() {
+                        Ok((slot, img)) => {
+                            self.active_slot = slot;
+                            if !img.is_empty() {
+                                self.config.node.image = img;
+                            }
+                        }
+                        Err(message) => return Response::Error { message },
+                    }
+                } else {
+                    self.active_slot = self.active_slot.other();
+                }
+                if let Some(prev) = self.previous_config.take() {
+                    self.config = prev;
+                }
+                self.boot_state = BootState::Committed;
+                self.persist_config();
+                self.append_audit(&format!("ROLLBACK cn={client_cn:?} slot={:?}", self.active_slot));
+                Response::RolledBack {
+                    active_slot: self.active_slot,
+                    image: self.config.node.image.clone(),
+                }
+            }
+            Request::Reboot => {
+                self.append_audit(&format!("REBOOT cn={client_cn:?}"));
+                AbManager::trigger_reboot();
+                Response::Rebooting
+            }
         }
     }
 }
 
-fn serve_stream<S: Read + Write>(mut stream: S, engine: Arc<Mutex<NodeEngine>>) {
+fn serve_stream<S: Read + Write>(mut stream: S, engine: Arc<Mutex<NodeEngine>>, role: ClientRole, client_cn: &str) {
     while let Ok(req) = read_frame::<_, Request>(&mut stream) {
-        let resp = engine.lock().unwrap().handle(req);
+        let resp = engine.lock().unwrap().handle_as(role, client_cn, req);
         if write_frame(&mut stream, &resp).is_err() {
             break;
         }
     }
+}
+
+fn serve_mtls(mut tcp: std::net::TcpStream, server_cfg: Arc<rustls::ServerConfig>, engine: Arc<Mutex<NodeEngine>>) {
+    let Ok(mut conn) = rustls::ServerConnection::new(server_cfg) else {
+        return;
+    };
+    if conn.complete_io(&mut tcp).is_err() {
+        return;
+    }
+    let Some(certs) = conn.peer_certificates() else {
+        return;
+    };
+    let Some(role) = tls::extract_client_role_or_legacy(certs) else {
+        let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+        if read_frame::<_, Request>(&mut tls_stream).is_ok() {
+            let _ = write_frame(
+                &mut tls_stream,
+                &Response::Error {
+                    message: "client certificate has no valid kiri-role assignment".into(),
+                },
+            );
+        }
+        return;
+    };
+    let cn = tls::extract_client_cn(certs).unwrap_or_else(|| "unknown".into());
+    serve_stream(rustls::StreamOwned::new(conn, tcp), engine, role, &cn);
 }
 
 fn main() {
@@ -330,29 +522,92 @@ fn main() {
     }
 
     let persisted_cfg = state_dir.as_ref().map(|d| d.join("node.toml")).filter(|p| p.exists());
-    let effective_cfg_path = persisted_cfg.as_ref().unwrap_or(&config_path);
-    let raw = fs::read_to_string(effective_cfg_path).unwrap_or_else(|e| {
-        eprintln!("failed to read {}: {e}", effective_cfg_path.display());
-        std::process::exit(1);
-    });
-    let cfg = NodeConfig::parse_toml(&raw).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1);
-    });
+    let cfg = persisted_cfg
+        .as_ref()
+        .and_then(|p| match fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|raw| NodeConfig::parse_toml(&raw).map_err(|e| e.to_string())) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("pid1: persisted {} unreadable ({e}), falling back to {}", p.display(), config_path.display());
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            let raw = fs::read_to_string(&config_path).unwrap_or_else(|e| {
+                eprintln!("failed to read {}: {e}", config_path.display());
+                std::process::exit(1);
+            });
+            NodeConfig::parse_toml(&raw).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            })
+        });
     pid1::apply_network_and_hostname(&cfg);
 
     let hostname = cfg.node.hostname.clone();
     let store_root = if state_disk_mounted { PathBuf::from("/var/lib/kiri") } else { PathBuf::from("/tmp/kiri") };
     let mut engine_inner = NodeEngine::new(cfg);
-    if let Some(dir) = &state_dir {
-        if let Ok(rev_str) = fs::read_to_string(dir.join("revision"))
-            && let Ok(rev) = rev_str.trim().parse::<u64>()
-        {
-            engine_inner.revision = rev;
-        }
+    if let Some(dir) = &state_dir
+        && let Ok(rev_str) = fs::read_to_string(dir.join("revision"))
+        && let Ok(rev) = rev_str.trim().parse::<u64>()
+    {
+        engine_inner.revision = rev;
     }
-    engine_inner = engine_inner.with_runtime(store_root, state_dir, state_disk_mounted, is_pid1);
+    let boot_dir = if std::path::Path::new("/boot/kiri").is_dir() {
+        PathBuf::from("/boot/kiri")
+    } else {
+        store_root.join("boot")
+    };
+    engine_inner = engine_inner.with_runtime(store_root.clone(), state_dir, boot_dir, state_disk_mounted, is_pid1);
+    let active_slot = engine_inner.active_slot;
     engine_inner.persist_config();
+
+    let live_tls = if listen_addr.is_some() {
+        let seed_dir = pki_dir.clone().unwrap_or_else(|| {
+            eprintln!("--pki-dir is required when --listen is set");
+            std::process::exit(2);
+        });
+        let persisted_pki = store_root.join("pki");
+        let active_pki_dir = if state_disk_mounted && persisted_pki.join("node.crt").exists() && persisted_pki.join("ca.crt").exists() {
+            persisted_pki.clone()
+        } else {
+            seed_dir.clone()
+        };
+        let persist_target = if state_disk_mounted {
+            // Seed persistent PKI directory on state disk (with fsync) so online cert rotations survive reboot.
+            if !persisted_pki.join("ca.crt").exists() && fs::create_dir_all(&persisted_pki).is_ok() {
+                for f in ["ca.crt", "node.crt", "node.key"] {
+                    let src = seed_dir.join(f);
+                    if let Ok(bytes) = fs::read(&src) {
+                        let dst = persisted_pki.join(f);
+                        if let Ok(mut out) = fs::File::create(&dst) {
+                            let _ = out.write_all(&bytes);
+                            let _ = out.sync_all();
+                        }
+                    }
+                }
+            }
+            persisted_pki
+        } else {
+            seed_dir.clone()
+        };
+        let live = Arc::new(tls::LiveServerTls::from_dir(&active_pki_dir).or_else(|e| {
+            if active_pki_dir != seed_dir {
+                eprintln!("pid1: persisted PKI at {} unreadable ({e}), falling back to {}", active_pki_dir.display(), seed_dir.display());
+                tls::LiveServerTls::from_dir(&seed_dir)
+            } else {
+                Err(e)
+            }
+        }).unwrap_or_else(|e| {
+            eprintln!("failed to load mTLS PKI from {}: {e}", active_pki_dir.display());
+            std::process::exit(1);
+        }));
+        engine_inner.live_tls = Some(Arc::clone(&live));
+        engine_inner.pki_persist_dir = Some(persist_target);
+        Some(live)
+    } else {
+        None
+    };
+
     let engine = Arc::new(Mutex::new(engine_inner));
     let mut handles = Vec::new();
 
@@ -361,11 +616,32 @@ fn main() {
         let sup = Arc::clone(&engine);
         std::thread::spawn(move || {
             pid1::sync_clock_sntp();
-            {
+            let (k8s_spec, k8s_host, k8s_store, exec) = {
                 let mut guard = sup.lock().unwrap();
                 let desired = guard.config.workloads.containers.clone();
                 let exec = guard.execute_workloads;
                 guard.containers.reconcile(&desired, exec);
+                let k8s_spec = guard.config.workloads.kubernetes.clone();
+                let k8s_host = guard.config.node.hostname.clone();
+                let k8s_store = guard.store_root.clone();
+                if k8s_spec.enabled && exec {
+                    guard.k3s.mark_downloading(&k8s_spec, &k8s_host);
+                }
+                (k8s_spec, k8s_host, k8s_store, exec)
+            };
+            // Prepare k3s binary outside the NodeEngine mutex so mTLS RPCs stay responsive during download.
+            if k8s_spec.enabled && exec {
+                let ver = k8s_spec.version.as_deref().unwrap_or(k3s::DEFAULT_K3S_VERSION);
+                match k3s::prepare_binary(&k8s_store, ver) {
+                    Ok(_) => {
+                        let mut guard = sup.lock().unwrap();
+                        guard.k3s.reconcile(&k8s_spec, &k8s_host, true);
+                    }
+                    Err(e) => {
+                        let mut guard = sup.lock().unwrap();
+                        guard.k3s.record_download_error(e);
+                    }
+                }
             }
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
@@ -373,35 +649,26 @@ fn main() {
                 let exec = guard.execute_workloads;
                 guard.check_watchdog(now_epoch_secs());
                 guard.containers.supervise(exec);
+                guard.k3s.supervise(exec);
             }
         });
     }
 
-    if let Some(addr) = listen_addr {
-        let dir = pki_dir.unwrap_or_else(|| {
-            eprintln!("--pki-dir is required when --listen is set");
-            std::process::exit(2);
-        });
-        let server_cfg = tls::server_config_from_dir(&dir).unwrap_or_else(|e| {
-            eprintln!("failed to load mTLS PKI from {}: {e}", dir.display());
-            std::process::exit(1);
-        });
+    if let Some(addr) = listen_addr
+        && let Some(live) = live_tls
+    {
         let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
             eprintln!("failed to bind mTLS listener on {addr}: {e}");
             std::process::exit(1);
         });
-        eprintln!("kiri-initd listening on mtls://{addr} (node={hostname}, slot=A, ssh=disabled)");
+        eprintln!("kiri-initd listening on mtls://{addr} (node={hostname}, slot={active_slot:?}, ssh=disabled, rbac=enforced)");
         let eng = Arc::clone(&engine);
         handles.push(std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(tcp) = stream else { continue };
                 let eng = Arc::clone(&eng);
-                let sc = Arc::clone(&server_cfg);
-                std::thread::spawn(move || {
-                    if let Ok(conn) = rustls::ServerConnection::new(sc) {
-                        serve_stream(rustls::StreamOwned::new(conn, tcp), eng);
-                    }
-                });
+                let sc = live.current();
+                std::thread::spawn(move || serve_mtls(tcp, sc, eng));
             }
         }));
     }
@@ -418,7 +685,7 @@ fn main() {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let eng = Arc::clone(&eng);
-                std::thread::spawn(move || serve_stream(stream, eng));
+                std::thread::spawn(move || serve_stream(stream, eng, ClientRole::Admin, "local-unix"));
             }
         }));
     }

@@ -2,7 +2,7 @@
 //! over either a local Unix socket or remote mTLS (`--addr` + `--pki-dir`).
 
 use kiri_node_config::{DiffOp, NodeConfig};
-use kiri_node_proto::{Request, Response, read_frame, tls, write_frame};
+use kiri_node_proto::{ClientRole, Request, Response, read_frame, tls, write_frame};
 use std::fs;
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
@@ -10,7 +10,11 @@ use std::path::{Path, PathBuf};
 
 enum Target {
     Unix(String),
-    Mtls { addr: String, pki_dir: PathBuf },
+    Mtls {
+        addr: String,
+        pki_dir: PathBuf,
+        role: Option<ClientRole>,
+    },
 }
 
 fn send(target: &Target, req: &Request) -> Result<Response, String> {
@@ -20,8 +24,8 @@ fn send(target: &Target, req: &Request) -> Result<Response, String> {
             write_frame(&mut stream, req).map_err(|e| format!("write error: {e}"))?;
             read_frame(&mut stream).map_err(|e| format!("read error: {e}"))
         }
-        Target::Mtls { addr, pki_dir } => {
-            let client_cfg = tls::client_config_from_dir(pki_dir).map_err(|e| format!("failed to load mTLS PKI from {}: {e}", pki_dir.display()))?;
+        Target::Mtls { addr, pki_dir, role } => {
+            let client_cfg = tls::client_config_for_role(pki_dir, *role).map_err(|e| format!("failed to load mTLS PKI from {}: {e}", pki_dir.display()))?;
             let sni = tls::server_name_from_addr(addr).map_err(|e| e.to_string())?;
             let tcp = TcpStream::connect(addr).map_err(|e| format!("failed to connect to {addr}: {e}"))?;
             let conn = rustls::ClientConnection::new(client_cfg, sni).map_err(|e| format!("TLS init error: {e}"))?;
@@ -41,15 +45,20 @@ fn print_usage() {
     eprintln!(
         "Usage:
   kiri-node pki init [--dir .kiri-pki] [--node kiri-node-01] [--san <ip-or-host>...]
+  kiri-node pki rotate [--addr 127.0.0.1:7443 --pki-dir .kiri-pki --node kiri-node-01 --san <ip>...]
   kiri-node config validate <file.toml>
   kiri-node config diff <current.toml> <desired.toml>
-  kiri-node status [--addr 127.0.0.1:7443 --pki-dir .kiri-pki | --socket /tmp/kiri-node.sock]
-  kiri-node apply <file.toml> [--dry-run] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node confirm [--addr ... --pki-dir ... | --socket ...]
-  kiri-node logs <container> [--tail 50] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node break-glass --reason <text> [--ttl 900] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node exec --session <id> [--addr ... --pki-dir ... | --socket ...] -- <cmd...>
-  kiri-node audit [--tail 50] [--addr ... --pki-dir ... | --socket ...]"
+  kiri-node status [--role viewer|operator|break-glass|admin] [--addr ... --pki-dir ... | --socket ...]
+  kiri-node apply <file.toml> [--dry-run] [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kiri-node stage-upgrade <oci-ref> [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kiri-node confirm [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kiri-node rollback [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kiri-node reboot [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kiri-node kubeconfig [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kiri-node logs <container> [--tail 50] [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kiri-node break-glass --reason <text> [--ttl 900] [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kiri-node exec --session <id> [--role ...] [--addr ... --pki-dir ... | --socket ...] -- <cmd...>
+  kiri-node audit [--tail 50] [--role ...] [--addr ... --pki-dir ... | --socket ...]"
     );
 }
 
@@ -70,6 +79,7 @@ fn run() -> Result<(), String> {
     let mut socket = "/tmp/kiri-node.sock".to_string();
     let mut addr: Option<String> = None;
     let mut pki_dir = PathBuf::from(".kiri-pki");
+    let mut role: Option<ClientRole> = None;
     let mut node_name = "kiri-node-01".to_string();
     let mut sans: Vec<String> = Vec::new();
     let mut dry_run = false;
@@ -97,6 +107,12 @@ fn run() -> Result<(), String> {
             }
             "--pki-dir" | "--dir" if i + 1 < args.len() => {
                 pki_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--role" if i + 1 < args.len() => {
+                let parsed = ClientRole::parse(&args[i + 1])
+                    .ok_or_else(|| format!("invalid --role '{}' (expected viewer|operator|break-glass|admin)", args[i + 1]))?;
+                role = Some(parsed);
                 i += 2;
             }
             "--node" if i + 1 < args.len() => {
@@ -135,7 +151,11 @@ fn run() -> Result<(), String> {
     }
 
     let target = match addr {
-        Some(a) => Target::Mtls { addr: a, pki_dir: pki_dir.clone() },
+        Some(a) => Target::Mtls {
+            addr: a,
+            pki_dir: pki_dir.clone(),
+            role,
+        },
         None => Target::Unix(socket),
     };
 
@@ -144,9 +164,27 @@ fn run() -> Result<(), String> {
             let bundle = tls::PkiBundle::generate(&node_name, &sans).map_err(|e| e.to_string())?;
             bundle.write_to_dir(&pki_dir).map_err(|e| e.to_string())?;
             println!("Generated mTLS PKI in {} (node={node_name})", pki_dir.display());
-            println!("  CA:     {}/ca.crt", pki_dir.display());
-            println!("  Node:   {}/node.crt + node.key", pki_dir.display());
-            println!("  Client: {}/client.crt + client.key", pki_dir.display());
+            println!("  CA:          {}/ca.crt", pki_dir.display());
+            println!("  Node:        {}/node.crt + node.key", pki_dir.display());
+            println!("  Admin:       {}/client.crt + client.key", pki_dir.display());
+            println!("  Viewer:      {}/viewer.crt + viewer.key", pki_dir.display());
+            println!("  Operator:    {}/operator.crt + operator.key", pki_dir.display());
+            println!("  Break-glass: {}/break-glass.crt + break-glass.key", pki_dir.display());
+            Ok(())
+        }
+        ["pki", "rotate"] => {
+            let ca_cert = fs::read_to_string(pki_dir.join("ca.crt")).map_err(|e| format!("read ca.crt: {e}"))?;
+            let ca_key = fs::read_to_string(pki_dir.join("ca.key")).map_err(|e| format!("read ca.key: {e}"))?;
+            let (node_cert_pem, node_key_pem) = tls::issue_node_cert(&ca_cert, &ca_key, &node_name, &sans).map_err(|e| e.to_string())?;
+            let resp = send(
+                &target,
+                &Request::RotateCerts {
+                    ca_cert_pem: None,
+                    node_cert_pem,
+                    node_key_pem,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             Ok(())
         }
         ["config", "validate", path] => {
@@ -195,6 +233,34 @@ fn run() -> Result<(), String> {
             let resp = send(&target, &Request::ConfirmTransaction)?;
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             Ok(())
+        }
+        ["stage-upgrade", oci_ref] => {
+            let resp = send(&target, &Request::StageUpgrade { oci_ref: (*oci_ref).to_string() })?;
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            Ok(())
+        }
+        ["rollback"] => {
+            let resp = send(&target, &Request::Rollback)?;
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            Ok(())
+        }
+        ["reboot"] => {
+            let resp = send(&target, &Request::Reboot)?;
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            Ok(())
+        }
+        ["kubeconfig"] => {
+            let resp = send(&target, &Request::GetKubeconfig)?;
+            match resp {
+                Response::Kubeconfig { kubeconfig } => {
+                    print!("{kubeconfig}");
+                    Ok(())
+                }
+                other => {
+                    println!("{}", serde_json::to_string_pretty(&other).unwrap());
+                    Ok(())
+                }
+            }
         }
         ["logs", name] => {
             let resp = send(&target, &Request::GetLogs { name: (*name).to_string(), tail })?;

@@ -1,11 +1,95 @@
 //! Pure-Rust OCI Registry v2 image puller and layer unpacker (no dockerd, no containerd).
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+
+/// Largest manifest or config blob we will buffer in memory.
+const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha256_digest_string(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex_lower(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref()))
+}
+
+/// Accepts only `sha256:<64 lowercase hex>`. Other algorithms are refused rather than trusted.
+fn check_sha256_format(digest: &str) -> Result<(), String> {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return Err(format!("unsupported digest '{digest}': only sha256:<hex> digests are verified"));
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(format!("malformed sha256 digest '{digest}'"));
+    }
+    Ok(())
+}
+
+/// Compares an expected `sha256:<hex>` digest with the digest computed from the stream.
+fn check_digest_matches(expected: &str, actual: &str) -> Result<(), String> {
+    check_sha256_format(expected)?;
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(format!("digest mismatch: expected {expected}, computed {actual}"))
+    }
+}
+
+/// Checks that `bytes` hash to `expected` (a `sha256:<hex>` digest).
+pub fn verify_digest(expected: &str, bytes: &[u8]) -> Result<(), String> {
+    check_digest_matches(expected, &sha256_digest_string(bytes))
+}
+
+/// Streams bytes through SHA-256 as a caller reads them, so a blob's digest is known once it has
+/// been consumed. Every byte that passes through `read` is hashed, including bytes a decoder buffers.
+pub struct HashingReader<R: Read> {
+    inner: R,
+    ctx: ring::digest::Context,
+}
+
+impl<R: Read> std::fmt::Debug for HashingReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HashingReader").field("bytes_hashed", &"<streaming>").finish_non_exhaustive()
+    }
+}
+
+impl<R: Read> HashingReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self { inner, ctx: ring::digest::Context::new(&ring::digest::SHA256) }
+    }
+
+    /// Consumes the reader and returns the `sha256:<hex>` digest of everything read so far.
+    pub fn into_digest(self) -> String {
+        format!("sha256:{}", hex_lower(self.ctx.finish().as_ref()))
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.ctx.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Reads a response body into memory, refusing anything larger than `limit` bytes.
+fn fetch_bytes(agent: &ureq::Agent, url: &str, accept: Option<&str>, token: &mut Option<String>, limit: u64) -> Result<Vec<u8>, String> {
+    let resp = registry_get(agent, url, accept, token)?;
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(limit + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {url}: {e}"))?;
+    if buf.len() as u64 > limit {
+        return Err(format!("{url}: response exceeds {limit} bytes"));
+    }
+    Ok(buf)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImageRuntimeConfig {
@@ -157,9 +241,12 @@ pub fn ensure_image(store_root: &Path, image_raw: &str) -> Result<(PathBuf, Imag
     .join(", ");
 
     let manifest_url = format!("https://{}/v2/{}/manifests/{}", img.registry, img.repository, img.reference);
-    let mut manifest: Value = registry_get(&agent, &manifest_url, Some(&accept_manifests), &mut token)?
-        .into_json()
-        .map_err(|e| format!("parse manifest JSON: {e}"))?;
+    let manifest_bytes = fetch_bytes(&agent, &manifest_url, Some(&accept_manifests), &mut token, MAX_METADATA_BYTES)?;
+    // Tags cannot contain ':', so a reference with ':' is a digest and the bytes must match it.
+    if img.reference.contains(':') {
+        verify_digest(&img.reference, &manifest_bytes).map_err(|e| format!("manifest {}: {e}", img.reference))?;
+    }
+    let mut manifest: Value = serde_json::from_slice(&manifest_bytes).map_err(|e| format!("parse manifest JSON: {e}"))?;
 
     // Resolve multi-arch manifest list / OCI index if present.
     if let Some(list) = manifest.get("manifests").and_then(|m| m.as_array()) {
@@ -176,9 +263,9 @@ pub fn ensure_image(store_root: &Path, image_raw: &str) -> Result<(PathBuf, Imag
             .ok_or_else(|| format!("no matching linux/{want_arch} manifest in index"))?
             .to_string();
         let sub_url = format!("https://{}/v2/{}/manifests/{chosen}", img.registry, img.repository);
-        manifest = registry_get(&agent, &sub_url, Some(&accept_manifests), &mut token)?
-            .into_json()
-            .map_err(|e| format!("parse arch manifest JSON: {e}"))?;
+        let sub_bytes = fetch_bytes(&agent, &sub_url, Some(&accept_manifests), &mut token, MAX_METADATA_BYTES)?;
+        verify_digest(&chosen, &sub_bytes).map_err(|e| format!("arch manifest {chosen}: {e}"))?;
+        manifest = serde_json::from_slice(&sub_bytes).map_err(|e| format!("parse arch manifest JSON: {e}"))?;
     }
 
     // Fetch image config blob.
@@ -187,9 +274,9 @@ pub fn ensure_image(store_root: &Path, image_raw: &str) -> Result<(PathBuf, Imag
         .and_then(|v| v.as_str())
         .ok_or_else(|| "manifest missing config.digest".to_string())?;
     let cfg_url = format!("https://{}/v2/{}/blobs/{cfg_digest}", img.registry, img.repository);
-    let cfg_json: Value = registry_get(&agent, &cfg_url, None, &mut token)?
-        .into_json()
-        .map_err(|e| format!("parse image config JSON: {e}"))?;
+    let cfg_bytes = fetch_bytes(&agent, &cfg_url, None, &mut token, MAX_METADATA_BYTES)?;
+    verify_digest(cfg_digest, &cfg_bytes).map_err(|e| format!("image config {cfg_digest}: {e}"))?;
+    let cfg_json: Value = serde_json::from_slice(&cfg_bytes).map_err(|e| format!("parse image config JSON: {e}"))?;
 
     let str_vec = |ptr: &str| -> Vec<String> {
         cfg_json
@@ -210,6 +297,21 @@ pub fn ensure_image(store_root: &Path, image_raw: &str) -> Result<(PathBuf, Imag
     let _ = fs::remove_dir_all(&tmp_rootfs);
     fs::create_dir_all(&tmp_rootfs).map_err(|e| format!("create rootfs dir: {e}"))?;
 
+    if let Err(e) = unpack_layers(&agent, &mut token, &img, &manifest, &tmp_rootfs) {
+        let _ = fs::remove_dir_all(&tmp_rootfs);
+        return Err(e);
+    }
+
+    let _ = fs::remove_dir_all(&rootfs);
+    fs::rename(&tmp_rootfs, &rootfs).map_err(|e| format!("finalize rootfs: {e}"))?;
+    fs::write(&cfg_file, serde_json::to_string_pretty(&runtime_cfg).unwrap()).map_err(|e| format!("write cached config: {e}"))?;
+    eprintln!("oci: ready {image_raw} -> {}", rootfs.display());
+    Ok((rootfs, runtime_cfg))
+}
+
+/// Streams each layer blob through SHA-256 and gzip into `dest`. A layer whose compressed bytes do
+/// not hash to its manifest digest fails the whole pull, and the caller discards `dest`.
+fn unpack_layers(agent: &ureq::Agent, token: &mut Option<String>, img: &ImageRef, manifest: &Value, dest: &Path) -> Result<(), String> {
     let layers = manifest
         .get("layers")
         .and_then(|v| v.as_array())
@@ -220,20 +322,20 @@ pub fn ensure_image(store_root: &Path, image_raw: &str) -> Result<(PathBuf, Imag
         let media = layer.get("mediaType").and_then(|v| v.as_str()).unwrap_or("");
         eprintln!("oci: unpacking layer {}/{} ({digest})", idx + 1, layers.len());
         let blob_url = format!("https://{}/v2/{}/blobs/{digest}", img.registry, img.repository);
-        let resp = registry_get(&agent, &blob_url, None, &mut token)?;
-        let reader = resp.into_reader();
-        if media.contains("gzip") || media.ends_with("+gzip") || media.ends_with(".gzip") || media.contains("tar.gzip") || !media.contains("zstd") {
-            unpack_tar(GzDecoder::new(reader), &tmp_rootfs)?;
-        } else {
+        let resp = registry_get(agent, &blob_url, None, token)?;
+
+        let gzip = media.contains("gzip") || media.ends_with("+gzip") || media.ends_with(".gzip") || media.contains("tar.gzip");
+        if !gzip && media.contains("zstd") {
             return Err(format!("unsupported layer mediaType: {media}"));
         }
-    }
 
-    let _ = fs::remove_dir_all(&rootfs);
-    fs::rename(&tmp_rootfs, &rootfs).map_err(|e| format!("finalize rootfs: {e}"))?;
-    fs::write(&cfg_file, serde_json::to_string_pretty(&runtime_cfg).unwrap()).map_err(|e| format!("write cached config: {e}"))?;
-    eprintln!("oci: ready {image_raw} -> {}", rootfs.display());
-    Ok((rootfs, runtime_cfg))
+        let mut hashing = HashingReader::new(resp.into_reader());
+        unpack_tar(GzDecoder::new(&mut hashing), dest).map_err(|e| format!("layer {digest}: {e}"))?;
+        // Drain what the tar reader left unread (gzip trailer, padding) so the digest covers the whole blob.
+        io::copy(&mut hashing, &mut io::sink()).map_err(|e| format!("layer {digest}: read trailing bytes: {e}"))?;
+        check_digest_matches(digest, &hashing.into_digest()).map_err(|e| format!("layer {idx}: {e}"))?;
+    }
+    Ok(())
 }
 
 fn unpack_tar<R: Read>(reader: R, dest: &Path) -> Result<(), String> {
@@ -293,6 +395,63 @@ fn unpack_tar<R: Read>(reader: R, dest: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SHA-256 of the three bytes `abc` (FIPS 180-2 test vector).
+    const ABC_DIGEST: &str = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    /// SHA-256 of zero bytes.
+    const EMPTY_DIGEST: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn verify_digest_accepts_matching_bytes() {
+        assert!(verify_digest(ABC_DIGEST, b"abc").is_ok());
+        assert!(verify_digest(EMPTY_DIGEST, b"").is_ok());
+    }
+
+    #[test]
+    fn verify_digest_rejects_tampered_bytes() {
+        let err = verify_digest(ABC_DIGEST, b"abd").unwrap_err();
+        assert!(err.contains("digest mismatch"), "{err}");
+        assert!(verify_digest(ABC_DIGEST, b"abc\0").is_err());
+    }
+
+    #[test]
+    fn verify_digest_rejects_unsupported_and_malformed_digests() {
+        assert!(verify_digest("sha512:00", b"abc").unwrap_err().contains("unsupported digest"));
+        assert!(verify_digest("sha256:abc", b"abc").unwrap_err().contains("malformed"));
+        let upper = ABC_DIGEST.to_uppercase().replace("SHA256", "sha256");
+        assert!(verify_digest(&upper, b"abc").is_err());
+    }
+
+    #[test]
+    fn hashing_reader_digests_the_stream_it_is_given() {
+        let mut reader = HashingReader::new(&b"abc"[..]);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"abc");
+        assert_eq!(reader.into_digest(), ABC_DIGEST);
+    }
+
+    #[test]
+    fn hashing_reader_detects_tampered_stream() {
+        let mut reader = HashingReader::new(&b"abX"[..]);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        let computed = reader.into_digest();
+        assert_ne!(computed, ABC_DIGEST);
+        assert!(check_digest_matches(ABC_DIGEST, &computed).is_err());
+    }
+
+    #[test]
+    fn hashing_reader_matches_across_small_reads() {
+        let mut reader = HashingReader::new(&b"abc"[..]);
+        let mut one = [0u8; 1];
+        let mut out = Vec::new();
+        while reader.read(&mut one).unwrap() == 1 {
+            out.push(one[0]);
+        }
+        assert_eq!(out, b"abc");
+        assert_eq!(reader.into_digest(), ABC_DIGEST);
+    }
 
     #[test]
     fn parses_docker_hub_and_ghcr_refs() {

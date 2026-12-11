@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
 ureq.workspace = true
+ring.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

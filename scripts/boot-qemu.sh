@@ -7,6 +7,10 @@ STAGE="$DIST/initramfs-root"
 PKI="$DIST/pki"
 KERNEL="${KIRI_KERNEL:-/Users/libracoder/www/personal/kiri/kiri/guest/out/Image}"
 PORT="${KIRI_PORT:-7443}"
+HTTP_PORT="${KIRI_HTTP_PORT:-8080}"
+K8S_PORT="${KIRI_K8S_PORT:-6443}"
+RAM="${KIRI_RAM:-1024M}"
+AB_DISK="${KIRI_AB_DISK:-1}"
 CONFIG="${KIRI_CONFIG:-$ROOT/examples/qemu-node.toml}"
 
 if [[ ! -f "$KERNEL" ]]; then
@@ -19,8 +23,8 @@ mkdir -p "$DIST"
 echo "==> Building host kiri-node CLI"
 cargo build --manifest-path "$ROOT/Cargo.toml" --bin kiri-node --quiet
 
-if [[ ! -f "$PKI/ca.crt" ]]; then
-  echo "==> Generating mTLS PKI in $PKI"
+if [[ ! -f "$PKI/ca.crt" || ! -f "$PKI/viewer.crt" ]]; then
+  echo "==> Generating RBAC mTLS PKI in $PKI"
   "$ROOT/target/debug/kiri-node" pki init --dir "$PKI" --node kiri-qemu-01 --san 10.0.2.15 --san 127.0.0.1
 fi
 
@@ -40,27 +44,40 @@ chmod 0600 "$STAGE/etc/kiri/pki/node.key"
 SIZE=$(du -h "$DIST/initramfs.cpio" | awk '{print $1}')
 echo "==> Built $DIST/initramfs.cpio ($SIZE)"
 
-STATE_IMG="$DIST/state.img"
-MKFS_EXT4="$(command -v mkfs.ext4 || echo /opt/homebrew/opt/e2fsprogs/sbin/mkfs.ext4)"
 DRIVE_ARGS=()
-if [[ ! -f "$STATE_IMG" && -x "$MKFS_EXT4" ]]; then
-  echo "==> Creating 256 MiB persistent ext4 state disk ($STATE_IMG)"
-  truncate -s 256M "$STATE_IMG"
-  "$MKFS_EXT4" -q -L kiri-state "$STATE_IMG"
-fi
-if [[ -f "$STATE_IMG" ]]; then
-  DRIVE_ARGS=(-drive "file=$STATE_IMG,format=raw,if=virtio")
+if [[ "$AB_DISK" == "1" ]]; then
+  DISK_IMG="${KIRI_DISK_IMG:-$DIST/ab-disk.img}"
+  if [[ ! -f "$DISK_IMG" ]]; then
+    echo "==> Building 2048 MiB GPT A/B immutable disk ($DISK_IMG)"
+    python3 "$ROOT/scripts/build-ab-disk.py" \
+      --output "$DISK_IMG" \
+      --size-mib 2048 \
+      --init-bin "$ROOT/target/aarch64-unknown-linux-musl/release/kiri-initd" \
+      --verify
+  fi
+  DRIVE_ARGS=(-drive "file=$DISK_IMG,format=raw,if=virtio")
+else
+  STATE_IMG="$DIST/state.img"
+  MKFS_EXT4="$(command -v mkfs.ext4 || echo /opt/homebrew/opt/e2fsprogs/sbin/mkfs.ext4)"
+  if [[ ! -f "$STATE_IMG" && -x "$MKFS_EXT4" ]]; then
+    echo "==> Creating 256 MiB persistent ext4 state disk ($STATE_IMG)"
+    truncate -s 256M "$STATE_IMG"
+    "$MKFS_EXT4" -q -L kiri-state "$STATE_IMG"
+  fi
+  if [[ -f "$STATE_IMG" ]]; then
+    DRIVE_ARGS=(-drive "file=$STATE_IMG,format=raw,if=virtio")
+  fi
 fi
 
 if [[ "${BUILD_ONLY:-0}" == "1" ]]; then
   exit 0
 fi
 
-echo "==> Booting Kiri Linux in QEMU (mTLS forwarded to 127.0.0.1:$PORT)"
+echo "==> Booting Kiri Linux in QEMU (mTLS=127.0.0.1:$PORT, HTTP=127.0.0.1:$HTTP_PORT, k8s=127.0.0.1:$K8S_PORT)"
 echo "    Test from another terminal:"
 echo "    $ROOT/target/debug/kiri-node status --addr 127.0.0.1:$PORT --pki-dir $PKI"
 exec qemu-system-aarch64 \
-  -M virt -accel hvf -cpu host -m 512M -smp 2 \
+  -M virt -accel hvf -cpu host -m "$RAM" -smp 2 \
   -rtc base=utc \
   -kernel "$KERNEL" \
   -initrd "$DIST/initramfs.cpio" \
@@ -69,5 +86,5 @@ exec qemu-system-aarch64 \
   -chardev stdio,id=con \
   -device virtio-serial-pci -device virtconsole,chardev=con \
   "${DRIVE_ARGS[@]}" \
-  -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${PORT}-:7443,hostfwd=tcp:127.0.0.1:8080-:8080" \
+  -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${PORT}-:7443,hostfwd=tcp:127.0.0.1:${HTTP_PORT}-:8080,hostfwd=tcp:127.0.0.1:${K8S_PORT}-:6443" \
   -device virtio-net-pci,netdev=net0

@@ -1,7 +1,10 @@
 //! Transport-agnostic framed control protocol between `kiri-initd` (PID 1) and clients
 //! (`kiri-node` CLI, Kiri Deck, and Kiri Cloud). Works over Unix sockets, vsock, or mTLS/TCP.
 
+pub mod rbac;
 pub mod tls;
+
+pub use rbac::ClientRole;
 
 use kiri_node_config::{ConfigDiff, NodeConfig};
 use serde::{Deserialize, Serialize};
@@ -118,6 +121,14 @@ pub enum Request {
         name: String,
         tail: usize,
     },
+    RotateCerts {
+        ca_cert_pem: Option<String>,
+        node_cert_pem: String,
+        node_key_pem: String,
+    },
+    GetKubeconfig,
+    Rollback,
+    Reboot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +165,15 @@ pub enum Response {
         name: String,
         lines: Vec<String>,
     },
+    CertsRotated,
+    Kubeconfig {
+        kubeconfig: String,
+    },
+    RolledBack {
+        active_slot: Slot,
+        image: String,
+    },
+    Rebooting,
     Error {
         message: String,
     },

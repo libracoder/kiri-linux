@@ -7,7 +7,23 @@ mod imp {
     use std::ffi::CString;
     use std::fs;
     use std::net::Ipv4Addr;
+    use std::path::Path;
     use std::ptr;
+    use std::time::{Duration, Instant};
+
+    /// GPT layout written by `scripts/build-ab-disk.py`: partition 1 is KIRI_BOOT, partition 4 is
+    /// KIRI_STATE. A disk without GPT falls back to the legacy single-partition layout on `/dev/vda`.
+    const LEGACY_DISK: &str = "/dev/vda";
+    const BOOT_PART: &str = "/dev/vda1";
+    const STATE_PART: &str = "/dev/vda4";
+    const BOOT_MOUNT: &str = "/boot/kiri";
+    const STATE_MOUNT: &str = "/var/lib/kiri";
+    /// The kernel publishes partition nodes asynchronously, so a very fast boot may see `/dev/vda`
+    /// before its partitions. Wait at most this long, in steps, for them.
+    const PARTITION_WAIT_MAX: Duration = Duration::from_millis(500);
+    const PARTITION_WAIT_STEP: Duration = Duration::from_millis(50);
+    /// If no partition node has appeared by this point, the disk has no GPT and the wait ends.
+    const PARTITION_NO_TABLE_GRACE: Duration = Duration::from_millis(250);
 
     fn mount_fs(src: &str, target: &str, fstype: &str, flags: libc::c_ulong) {
         let _ = fs::create_dir_all(target);
@@ -107,7 +123,7 @@ mod imp {
         rt.rt_dst = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
         rt.rt_genmask = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
         rt.rt_gateway = make_sockaddr_in(gateway);
-        rt.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as u16;
+        rt.rt_flags = libc::RTF_UP | libc::RTF_GATEWAY;
         let rc = unsafe { libc::ioctl(fd, libc::SIOCADDRT as _, &rt) };
         let err = std::io::Error::last_os_error();
         unsafe { libc::close(fd) };
@@ -117,26 +133,90 @@ mod imp {
         Ok(())
     }
 
-    pub fn mount_state_disk() -> bool {
-        if std::process::id() != 1 {
-            return false;
+    /// Turns on IPv4 forwarding so container bridges and NAT can route. Best effort: a kernel without
+    /// the sysctl only loses routing, so the failure is logged and boot continues.
+    fn enable_ipv4_forwarding() {
+        if let Err(e) = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n") {
+            eprintln!("pid1: enable ip_forward failed: {e}");
         }
-        let dev = "/dev/vda";
-        if !std::path::Path::new(dev).exists() {
-            return false;
+    }
+
+    fn partition_node_exists() -> bool {
+        (1..=4).any(|n| Path::new(&format!("{LEGACY_DISK}{n}")).exists())
+    }
+
+    /// Waits for the kernel to publish `/dev/vda1..4` after `/dev/vda` appears. Stops as soon as
+    /// `/dev/vda4` exists, after the grace period when no partition node has appeared at all, or
+    /// when the 500 ms cap is reached.
+    fn wait_for_gpt_partitions() {
+        if !Path::new(LEGACY_DISK).exists() || Path::new(STATE_PART).exists() {
+            return;
         }
-        let target = "/var/lib/kiri";
+        let start = Instant::now();
+        loop {
+            if Path::new(STATE_PART).exists() {
+                return;
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= PARTITION_WAIT_MAX || (elapsed >= PARTITION_NO_TABLE_GRACE && !partition_node_exists()) {
+                return;
+            }
+            std::thread::sleep(PARTITION_WAIT_STEP);
+        }
+    }
+
+    /// Mounts `dev` as ext4, read-write, at `target`. Returns `false` and logs when the mount fails.
+    fn mount_ext4(dev: &str, target: &str) -> bool {
         let _ = fs::create_dir_all(target);
         let c_src = CString::new(dev).unwrap();
         let c_tgt = CString::new(target).unwrap();
         let c_fs = CString::new("ext4").unwrap();
-        // SAFETY: valid NUL-terminated C strings passed to Linux mount(2).
+        // SAFETY: valid NUL-terminated C strings passed to Linux mount(2); no data pointer is passed.
         let rc = unsafe { libc::mount(c_src.as_ptr(), c_tgt.as_ptr(), c_fs.as_ptr(), 0, ptr::null()) };
         if rc == 0 {
-            eprintln!("pid1: mounted persistent state disk {dev} at {target} (ext4)");
             true
         } else {
-            eprintln!("pid1: state disk {dev} mount skipped: {}", std::io::Error::last_os_error());
+            eprintln!("pid1: {dev} mount at {target} skipped: {}", std::io::Error::last_os_error());
+            false
+        }
+    }
+
+    /// Mounts the GPT boot partition (`/dev/vda1` at `/boot/kiri`) and the GPT state partition
+    /// (`/dev/vda4` at `/var/lib/kiri`). Returns `true` when the state partition is mounted. When
+    /// there is no GPT state partition, the legacy single-partition `/dev/vda` is mounted at
+    /// `/var/lib/kiri` instead, so existing `state.img` disks keep working.
+    pub fn mount_state_disk() -> bool {
+        if std::process::id() != 1 {
+            return false;
+        }
+        wait_for_gpt_partitions();
+
+        if Path::new(BOOT_PART).exists() && mount_ext4(BOOT_PART, BOOT_MOUNT) {
+            eprintln!("pid1: mounted GPT boot partition {BOOT_PART} at {BOOT_MOUNT}");
+        }
+
+        if Path::new(STATE_PART).exists() {
+            if mount_ext4(STATE_PART, STATE_MOUNT) {
+                // Make state mount shared so k3s kubelet/containerd pod mounts propagate cleanly.
+                let c_state = CString::new(STATE_MOUNT).unwrap();
+                // SAFETY: valid NUL-terminated path for mount propagation update.
+                let _ = unsafe { libc::mount(ptr::null(), c_state.as_ptr(), ptr::null(), libc::MS_REC | libc::MS_SHARED, ptr::null()) };
+                eprintln!("pid1: mounted GPT state partition {STATE_PART} at {STATE_MOUNT}");
+                return true;
+            }
+            return false;
+        }
+
+        if !Path::new(LEGACY_DISK).exists() {
+            return false;
+        }
+        if mount_ext4(LEGACY_DISK, STATE_MOUNT) {
+            let c_state = CString::new(STATE_MOUNT).unwrap();
+            // SAFETY: valid NUL-terminated path for mount propagation update.
+            let _ = unsafe { libc::mount(ptr::null(), c_state.as_ptr(), ptr::null(), libc::MS_REC | libc::MS_SHARED, ptr::null()) };
+            eprintln!("pid1: mounted persistent state disk {LEGACY_DISK} at {STATE_MOUNT} (ext4)");
+            true
+        } else {
             false
         }
     }
@@ -151,6 +231,11 @@ mod imp {
         mount_fs("devtmpfs", "/dev", "devtmpfs", 0);
         mount_fs("tmpfs", "/run", "tmpfs", 0);
         mount_fs("tmpfs", "/tmp", "tmpfs", 0);
+        // cgroup v2 for container limits; devpts for container terminals (/dev is already mounted above).
+        mount_fs("cgroup2", "/sys/fs/cgroup", "cgroup2", 0);
+        crate::cgroup::enable_subtree_controllers(std::path::Path::new("/sys/fs/cgroup"));
+        mount_fs("devpts", "/dev/pts", "devpts", 0);
+        enable_ipv4_forwarding();
         let state_mounted = mount_state_disk();
 
         // Always bring up loopback
@@ -179,21 +264,29 @@ mod imp {
             return;
         }
         set_hostname(&cfg.node.hostname);
+        // Write /etc/hosts and deterministic /etc/machine-id so k3s/kubelet resolve the local node on scratch Linux.
+        let _ = fs::create_dir_all("/etc");
+        let _ = fs::write("/etc/hosts", format!("127.0.0.1 localhost {}\n::1 localhost\n", cfg.node.hostname));
+        if !Path::new("/etc/machine-id").exists() {
+            let hash = ring::digest::digest(&ring::digest::SHA256, cfg.node.hostname.as_bytes());
+            let id: String = hash.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect();
+            let _ = fs::write("/etc/machine-id", format!("{id}\n"));
+        }
         for (name, iface) in &cfg.network.interfaces {
-            if let Some(cidr) = iface.addresses.first() {
-                if let Some((ip, mask)) = parse_cidr(cidr) {
-                    match configure_iface(name, ip, mask) {
-                        Ok(()) => eprintln!("pid1: interface {name} up at {cidr}"),
-                        Err(e) => eprintln!("pid1: interface {name} ({cidr}) failed: {e}"),
-                    }
+            if let Some(cidr) = iface.addresses.first()
+                && let Some((ip, mask)) = parse_cidr(cidr)
+            {
+                match configure_iface(name, ip, mask) {
+                    Ok(()) => eprintln!("pid1: interface {name} up at {cidr}"),
+                    Err(e) => eprintln!("pid1: interface {name} ({cidr}) failed: {e}"),
                 }
             }
-            if let Some(gw_str) = &iface.gateway {
-                if let Ok(gw) = gw_str.parse::<Ipv4Addr>() {
-                    match add_default_route(gw) {
-                        Ok(()) => eprintln!("pid1: default route via {gw}"),
-                        Err(e) => eprintln!("pid1: default route via {gw} failed: {e}"),
-                    }
+            if let Some(gw_str) = &iface.gateway
+                && let Ok(gw) = gw_str.parse::<Ipv4Addr>()
+            {
+                match add_default_route(gw) {
+                    Ok(()) => eprintln!("pid1: default route via {gw}"),
+                    Err(e) => eprintln!("pid1: default route via {gw} failed: {e}"),
                 }
             }
         }

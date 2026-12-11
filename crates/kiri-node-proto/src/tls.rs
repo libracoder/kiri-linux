@@ -1,15 +1,27 @@
-//! Cluster PKI generation and mutual TLS (`rustls`) builders for `kiri-initd` and `kiri-node`.
+//! Cluster PKI generation, role-tagged client certificates, X.509 role extraction, hot-swappable
+//! mutual TLS (`rustls`) configs for `kiri-initd`, and client config builders for `kiri-node`.
 
-use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType, date_time_ymd};
+use crate::rbac::ClientRole;
+use rcgen::{BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType, date_time_ymd};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::net::IpAddr;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 use thiserror::Error;
+
+/// Subject OU prefix that carries a client certificate's role, e.g. `kiri-role:viewer`.
+pub const ROLE_OU_PREFIX: &str = "kiri-role:";
+/// Common name of certificates issued before role tags existed; treated as admin when untagged.
+pub const LEGACY_OPERATOR_CN: &str = "kiri-operator";
+
+const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+const OID_ORG_UNIT_NAME: &[u8] = &[0x55, 0x04, 0x0b];
+const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 
 #[derive(Debug, Error)]
 pub enum TlsError {
@@ -23,102 +35,241 @@ pub enum TlsError {
     Verifier(#[from] rustls::server::VerifierBuilderError),
     #[error("invalid PEM: {0}")]
     Pem(String),
+    #[error("invalid certificate: {0}")]
+    Certificate(String),
     #[error("invalid server name '{0}'")]
     ServerName(String),
 }
 
-/// Generated PEM bundle for a Kiri Linux cluster/node (CA, node server cert, operator client cert).
+/// Generated PEM bundle for a Kiri Linux cluster/node: the Cluster CA, the node server cert, and one
+/// client cert per role. `client.crt` is the admin cert and is also what the legacy single-cert
+/// callers load.
 #[derive(Debug, Clone)]
 pub struct PkiBundle {
     pub ca_cert_pem: String,
     pub ca_key_pem: String,
     pub node_cert_pem: String,
     pub node_key_pem: String,
+    /// Admin client cert (`kiri-role:admin`), written as `client.crt`.
     pub client_cert_pem: String,
     pub client_key_pem: String,
+    pub viewer_cert_pem: String,
+    pub viewer_key_pem: String,
+    pub operator_cert_pem: String,
+    pub operator_key_pem: String,
+    pub break_glass_cert_pem: String,
+    pub break_glass_key_pem: String,
 }
 
 impl PkiBundle {
-    /// Generates a fresh Ed25519 Cluster CA, a node server cert with SANs, and an operator client cert.
+    /// Generates a fresh Cluster CA, a node server cert with SANs, and one client cert per role.
     pub fn generate(node_name: &str, extra_sans: &[String]) -> Result<Self, TlsError> {
         // 1. Cluster Root CA (valid from epoch so early-boot nodes without RTC/NTP still pass mTLS)
         let ca_key = KeyPair::generate()?;
-        let mut ca_params = CertificateParams::default();
-        ca_params.not_before = date_time_ymd(1970, 1, 1);
-        ca_params.not_after = date_time_ymd(2099, 1, 1);
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params.distinguished_name.push(DnType::CommonName, "Kiri Linux Cluster CA");
-        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let ca_cert = ca_params.self_signed(&ca_key)?;
+        let ca = Ca::new(ca_params("Kiri Linux Cluster CA").self_signed(&ca_key)?, ca_key)?;
 
         // 2. Node server certificate
         let node_key = KeyPair::generate()?;
-        let mut node_params = CertificateParams::default();
-        node_params.not_before = date_time_ymd(1970, 1, 1);
-        node_params.not_after = date_time_ymd(2099, 1, 1);
-        node_params.distinguished_name.push(DnType::CommonName, node_name);
-        node_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        node_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let node_cert = ca.sign(node_params(node_name, extra_sans), &node_key)?;
 
-        let mut sans: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
-        if !node_name.is_empty() && !sans.iter().any(|s| s == node_name) {
-            sans.push(node_name.to_string());
-        }
-        for s in extra_sans {
-            if !s.is_empty() && !sans.iter().any(|x| x == s) {
-                sans.push(s.clone());
-            }
-        }
-        for s in &sans {
-            if let Ok(ip) = s.parse::<IpAddr>() {
-                node_params.subject_alt_names.push(SanType::IpAddress(ip));
-            } else if let Ok(dns) = s.clone().try_into() {
-                node_params.subject_alt_names.push(SanType::DnsName(dns));
-            }
-        }
-        let node_cert = node_params.signed_by(&node_key, &ca_cert, &ca_key)?;
-
-        // 3. Operator client certificate
-        let client_key = KeyPair::generate()?;
-        let mut client_params = CertificateParams::default();
-        client_params.not_before = date_time_ymd(1970, 1, 1);
-        client_params.not_after = date_time_ymd(2099, 1, 1);
-        client_params.distinguished_name.push(DnType::CommonName, "kiri-operator");
-        client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        let client_cert = client_params.signed_by(&client_key, &ca_cert, &ca_key)?;
+        // 3. Role client certificates. The admin cert keeps the legacy CN so existing tooling still matches it.
+        let (client_cert_pem, client_key_pem) = issue_with_ca(&ca, "kiri-operator", ClientRole::Admin)?;
+        let (viewer_cert_pem, viewer_key_pem) = issue_with_ca(&ca, "kiri-viewer", ClientRole::Viewer)?;
+        let (operator_cert_pem, operator_key_pem) = issue_with_ca(&ca, "kiri-operator-role", ClientRole::Operator)?;
+        let (break_glass_cert_pem, break_glass_key_pem) = issue_with_ca(&ca, "kiri-break-glass", ClientRole::BreakGlass)?;
 
         Ok(Self {
-            ca_cert_pem: ca_cert.pem(),
-            ca_key_pem: ca_key.serialize_pem(),
+            ca_cert_pem: ca.cert.pem(),
+            ca_key_pem: ca.key.serialize_pem(),
             node_cert_pem: node_cert.pem(),
             node_key_pem: node_key.serialize_pem(),
-            client_cert_pem: client_cert.pem(),
-            client_key_pem: client_key.serialize_pem(),
+            client_cert_pem,
+            client_key_pem,
+            viewer_cert_pem,
+            viewer_key_pem,
+            operator_cert_pem,
+            operator_key_pem,
+            break_glass_cert_pem,
+            break_glass_key_pem,
         })
     }
 
-    /// Writes `ca.crt`, `ca.key`, `node.crt`, `node.key`, `client.crt`, `client.key` to `dir`.
+    /// Writes `ca.crt`, `ca.key`, `node.crt`, `node.key`, `client.crt`, `client.key` (admin), and
+    /// `viewer.*`, `operator.*`, `break-glass.*` role certs to `dir`. Key files are created mode 0600 atomically.
     pub fn write_to_dir(&self, dir: &Path) -> Result<(), TlsError> {
         fs::create_dir_all(dir)?;
-        write_file(dir.join("ca.crt"), &self.ca_cert_pem, false)?;
-        write_file(dir.join("ca.key"), &self.ca_key_pem, true)?;
-        write_file(dir.join("node.crt"), &self.node_cert_pem, false)?;
-        write_file(dir.join("node.key"), &self.node_key_pem, true)?;
-        write_file(dir.join("client.crt"), &self.client_cert_pem, false)?;
-        write_file(dir.join("client.key"), &self.client_key_pem, true)?;
+        write_atomic(&dir.join("ca.crt"), &self.ca_cert_pem, false)?;
+        write_atomic(&dir.join("ca.key"), &self.ca_key_pem, true)?;
+        write_atomic(&dir.join("node.crt"), &self.node_cert_pem, false)?;
+        write_atomic(&dir.join("node.key"), &self.node_key_pem, true)?;
+        write_atomic(&dir.join("client.crt"), &self.client_cert_pem, false)?;
+        write_atomic(&dir.join("client.key"), &self.client_key_pem, true)?;
+        write_atomic(&dir.join("viewer.crt"), &self.viewer_cert_pem, false)?;
+        write_atomic(&dir.join("viewer.key"), &self.viewer_key_pem, true)?;
+        write_atomic(&dir.join("operator.crt"), &self.operator_cert_pem, false)?;
+        write_atomic(&dir.join("operator.key"), &self.operator_key_pem, true)?;
+        write_atomic(&dir.join("break-glass.crt"), &self.break_glass_cert_pem, false)?;
+        write_atomic(&dir.join("break-glass.key"), &self.break_glass_key_pem, true)?;
         Ok(())
     }
 }
 
-fn write_file(path: impl AsRef<Path>, content: &str, secret: bool) -> Result<(), TlsError> {
-    fs::write(&path, content)?;
+/// Writes `content` to a temporary sibling, then renames it over `path`, so readers see either the old
+/// or the new file. Secret files are 0600 before the rename.
+fn write_atomic(path: &Path, content: &str, secret: bool) -> Result<(), TlsError> {
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp: PathBuf = path.with_file_name(tmp_name);
+
+    let result = write_then_rename(&tmp, path, content, secret);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_then_rename(tmp: &Path, path: &Path, content: &str, secret: bool) -> Result<(), TlsError> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(tmp)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     #[cfg(unix)]
     if secret {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        // `mode` only applies when the file is created; a leftover temp file may be wider.
+        fs::set_permissions(tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(tmp, path)?;
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
     }
     Ok(())
+}
+
+fn ca_params(common_name: &str) -> CertificateParams {
+    let mut params = CertificateParams::default();
+    params.not_before = date_time_ymd(1970, 1, 1);
+    params.not_after = date_time_ymd(2099, 1, 1);
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.distinguished_name.push(DnType::CommonName, common_name);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params
+}
+
+fn node_params(node_name: &str, extra_sans: &[String]) -> CertificateParams {
+    let mut params = CertificateParams::default();
+    params.not_before = date_time_ymd(1970, 1, 1);
+    params.not_after = date_time_ymd(2099, 1, 1);
+    params.distinguished_name.push(DnType::CommonName, node_name);
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+
+    let mut sans: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
+    if !node_name.is_empty() && !sans.iter().any(|s| s == node_name) {
+        sans.push(node_name.to_string());
+    }
+    for s in extra_sans {
+        if !s.is_empty() && !sans.iter().any(|x| x == s) {
+            sans.push(s.clone());
+        }
+    }
+    for s in &sans {
+        if let Ok(ip) = s.parse::<IpAddr>() {
+            params.subject_alt_names.push(SanType::IpAddress(ip));
+        } else if let Ok(dns) = s.clone().try_into() {
+            params.subject_alt_names.push(SanType::DnsName(dns));
+        }
+    }
+    params
+}
+
+fn client_params(common_name: &str, role: ClientRole) -> CertificateParams {
+    let mut params = CertificateParams::default();
+    params.not_before = date_time_ymd(1970, 1, 1);
+    params.not_after = date_time_ymd(2099, 1, 1);
+    params.distinguished_name.push(DnType::CommonName, common_name);
+    params.distinguished_name.push(DnType::OrganizationalUnitName, format!("{ROLE_OU_PREFIX}{}", role.as_str()));
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    params
+}
+
+/// A Cluster CA that can sign leaf certificates. `subject_der` is the CA's own subject Name (full TLV),
+/// which every issued certificate must carry as its issuer.
+struct Ca {
+    cert: Certificate,
+    key: KeyPair,
+    subject_der: Vec<u8>,
+}
+
+impl Ca {
+    fn new(cert: Certificate, key: KeyPair) -> Result<Self, TlsError> {
+        let fields = cert_fields(cert.der().as_ref())
+            .ok_or_else(|| TlsError::Certificate("generated CA certificate is malformed".into()))?;
+        let subject_der = fields.subject.to_vec();
+        Ok(Self { cert, key, subject_der })
+    }
+
+    /// Loads an existing CA from PEM. The key must match the certificate's public key, and the subject
+    /// must be reproducible from its common name, because rcgen re-signs the CA's name when issuing.
+    fn from_pem(ca_cert_pem: &str, ca_key_pem: &str) -> Result<Self, TlsError> {
+        let certs = parse_certs(ca_cert_pem)?;
+        let fields = cert_fields(certs[0].as_ref())
+            .ok_or_else(|| TlsError::Certificate("CA certificate is not a well-formed X.509 certificate".into()))?;
+        let key = KeyPair::from_pem(ca_key_pem)?;
+        if key.public_key_der() != fields.spki {
+            return Err(TlsError::Certificate("CA key does not match the CA certificate".into()));
+        }
+        let subject = parse_name(fields.subject)
+            .ok_or_else(|| TlsError::Certificate("CA subject name is malformed".into()))?;
+        let [common_name] = subject.common_names.as_slice() else {
+            return Err(TlsError::Certificate("CA subject must have exactly one common name".into()));
+        };
+        let cert = ca_params(common_name).self_signed(&key)?;
+        Ok(Self { cert, key, subject_der: fields.subject.to_vec() })
+    }
+
+    /// Signs a leaf certificate and checks that its issuer Name is byte-identical to the CA's subject.
+    fn sign(&self, params: CertificateParams, key: &KeyPair) -> Result<Certificate, TlsError> {
+        let cert = params.signed_by(key, &self.cert, &self.key)?;
+        let issuer = cert_fields(cert.der().as_ref()).map(|f| f.issuer);
+        if issuer != Some(self.subject_der.as_slice()) {
+            return Err(TlsError::Certificate("issued certificate does not carry the CA's subject name".into()));
+        }
+        Ok(cert)
+    }
+}
+
+/// Signs a role client cert with `ca`, returning (cert PEM, key PEM).
+fn issue_with_ca(ca: &Ca, common_name: &str, role: ClientRole) -> Result<(String, String), TlsError> {
+    let key = KeyPair::generate()?;
+    let cert = ca.sign(client_params(common_name, role), &key)?;
+    Ok((cert.pem(), key.serialize_pem()))
+}
+
+/// Issues a client certificate for `common_name` tagged with `role` (`OU=kiri-role:<role>`), signed by
+/// the Cluster CA given as PEM. Returns (cert PEM, key PEM).
+pub fn issue_client_cert(ca_cert_pem: &str, ca_key_pem: &str, common_name: &str, role: ClientRole) -> Result<(String, String), TlsError> {
+    let ca = Ca::from_pem(ca_cert_pem, ca_key_pem)?;
+    issue_with_ca(&ca, common_name, role)
+}
+
+/// Issues a fresh node server certificate (ServerAuth, SANs from `node_name`, `extra_sans`, and loopback)
+/// signed by the Cluster CA given as PEM. Used for online certificate rotation. Returns (cert PEM, key PEM).
+pub fn issue_node_cert(ca_cert_pem: &str, ca_key_pem: &str, node_name: &str, extra_sans: &[String]) -> Result<(String, String), TlsError> {
+    let ca = Ca::from_pem(ca_cert_pem, ca_key_pem)?;
+    let key = KeyPair::generate()?;
+    let cert = ca.sign(node_params(node_name, extra_sans), &key)?;
+    Ok((cert.pem(), key.serialize_pem()))
 }
 
 fn parse_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
@@ -181,11 +332,21 @@ pub fn client_config_from_pem(ca_pem: &str, client_cert_pem: &str, client_key_pe
     Ok(Arc::new(cfg))
 }
 
-/// Loads `ca.crt`, `client.crt`, `client.key` from `dir` and builds a strict mTLS `ClientConfig`.
+/// Loads `ca.crt`, `client.crt`, `client.key` from `dir` and builds a strict mTLS `ClientConfig` (admin identity).
 pub fn client_config_from_dir(dir: &Path) -> Result<Arc<ClientConfig>, TlsError> {
+    client_config_for_role(dir, None)
+}
+
+/// Builds a strict mTLS `ClientConfig` for a role from the files in `dir`. `None` and `Some(Admin)` load
+/// `client.crt`/`client.key`; other roles load `<role>.crt`/`<role>.key` (`viewer`, `operator`, `break-glass`).
+pub fn client_config_for_role(dir: &Path, role: Option<ClientRole>) -> Result<Arc<ClientConfig>, TlsError> {
+    let stem = match role {
+        None | Some(ClientRole::Admin) => "client",
+        Some(other) => other.as_str(),
+    };
     let ca = fs::read_to_string(dir.join("ca.crt"))?;
-    let cert = fs::read_to_string(dir.join("client.crt"))?;
-    let key = fs::read_to_string(dir.join("client.key"))?;
+    let cert = fs::read_to_string(dir.join(format!("{stem}.crt")))?;
+    let key = fs::read_to_string(dir.join(format!("{stem}.key")))?;
     client_config_from_pem(&ca, &cert, &key)
 }
 
@@ -199,62 +360,617 @@ pub fn server_name_from_addr(addr: &str) -> Result<ServerName<'static>, TlsError
     ServerName::try_from(host.to_string()).map_err(|_| TlsError::ServerName(host.to_string()))
 }
 
+/// Subject attributes this module reads: every common name and organizational unit of a Name.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Subject {
+    common_names: Vec<String>,
+    org_units: Vec<String>,
+}
+
+/// Returns the subject of the leaf (first) certificate, or `None` if it is not well-formed X.509.
+fn leaf_subject(peer_certs: &[CertificateDer<'_>]) -> Option<Subject> {
+    let fields = cert_fields(peer_certs.first()?.as_ref())?;
+    parse_name(fields.subject)
+}
+
+/// Extracts the client's role from the leaf certificate's subject `OU=kiri-role:<role>`.
+///
+/// Strict: returns `None` unless exactly one subject OU carries the `kiri-role:` prefix and its suffix
+/// names a known role. Matches only the parsed subject, never extensions or other fields.
+/// Call only on a certificate chain the TLS verifier has accepted.
+pub fn extract_client_role(peer_certs: &[CertificateDer<'_>]) -> Option<ClientRole> {
+    let subject = leaf_subject(peer_certs)?;
+    let mut tagged = subject.org_units.iter().filter_map(|ou| ou.strip_prefix(ROLE_OU_PREFIX));
+    let role_name = tagged.next()?;
+    if tagged.next().is_some() {
+        return None;
+    }
+    ClientRole::parse(role_name)
+}
+
+/// Extracts the single subject common name of the leaf certificate, or `None` if there is not exactly one.
+pub fn extract_client_cn(peer_certs: &[CertificateDer<'_>]) -> Option<String> {
+    let subject = leaf_subject(peer_certs)?;
+    match subject.common_names.as_slice() {
+        [cn] => Some(cn.clone()),
+        _ => None,
+    }
+}
+
+/// Like [`extract_client_role`], but also accepts an untagged legacy certificate: if the leaf has no
+/// `kiri-role:` OU at all and its common name is [`LEGACY_OPERATOR_CN`], the role is `Admin`.
+///
+/// A certificate that carries a `kiri-role:` OU never falls back, even when that tag is malformed.
+pub fn extract_client_role_or_legacy(peer_certs: &[CertificateDer<'_>]) -> Option<ClientRole> {
+    if let Some(role) = extract_client_role(peer_certs) {
+        return Some(role);
+    }
+    let subject = leaf_subject(peer_certs)?;
+    if subject.org_units.iter().any(|ou| ou.starts_with(ROLE_OU_PREFIX)) {
+        return None;
+    }
+    match subject.common_names.as_slice() {
+        [cn] if cn == LEGACY_OPERATOR_CN => Some(ClientRole::Admin),
+        _ => None,
+    }
+}
+
+/// Reads one DER element from the front of `input`. Returns (tag, contents, rest).
+/// Strict: single-byte tags, definite lengths, and minimal length encoding only.
+fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    if tag & 0x1f == 0x1f {
+        return None;
+    }
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > 4 || rest.len() < count {
+            return None;
+        }
+        let (len_bytes, rest) = rest.split_at(count);
+        if len_bytes[0] == 0 {
+            return None;
+        }
+        let len = len_bytes.iter().fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
+        if len < 0x80 {
+            return None;
+        }
+        (len, rest)
+    };
+    if rest.len() < len {
+        return None;
+    }
+    let (value, rest) = rest.split_at(len);
+    Some((tag, value, rest))
+}
+
+/// Reads one element that must carry `tag`. Returns (full TLV, contents, rest).
+fn take_tlv(input: &[u8], tag: u8) -> Option<(&[u8], &[u8], &[u8])> {
+    let (found, value, rest) = read_tlv(input)?;
+    if found != tag {
+        return None;
+    }
+    let consumed = input.len() - rest.len();
+    Some((&input[..consumed], value, rest))
+}
+
+/// The DER pieces of a certificate that this module needs, as full TLVs (tag and length included).
+struct CertFields<'a> {
+    tbs: &'a [u8],
+    sig_alg_oid: &'a [u8],
+    sig_bytes: &'a [u8],
+    issuer: &'a [u8],
+    subject: &'a [u8],
+    spki: &'a [u8],
+    pubkey_bytes: &'a [u8],
+}
+
+/// Walks `Certificate -> TBSCertificate` to the issuer, subject, SubjectPublicKeyInfo, and signature.
+/// Skips the optional version and the fields before the issuer. Rejects trailing bytes at each level.
+fn cert_fields(der: &[u8]) -> Option<CertFields<'_>> {
+    let (_, cert_body, after_cert) = take_tlv(der, 0x30)?;
+    if !after_cert.is_empty() {
+        return None;
+    }
+    let (tbs, tbs_body, after_tbs) = take_tlv(cert_body, 0x30)?;
+    // signatureAlgorithm and signatureValue must follow the TBS certificate.
+    let (_, sig_alg_body, after_sig_alg) = take_tlv(after_tbs, 0x30)?;
+    let (_, sig_alg_oid, _) = take_tlv(sig_alg_body, 0x06)?;
+    let (_, sig_bitstring, after_sig_value) = take_tlv(after_sig_alg, 0x03)?;
+    if !after_sig_value.is_empty() || sig_bitstring.first() != Some(&0) {
+        return None;
+    }
+    let sig_bytes = &sig_bitstring[1..];
+
+    let mut rest = tbs_body;
+    if rest.first() == Some(&0xa0) {
+        rest = take_tlv(rest, 0xa0)?.2;
+    }
+    rest = take_tlv(rest, 0x02)?.2; // serialNumber
+    rest = take_tlv(rest, 0x30)?.2; // signature AlgorithmIdentifier
+    let (issuer, _, after_issuer) = take_tlv(rest, 0x30)?;
+    let after_validity = take_tlv(after_issuer, 0x30)?.2;
+    let (subject, _, rest) = take_tlv(after_validity, 0x30)?;
+    let (spki, spki_body, _) = take_tlv(rest, 0x30)?;
+    let (_, _, after_pk_alg) = take_tlv(spki_body, 0x30)?;
+    let (_, pk_bitstring, after_pk) = take_tlv(after_pk_alg, 0x03)?;
+    if !after_pk.is_empty() || pk_bitstring.first() != Some(&0) {
+        return None;
+    }
+    let pubkey_bytes = &pk_bitstring[1..];
+    Some(CertFields {
+        tbs,
+        sig_alg_oid,
+        sig_bytes,
+        issuer,
+        subject,
+        spki,
+        pubkey_bytes,
+    })
+}
+
+/// Parses a Name (SEQUENCE OF RDN) and collects the common names and organizational units. Returns `None`
+/// on any structural error, or when a common name or OU value is not a string type.
+fn parse_name(name_tlv: &[u8]) -> Option<Subject> {
+    let (_, mut rdns, after_name) = take_tlv(name_tlv, 0x30)?;
+    if !after_name.is_empty() {
+        return None;
+    }
+    let mut subject = Subject::default();
+    while !rdns.is_empty() {
+        let (_, mut attributes, after_rdn) = take_tlv(rdns, 0x31)?;
+        rdns = after_rdn;
+        while !attributes.is_empty() {
+            let (_, atv, after_atv) = take_tlv(attributes, 0x30)?;
+            attributes = after_atv;
+            let (_, oid, after_oid) = take_tlv(atv, 0x06)?;
+            let (tag, value, after_value) = read_tlv(after_oid)?;
+            if !after_value.is_empty() {
+                return None;
+            }
+            if oid == OID_COMMON_NAME {
+                subject.common_names.push(string_value(tag, value)?);
+            } else if oid == OID_ORG_UNIT_NAME {
+                subject.org_units.push(string_value(tag, value)?);
+            }
+        }
+    }
+    Some(subject)
+}
+
+/// Decodes a DirectoryString value: UTF8String, PrintableString or IA5String.
+fn string_value(tag: u8, value: &[u8]) -> Option<String> {
+    match tag {
+        0x0c | 0x13 | 0x16 => String::from_utf8(value.to_vec()).ok(),
+        _ => None,
+    }
+}
+
+/// Checks that the certificate's issuer Name equals the CA subject AND cryptographically verifies
+/// the certificate signature against the CA public key (Ed25519 or ECDSA P-256 SHA-256).
+fn ensure_issued_by(cert_pem: &str, ca_pem: &str) -> Result<(), TlsError> {
+    let cert = parse_certs(cert_pem)?;
+    let ca = parse_certs(ca_pem)?;
+    let Some(leaf) = cert_fields(cert[0].as_ref()) else {
+        return Err(TlsError::Certificate("node certificate is malformed".into()));
+    };
+    let Some(ca_f) = cert_fields(ca[0].as_ref()) else {
+        return Err(TlsError::Certificate("CA certificate is malformed".into()));
+    };
+    if leaf.issuer != ca_f.subject {
+        return Err(TlsError::Certificate("node certificate was not issued by this CA".into()));
+    }
+    let alg: &'static dyn ring::signature::VerificationAlgorithm = match leaf.sig_alg_oid {
+        OID_ED25519 => &ring::signature::ED25519,
+        OID_ECDSA_SHA256 => &ring::signature::ECDSA_P256_SHA256_ASN1,
+        _ => {
+            return Err(TlsError::Certificate("unsupported node certificate signature algorithm".into()));
+        }
+    };
+    let pubkey = ring::signature::UnparsedPublicKey::new(alg, ca_f.pubkey_bytes);
+    pubkey
+        .verify(leaf.tbs, leaf.sig_bytes)
+        .map_err(|_| TlsError::Certificate("node certificate signature failed verification against CA".into()))?;
+    Ok(())
+}
+
+/// A live mTLS server config that can be hot-swapped without restarting the listener.
+///
+/// Each accepted connection calls [`LiveServerTls::current`] and gets the config in force at that moment;
+/// connections already in progress keep the config they started with.
+#[derive(Debug)]
+pub struct LiveServerTls {
+    current: Arc<RwLock<Arc<ServerConfig>>>,
+}
+
+impl LiveServerTls {
+    fn new(config: Arc<ServerConfig>) -> Self {
+        Self { current: Arc::new(RwLock::new(config)) }
+    }
+
+    /// Loads `ca.crt`, `node.crt`, `node.key` from `dir`.
+    pub fn from_dir(dir: &Path) -> Result<Self, TlsError> {
+        Ok(Self::new(server_config_from_dir(dir)?))
+    }
+
+    /// Builds the initial config from PEM inputs.
+    pub fn from_pem(ca_pem: &str, node_cert_pem: &str, node_key_pem: &str) -> Result<Self, TlsError> {
+        Ok(Self::new(server_config_from_pem(ca_pem, node_cert_pem, node_key_pem)?))
+    }
+
+    /// The config to use for a new connection.
+    pub fn current(&self) -> Arc<ServerConfig> {
+        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Replaces the live config with one built from the given PEM inputs. The new config is fully built
+    /// and checked before the swap, so a bad cert, key or CA returns an error and leaves the old config live.
+    pub fn rotate_from_pem(&self, ca_pem: &str, node_cert_pem: &str, node_key_pem: &str) -> Result<(), TlsError> {
+        ensure_issued_by(node_cert_pem, ca_pem)?;
+        let config = server_config_from_pem(ca_pem, node_cert_pem, node_key_pem)?;
+        self.swap(config);
+        Ok(())
+    }
+
+    /// Validates the new material, writes it to `pki_dir` (`ca.crt` when `ca_pem` is given, then `node.crt`
+    /// and `node.key` at 0600, each via a temp file and rename), and then swaps the live config.
+    /// With `ca_pem` as `None`, the CA already in `pki_dir/ca.crt` is used.
+    ///
+    /// Nothing is written unless the new material validates. The three renames are not one transaction, so a
+    /// crash between them can leave a mixed directory; the next start then fails closed in `from_dir`.
+    pub fn persist_and_rotate(&self, pki_dir: &Path, ca_pem: Option<&str>, node_cert_pem: &str, node_key_pem: &str) -> Result<(), TlsError> {
+        let ca = match ca_pem {
+            Some(ca) => ca.to_owned(),
+            None => fs::read_to_string(pki_dir.join("ca.crt"))?,
+        };
+        ensure_issued_by(node_cert_pem, &ca)?;
+        let config = server_config_from_pem(&ca, node_cert_pem, node_key_pem)?;
+
+        fs::create_dir_all(pki_dir)?;
+        if let Some(ca) = ca_pem {
+            write_atomic(&pki_dir.join("ca.crt"), ca, false)?;
+        }
+        write_atomic(&pki_dir.join("node.crt"), node_cert_pem, false)?;
+        write_atomic(&pki_dir.join("node.key"), node_key_pem, true)?;
+        self.swap(config);
+        Ok(())
+    }
+
+    fn swap(&self, config: Arc<ServerConfig>) {
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = config;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Request, Response, read_frame, write_frame};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    #[test]
-    fn mtls_round_trip_and_rejects_untrusted_client() {
-        let pki = PkiBundle::generate("kiri-node-01", &[]).unwrap();
-        let server_cfg = server_config_from_pem(&pki.ca_cert_pem, &pki.node_cert_pem, &pki.node_key_pem).unwrap();
-        let client_cfg = client_config_from_pem(&pki.ca_cert_pem, &pki.client_cert_pem, &pki.client_key_pem).unwrap();
+    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    /// A scratch directory under the system temp dir, removed on drop.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("kiri-tls-{label}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Outcome of one loopback mTLS handshake: what the server extracted from the client, and whether each side finished.
+    struct Handshake {
+        server: Result<(Option<ClientRole>, Option<String>), String>,
+        client_ok: bool,
+    }
+
+    /// Runs one mTLS handshake over loopback and reports what the server saw.
+    fn handshake(server_cfg: Arc<ServerConfig>, client_cfg: Arc<ClientConfig>) -> Handshake {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
-        // 1. Trusted mTLS client succeeds
-        let sc = Arc::clone(&server_cfg);
-        let handle = std::thread::spawn(move || {
-            let (tcp, _) = listener.accept().unwrap();
-            let conn = rustls::ServerConnection::new(sc).unwrap();
-            let mut tls = rustls::StreamOwned::new(conn, tcp);
-            let req: Request = read_frame(&mut tls).unwrap();
-            assert!(matches!(req, Request::GetStatus));
-            write_frame(&mut tls, &Response::Confirmed { active_slot: crate::Slot::A }).unwrap();
+        let server = std::thread::spawn(move || -> Result<(Option<ClientRole>, Option<String>), String> {
+            let (mut tcp, _) = listener.accept().map_err(|e| e.to_string())?;
+            let mut conn = rustls::ServerConnection::new(server_cfg).map_err(|e| e.to_string())?;
+            conn.complete_io(&mut tcp).map_err(|e| e.to_string())?;
+            let certs = conn.peer_certificates().ok_or_else(|| "no client certificate".to_string())?;
+            Ok((extract_client_role(certs), extract_client_cn(certs)))
         });
 
-        let tcp = TcpStream::connect(addr).unwrap();
+        let mut tcp = TcpStream::connect(addr).unwrap();
         let sni = server_name_from_addr(&addr.to_string()).unwrap();
-        let conn = rustls::ClientConnection::new(client_cfg, sni).unwrap();
-        let mut tls = rustls::StreamOwned::new(conn, tcp);
-        write_frame(&mut tls, &Request::GetStatus).unwrap();
-        let resp: Response = read_frame(&mut tls).unwrap();
-        assert!(matches!(resp, Response::Confirmed { active_slot: crate::Slot::A }));
-        handle.join().unwrap();
+        let mut conn = rustls::ClientConnection::new(client_cfg, sni).unwrap();
+        let client_ok = conn.complete_io(&mut tcp).is_ok();
+        let server = server.join().expect("server thread panicked");
+        Handshake { server, client_ok }
+    }
 
-        // 2. Client signed by a DIFFERENT CA is rejected
-        let rogue_pki = PkiBundle::generate("rogue", &[]).unwrap();
-        let rogue_client = client_config_from_pem(&pki.ca_cert_pem, &rogue_pki.client_cert_pem, &rogue_pki.client_key_pem).unwrap();
-        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr2 = listener2.local_addr().unwrap();
-        let sc2 = Arc::clone(&server_cfg);
-        let handle2 = std::thread::spawn(move || {
-            let (tcp, _) = listener2.accept().unwrap();
-            let conn = rustls::ServerConnection::new(sc2).unwrap();
-            let mut tls = rustls::StreamOwned::new(conn, tcp);
-            let res: Result<Request, _> = read_frame(&mut tls);
-            assert!(res.is_err());
-        });
+    fn server_cfg_for(pki: &PkiBundle) -> Arc<ServerConfig> {
+        server_config_from_pem(&pki.ca_cert_pem, &pki.node_cert_pem, &pki.node_key_pem).unwrap()
+    }
 
-        let tcp2 = TcpStream::connect(addr2).unwrap();
-        let sni2 = server_name_from_addr(&addr2.to_string()).unwrap();
-        let conn2 = rustls::ClientConnection::new(rogue_client, sni2).unwrap();
-        let mut tls2 = rustls::StreamOwned::new(conn2, tcp2);
-        let _ = write_frame(&mut tls2, &Request::GetStatus);
-        let resp2: Result<Response, _> = read_frame(&mut tls2);
-        assert!(resp2.is_err());
-        handle2.join().unwrap();
+    #[test]
+    fn mtls_handshake_extracts_each_role_and_cn() {
+        let pki = PkiBundle::generate("kiri-node-01", &[]).unwrap();
+        let server = server_cfg_for(&pki);
+        for role in ClientRole::ALL {
+            let cn = format!("kiri-test-{}", role.as_str());
+            let (cert, key) = issue_client_cert(&pki.ca_cert_pem, &pki.ca_key_pem, &cn, role).unwrap();
+            let client = client_config_from_pem(&pki.ca_cert_pem, &cert, &key).unwrap();
+            let result = handshake(Arc::clone(&server), client);
+            assert!(result.client_ok, "client handshake failed for {role}");
+            let (got_role, got_cn) = result.server.unwrap();
+            assert_eq!(got_role, Some(role), "role for {role}");
+            assert_eq!(got_cn.as_deref(), Some(cn.as_str()), "CN for {role}");
+        }
+    }
+
+    #[test]
+    fn bundle_role_certs_authenticate_with_their_role() {
+        let dir = ScratchDir::new("bundle");
+        let pki = PkiBundle::generate("kiri-node-01", &[]).unwrap();
+        pki.write_to_dir(&dir.0).unwrap();
+        let server = server_config_from_dir(&dir.0).unwrap();
+
+        let cases = [
+            (None, ClientRole::Admin),
+            (Some(ClientRole::Admin), ClientRole::Admin),
+            (Some(ClientRole::Viewer), ClientRole::Viewer),
+            (Some(ClientRole::Operator), ClientRole::Operator),
+            (Some(ClientRole::BreakGlass), ClientRole::BreakGlass),
+        ];
+        for (requested, expected) in cases {
+            let client = client_config_for_role(&dir.0, requested).unwrap();
+            let result = handshake(Arc::clone(&server), client);
+            assert!(result.client_ok, "client handshake failed for {requested:?}");
+            assert_eq!(result.server.unwrap().0, Some(expected), "role for {requested:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_client_config_still_loads_admin_identity() {
+        let dir = ScratchDir::new("legacy");
+        let pki = PkiBundle::generate("kiri-node-01", &[]).unwrap();
+        pki.write_to_dir(&dir.0).unwrap();
+        let client = client_config_from_dir(&dir.0).unwrap();
+        let result = handshake(server_config_from_dir(&dir.0).unwrap(), client);
+        assert!(result.client_ok);
+        let (role, cn) = result.server.unwrap();
+        assert_eq!(role, Some(ClientRole::Admin));
+        assert_eq!(cn.as_deref(), Some(LEGACY_OPERATOR_CN));
+    }
+
+    #[test]
+    fn bundle_writes_every_role_file_with_secret_keys_at_0600() {
+        let dir = ScratchDir::new("files");
+        PkiBundle::generate("kiri-node-01", &[]).unwrap().write_to_dir(&dir.0).unwrap();
+        for name in ["client", "viewer", "operator", "break-glass"] {
+            assert!(dir.0.join(format!("{name}.crt")).exists(), "{name}.crt");
+            assert!(dir.0.join(format!("{name}.key")).exists(), "{name}.key");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["client", "viewer", "operator", "break-glass", "node", "ca"] {
+                let mode = fs::metadata(dir.0.join(format!("{name}.key"))).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{name}.key mode");
+            }
+        }
+    }
+
+    #[test]
+    fn issued_node_cert_passes_mtls_and_rogue_ca_is_rejected() {
+        let pki = PkiBundle::generate("kiri-node-01", &[]).unwrap();
+        let extra = vec!["kiri-node-02.lan".to_string()];
+        let (node_cert, node_key) = issue_node_cert(&pki.ca_cert_pem, &pki.ca_key_pem, "kiri-node-02", &extra).unwrap();
+        let server = server_config_from_pem(&pki.ca_cert_pem, &node_cert, &node_key).unwrap();
+
+        let (cert, key) = issue_client_cert(&pki.ca_cert_pem, &pki.ca_key_pem, "kiri-viewer", ClientRole::Viewer).unwrap();
+        let client = client_config_from_pem(&pki.ca_cert_pem, &cert, &key).unwrap();
+        let ok = handshake(Arc::clone(&server), client);
+        assert!(ok.client_ok);
+        assert_eq!(ok.server.unwrap().0, Some(ClientRole::Viewer));
+
+        let rogue = PkiBundle::generate("rogue", &[]).unwrap();
+        let rogue_client = client_config_from_pem(&pki.ca_cert_pem, &rogue.viewer_cert_pem, &rogue.viewer_key_pem).unwrap();
+        let rejected = handshake(server, rogue_client);
+        assert!(rejected.server.is_err(), "server must reject a client from another CA");
+    }
+
+    #[test]
+    fn issuing_with_a_mismatched_ca_key_is_refused() {
+        let pki = PkiBundle::generate("kiri-node-01", &[]).unwrap();
+        let rogue = PkiBundle::generate("rogue", &[]).unwrap();
+        let err = issue_client_cert(&pki.ca_cert_pem, &rogue.ca_key_pem, "kiri-viewer", ClientRole::Viewer).unwrap_err();
+        assert!(matches!(err, TlsError::Certificate(_)), "got {err}");
+        let err = issue_node_cert(&pki.ca_cert_pem, &rogue.ca_key_pem, "kiri-node-02", &[]).unwrap_err();
+        assert!(matches!(err, TlsError::Certificate(_)), "got {err}");
+    }
+
+    /// A CA and node cert under a different subject name than the cluster CA, so the issuer check catches them.
+    fn rogue_named_node_pem() -> (String, String, String) {
+        let ca_key = KeyPair::generate().unwrap();
+        let ca = Ca::new(ca_params("Rogue Test CA").self_signed(&ca_key).unwrap(), ca_key).unwrap();
+        let node_key = KeyPair::generate().unwrap();
+        let node = ca.sign(node_params("kiri-node-01", &[]), &node_key).unwrap();
+        (ca.cert.pem(), node.pem(), node_key.serialize_pem())
+    }
+
+    #[test]
+    fn rotate_from_pem_hot_swaps_and_bad_input_keeps_old_config() {
+        let pki = PkiBundle::generate("kiri-node-01", &[]).unwrap();
+        let live = LiveServerTls::from_pem(&pki.ca_cert_pem, &pki.node_cert_pem, &pki.node_key_pem).unwrap();
+        let before = live.current();
+
+        let (new_cert, new_key) = issue_node_cert(&pki.ca_cert_pem, &pki.ca_key_pem, "kiri-node-01", &[]).unwrap();
+        live.rotate_from_pem(&pki.ca_cert_pem, &new_cert, &new_key).unwrap();
+        let after = live.current();
+        assert!(!Arc::ptr_eq(&before, &after), "rotation must swap the config");
+
+        let (cert, key) = issue_client_cert(&pki.ca_cert_pem, &pki.ca_key_pem, "kiri-operator-role", ClientRole::Operator).unwrap();
+        let client = client_config_from_pem(&pki.ca_cert_pem, &cert, &key).unwrap();
+        let result = handshake(live.current(), client);
+        assert!(result.client_ok, "new connections must succeed after rotation");
+        assert_eq!(result.server.unwrap().0, Some(ClientRole::Operator));
+
+        // Garbage PEM, a key that does not match the cert, a cert from another CA with a different name,
+        // and a cert from a rogue CA reusing the exact same cluster CA subject name must all fail.
+        assert!(live.rotate_from_pem(&pki.ca_cert_pem, "not a pem", &new_key).is_err());
+        assert!(live.rotate_from_pem(&pki.ca_cert_pem, &new_cert, &pki.node_key_pem).is_err());
+        let (_, rogue_cert, rogue_key) = rogue_named_node_pem();
+        assert!(live.rotate_from_pem(&pki.ca_cert_pem, &rogue_cert, &rogue_key).is_err());
+        let same_name_rogue = PkiBundle::generate("kiri-node-01", &[]).unwrap();
+        assert!(live.rotate_from_pem(&pki.ca_cert_pem, &same_name_rogue.node_cert_pem, &same_name_rogue.node_key_pem).is_err());
+        assert!(Arc::ptr_eq(&live.current(), &after), "failed rotations must not touch the live config");
+    }
+
+    #[test]
+    fn persist_and_rotate_writes_atomically_and_rejects_bad_input_without_writing() {
+        let dir = ScratchDir::new("persist");
+        let pki = PkiBundle::generate("kiri-node-01", &[]).unwrap();
+        pki.write_to_dir(&dir.0).unwrap();
+        let live = LiveServerTls::from_dir(&dir.0).unwrap();
+
+        let (new_cert, new_key) = issue_node_cert(&pki.ca_cert_pem, &pki.ca_key_pem, "kiri-node-01", &[]).unwrap();
+        live.persist_and_rotate(&dir.0, None, &new_cert, &new_key).unwrap();
+        assert_eq!(fs::read_to_string(dir.0.join("node.crt")).unwrap(), new_cert);
+        assert_eq!(fs::read_to_string(dir.0.join("node.key")).unwrap(), new_key);
+        assert!(!dir.0.join("node.crt.tmp").exists(), "temp files must be renamed away");
+        assert!(!dir.0.join("node.key.tmp").exists(), "temp files must be renamed away");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.0.join("node.key")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // A rotation that fails validation must not overwrite the files on disk.
+        let (_, rogue_cert, rogue_key) = rogue_named_node_pem();
+        assert!(live.persist_and_rotate(&dir.0, None, &rogue_cert, &rogue_key).is_err());
+        assert_eq!(fs::read_to_string(dir.0.join("node.crt")).unwrap(), new_cert);
+
+        // The rotated files load back into a working listener.
+        let reloaded = LiveServerTls::from_dir(&dir.0).unwrap();
+        let (cert, key) = issue_client_cert(&pki.ca_cert_pem, &pki.ca_key_pem, "kiri-viewer", ClientRole::Viewer).unwrap();
+        let client = client_config_from_pem(&pki.ca_cert_pem, &cert, &key).unwrap();
+        assert!(handshake(reloaded.current(), client).client_ok);
+    }
+
+    #[test]
+    fn extracts_role_only_from_the_subject_organizational_unit() {
+        let ca_key = KeyPair::generate().unwrap();
+        let ca = Ca::new(ca_params("Test CA").self_signed(&ca_key).unwrap(), ca_key).unwrap();
+
+        // CN carries the role text, but no OU does: no role.
+        let mut cn_only = CertificateParams::default();
+        cn_only.distinguished_name.push(DnType::CommonName, "kiri-role:admin");
+        cn_only.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let key = KeyPair::generate().unwrap();
+        let cert = ca.sign(cn_only, &key).unwrap();
+        let chain = [CertificateDer::from(cert.der().as_ref().to_vec())];
+        assert_eq!(extract_client_role(&chain), None);
+        assert_eq!(extract_client_cn(&chain).as_deref(), Some("kiri-role:admin"));
+
+        // The role text sits in a SAN, not the subject: no role.
+        let mut san_only = CertificateParams::default();
+        san_only.distinguished_name.push(DnType::CommonName, "kiri-viewer");
+        san_only.subject_alt_names = vec![SanType::DnsName("kiri-role:admin".to_string().try_into().unwrap())];
+        san_only.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = ca.sign(san_only, &KeyPair::generate().unwrap()).unwrap();
+        let chain = [CertificateDer::from(cert.der().as_ref().to_vec())];
+        assert_eq!(extract_client_role(&chain), None);
+
+        // Two role tags are ambiguous: no role. A second OU is added through a custom DN type with the OU OID.
+        let mut two = client_params("kiri-two", ClientRole::Viewer);
+        two.distinguished_name.push(DnType::CustomDnType(vec![2, 5, 4, 11]), "kiri-role:admin");
+        let cert = ca.sign(two, &KeyPair::generate().unwrap()).unwrap();
+        let chain = [CertificateDer::from(cert.der().as_ref().to_vec())];
+        assert_eq!(extract_client_role(&chain), None);
+
+        // An unknown role name: no role.
+        let cert = ca.sign(client_params_with_ou("kiri-x", "kiri-role:root"), &KeyPair::generate().unwrap()).unwrap();
+        let chain = [CertificateDer::from(cert.der().as_ref().to_vec())];
+        assert_eq!(extract_client_role(&chain), None);
+    }
+
+    #[test]
+    fn legacy_fallback_is_admin_only_for_untagged_kiri_operator() {
+        let ca_key = KeyPair::generate().unwrap();
+        let ca = Ca::new(ca_params("Test CA").self_signed(&ca_key).unwrap(), ca_key).unwrap();
+        let chain_for = |params: CertificateParams| {
+            let cert = ca.sign(params, &KeyPair::generate().unwrap()).unwrap();
+            [CertificateDer::from(cert.der().as_ref().to_vec())]
+        };
+        let untagged = |cn: &str| {
+            let mut p = CertificateParams::default();
+            p.distinguished_name.push(DnType::CommonName, cn);
+            p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+            p
+        };
+
+        let legacy = chain_for(untagged(LEGACY_OPERATOR_CN));
+        assert_eq!(extract_client_role(&legacy), None, "strict extraction never guesses");
+        assert_eq!(extract_client_role_or_legacy(&legacy), Some(ClientRole::Admin));
+
+        let other = chain_for(untagged("someone-else"));
+        assert_eq!(extract_client_role_or_legacy(&other), None);
+
+        // A tagged cert is never upgraded by the legacy rule, even when its tag is malformed.
+        let malformed = chain_for(client_params_with_ou(LEGACY_OPERATOR_CN, "kiri-role:root"));
+        assert_eq!(extract_client_role_or_legacy(&malformed), None);
+
+        let tagged_viewer = chain_for(client_params(LEGACY_OPERATOR_CN, ClientRole::Viewer));
+        assert_eq!(extract_client_role_or_legacy(&tagged_viewer), Some(ClientRole::Viewer));
+    }
+
+    fn client_params_with_ou(cn: &str, ou: &str) -> CertificateParams {
+        let mut p = CertificateParams::default();
+        p.distinguished_name.push(DnType::CommonName, cn);
+        p.distinguished_name.push(DnType::OrganizationalUnitName, ou);
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        p
+    }
+
+    #[test]
+    fn der_walker_rejects_malformed_and_truncated_certificates() {
+        let pki = PkiBundle::generate("kiri-node-01", &[]).unwrap();
+        let der = parse_certs(&pki.client_cert_pem).unwrap().remove(0);
+        let bytes = der.as_ref();
+        assert_eq!(extract_client_role(std::slice::from_ref(&der)), Some(ClientRole::Admin));
+
+        assert!(cert_fields(&[]).is_none());
+        assert!(cert_fields(&bytes[..bytes.len() / 2]).is_none(), "truncated");
+        let mut trailing = bytes.to_vec();
+        trailing.push(0);
+        assert!(cert_fields(&trailing).is_none(), "trailing bytes");
+        let mut indefinite = bytes.to_vec();
+        indefinite[1] = 0x80;
+        assert!(cert_fields(&indefinite).is_none(), "indefinite length");
+        assert_eq!(extract_client_role(&[CertificateDer::from(vec![0x30, 0x00])]), None);
+        assert_eq!(extract_client_role(&[]), None);
+    }
+
+    #[test]
+    fn ca_with_mismatched_key_is_refused_by_live_builders() {
+        let pki = PkiBundle::generate("kiri-node-01", &[]).unwrap();
+        let rogue = PkiBundle::generate("rogue", &[]).unwrap();
+        let err = match LiveServerTls::from_pem(&pki.ca_cert_pem, &pki.node_cert_pem, &rogue.node_key_pem) {
+            Err(e) => e,
+            Ok(_) => panic!("mismatched node key must be refused"),
+        };
+        assert!(matches!(err, TlsError::Rustls(_)), "got {err}");
     }
 }

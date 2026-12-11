@@ -259,6 +259,7 @@ dependencies = [
  "kiri-node-config",
  "kiri-node-proto",
  "libc",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -291,6 +292,7 @@ version = "0.0.0"
 dependencies = [
  "kiri-node-config",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",

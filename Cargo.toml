@@ -16,6 +16,7 @@ thiserror = "2"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
+ring = "0.17"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 flate2 = "1"
 tar = "0.4"

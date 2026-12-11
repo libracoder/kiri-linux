@@ -1,0 +1,35 @@
+schema = "kiri.node/v1"
+
+[node]
+hostname = "kiri-qemu-k3s-01"
+image = "ghcr.io/kiri/linux:0.1.0"
+rollback_timeout_secs = 90
+
+[network.interfaces.eth0]
+dhcp = false
+addresses = ["10.0.2.15/24"]
+gateway = "10.0.2.2"
+
+[network.wireguard]
+enabled = false
+
+[workloads.containers.hello-web]
+image = "busybox:latest"
+command = [
+  "/bin/sh",
+  "-c",
+  "mkdir -p /www && echo 'Hello from a real OCI container running on Kiri Linux (PID 1 = kiri-initd, zero dockerd, zero systemd)!' > /www/index.html && echo 'hello-web listening on :8080' && exec httpd -f -p 8080 -h /www"
+]
+ports = ["8080:8080/tcp"]
+memory_mib = 64
+cpu_percent = 50
+pids_max = 64
+
+[workloads.kubernetes]
+enabled = true
+role = "server"
+version = "v1.31.4+k3s1"
+
+[debug]
+break_glass_enabled = true
+max_ttl_secs = 900

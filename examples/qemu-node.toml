@@ -21,6 +21,9 @@ command = [
   "mkdir -p /www && echo 'Hello from a real OCI container running on Kiri Linux (PID 1 = kiri-initd, zero dockerd, zero systemd)!' > /www/index.html && echo 'hello-web listening on :8080' && exec httpd -f -p 8080 -h /www"
 ]
 ports = ["8080:8080/tcp"]
+memory_mib = 64
+cpu_percent = 50
+pids_max = 64
 
 [workloads.kubernetes]
 enabled = false
