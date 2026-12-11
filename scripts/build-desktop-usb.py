@@ -45,12 +45,27 @@ DESKTOP_LIMINE_CONF = """timeout: 2
 
 DESKTOP_EARLY_EXTRA_MODULES = {
     "gpu-early": ["virtio-gpu", "bochs"],
-    "input-extra": ["evdev", "psmouse"],
+    "input-thinkpad": [
+        "evdev", "psmouse", "serio_raw",
+        "hid-multitouch", "hid-lenovo", "hid-logitech-dj", "hid-logitech-hidpp",
+        "intel-lpss-pci", "intel-lpss-acpi",
+        "i2c-designware-pci", "i2c-designware-platform", "i2c-i801",
+        "i2c-hid-acpi", "i2c-hid-acpi-prp0001",
+        "rmi_smbus", "rmi_i2c", "elan_i2c", "synaptics_i2c",
+        "xhci-pci-renesas", "ehci-pci", "ohci-pci",
+        "thinkpad_acpi", "acpi-cpufreq",
+    ],
 }
 
 DESKTOP_LATE_MODULES = {
     "gpu-hw": ["i915", "amdgpu"],
-    "wifi": ["iwlwifi", "iwlmvm", "iwldvm"],
+    "wifi": [
+        "iwlwifi", "iwlmvm", "iwldvm",
+        "mt7921e", "mt7925e",
+        "rtw89_8852be", "rtw89_8852ce", "rtw89_8852ae",
+        "rtw88_8822ce", "rtw88_8822be",
+        "ath11k_pci", "ath10k_pci",
+    ],
     "audio": ["snd-hda-intel", "snd-hda-codec-generic"],
 }
 

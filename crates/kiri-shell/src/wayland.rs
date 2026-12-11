@@ -131,6 +131,7 @@ struct App {
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_over: Option<Role>,
+    pointer_pos: (f64, f64),
     slots: [Option<LayerSurface>; 5],
     /// Buffers handed to the compositor, destroyed on their `release` event.
     buffers: Vec<wl_buffer::WlBuffer>,
@@ -161,6 +162,7 @@ impl App {
             seat: None,
             pointer: None,
             pointer_over: None,
+            pointer_pos: (0.0, 0.0),
             slots: [None, None, None, None, None],
             buffers: Vec::new(),
             state,
@@ -248,11 +250,88 @@ impl App {
         }
     }
 
-    /// A left click. The toast is dismissed. The Control Center takes no clicks yet.
-    fn on_click(&mut self, role: Role) {
-        if role == Role::Toast {
-            self.toast_dismissed_for = Some(toast_key(&self.state));
-            self.destroy(role as usize);
+    /// Interactive left click across all Kiri Shell surfaces.
+    fn on_click(&mut self, role: Role, qh: &QueueHandle<App>) {
+        let (x, y) = self.pointer_pos;
+        match role {
+            Role::Toast => {
+                self.toast_dismissed_for = Some(toast_key(&self.state));
+                self.destroy(role as usize);
+            }
+            Role::TopBar => {
+                let bar_w = self.slots[Role::TopBar as usize].as_ref().map_or(1280.0, |s| f64::from(s.width));
+                if x < 54.0 {
+                    // Clicking the Visor Bot emblem opens the terminal.
+                    spawn_detached("foot", &[]);
+                } else if x > bar_w - 320.0 {
+                    // Clicking the right status cluster toggles the Control Center card.
+                    self.state.layout.show_control_center = !self.state.layout.show_control_center;
+                    self.reconcile(qh);
+                } else {
+                    // Workspace pills start around x=60; estimate clicked workspace 1..N.
+                    let idx = (((x - 56.0).max(0.0) / 86.0) as usize).min(self.state.workspaces.len().saturating_sub(1));
+                    self.state.active_workspace = idx;
+                    let ws_num = (idx + 1).to_string();
+                    spawn_detached("niri", &["msg", "action", "focus-workspace", &ws_num]);
+                    if let Some(slot) = self.slots[Role::TopBar as usize].as_mut() {
+                        slot.dirty = true;
+                    }
+                }
+            }
+            Role::ControlCenter => {
+                let cw = f64::from(CONTROL_CENTER_SIZE.0);
+                let pad = 16.0;
+                let mid = cw / 2.0;
+                if (46.0..112.0).contains(&y) {
+                    if x < mid {
+                        // Wi-Fi (iwd) tile: open interactive iwctl inside foot terminal.
+                        spawn_detached("foot", &["-e", "iwctl"]);
+                    } else {
+                        // WireGuard / Network tile: show live interfaces.
+                        spawn_detached("foot", &["-e", "bash", "-c", "ip -br a; echo; read -p 'Press Enter to close...'"]);
+                    }
+                } else if (114.0..178.0).contains(&y) {
+                    // eBPF Shield / Break-Glass row: open terminal.
+                    spawn_detached("foot", &[]);
+                } else if (180.0..208.0).contains(&y) {
+                    // Brightness slider row.
+                    let track_x = pad + 64.0;
+                    let track_w = (cw - pad * 2.0 - 110.0).max(40.0);
+                    let pct = (((x - track_x) / track_w).clamp(0.05, 1.0) * 100.0).round() as u8;
+                    self.state.brightness_pct = pct;
+                    let arg = format!("{pct}%");
+                    spawn_detached("kiri-theme", &["brightness", &arg]);
+                    if let Some(slot) = self.slots[Role::ControlCenter as usize].as_mut() {
+                        slot.dirty = true;
+                    }
+                } else if (208.0..238.0).contains(&y) {
+                    // Audio slider row.
+                    let track_x = pad + 64.0;
+                    let track_w = (cw - pad * 2.0 - 110.0).max(40.0);
+                    let pct = (((x - track_x) / track_w).clamp(0.0, 1.0) * 100.0).round() as u8;
+                    self.state.audio_pct = pct;
+                    let arg = format!("{pct}%");
+                    spawn_detached("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &arg]);
+                    if let Some(slot) = self.slots[Role::ControlCenter as usize].as_mut() {
+                        slot.dirty = true;
+                    }
+                } else if y >= 242.0 && x > mid {
+                    // Footer right: cycle through all 10 built-in themes live!
+                    spawn_detached("kiri-theme", &["next-theme", "--width", "1280", "--height", "800"]);
+                }
+            }
+            Role::Dock => {
+                let dw = f64::from(DOCK_SIZE.0);
+                let slot = 46.0;
+                let start = (dw - slot * 5.0) / 2.0;
+                let idx = ((x - start) / slot).floor() as i32;
+                match idx {
+                    0 => spawn_detached("foot", &[]),
+                    4 => spawn_detached("kiri-theme", &["next-theme", "--width", "1280", "--height", "800"]),
+                    _ => spawn_detached("foot", &[]),
+                }
+            }
+            Role::Background => {}
         }
     }
 
@@ -262,13 +341,23 @@ impl App {
             self.last_check = Instant::now();
             let state_mtime = state::file_mtime(&self.state_path);
             let telemetry_mtime = state::file_mtime(&self.telemetry_path);
-            if state_mtime != self.state_mtime || telemetry_mtime != self.telemetry_mtime {
-                self.state_mtime = state_mtime;
-                self.telemetry_mtime = telemetry_mtime;
-                self.state = state::load_state(&self.state_path, &self.telemetry_path);
-                eprintln!("kiri-shell: reloaded theme {}", self.state.theme_name);
-                self.mark_all_dirty();
-                self.reconcile(qh);
+            let hw_bright = read_hardware_brightness_pct();
+            let bright_changed = hw_bright.is_some_and(|b| b != self.state.brightness_pct);
+            if state_mtime != self.state_mtime || telemetry_mtime != self.telemetry_mtime || bright_changed {
+                if state_mtime != self.state_mtime || telemetry_mtime != self.telemetry_mtime {
+                    self.state_mtime = state_mtime;
+                    self.telemetry_mtime = telemetry_mtime;
+                    self.state = state::load_state(&self.state_path, &self.telemetry_path);
+                    eprintln!("kiri-shell: reloaded theme {}", self.state.theme_name);
+                    self.mark_all_dirty();
+                    self.reconcile(qh);
+                }
+                if let Some(b) = hw_bright {
+                    self.state.brightness_pct = b;
+                    if let Some(slot) = self.slots[Role::ControlCenter as usize].as_mut() {
+                        slot.dirty = true;
+                    }
+                }
             }
         }
         let clock = local_clock();
@@ -625,10 +714,25 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_pointer::Event::Enter { surface, .. } => app.pointer_over = app.role_of(&surface),
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                app.pointer_over = app.role_of(&surface);
+                app.pointer_pos = (surface_x, surface_y);
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                app.pointer_pos = (surface_x, surface_y);
+            }
             wl_pointer::Event::Leave { .. } => app.pointer_over = None,
             wl_pointer::Event::Button { button, state, .. } => {
                 let pressed = matches!(state, WEnum::Value(wl_pointer::ButtonState::Pressed));
@@ -636,10 +740,32 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     && button == BTN_LEFT
                     && let Some(role) = app.pointer_over
                 {
-                    app.on_click(role);
+                    app.on_click(role, qh);
                 }
             }
             _ => {}
         }
     }
+}
+
+fn spawn_detached(program: &str, args: &[&str]) {
+    let _ = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn read_hardware_brightness_pct() -> Option<u8> {
+    let entries = fs::read_dir("/sys/class/backlight").ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let max_b: u64 = fs::read_to_string(dir.join("max_brightness")).ok()?.trim().parse().ok()?;
+        let cur_b: u64 = fs::read_to_string(dir.join("brightness")).ok()?.trim().parse().ok()?;
+        if max_b > 0 {
+            return Some(((cur_b * 100) / max_b).min(100) as u8);
+        }
+    }
+    None
 }

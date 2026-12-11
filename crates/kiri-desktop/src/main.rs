@@ -17,6 +17,8 @@ usage:
   kiri-theme show [--home DIR]
   kiri-theme apply [--home DIR] [--width W] [--height H]
   kiri-theme set-theme <name> [--home DIR] [--width W] [--height H]
+  kiri-theme next-theme [--home DIR] [--width W] [--height H]
+  kiri-theme brightness <+10%|-10%|N%>
   kiri-theme set-dock <hidden|autohide> [--home DIR] [--width W] [--height H]
   kiri-theme set-wallpaper <visor-emblem|visor-circuit|amber-horizon|minimal-grid> [--home DIR] [--width W] [--height H]
   kiri-theme set-gaps <px> [--home DIR] [--width W] [--height H]
@@ -61,6 +63,8 @@ fn run(args: &[String]) -> Result<(), DesktopError> {
             cfg.theme = value.to_string();
             Ok(())
         }),
+        "next-theme" => cmd_next_theme(rest),
+        "brightness" => cmd_brightness(rest),
         "set-dock" => cmd_set(rest, |cfg, value| {
             cfg.dock = DockMode::parse(value).ok_or_else(|| usage(format!("unknown dock '{value}' (hidden or autohide)")))?;
             Ok(())
@@ -232,6 +236,68 @@ fn cmd_set(args: &[String], change: impl FnOnce(&mut DesktopUserConfig, &str) ->
     change(&mut cfg, &value)?;
     let (width, height) = opts.size()?;
     apply_at(&home, &cfg, width, height)
+}
+
+/// Cycles to the next built-in theme (and custom themes) in order and applies it live.
+fn cmd_next_theme(args: &[String]) -> Result<(), DesktopError> {
+    let opts = parse_opts(args, APPLY_OPTIONS)?;
+    opts.no_positionals()?;
+    let home = opts.home()?;
+    let mut cfg = load_user_config(&home)?;
+    let mut names: Vec<String> = builtin_themes().into_iter().map(|t| t.name).collect();
+    if let Ok(custom) = load_custom_themes(&custom_themes_dir(&home)) {
+        for t in custom {
+            if !names.contains(&t.name) {
+                names.push(t.name);
+            }
+        }
+    }
+    let next_idx = names.iter().position(|n| n == &cfg.theme).map_or(0, |i| (i + 1) % names.len());
+    cfg.theme = names[next_idx].clone();
+    let (width, height) = opts.size()?;
+    apply_at(&home, &cfg, width, height)
+}
+
+/// Adjusts Linux backlight brightness under `/sys/class/backlight/*` (`+10%`, `-10%`, or `70%`).
+fn cmd_brightness(args: &[String]) -> Result<(), DesktopError> {
+    let opts = parse_opts(args, &[])?;
+    let spec = opts.one_positional("brightness delta or percent (e.g. +10%, -10%, 75%)")?;
+    let trimmed = spec.trim().trim_end_matches('%');
+    let (delta, pct_val): (i32, i32) = if let Some(rest) = trimmed.strip_prefix('+') {
+        (1, rest.parse().map_err(|_| usage(format!("invalid brightness '{spec}'")))?)
+    } else if let Some(rest) = trimmed.strip_prefix('-') {
+        (-1, rest.parse().map_err(|_| usage(format!("invalid brightness '{spec}'")))?)
+    } else {
+        (0, trimmed.parse().map_err(|_| usage(format!("invalid brightness '{spec}'")))?)
+    };
+    let backlight_root = Path::new("/sys/class/backlight");
+    let entries = std::fs::read_dir(backlight_root).map_err(|source| DesktopError::Io {
+        path: backlight_root.to_path_buf(),
+        source,
+    })?;
+    let mut updated = 0usize;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let max_b: u64 = match std::fs::read_to_string(dir.join("max_brightness")).ok().and_then(|s| s.trim().parse().ok()) {
+            Some(v) if v > 0 => v,
+            _ => continue,
+        };
+        let cur_b: u64 = std::fs::read_to_string(dir.join("brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(max_b / 2);
+        let cur_pct = ((cur_b * 100) / max_b) as i32;
+        let target_pct = if delta == 0 { pct_val } else { cur_pct + delta * pct_val }.clamp(5, 100) as u64;
+        let new_val = ((max_b * target_pct) / 100).max(1).min(max_b);
+        let b_path = dir.join("brightness");
+        std::fs::write(&b_path, format!("{new_val}\n")).map_err(|source| DesktopError::Io { path: b_path, source })?;
+        println!("brightness: {} -> {target_pct}% ({new_val}/{max_b})", dir.display());
+        updated += 1;
+    }
+    if updated == 0 {
+        return Err(DesktopError::InvalidConfig("no /sys/class/backlight device found".into()));
+    }
+    Ok(())
 }
 
 fn apply_at(home: &Path, cfg: &DesktopUserConfig, width: u32, height: u32) -> Result<(), DesktopError> {

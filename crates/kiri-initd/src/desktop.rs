@@ -279,8 +279,11 @@ mod imp {
         let host_home_root = store_root.join("home");
         let host_user_home = host_home_root.join(&cfg.user);
         let host_flatpak = store_root.join("flatpak");
+        let host_iwd = store_root.join("iwd");
         let _ = fs::create_dir_all(&host_user_home);
         let _ = fs::create_dir_all(&host_flatpak);
+        let _ = fs::create_dir_all(&host_iwd);
+        let _ = fs::set_permissions(&host_iwd, fs::Permissions::from_mode(0o700));
         chown_path(&host_user_home, 1000, 1000);
 
         bind_mount(&host_home_root.to_string_lossy(), &format!("{SYSROOT}/home"), false)?;
@@ -288,6 +291,12 @@ mod imp {
         if sysroot_flatpak.is_dir() {
             let _ = bind_mount(&host_flatpak.to_string_lossy(), &sysroot_flatpak.to_string_lossy(), false);
         }
+        let sysroot_iwd = Path::new(SYSROOT).join("var/lib/iwd");
+        if sysroot_iwd.is_dir() {
+            let _ = bind_mount(&host_iwd.to_string_lossy(), &sysroot_iwd.to_string_lossy(), false);
+        }
+        // Ensure PTY allocation works for unprivileged terminal emulators (foot/ghostty).
+        let _ = fs::set_permissions("/dev/ptmx", fs::Permissions::from_mode(0o666));
 
         // Runtime directories for seatd, dbus, Wayland XDG_RUNTIME_DIR, and telemetry/logs.
         let runtime_dir = Path::new("/run/user/1000");
@@ -324,7 +333,41 @@ mod imp {
             eprintln!("desktop: /run/udev/data has {udev_count} device entries");
         }
 
-        // 2. Start seatd for rootless DRM/input session handoff.
+        // Parse supplementary group GIDs from the desktop rootfs /etc/group early so backlight/audio perms are set.
+        let etc_group = fs::read_to_string(Path::new(SYSROOT).join("etc/group")).unwrap_or_default();
+        let extra_gids = parse_group_gids(&etc_group, &["seat", "video", "render", "input", "audio"]);
+        let video_gid = parse_group_gids(&etc_group, &["video"]).into_iter().next().unwrap_or(0);
+
+        // Allow group `video` (user `kiri`) to control ThinkPad screen brightness without root.
+        if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
+            for entry in entries.flatten() {
+                let b_path = entry.path().join("brightness");
+                if b_path.exists() {
+                    chown_path(&b_path, 0, video_gid);
+                    let _ = fs::set_permissions(&b_path, fs::Permissions::from_mode(0o664));
+                }
+            }
+        }
+
+        // 2. Start standalone D-Bus system daemon (required by iwd and desktop portals, zero systemd).
+        if Path::new(SYSROOT).join("usr/bin/dbus-daemon").exists() {
+            eprintln!("desktop: starting system dbus-daemon");
+            let _ = spawn_in_sysroot(
+                "/usr/bin/dbus-daemon",
+                &["--system", "--nofork", "--nopidfile"],
+                None,
+                None,
+                &[],
+                &root_env,
+                Some(Path::new("/run/kiri/dbus.log")),
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !Path::new("/run/dbus/system_bus_socket").exists() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        // 3. Start seatd for rootless DRM/input session handoff.
         if Path::new(SYSROOT).join("usr/bin/seatd").exists() {
             eprintln!("desktop: starting seatd");
             let _ = spawn_in_sysroot("/usr/bin/seatd", &["-g", "seat"], None, None, &[], &root_env, Some(Path::new("/run/kiri/seatd.log")));
@@ -334,17 +377,11 @@ mod imp {
             }
         }
 
-        // 3. Start iwd when a Wi-Fi radio is present.
-        if Path::new("/sys/class/ieee80211").read_dir().is_ok_and(|mut d| d.next().is_some())
-            && Path::new(SYSROOT).join("usr/lib/iwd/iwd").exists()
-        {
-            eprintln!("desktop: Wi-Fi radio detected, starting iwd");
+        // 4. Start iwd for native ThinkPad Wi-Fi (after D-Bus system bus is live).
+        if Path::new(SYSROOT).join("usr/lib/iwd/iwd").exists() {
+            eprintln!("desktop: starting iwd wireless daemon");
             let _ = spawn_in_sysroot("/usr/lib/iwd/iwd", &[], None, None, &[], &root_env, Some(Path::new("/run/kiri/iwd.log")));
         }
-
-        // Parse supplementary group GIDs from the desktop rootfs /etc/group.
-        let etc_group = fs::read_to_string(Path::new(SYSROOT).join("etc/group")).unwrap_or_default();
-        let extra_gids = parse_group_gids(&etc_group, &["seat", "video", "render", "input", "audio"]);
 
         // Seed ~/.config/kiri/desktop.toml on first boot (never overwrites existing user customizations).
         let user_kiri_cfg_dir = host_user_home.join(".config/kiri");
@@ -361,17 +398,28 @@ mod imp {
         }
 
         let user_home_str = format!("/home/{}", cfg.user);
-        let drm_uevent = fs::read_to_string("/sys/class/drm/card0/device/uevent").unwrap_or_default();
-        let is_virtual_gpu = drm_uevent.contains("DRIVER=virtio-pci")
-            || drm_uevent.contains("DRIVER=bochs")
-            || drm_uevent.contains("DRIVER=simple-framebuffer")
-            || !Path::new("/dev/dri/renderD128").exists();
+        let has_hw_gpu = fs::read_dir("/sys/class/drm")
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                if !s.starts_with("card") || s.contains('-') {
+                    return false;
+                }
+                let ue = fs::read_to_string(e.path().join("device/uevent")).unwrap_or_default();
+                ue.contains("DRIVER=i915") || ue.contains("DRIVER=amdgpu") || ue.contains("DRIVER=xe") || ue.contains("DRIVER=nouveau")
+            });
+        let is_virtual_gpu = !has_hw_gpu && !Path::new("/dev/dri/renderD128").exists();
         let mut user_env: Vec<(&str, String)> = vec![
             ("HOME", user_home_str.clone()),
             ("USER", cfg.user.clone()),
             ("LOGNAME", cfg.user.clone()),
             ("PATH", "/usr/local/bin:/usr/bin:/bin".to_string()),
             ("XDG_RUNTIME_DIR", "/run/user/1000".to_string()),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus".to_string()),
             ("XDG_SESSION_TYPE", "wayland".to_string()),
             ("XDG_CURRENT_DESKTOP", "niri".to_string()),
             ("XDG_VTNR", "1".to_string()),
@@ -385,9 +433,38 @@ mod imp {
         }
         let user_env_refs: Vec<(&str, &str)> = user_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-        // 4. Compile user's desktop.toml into Niri/foot/Ghostty/GTK/wallpaper/shell-state.json on first boot.
-        let shell_state_exists = host_user_home.join(".config/kiri/shell-state.json").is_file();
-        if !shell_state_exists && Path::new(SYSROOT).join("usr/bin/kiri-theme").exists() {
+        // 5. Start user-session D-Bus + PipeWire + WirePlumber for native audio & wpctl.
+        if Path::new(SYSROOT).join("usr/bin/dbus-daemon").exists() {
+            let _ = spawn_in_sysroot(
+                "/usr/bin/dbus-daemon",
+                &["--session", "--nofork", "--nopidfile", "--address=unix:path=/run/user/1000/bus"],
+                Some(1000),
+                Some(1000),
+                &extra_gids,
+                &user_env_refs,
+                Some(Path::new("/run/kiri/dbus-session.log")),
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && !Path::new("/run/user/1000/bus").exists() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        if Path::new(SYSROOT).join("usr/bin/pipewire").exists() {
+            let _ = spawn_in_sysroot("/usr/bin/pipewire", &[], Some(1000), Some(1000), &extra_gids, &user_env_refs, Some(Path::new("/run/kiri/pipewire.log")));
+            std::thread::sleep(Duration::from_millis(200));
+            if Path::new(SYSROOT).join("usr/bin/pipewire-pulse").exists() {
+                let _ = spawn_in_sysroot("/usr/bin/pipewire-pulse", &[], Some(1000), Some(1000), &extra_gids, &user_env_refs, None);
+            }
+            if Path::new(SYSROOT).join("usr/bin/wireplumber").exists() {
+                let _ = spawn_in_sysroot("/usr/bin/wireplumber", &[], Some(1000), Some(1000), &extra_gids, &user_env_refs, None);
+            }
+        }
+
+        // 6. Compile user's desktop.toml into Niri/foot/Ghostty/GTK/wallpaper/shell-state.json on first boot.
+        let niri_cfg_text = fs::read_to_string(host_user_home.join(".config/niri/config.kdl")).unwrap_or_default();
+        let needs_theme_apply = !host_user_home.join(".config/kiri/shell-state.json").is_file()
+            || !niri_cfg_text.contains("XF86MonBrightnessUp");
+        if needs_theme_apply && Path::new(SYSROOT).join("usr/bin/kiri-theme").exists() {
             eprintln!("desktop: running initial kiri-theme apply for {}", cfg.user);
             if let Ok(mut c) = spawn_in_sysroot(
                 "/usr/bin/kiri-theme",

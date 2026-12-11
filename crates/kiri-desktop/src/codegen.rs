@@ -341,6 +341,21 @@ fn niri_config(cfg: &DesktopUserConfig, theme: &Theme) -> String {
 spawn-at-startup \"kiri-shell\"\n\
 prefer-no-csd\n\
 \n\
+input {{\n\
+    keyboard {{\n\
+        xkb {{\n\
+            layout \"us\"\n\
+        }}\n\
+    }}\n\
+    touchpad {{\n\
+        tap\n\
+        natural-scroll\n\
+        dwt\n\
+    }}\n\
+    trackpoint {{\n\
+    }}\n\
+}}\n\
+\n\
 layout {{\n\
     gaps {gaps};\n\
     focus-ring {{ width 2; active-color {accent}; inactive-color {border}; }}\n\
@@ -357,6 +372,14 @@ hotkey-overlay {{ skip-at-startup; }}\n\
 \n\
 binds {{\n\
     Mod+Return {{ spawn {terminal}; }}\n\
+    Mod+T {{ spawn {terminal}; }}\n\
+    Mod+W {{ spawn {terminal} \"-e\" \"iwctl\"; }}\n\
+    Mod+Shift+T {{ spawn \"kiri-theme\" \"next-theme\"; }}\n\
+    XF86MonBrightnessUp allow-when-locked=true {{ spawn \"kiri-theme\" \"brightness\" \"+10%\"; }}\n\
+    XF86MonBrightnessDown allow-when-locked=true {{ spawn \"kiri-theme\" \"brightness\" \"-10%\"; }}\n\
+    XF86AudioRaiseVolume allow-when-locked=true {{ spawn \"wpctl\" \"set-volume\" \"@DEFAULT_AUDIO_SINK@\" \"5%+\"; }}\n\
+    XF86AudioLowerVolume allow-when-locked=true {{ spawn \"wpctl\" \"set-volume\" \"@DEFAULT_AUDIO_SINK@\" \"5%-\"; }}\n\
+    XF86AudioMute allow-when-locked=true {{ spawn \"wpctl\" \"set-mute\" \"@DEFAULT_AUDIO_SINK@\" \"toggle\"; }}\n\
     Mod+Q {{ close-window; }}\n\
     Mod+Left {{ focus-column-left; }}\n\
     Mod+Right {{ focus-column-right; }}\n\
