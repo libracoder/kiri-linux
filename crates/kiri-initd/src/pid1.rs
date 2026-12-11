@@ -16,8 +16,9 @@ mod imp {
     const BOOT_MOUNT: &str = "/boot/kiri";
     const STATE_MOUNT: &str = "/var/lib/kiri";
     const MODULES_DIR: &str = "/lib/modules";
-    /// Wait for the kernel and loaded storage drivers to publish GPT partitions in sysfs.
-    const PARTITION_WAIT_MAX: Duration = Duration::from_millis(1500);
+    /// Wait for the kernel and loaded storage drivers (including external USB SSDs) to publish GPT
+    /// partitions in sysfs. Returns immediately as soon as `KIRI_STATE` is discovered.
+    const PARTITION_WAIT_MAX: Duration = Duration::from_millis(6000);
     const PARTITION_WAIT_STEP: Duration = Duration::from_millis(50);
     const PARTITION_NO_TABLE_GRACE: Duration = Duration::from_millis(400);
     const DHCP_TIMEOUT: Duration = Duration::from_secs(12);
@@ -67,6 +68,7 @@ mod imp {
     /// NVMe, SATA, USB, or eMMC block devices.
     fn wait_for_disks() -> hw::DiscoveredDisks {
         let start = Instant::now();
+        let has_modules = Path::new(MODULES_DIR).is_dir();
         loop {
             let disks = hw::discover_gpt_partitions();
             if disks.state_part.is_some() {
@@ -74,7 +76,10 @@ mod imp {
             }
             let elapsed = start.elapsed();
             let any_part = disks.boot_part.is_some() || disks.root_a.is_some() || disks.root_b.is_some();
-            if elapsed >= PARTITION_WAIT_MAX || (elapsed >= PARTITION_NO_TABLE_GRACE && !any_part && disks.fallback_disk.is_some()) {
+            // On bare-metal images that load USB/storage modules at boot, wait the full window for
+            // external USB SSD enumeration instead of bailing early when an internal NVMe appears.
+            let allow_legacy_early = !has_modules && elapsed >= PARTITION_NO_TABLE_GRACE && !any_part && disks.fallback_disk.is_some();
+            if elapsed >= PARTITION_WAIT_MAX || allow_legacy_early {
                 return disks;
             }
             std::thread::sleep(PARTITION_WAIT_STEP);

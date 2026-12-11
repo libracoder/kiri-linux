@@ -111,7 +111,7 @@ MODULE_SETS = {
                 "xhci-hcd", "usbcore", "usb-common", "virtio_blk", "virtio_pci", "virtio_ring", "virtio"],
     "filesystems": ["ext4", "jbd2", "mbcache", "crc16", "crc32c_generic", "vfat", "fat", "nls_cp437",
                     "nls_iso8859-1", "overlay"],
-    "network": ["e1000e", "igb", "r8169", "realtek", "virtio_net", "net_failover", "failover"],
+    "network": ["e1000e", "igb", "igc", "r8169", "realtek", "r8152", "cdc_ether", "ax88179_178a", "virtio_net", "net_failover", "failover"],
     "display-input": ["simpledrm", "efifb", "usbhid", "hid", "hid-generic", "atkbd", "i8042"],
 }
 
