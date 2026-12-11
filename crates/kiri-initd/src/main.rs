@@ -5,6 +5,7 @@
 
 mod ab;
 mod cgroup;
+mod console;
 mod container;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod dhcp;
@@ -651,11 +652,15 @@ fn main() {
             }
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
-                let mut guard = sup.lock().unwrap();
-                let exec = guard.execute_workloads;
-                guard.check_watchdog(now_epoch_secs());
-                guard.containers.supervise(exec);
-                guard.k3s.supervise(exec);
+                let status = {
+                    let mut guard = sup.lock().unwrap();
+                    let exec = guard.execute_workloads;
+                    guard.check_watchdog(now_epoch_secs());
+                    guard.containers.supervise(exec);
+                    guard.k3s.supervise(exec);
+                    guard.status()
+                };
+                console::draw_tty0(&status);
             }
         });
     }

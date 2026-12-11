@@ -95,13 +95,13 @@ ALPINE_PKG_BASE = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/"
 LIMINE_EFI_URL = "https://raw.githubusercontent.com/limine-bootloader/limine/v8.x-binary/BOOTX64.EFI"
 USER_AGENT = "kiri-build/1.0"
 
-KERNEL_CMDLINE = "console=tty0 console=ttyS0,115200 rdinit=/init"
-LIMINE_CONF = """timeout: 3
+KERNEL_CMDLINE = "console=tty0 console=ttyS0,115200 rdinit=/init quiet loglevel=2"
+LIMINE_CONF = """timeout: 2
 
 /Kiri Linux (ThinkPad x86_64)
     protocol: linux
     path: boot():/kiri/vmlinuz
-    cmdline: console=tty0 console=ttyS0,115200 rdinit=/init
+    cmdline: console=tty0 console=ttyS0,115200 rdinit=/init quiet loglevel=2
     module_path: boot():/kiri/initramfs.cpio
 """
 

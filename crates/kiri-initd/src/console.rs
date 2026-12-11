@@ -1,0 +1,187 @@
+//! Live ANSI console HUD rendered to `/dev/tty0` (the ThinkPad/monitor display) by PID 1.
+//!
+//! Displays the Visor Bot emblem, live IPv4 address, mTLS control endpoint, active A/B root slot,
+//! host telemetry, and running workloads with live eBPF traffic counters.
+
+#[cfg(any(target_os = "linux", test))]
+use kiri_node_proto::BootState;
+use kiri_node_proto::NodeStatus;
+#[cfg(target_os = "linux")]
+use std::fs::OpenOptions;
+#[cfg(target_os = "linux")]
+use std::io::Write;
+#[cfg(any(target_os = "linux", test))]
+use std::net::Ipv4Addr;
+
+#[cfg(target_os = "linux")]
+const TTY_PATH: &str = "/dev/tty0";
+
+/// Formats the full-screen ANSI HUD string for `status`. Pure function so it is unit-tested on all hosts.
+#[cfg(any(target_os = "linux", test))]
+pub fn render_hud(status: &NodeStatus, primary_ip: Option<Ipv4Addr>) -> String {
+    let mut out = String::with_capacity(2048);
+    // Clear screen, move cursor home, hide cursor.
+    out.push_str("\x1b[2J\x1b[H\x1b[?25l");
+
+    let amber = "\x1b[1;33m";
+    let green = "\x1b[1;32m";
+    let cyan = "\x1b[1;36m";
+    let dim = "\x1b[90m";
+    let bold = "\x1b[1;37m";
+    let reset = "\x1b[0m";
+
+    let slot_badge = match &status.boot_state {
+        BootState::Committed => format!("{green}SLOT {:?} - COMMITTED (RO){reset}", status.active_slot),
+        BootState::Trial { staged_image, .. } => {
+            format!("{amber}SLOT {:?} - TRIAL ({staged_image}){reset}", status.active_slot)
+        }
+    };
+
+    // Visor Bot (Emblem G) ASCII header
+    out.push_str(&format!("\n  {amber}  /================\\ {reset}   {bold}KIRI LINUX{reset}  {dim}v0.1 (PID 1 = kiri-initd){reset}\n"));
+    out.push_str(&format!("  {amber} |   [  o    o  ]   |{reset}   {slot_badge}\n"));
+    out.push_str(&format!(
+        "  {amber}  \\================/ {reset}   {dim}Host:{reset} {bold}{}{reset}  {dim}Kernel:{reset} {} ({})\n",
+        status.hostname, status.telemetry.kernel_version, status.telemetry.arch
+    ));
+    out.push_str(&format!("  {amber}     ============    {reset}   {dim}Zero systemd  |  Zero SSH  |  mTLS RBAC Enforced{reset}\n\n"));
+
+    out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
+
+    let ip_str = primary_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "acquiring...".to_string());
+    let mem_total_mib = status.telemetry.mem_total_kib / 1024;
+    let mem_used_mib = status.telemetry.mem_total_kib.saturating_sub(status.telemetry.mem_available_kib) / 1024;
+    let disk_state = if status.telemetry.state_disk_mounted {
+        format!("{green}mounted (/var/lib/kiri){reset}")
+    } else {
+        format!("{amber}ephemeral (RAM only){reset}")
+    };
+
+    out.push_str(&format!("  {amber}|{reset} {bold}CONTROL & NETWORK{reset}\n"));
+    out.push_str(&format!("  {amber}|{reset}   IPv4 Address : {cyan}{ip_str}{reset}\n"));
+    out.push_str(&format!("  {amber}|{reset}   mTLS API     : {amber}mtls://{ip_str}:7443{reset}\n"));
+    out.push_str(&format!("  {amber}|{reset}   OS Image     : {} (rev {})\n", status.image, status.config_revision));
+    out.push_str(&format!("  {amber}|{reset}   State Disk   : {disk_state}\n"));
+    out.push_str(&format!(
+        "  {amber}|{reset}   Resources    : {} vCPU  |  {} / {} MiB RAM  |  uptime {}s\n",
+        status.telemetry.cpu_cores, mem_used_mib, mem_total_mib, status.telemetry.uptime_secs
+    ));
+    out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
+    out.push_str(&format!("  {amber}|{reset} {bold}WORKLOADS & eBPF TELEMETRY{reset}\n"));
+
+    if status.workloads.is_empty() {
+        out.push_str(&format!("  {amber}|{reset}   {dim}(no workloads configured){reset}\n"));
+    } else {
+        for w in &status.workloads {
+            let state_col = if w.state == "running" { green } else { amber };
+            out.push_str(&format!(
+                "  {amber}|{reset}   {bold}{:<12}{reset} [{:<9}] {state_col}{:<10}{reset} {}\n",
+                w.name, w.kind, w.state, w.detail
+            ));
+        }
+    }
+
+    out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
+    out.push_str(&format!(
+        "  {dim}Connect:{reset} {cyan}kiri-node status --addr {ip_str}:7443 --pki-dir dist/pki-thinkpad{reset}\n"
+    ));
+    out
+}
+
+/// Reads the first non-loopback IPv4 address from `/proc/net/fib_trie` (pure Rust, zero ioctls).
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_primary_ipv4_from_fib_trie(fib_trie: &str) -> Option<Ipv4Addr> {
+    let mut prev_ip: Option<Ipv4Addr> = None;
+    for line in fib_trie.lines() {
+        let trimmed = line.trim();
+        if let Some(ip_part) = trimmed.strip_prefix("|-- ").or_else(|| trimmed.strip_prefix("+-- ")) {
+            let candidate = ip_part.split('/').next().unwrap_or(ip_part).trim();
+            if let Ok(ip) = candidate.parse::<Ipv4Addr>() {
+                prev_ip = Some(ip);
+            }
+        } else if trimmed.contains("/32 host LOCAL")
+            && let Some(ip) = prev_ip
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+        {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// Renders the HUD directly to `/dev/tty0` when running as PID 1 on Linux.
+#[cfg(target_os = "linux")]
+pub fn draw_tty0(status: &NodeStatus) {
+    if std::process::id() != 1 {
+        return;
+    }
+    let ip = std::fs::read_to_string("/proc/net/fib_trie")
+        .ok()
+        .and_then(|s| parse_primary_ipv4_from_fib_trie(&s));
+    let hud = render_hud(status, ip);
+    if let Ok(mut tty) = OpenOptions::new().write(true).open(TTY_PATH) {
+        let _ = tty.write_all(hud.as_bytes());
+        let _ = tty.flush();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn draw_tty0(_status: &NodeStatus) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiri_node_proto::{HostTelemetry, Slot, WorkloadStatus};
+
+    #[test]
+    fn renders_visor_bot_hud_with_ip_and_workloads() {
+        let status = NodeStatus {
+            hostname: "kiri-thinkpad-01".into(),
+            image: "ghcr.io/kiri/linux:0.1.0".into(),
+            active_slot: Slot::A,
+            boot_state: BootState::Committed,
+            config_revision: 1,
+            ssh_enabled: false,
+            break_glass_available: true,
+            telemetry: HostTelemetry {
+                kernel_version: "6.12.120-0-lts".into(),
+                arch: "x86_64".into(),
+                uptime_secs: 42,
+                load_avg: [0.1, 0.1, 0.0],
+                cpu_cores: 2,
+                mem_total_kib: 1024 * 1024,
+                mem_available_kib: 768 * 1024,
+                state_disk_mounted: true,
+                interfaces: vec![],
+            },
+            workloads: vec![WorkloadStatus {
+                name: "hello-web".into(),
+                kind: "container".into(),
+                state: "running".into(),
+                detail: "pid=677 · ebpf(rx=14p/724B tx=10p/1068B drop=0) · busybox:latest".into(),
+            }],
+        };
+        let hud = render_hud(&status, Some(Ipv4Addr::new(192, 168, 1, 42)));
+        assert!(hud.contains("KIRI LINUX"));
+        assert!(hud.contains("[  o    o  ]"));
+        assert!(hud.contains("mtls://192.168.1.42:7443"));
+        assert!(hud.contains("SLOT A - COMMITTED"));
+        assert!(hud.contains("hello-web"));
+        assert!(hud.contains("ebpf(rx=14p/724B"));
+    }
+
+    #[test]
+    fn parses_non_loopback_host_local_ipv4_from_fib_trie() {
+        let sample = "\
+Main:
+  +-- 10.0.2.0/24 2 0 2
+     |-- 10.0.2.15
+        /32 host LOCAL
+  +-- 127.0.0.0/8 2 0 2
+     |-- 127.0.0.1
+        /32 host LOCAL
+";
+        assert_eq!(parse_primary_ipv4_from_fib_trie(sample), Some(Ipv4Addr::new(10, 0, 2, 15)));
+    }
+}
