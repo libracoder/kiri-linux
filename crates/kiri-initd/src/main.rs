@@ -71,7 +71,8 @@ impl NodeEngine {
         self.state_disk_mounted = disk_mounted;
         self.execute_workloads = execute;
         self.containers = ContainerManager::new(store_root);
-        self.containers.reconcile(&self.config.workloads.containers, execute);
+        // Mark workloads configured immediately; actual pulls/starts run asynchronously after listeners bind.
+        self.containers.reconcile(&self.config.workloads.containers, false);
         self
     }
 
@@ -355,15 +356,24 @@ fn main() {
     let engine = Arc::new(Mutex::new(engine_inner));
     let mut handles = Vec::new();
 
-    // Background supervisor: restarts crashed containers per RestartPolicy and checks rollback watchdog.
+    // Background boot worker + supervisor: syncs SNTP clock, starts workloads, then supervises every 2s.
     if is_pid1 {
         let sup = Arc::clone(&engine);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let mut guard = sup.lock().unwrap();
-            let exec = guard.execute_workloads;
-            guard.check_watchdog(now_epoch_secs());
-            guard.containers.supervise(exec);
+        std::thread::spawn(move || {
+            pid1::sync_clock_sntp();
+            {
+                let mut guard = sup.lock().unwrap();
+                let desired = guard.config.workloads.containers.clone();
+                let exec = guard.execute_workloads;
+                guard.containers.reconcile(&desired, exec);
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let mut guard = sup.lock().unwrap();
+                let exec = guard.execute_workloads;
+                guard.check_watchdog(now_epoch_secs());
+                guard.containers.supervise(exec);
+            }
         });
     }
 

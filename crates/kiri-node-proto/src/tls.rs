@@ -143,6 +143,7 @@ fn root_store(ca_pem: &str) -> Result<RootCertStore, TlsError> {
     Ok(store)
 }
 
+#[allow(deprecated)]
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

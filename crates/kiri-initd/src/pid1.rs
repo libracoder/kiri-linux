@@ -197,14 +197,12 @@ mod imp {
                 }
             }
         }
-        if !cfg.network.interfaces.is_empty() {
-            sync_clock_sntp();
-        }
+        // Note: SNTP clock sync runs in a background thread from main() so boot never blocks on UDP/DNS.
     }
 
     /// Minimal SNTPv4 client (RFC 4330): sends one 48-byte UDP packet and sets CLOCK_REALTIME
     /// so TLS certificate verification works even on VMs/boards without an RTC driver.
-    fn sync_clock_sntp() {
+    pub fn sync_clock_sntp() {
         use std::net::UdpSocket;
         use std::time::Duration;
 
@@ -236,8 +234,8 @@ mod imp {
             {
                 let ntp_secs = u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]) as u64;
                 if ntp_secs > NTP_EPOCH_OFFSET {
-                    let unix_secs = (ntp_secs - NTP_EPOCH_OFFSET) as libc::time_t;
-                    let ts = libc::timespec { tv_sec: unix_secs, tv_nsec: 0 };
+                    let unix_secs = (ntp_secs - NTP_EPOCH_OFFSET) as i64;
+                    let ts = libc::timespec { tv_sec: unix_secs as _, tv_nsec: 0 };
                     // SAFETY: valid timespec passed to clock_settime(CLOCK_REALTIME).
                     if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } == 0 {
                         eprintln!("pid1: clock synced via SNTP ({srv}) -> unix={unix_secs}");
@@ -257,6 +255,7 @@ mod imp {
         false
     }
     pub fn apply_network_and_hostname(_cfg: &NodeConfig) {}
+    pub fn sync_clock_sntp() {}
 }
 
-pub use imp::{apply_network_and_hostname, bootstrap_early};
+pub use imp::{apply_network_and_hostname, bootstrap_early, sync_clock_sntp};
