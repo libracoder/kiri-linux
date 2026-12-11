@@ -6,7 +6,13 @@
 mod ab;
 mod cgroup;
 mod container;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod dhcp;
+mod ebpf;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod hw;
 mod k3s;
+mod netlink;
 mod oci;
 mod pid1;
 mod seccomp;

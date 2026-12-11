@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" fill="none">
+  <title>Kiri Linux Monochrome (Visor Bot)</title>
+  <g transform="translate(8 10) skewX(-10)">
+    <path fill-rule="evenodd" clip-rule="evenodd" d="M16 4H40C45.5228 4 50 8.47715 50 14V30C50 35.5228 45.5228 40 40 40H16C10.4772 40 6 35.5228 6 30V14C6 8.47715 10.4772 4 16 4ZM23 16C19.6863 16 17 18.6863 17 22C17 25.3137 19.6863 28 23 28H37C40.3137 28 43 25.3137 43 22C43 18.6863 40.3137 16 37 16H23Z" fill="currentColor"/>
+    <circle cx="24" cy="22" r="2.6" fill="currentColor"/>
+    <circle cx="36" cy="22" r="2.6" fill="currentColor"/>
+    <rect x="14" y="44" width="28" height="4" rx="2" fill="currentColor" opacity="0.55"/>
+  </g>
+</svg>

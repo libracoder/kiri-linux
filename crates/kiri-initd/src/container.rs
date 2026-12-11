@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::cgroup;
+use crate::ebpf;
 #[cfg(target_os = "linux")]
 use crate::seccomp;
-use crate::cgroup;
 
 #[derive(Debug, Clone)]
 pub struct ManagedContainer {
@@ -24,6 +25,7 @@ pub struct ManagedContainer {
 pub struct ContainerManager {
     store_root: PathBuf,
     containers: BTreeMap<String, ManagedContainer>,
+    ebpf_guards: BTreeMap<String, ebpf::CgroupEbpfGuard>,
 }
 
 impl ContainerManager {
@@ -31,6 +33,7 @@ impl ContainerManager {
         Self {
             store_root,
             containers: BTreeMap::new(),
+            ebpf_guards: BTreeMap::new(),
         }
     }
 
@@ -39,12 +42,22 @@ impl ContainerManager {
         self.containers
             .iter()
             .map(|(name, c)| {
-                let detail = match c.pid {
-                    Some(pid) if c.restarts > 0 => format!("pid={pid} · restarts={} · {}", c.restarts, c.image),
-                    Some(pid) => format!("pid={pid} · {}", c.image),
-                    None => c.image.clone(),
-                };
-                (name.clone(), c.state.clone(), detail)
+                let mut parts = Vec::new();
+                if let Some(pid) = c.pid {
+                    parts.push(format!("pid={pid}"));
+                }
+                if c.restarts > 0 {
+                    parts.push(format!("restarts={}", c.restarts));
+                }
+                if let Some(guard) = self.ebpf_guards.get(name) {
+                    let s = guard.read_stats();
+                    parts.push(format!(
+                        "ebpf(rx={}p/{}B tx={}p/{}B drop={})",
+                        s.rx_packets, s.rx_bytes, s.tx_packets, s.tx_bytes, s.dropped_packets
+                    ));
+                }
+                parts.push(c.image.clone());
+                (name.clone(), c.state.clone(), parts.join(" · "))
             })
             .collect()
     }
@@ -65,6 +78,7 @@ impl ContainerManager {
                 if !alive && c.state == "running" {
                     c.state = "exited".into();
                     c.pid = None;
+                    self.ebpf_guards.remove(name);
                     // Every process has left the container cgroup, so its directory can be removed.
                     cgroup::cleanup_container_cgroup(name);
                 }
@@ -88,9 +102,12 @@ impl ContainerManager {
             let Some(cur) = self.containers.get(&name).cloned() else { continue };
             let log_path = self.store_root.join("logs").join(format!("{name}.log"));
             match spawn_linux_container(&self.store_root, &name, &cur.spec, &log_path) {
-                Ok(pid) => {
+                Ok((pid, guard)) => {
                     let restarts = cur.restarts.saturating_add(1);
                     eprintln!("supervisor: restarted {name} (pid={pid}, restarts={restarts})");
+                    if let Some(g) = guard {
+                        self.ebpf_guards.insert(name.clone(), g);
+                    }
                     if let Some(entry) = self.containers.get_mut(&name) {
                         entry.pid = Some(pid);
                         entry.state = "running".into();
@@ -131,6 +148,7 @@ impl ContainerManager {
         for name in to_remove {
             if let Some(old) = self.containers.remove(&name) {
                 stop_pid(old.pid);
+                self.ebpf_guards.remove(&name);
                 // Best effort: the directory is removed only once the stopped container has exited.
                 cgroup::cleanup_container_cgroup(&name);
             }
@@ -147,6 +165,7 @@ impl ContainerManager {
             }
             if let Some(old) = self.containers.get(name) {
                 stop_pid(old.pid);
+                self.ebpf_guards.remove(name);
             }
             let log_path = self.store_root.join("logs").join(format!("{name}.log"));
             if !execute {
@@ -164,8 +183,12 @@ impl ContainerManager {
             }
 
             match spawn_linux_container(&self.store_root, name, spec, &log_path) {
-                Ok(pid) => {
-                    eprintln!("container: started {name} (pid={pid}, image={})", spec.image);
+                Ok((pid, guard)) => {
+                    let ebpf_msg = if guard.is_some() { ", ebpf=attached" } else { "" };
+                    eprintln!("container: started {name} (pid={pid}, image={}{ebpf_msg})", spec.image);
+                    if let Some(g) = guard {
+                        self.ebpf_guards.insert(name.clone(), g);
+                    }
                     self.containers.insert(
                         name.clone(),
                         ManagedContainer {
@@ -273,7 +296,7 @@ fn build_init_plan(name: &str, rootfs: &Path, spec: &ContainerWorkload, argv: &[
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_linux_container(store_root: &Path, name: &str, spec: &ContainerWorkload, log_path: &Path) -> Result<i32, String> {
+fn spawn_linux_container(store_root: &Path, name: &str, spec: &ContainerWorkload, log_path: &Path) -> Result<(i32, Option<ebpf::CgroupEbpfGuard>), String> {
     use crate::oci;
     use std::os::unix::io::IntoRawFd;
 
@@ -366,15 +389,36 @@ fn spawn_linux_container(store_root: &Path, name: &str, spec: &ContainerWorkload
         cpu_percent: spec.cpu_percent,
         pids_max: spec.pids_max,
     };
-    if let Err(e) = cgroup::setup_container_cgroup(name, pid, &limits) {
-        if limits.is_empty() {
-            eprintln!("container: {name}: cgroup setup skipped: {e}");
-        } else {
-            // Limits were requested, so refuse to run without them: closing the gate makes the supervisor exit.
-            abort_gate(gate_w, pid);
-            return Err(format!("cgroup setup failed: {e}"));
+    let cgroup_dir = match cgroup::setup_container_cgroup(name, pid, &limits) {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            if limits.is_empty() && spec.network.allow_ingress && spec.network.allow_egress {
+                eprintln!("container: {name}: cgroup setup skipped: {e}");
+                None
+            } else {
+                // Limits or restrictive network policy were requested, so refuse to run without cgroup.
+                abort_gate(gate_w, pid);
+                return Err(format!("cgroup setup failed: {e}"));
+            }
         }
-    }
+    };
+
+    // Attach cgroup_skb eBPF firewall and live traffic telemetry before releasing the container init.
+    let ebpf_guard = if let Some(dir) = &cgroup_dir {
+        match ebpf::CgroupEbpfGuard::attach(dir, &spec.network) {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                if !spec.network.allow_ingress || !spec.network.allow_egress {
+                    abort_gate(gate_w, pid);
+                    return Err(format!("eBPF policy attach failed: {e}"));
+                }
+                eprintln!("container: {name}: eBPF telemetry skipped: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // Release the supervisor; it forks the container init only after this point.
     // SAFETY: writing one byte to a pipe we own.
@@ -385,7 +429,7 @@ fn spawn_linux_container(store_root: &Path, name: &str, spec: &ContainerWorkload
         reap(pid);
         return Err("container supervisor exited before start".into());
     }
-    Ok(pid)
+    Ok((pid, ebpf_guard))
 }
 
 /// Closes the gate without releasing the supervisor, then reaps it.
@@ -756,6 +800,6 @@ fn run_ephemeral_debug(rootfs: &Path, command: &[String]) -> Result<(i32, String
 }
 
 #[cfg(not(target_os = "linux"))]
-fn spawn_linux_container(_store_root: &Path, _name: &str, _spec: &ContainerWorkload, _log_path: &Path) -> Result<i32, String> {
+fn spawn_linux_container(_store_root: &Path, _name: &str, _spec: &ContainerWorkload, _log_path: &Path) -> Result<(i32, Option<ebpf::CgroupEbpfGuard>), String> {
     Err("container execution requires Linux".into())
 }

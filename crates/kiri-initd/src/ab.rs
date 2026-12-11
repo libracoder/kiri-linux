@@ -155,7 +155,18 @@ impl AbManager {
         &self.meta
     }
 
-    /// Block device that holds the root image for `slot`.
+    /// Block device that holds the root image for `slot`, discovered by GPT partition label
+    /// (`ROOT_A` / `ROOT_B`) so both 4-partition virtio disks and 5-partition NVMe/SATA/USB UEFI
+    /// disks resolve cleanly, falling back to `/dev/vda2` and `/dev/vda3` if sysfs has no labels.
+    pub fn resolve_slot_device(slot: Slot) -> String {
+        let disks = crate::hw::discover_gpt_partitions();
+        match slot {
+            Slot::A => disks.root_a.unwrap_or_else(|| Self::slot_device(Slot::A).to_string()),
+            Slot::B => disks.root_b.unwrap_or_else(|| Self::slot_device(Slot::B).to_string()),
+        }
+    }
+
+    /// Default virtio block device that holds the root image for `slot`.
     pub fn slot_device(slot: Slot) -> &'static str {
         match slot {
             Slot::A => "/dev/vda2",
@@ -176,9 +187,9 @@ impl AbManager {
         };
 
         if let Some(bytes) = rootfs_image_bytes {
-            let dev = Self::slot_device(target);
-            if Path::new(dev).exists() {
-                platform::write_slot_device(dev, bytes)?;
+            let dev = Self::resolve_slot_device(target);
+            if Path::new(&dev).exists() {
+                platform::write_slot_device(&dev, bytes)?;
             } else {
                 eprintln!("ab: {dev} not present, staging metadata only");
             }
@@ -256,13 +267,14 @@ impl AbManager {
     fn mount_active_root(&mut self) {
         self.root_slot_mounted = false;
         let slot = self.meta.active_slot;
-        match platform::mount_root_slot(Self::slot_device(slot), ROOT_SLOT_MOUNT) {
+        let dev = Self::resolve_slot_device(slot);
+        match platform::mount_root_slot(&dev, ROOT_SLOT_MOUNT) {
             Ok(true) => {
                 self.root_slot_mounted = true;
-                eprintln!("ab: root slot {slot:?} mounted read-only at {ROOT_SLOT_MOUNT}");
+                eprintln!("ab: root slot {slot:?} ({dev}) mounted read-only at {ROOT_SLOT_MOUNT}");
             }
             Ok(false) => {}
-            Err(e) => eprintln!("ab: root slot {slot:?} not mounted: {e}"),
+            Err(e) => eprintln!("ab: root slot {slot:?} ({dev}) not mounted: {e}"),
         }
     }
 

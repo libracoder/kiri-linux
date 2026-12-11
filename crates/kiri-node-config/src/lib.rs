@@ -110,6 +110,37 @@ pub struct ContainerWorkload {
     /// Remount the container root filesystem read-only.
     #[serde(default)]
     pub read_only_rootfs: bool,
+    /// Per-container network policy, enforced by the eBPF cgroup_skb firewall.
+    #[serde(default)]
+    pub network: ContainerNetworkPolicy,
+}
+
+/// Network policy for one container. Enforced per cgroup by `BPF_PROG_TYPE_CGROUP_SKB` programs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerNetworkPolicy {
+    /// Allow outbound traffic. When false, all egress is dropped except nothing (deny-all).
+    #[serde(default = "default_true")]
+    pub allow_egress: bool,
+    /// Allow inbound traffic. When false, all ingress is dropped.
+    #[serde(default = "default_true")]
+    pub allow_ingress: bool,
+    /// Destination ports whose outbound traffic is dropped, even when `allow_egress` is true.
+    #[serde(default)]
+    pub deny_egress_ports: Vec<u16>,
+    /// Inbound ports that are allowed. Empty means all ports are allowed while `allow_ingress` is true.
+    #[serde(default)]
+    pub allow_ingress_ports: Vec<u16>,
+}
+
+impl Default for ContainerNetworkPolicy {
+    fn default() -> Self {
+        Self {
+            allow_egress: true,
+            allow_ingress: true,
+            deny_egress_ports: Vec::new(),
+            allow_ingress_ports: Vec::new(),
+        }
+    }
 }
 
 /// Largest accepted `cpu_percent`: 10000 is 100 cores.
@@ -273,6 +304,12 @@ impl NodeConfig {
             }
             if c.pids_max == Some(0) {
                 errors.push(format!("workloads.containers.{name}.pids_max must be >= 1"));
+            }
+            if c.network.deny_egress_ports.contains(&0) {
+                errors.push(format!("workloads.containers.{name}.network.deny_egress_ports must not contain port 0"));
+            }
+            if c.network.allow_ingress_ports.contains(&0) {
+                errors.push(format!("workloads.containers.{name}.network.allow_ingress_ports must not contain port 0"));
             }
         }
         for (name, vm) in &self.workloads.vms {
@@ -483,6 +520,61 @@ autostart = true
         ingress.cpu_percent = Some(1);
         assert!(cfg.validate().is_ok());
         cfg.workloads.containers.get_mut("ingress").unwrap().cpu_percent = Some(10_000);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn network_policy_defaults_to_allow_all_when_absent() {
+        let cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let ingress = &cfg.workloads.containers["ingress"];
+        assert_eq!(ingress.network, ContainerNetworkPolicy::default());
+        assert!(ingress.network.allow_egress);
+        assert!(ingress.network.allow_ingress);
+        assert!(ingress.network.deny_egress_ports.is_empty());
+        assert!(ingress.network.allow_ingress_ports.is_empty());
+    }
+
+    #[test]
+    fn network_policy_defaults_are_true_for_partial_tables() {
+        let raw = format!("{SAMPLE}\n[workloads.containers.worker]\nimage = \"busybox:1.36\"\n[workloads.containers.worker.network]\ndeny_egress_ports = [25, 465]\n");
+        let cfg = NodeConfig::parse_toml(&raw).expect("valid config");
+        let policy = &cfg.workloads.containers["worker"].network;
+        assert!(policy.allow_egress);
+        assert!(policy.allow_ingress);
+        assert_eq!(policy.deny_egress_ports, vec![25, 465]);
+        assert!(policy.allow_ingress_ports.is_empty());
+    }
+
+    #[test]
+    fn parses_full_network_policy() {
+        let raw = format!(
+            "{SAMPLE}\n[workloads.containers.worker]\nimage = \"busybox:1.36\"\n[workloads.containers.worker.network]\nallow_egress = false\nallow_ingress = true\ndeny_egress_ports = [23]\nallow_ingress_ports = [443, 8443]\n"
+        );
+        let cfg = NodeConfig::parse_toml(&raw).expect("valid config");
+        let policy = &cfg.workloads.containers["worker"].network;
+        assert!(!policy.allow_egress);
+        assert!(policy.allow_ingress);
+        assert_eq!(policy.deny_egress_ports, vec![23]);
+        assert_eq!(policy.allow_ingress_ports, vec![443, 8443]);
+    }
+
+    #[test]
+    fn rejects_port_zero_in_network_policy() {
+        let mut cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let ingress = cfg.workloads.containers.get_mut("ingress").unwrap();
+        ingress.network.deny_egress_ports = vec![0, 25];
+        ingress.network.allow_ingress_ports = vec![443, 0];
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("workloads.containers.ingress.network.deny_egress_ports must not contain port 0"), "{err}");
+        assert!(err.contains("workloads.containers.ingress.network.allow_ingress_ports must not contain port 0"), "{err}");
+    }
+
+    #[test]
+    fn accepts_port_bounds_in_network_policy() {
+        let mut cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let ingress = cfg.workloads.containers.get_mut("ingress").unwrap();
+        ingress.network.deny_egress_ports = vec![1, u16::MAX];
+        ingress.network.allow_ingress_ports = vec![1, u16::MAX];
         assert!(cfg.validate().is_ok());
     }
 
