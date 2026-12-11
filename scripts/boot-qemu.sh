@@ -44,8 +44,8 @@ STATE_IMG="$DIST/state.img"
 MKFS_EXT4="$(command -v mkfs.ext4 || echo /opt/homebrew/opt/e2fsprogs/sbin/mkfs.ext4)"
 DRIVE_ARGS=()
 if [[ ! -f "$STATE_IMG" && -x "$MKFS_EXT4" ]]; then
-  echo "==> Creating 64 MiB persistent ext4 state disk ($STATE_IMG)"
-  truncate -s 64M "$STATE_IMG"
+  echo "==> Creating 256 MiB persistent ext4 state disk ($STATE_IMG)"
+  truncate -s 256M "$STATE_IMG"
   "$MKFS_EXT4" -q -L kiri-state "$STATE_IMG"
 fi
 if [[ -f "$STATE_IMG" ]]; then
@@ -69,5 +69,5 @@ exec qemu-system-aarch64 \
   -chardev stdio,id=con \
   -device virtio-serial-pci -device virtconsole,chardev=con \
   "${DRIVE_ARGS[@]}" \
-  -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${PORT}-:7443" \
+  -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${PORT}-:7443,hostfwd=tcp:127.0.0.1:8080-:8080" \
   -device virtio-net-pci,netdev=net0

@@ -88,6 +88,8 @@ pub struct WorkloadsConfig {
 pub struct ContainerWorkload {
     pub image: String,
     #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
     pub ports: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,

@@ -3,9 +3,12 @@
 //! Supervises declarative workloads (OCI containers, KVM VMs via `kiri-vmm`, optional Kubernetes),
 //! enforces A/B rootfs rollback on lost connectivity, and serves `kiri-node-proto`.
 
+mod container;
+mod oci;
 mod pid1;
 mod telemetry;
 
+use container::ContainerManager;
 use kiri_node_config::NodeConfig;
 use kiri_node_proto::{BootState, NodeStatus, Request, Response, Slot, WorkloadStatus, read_frame, tls, write_frame};
 use std::fs;
@@ -29,10 +32,14 @@ pub struct NodeEngine {
     pub boot_state: BootState,
     pub state_dir: Option<PathBuf>,
     pub state_disk_mounted: bool,
+    pub execute_workloads: bool,
+    pub containers: ContainerManager,
 }
 
 impl NodeEngine {
     pub fn new(config: NodeConfig) -> Self {
+        let mut containers = ContainerManager::new(PathBuf::from("/tmp/kiri"));
+        containers.reconcile(&config.workloads.containers, false);
         Self {
             config,
             previous_config: None,
@@ -41,12 +48,17 @@ impl NodeEngine {
             boot_state: BootState::Committed,
             state_dir: None,
             state_disk_mounted: false,
+            execute_workloads: false,
+            containers,
         }
     }
 
-    pub fn with_state_dir(mut self, dir: PathBuf, disk_mounted: bool) -> Self {
-        self.state_dir = Some(dir);
+    pub fn with_runtime(mut self, store_root: PathBuf, state_dir: Option<PathBuf>, disk_mounted: bool, execute: bool) -> Self {
+        self.state_dir = state_dir;
         self.state_disk_mounted = disk_mounted;
+        self.execute_workloads = execute;
+        self.containers = ContainerManager::new(store_root);
+        self.containers.reconcile(&self.config.workloads.containers, execute);
         self
     }
 
@@ -65,14 +77,14 @@ impl NodeEngine {
         let _ = fs::write(dir.join("revision"), self.revision.to_string());
     }
 
-    pub fn status(&self) -> NodeStatus {
+    pub fn status(&mut self) -> NodeStatus {
         let mut workloads = Vec::new();
-        for (name, c) in &self.config.workloads.containers {
+        for (name, state, detail) in self.containers.snapshot() {
             workloads.push(WorkloadStatus {
-                name: name.clone(),
+                name,
                 kind: "container".into(),
-                state: "running".into(),
-                detail: c.image.clone(),
+                state,
+                detail,
             });
         }
         for (name, vm) in &self.config.workloads.vms {
@@ -150,6 +162,7 @@ impl NodeEngine {
                     self.config = desired;
                     self.revision += 1;
                     self.persist_config();
+                    self.containers.reconcile(&self.config.workloads.containers, self.execute_workloads);
                 }
                 Response::Applied {
                     revision: self.revision,
@@ -189,6 +202,10 @@ impl NodeEngine {
                     expires_in_secs: capped,
                 }
             }
+            Request::GetLogs { name, tail } => match self.containers.read_logs(&name, tail) {
+                Ok(lines) => Response::Logs { name, lines },
+                Err(message) => Response::Error { message },
+            },
         }
     }
 }
@@ -257,16 +274,17 @@ fn main() {
     pid1::apply_network_and_hostname(&cfg);
 
     let hostname = cfg.node.hostname.clone();
+    let store_root = if state_disk_mounted { PathBuf::from("/var/lib/kiri") } else { PathBuf::from("/tmp/kiri") };
     let mut engine_inner = NodeEngine::new(cfg);
-    if let Some(dir) = state_dir {
+    if let Some(dir) = &state_dir {
         if let Ok(rev_str) = fs::read_to_string(dir.join("revision"))
             && let Ok(rev) = rev_str.trim().parse::<u64>()
         {
             engine_inner.revision = rev;
         }
-        engine_inner = engine_inner.with_state_dir(dir, state_disk_mounted);
-        engine_inner.persist_config();
     }
+    engine_inner = engine_inner.with_runtime(store_root, state_dir, state_disk_mounted, is_pid1);
+    engine_inner.persist_config();
     let engine = Arc::new(Mutex::new(engine_inner));
     let mut handles = Vec::new();
 

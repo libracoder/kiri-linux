@@ -46,6 +46,7 @@ fn print_usage() {
   kiri-node status [--addr 127.0.0.1:7443 --pki-dir .kiri-pki | --socket /tmp/kiri-node.sock]
   kiri-node apply <file.toml> [--dry-run] [--addr ... --pki-dir ... | --socket ...]
   kiri-node confirm [--addr ... --pki-dir ... | --socket ...]
+  kiri-node logs <container> [--tail 50] [--addr ... --pki-dir ... | --socket ...]
   kiri-node break-glass --reason <text> [--ttl 900] [--addr ... --pki-dir ... | --socket ...]"
     );
 }
@@ -72,6 +73,7 @@ fn run() -> Result<(), String> {
     let mut dry_run = false;
     let mut reason = String::new();
     let mut ttl_secs: u64 = 900;
+    let mut tail: usize = 50;
     let mut pos: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -103,6 +105,10 @@ fn run() -> Result<(), String> {
             }
             "--ttl" if i + 1 < args.len() => {
                 ttl_secs = args[i + 1].parse().map_err(|_| format!("invalid --ttl '{}'", args[i + 1]))?;
+                i += 2;
+            }
+            "--tail" if i + 1 < args.len() => {
+                tail = args[i + 1].parse().map_err(|_| format!("invalid --tail '{}'", args[i + 1]))?;
                 i += 2;
             }
             "--dry-run" => {
@@ -177,6 +183,21 @@ fn run() -> Result<(), String> {
             let resp = send(&target, &Request::ConfirmTransaction)?;
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             Ok(())
+        }
+        ["logs", name] => {
+            let resp = send(&target, &Request::GetLogs { name: (*name).to_string(), tail })?;
+            match resp {
+                Response::Logs { lines, .. } => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                    Ok(())
+                }
+                other => {
+                    println!("{}", serde_json::to_string_pretty(&other).unwrap());
+                    Ok(())
+                }
+            }
         }
         ["break-glass"] => {
             let resp = send(&target, &Request::OpenBreakGlass { ttl_secs, reason })?;

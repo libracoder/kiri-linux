@@ -13,16 +13,14 @@ gateway = "10.0.2.2"
 [network.wireguard]
 enabled = false
 
-[workloads.containers.ingress]
-image = "ghcr.io/kiri/proxy:0.4.0"
-ports = ["443:443/tcp"]
-
-[workloads.vms.db-replica]
-image = "ghcr.io/kiri/vm-debian:12"
-vcpus = 2
-memory_mib = 1024
-disk_gib = 20
-autostart = true
+[workloads.containers.hello-web]
+image = "busybox:latest"
+command = [
+  "/bin/sh",
+  "-c",
+  "mkdir -p /www && echo 'Hello from a real OCI container running on Kiri Linux (PID 1 = kiri-initd, zero dockerd, zero systemd)!' > /www/index.html && echo 'hello-web listening on :8080' && exec httpd -f -p 8080 -h /www"
+]
+ports = ["8080:8080/tcp"]
 
 [workloads.kubernetes]
 enabled = false

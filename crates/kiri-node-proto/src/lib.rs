@@ -107,6 +107,10 @@ pub enum Request {
         ttl_secs: u64,
         reason: String,
     },
+    GetLogs {
+        name: String,
+        tail: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +134,10 @@ pub enum Response {
     BreakGlassGranted {
         session_id: String,
         expires_in_secs: u64,
+    },
+    Logs {
+        name: String,
+        lines: Vec<String>,
     },
     Error {
         message: String,

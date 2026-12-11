@@ -158,6 +158,10 @@ mod imp {
             eprintln!("pid1: failed to configure lo: {e}");
         }
 
+        // Write default DNS resolver (QEMU slirp 10.0.2.3 + Cloudflare 1.1.1.1 fallback) so OCI pulls resolve
+        let _ = fs::create_dir_all("/etc");
+        let _ = fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\nnameserver 1.1.1.1\n");
+
         // Background zombie reaper
         std::thread::spawn(|| loop {
             let mut status: libc::c_int = 0;
@@ -193,6 +197,56 @@ mod imp {
                 }
             }
         }
+        if !cfg.network.interfaces.is_empty() {
+            sync_clock_sntp();
+        }
+    }
+
+    /// Minimal SNTPv4 client (RFC 4330): sends one 48-byte UDP packet and sets CLOCK_REALTIME
+    /// so TLS certificate verification works even on VMs/boards without an RTC driver.
+    fn sync_clock_sntp() {
+        use std::net::UdpSocket;
+        use std::time::Duration;
+
+        // Only sync if clock looks unset (before 2020-01-01).
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now > 1_577_836_800 {
+            return;
+        }
+
+        const NTP_EPOCH_OFFSET: u64 = 2_208_988_800; // seconds between 1900-01-01 and 1970-01-01
+        let servers = ["time.cloudflare.com:123", "time.google.com:123", "pool.ntp.org:123"];
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return };
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(3)));
+
+        let mut req = [0u8; 48];
+        req[0] = 0x23; // LI=0, VN=4, Mode=3 (client)
+
+        for srv in servers {
+            if sock.send_to(&req, srv).is_err() {
+                continue;
+            }
+            let mut resp = [0u8; 48];
+            if let Ok((n, _)) = sock.recv_from(&mut resp)
+                && n >= 48
+            {
+                let ntp_secs = u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]) as u64;
+                if ntp_secs > NTP_EPOCH_OFFSET {
+                    let unix_secs = (ntp_secs - NTP_EPOCH_OFFSET) as libc::time_t;
+                    let ts = libc::timespec { tv_sec: unix_secs, tv_nsec: 0 };
+                    // SAFETY: valid timespec passed to clock_settime(CLOCK_REALTIME).
+                    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } == 0 {
+                        eprintln!("pid1: clock synced via SNTP ({srv}) -> unix={unix_secs}");
+                        return;
+                    }
+                }
+            }
+        }
+        eprintln!("pid1: SNTP clock sync failed (TLS verification may fail if RTC is unset)");
     }
 }
 
