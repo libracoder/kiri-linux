@@ -81,6 +81,7 @@ version = "0.0.0"
 dependencies = [
  "kiri-node-config",
  "kiri-node-proto",
+ "libc",
  "rustls",
 ]
 

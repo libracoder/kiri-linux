@@ -3,6 +3,8 @@
 //! Supervises declarative workloads (OCI containers, KVM VMs via `kiri-vmm`, optional Kubernetes),
 //! enforces A/B rootfs rollback on lost connectivity, and serves `kiri-node-proto`.
 
+mod pid1;
+
 use kiri_node_config::NodeConfig;
 use kiri_node_proto::{BootState, NodeStatus, Request, Response, Slot, WorkloadStatus, read_frame, tls, write_frame};
 use std::fs;
@@ -173,11 +175,14 @@ fn serve_stream<S: Read + Write>(mut stream: S, engine: Arc<Mutex<NodeEngine>>) 
 }
 
 fn main() {
+    pid1::bootstrap_early();
+
+    let is_pid1 = std::process::id() == 1;
     let mut args = std::env::args().skip(1);
-    let mut config_path = PathBuf::from("examples/edge-node.toml");
+    let mut config_path = if is_pid1 { PathBuf::from("/etc/kiri/node.toml") } else { PathBuf::from("examples/edge-node.toml") };
     let mut socket_path: Option<PathBuf> = None;
-    let mut listen_addr: Option<String> = None;
-    let mut pki_dir: Option<PathBuf> = None;
+    let mut listen_addr: Option<String> = if is_pid1 { Some("0.0.0.0:7443".to_string()) } else { None };
+    let mut pki_dir: Option<PathBuf> = if is_pid1 { Some(PathBuf::from("/etc/kiri/pki")) } else { None };
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -218,6 +223,7 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     });
+    pid1::apply_network_and_hostname(&cfg);
 
     let hostname = cfg.node.hostname.clone();
     let engine = Arc::new(Mutex::new(NodeEngine::new(cfg)));

@@ -10,5 +10,8 @@ kiri-node-config = { path = "../kiri-node-config" }
 kiri-node-proto = { path = "../kiri-node-proto" }
 rustls.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

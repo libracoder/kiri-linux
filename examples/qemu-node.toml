@@ -1,0 +1,32 @@
+schema = "kiri.node/v1"
+
+[node]
+hostname = "kiri-qemu-01"
+image = "ghcr.io/kiri/linux:0.1.0"
+rollback_timeout_secs = 90
+
+[network.interfaces.eth0]
+dhcp = false
+addresses = ["10.0.2.15/24"]
+gateway = "10.0.2.2"
+
+[network.wireguard]
+enabled = false
+
+[workloads.containers.ingress]
+image = "ghcr.io/kiri/proxy:0.4.0"
+ports = ["443:443/tcp"]
+
+[workloads.vms.db-replica]
+image = "ghcr.io/kiri/vm-debian:12"
+vcpus = 2
+memory_mib = 1024
+disk_gib = 20
+autostart = true
+
+[workloads.kubernetes]
+enabled = false
+
+[debug]
+break_glass_enabled = true
+max_ttl_secs = 900

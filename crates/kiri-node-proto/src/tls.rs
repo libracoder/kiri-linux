@@ -1,6 +1,6 @@
 //! Cluster PKI generation and mutual TLS (`rustls`) builders for `kiri-initd` and `kiri-node`.
 
-use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType};
+use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType, date_time_ymd};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -41,9 +41,11 @@ pub struct PkiBundle {
 impl PkiBundle {
     /// Generates a fresh Ed25519 Cluster CA, a node server cert with SANs, and an operator client cert.
     pub fn generate(node_name: &str, extra_sans: &[String]) -> Result<Self, TlsError> {
-        // 1. Cluster Root CA
+        // 1. Cluster Root CA (valid from epoch so early-boot nodes without RTC/NTP still pass mTLS)
         let ca_key = KeyPair::generate()?;
         let mut ca_params = CertificateParams::default();
+        ca_params.not_before = date_time_ymd(1970, 1, 1);
+        ca_params.not_after = date_time_ymd(2099, 1, 1);
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.distinguished_name.push(DnType::CommonName, "Kiri Linux Cluster CA");
         ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -52,6 +54,8 @@ impl PkiBundle {
         // 2. Node server certificate
         let node_key = KeyPair::generate()?;
         let mut node_params = CertificateParams::default();
+        node_params.not_before = date_time_ymd(1970, 1, 1);
+        node_params.not_after = date_time_ymd(2099, 1, 1);
         node_params.distinguished_name.push(DnType::CommonName, node_name);
         node_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         node_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -77,6 +81,8 @@ impl PkiBundle {
         // 3. Operator client certificate
         let client_key = KeyPair::generate()?;
         let mut client_params = CertificateParams::default();
+        client_params.not_before = date_time_ymd(1970, 1, 1);
+        client_params.not_after = date_time_ymd(2099, 1, 1);
         client_params.distinguished_name.push(DnType::CommonName, "kiri-operator");
         client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
