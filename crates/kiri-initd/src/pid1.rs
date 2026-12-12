@@ -16,6 +16,9 @@ mod imp {
     const BOOT_MOUNT: &str = "/boot/kiri";
     const STATE_MOUNT: &str = "/var/lib/kiri";
     const MODULES_DIR: &str = "/lib/modules";
+    const ROOT_SWITCH_MARKER: &str = "/.kiri-root-switched";
+    const RAMFS_MAGIC: u64 = 0x8584_58f6;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
     /// Wait for the kernel and loaded storage drivers (including external USB SSDs) to publish GPT
     /// partitions in sysfs. Returns immediately as soon as `KIRI_STATE` is discovered.
     const PARTITION_WAIT_MAX: Duration = Duration::from_millis(6000);
@@ -108,6 +111,135 @@ mod imp {
         let _ = unsafe { libc::mount(ptr::null(), c_tgt.as_ptr(), ptr::null(), libc::MS_REC | libc::MS_SHARED, ptr::null()) };
     }
 
+    fn copy_tree_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(src)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let target = fs::read_link(src)?;
+            let _ = fs::remove_file(dst);
+            std::os::unix::fs::symlink(target, dst)?;
+        } else if ft.is_dir() {
+            fs::create_dir_all(dst)?;
+            let _ = fs::set_permissions(dst, fs::Permissions::from_mode(meta.permissions().mode() & 0o7777));
+            for entry in fs::read_dir(src)? {
+                let entry = entry?;
+                copy_tree_entry(&entry.path(), &dst.join(entry.file_name()))?;
+            }
+        } else if ft.is_file() {
+            fs::copy(src, dst)?;
+            let _ = fs::set_permissions(dst, fs::Permissions::from_mode(meta.permissions().mode() & 0o7777));
+        }
+        Ok(())
+    }
+
+    /// When booted directly from Linux initramfs (`rootfs`), `pivot_root(2)` returns `EINVAL`
+    /// for every container runtime (`runc`, `kiri`, `crun`) because the kernel forbids pivoting
+    /// off the initial `rootfs`. Move the initramfs tree onto a real `tmpfs` mount (`MS_MOVE` +
+    /// `chroot`) and re-exec PID 1 so `/` is a normal pivotable filesystem.
+    fn ensure_pivotable_root() {
+        if Path::new(ROOT_SWITCH_MARKER).exists() {
+            make_mount_shared("/");
+            return;
+        }
+        let c_slash = CString::new("/").unwrap();
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: valid NUL-terminated "/" path and zeroed stat/statfs buffers.
+        let stat_ok = unsafe { libc::stat(c_slash.as_ptr(), &mut st) == 0 && libc::statfs(c_slash.as_ptr(), &mut sfs) == 0 };
+        if !stat_ok {
+            make_mount_shared("/");
+            return;
+        }
+        let f_type = sfs.f_type as u64;
+        let is_initramfs = libc::major(st.st_dev) == 0 && (f_type == RAMFS_MAGIC || f_type == TMPFS_MAGIC);
+        if !is_initramfs {
+            make_mount_shared("/");
+            return;
+        }
+
+        let newroot = Path::new("/newroot");
+        if fs::create_dir_all(newroot).is_err() {
+            return;
+        }
+        let c_src = CString::new("tmpfs").unwrap();
+        let c_tgt = CString::new("/newroot").unwrap();
+        let c_fs = CString::new("tmpfs").unwrap();
+        let c_opts = CString::new("mode=0755").unwrap();
+        // SAFETY: valid NUL-terminated C strings passed to mount(2).
+        if unsafe { libc::mount(c_src.as_ptr(), c_tgt.as_ptr(), c_fs.as_ptr(), 0, c_opts.as_ptr().cast()) } != 0 {
+            eprintln!("pid1: switch_root mount tmpfs failed: {}", std::io::Error::last_os_error());
+            return;
+        }
+
+        let skip = ["newroot", "proc", "sys", "dev", "run", "tmp"];
+        let mut copied_names = Vec::new();
+        if let Ok(entries) = fs::read_dir("/") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if skip.iter().any(|s| *s == name_str.as_ref()) {
+                    continue;
+                }
+                if let Err(e) = copy_tree_entry(&entry.path(), &newroot.join(&name)) {
+                    eprintln!("pid1: switch_root copy /{} failed: {e}", name_str);
+                    return;
+                }
+                copied_names.push(entry.path());
+            }
+        }
+        if let Err(e) = fs::write(newroot.join(ROOT_SWITCH_MARKER.trim_start_matches('/')), "1\n") {
+            eprintln!("pid1: switch_root marker write failed: {e}");
+            return;
+        }
+
+        // Free old initramfs files before moving tmpfs over `/` (running `/init` stays valid until execv).
+        for old in &copied_names {
+            if let Ok(meta) = fs::symlink_metadata(old) {
+                if meta.file_type().is_dir() {
+                    let _ = fs::remove_dir_all(old);
+                } else {
+                    let _ = fs::remove_file(old);
+                }
+            }
+        }
+
+        let c_dot = CString::new(".").unwrap();
+        // SAFETY: standard Linux switch_root sequence (chdir + MS_MOVE + chroot + chdir).
+        unsafe {
+            if libc::chdir(c_tgt.as_ptr()) != 0 {
+                eprintln!("pid1: switch_root chdir(/newroot) failed: {}", std::io::Error::last_os_error());
+                return;
+            }
+            if libc::mount(c_dot.as_ptr(), c_slash.as_ptr(), ptr::null(), libc::MS_MOVE, ptr::null()) != 0 {
+                eprintln!("pid1: switch_root MS_MOVE failed: {}", std::io::Error::last_os_error());
+                return;
+            }
+            if libc::chroot(c_dot.as_ptr()) != 0 {
+                eprintln!("pid1: switch_root chroot failed: {}", std::io::Error::last_os_error());
+                return;
+            }
+            let _ = libc::chdir(c_slash.as_ptr());
+        }
+        make_mount_shared("/");
+        eprintln!("pid1: switched root from initramfs to tmpfs (pivot_root enabled)");
+
+        // Re-exec `/init` so `/proc/self/exe` resolves cleanly on the new tmpfs root and releases
+        // the old initramfs `/init` inode immediately.
+        let init_path = CString::new("/init").unwrap();
+        let args: Vec<CString> = std::env::args()
+            .filter_map(|a| CString::new(a).ok())
+            .collect();
+        let argv_store: Vec<CString> = if args.is_empty() { vec![init_path.clone()] } else { args };
+        let mut argv_ptrs: Vec<*const libc::c_char> = argv_store.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(ptr::null());
+        // SAFETY: valid NUL-terminated path and NULL-terminated argv array for execv(2).
+        unsafe {
+            libc::execv(init_path.as_ptr(), argv_ptrs.as_ptr());
+        }
+        eprintln!("pid1: switch_root execv(/init) skipped: {}", std::io::Error::last_os_error());
+    }
+
     /// Discovers GPT partitions by label (`KIRI_BOOT` -> `/boot/kiri`, `KIRI_STATE` -> `/var/lib/kiri`)
     /// across virtio, NVMe, SATA, USB, and eMMC, falling back to a single-partition whole disk.
     pub fn mount_state_disk() -> bool {
@@ -145,6 +277,7 @@ mod imp {
         if std::process::id() != 1 {
             return false;
         }
+        ensure_pivotable_root();
         eprintln!("kiri-initd: booting as PID 1 (no systemd, no sshd, no shell)");
         mount_fs("proc", "/proc", "proc", 0);
         mount_fs("sysfs", "/sys", "sysfs", 0);
@@ -180,6 +313,10 @@ mod imp {
         // Write default DNS resolver (QEMU slirp 10.0.2.3 + Cloudflare 1.1.1.1 fallback) before DHCP overrides it.
         let _ = fs::create_dir_all("/etc");
         let _ = fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\nnameserver 1.1.1.1\n");
+        let _ = fs::write(
+            "/etc/os-release",
+            "NAME=\"Kiri Linux\"\nID=kiri\nVERSION=\"0.2.0\"\nVERSION_ID=\"0.2.0\"\nPRETTY_NAME=\"Kiri Linux 0.2.0\"\n",
+        );
 
         // Install embedded Mozilla root CA bundle so Go/containerd/k3s/TLS workloads verify
         // Docker Hub, ghcr.io, and registry.k8s.io certificates cleanly on zero-distro Kiri Linux.

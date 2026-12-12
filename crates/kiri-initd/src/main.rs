@@ -400,6 +400,8 @@ impl NodeEngine {
             Request::GetLogs { name, tail } => {
                 let res = if name == "kubernetes" || name == "k3s" {
                     self.k3s.read_logs(tail)
+                } else if name == "kiri-cri" || name == "cri" {
+                    self.k3s.read_cri_logs(tail)
                 } else {
                     self.containers.read_logs(&name, tail)
                 };
