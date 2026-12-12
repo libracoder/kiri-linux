@@ -26,8 +26,10 @@ pub const EFI_LABELS: &[&str] = &["EFI", "ESP", "EFI System", "EFI system partit
 pub const CLOUD_MODULES: &[&str] = &[
     "scsi_mod", "sd_mod", "virtio_scsi", "virtio_blk", "virtio_net", "fat", "vfat", "nls_cp437", "nls_iso8859-1", "nls_utf8",
     "nls_ascii", "ext4",
-    "overlay", "wireguard", "vxlan", "bridge", "br_netfilter", "veth", "tun", "nf_tables", "ip_tables", "iptable_filter",
-    "iptable_nat", "nf_conntrack", "xt_MASQUERADE", "xt_conntrack", "xt_comment", "xt_mark", "xt_addrtype", "dm_mod",
+    "overlay", "wireguard", "vxlan", "bridge", "br_netfilter", "veth", "tun", "nf_tables", "nft_compat", "ip_tables", "iptable_filter",
+    "iptable_nat", "iptable_mangle", "iptable_raw", "ip6_tables", "ip6table_filter", "ip6table_nat", "ip6table_mangle", "nf_conntrack",
+    "xt_MASQUERADE", "xt_REDIRECT", "xt_conntrack", "xt_comment", "xt_mark", "xt_addrtype", "xt_statistic", "xt_multiport", "xt_nat",
+    "xt_limit", "xt_owner", "xt_recent", "xt_rpfilter", "xt_physdev", "dm_mod",
     "dm_crypt", "dm_verity",
 ];
 
