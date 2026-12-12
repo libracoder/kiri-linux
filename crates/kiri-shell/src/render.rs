@@ -29,10 +29,12 @@ pub const TOAST_SIZE: (u32, u32) = (420, 86);
 pub const DOCK_SIZE: (u32, u32) = (290, 54);
 
 /// Fonts tried in order. The first one that parses wins.
-const FONT_CANDIDATES: [&str; 4] = [
+const FONT_CANDIDATES: [&str; 6] = [
     "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+    "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
     "/usr/share/fonts/inter/Inter-Regular.otf",
     "/usr/share/fonts/inter/InterVariable.ttf",
+    "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
     "/System/Library/Fonts/SFNSMono.ttf",
 ];
 
@@ -1377,10 +1379,14 @@ pub fn render_control_center(width: u32, height: u32, state: &ShellState) -> Pix
 
     // Divider and footer.
     fill_rrect(&mut pm, pad, 244.0, inner_w, 1.0, 0.0, t.border);
-    let footer_left = format!("Slot {}: {}", state.active_slot, state.os_version);
-    draw_text(&mut pm, &footer_left, pad, 264.0, 12.0, t.muted, 0.0);
-    let action = "Check Updates";
+    let action = "Next Theme";
     let aw = text_width(action, 12.0, 0.0);
+    let footer_left = ellipsize(
+        &format!("Slot {}: {}", state.active_slot, state.os_version),
+        12.0,
+        (inner_w - aw - 14.0).max(40.0),
+    );
+    draw_text(&mut pm, &footer_left, pad, 264.0, 12.0, t.muted, 0.0);
     draw_text(&mut pm, action, w - pad - aw, 264.0, 12.0, t.accent, 0.0);
     pm
 }

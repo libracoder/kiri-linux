@@ -272,7 +272,11 @@ impl App {
                     let idx = (((x - 56.0).max(0.0) / 86.0) as usize).min(self.state.workspaces.len().saturating_sub(1));
                     self.state.active_workspace = idx;
                     let ws_num = (idx + 1).to_string();
-                    spawn_detached("niri", &["msg", "action", "focus-workspace", &ws_num]);
+                    if std::env::var("SWAYSOCK").is_ok() {
+                        spawn_detached("swaymsg", &["workspace", "number", &ws_num]);
+                    } else {
+                        spawn_detached("niri", &["msg", "action", "focus-workspace", &ws_num]);
+                    }
                     if let Some(slot) = self.slots[Role::TopBar as usize].as_mut() {
                         slot.dirty = true;
                     }
@@ -327,8 +331,11 @@ impl App {
                 let idx = ((x - start) / slot).floor() as i32;
                 match idx {
                     0 => spawn_detached("foot", &[]),
+                    1 => spawn_detached("thunar", &[]),
+                    2 => spawn_detached("kiri-browser", &[]),
+                    3 => spawn_detached("fuzzel", &[]),
                     4 => spawn_detached("kiri-theme", &["next-theme", "--width", "1280", "--height", "800"]),
-                    _ => spawn_detached("foot", &[]),
+                    _ => {}
                 }
             }
             Role::Background => {}

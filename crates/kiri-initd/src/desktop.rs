@@ -252,9 +252,10 @@ mod imp {
         eprintln!("desktop: mounting immutable {root_dev} (slot {active_slot:?}) read-only at {SYSROOT}");
         mount_call(root_dev, SYSROOT, Some("ext4"), libc::MS_RDONLY)?;
 
-        let niri_bin = Path::new(SYSROOT).join("usr/bin/niri");
-        if !niri_bin.exists() {
-            return Err(format!("desktop rootfs at {SYSROOT} has no /usr/bin/niri (server image?)"));
+        let has_niri = Path::new(SYSROOT).join("usr/bin/niri").exists();
+        let has_sway = Path::new(SYSROOT).join("usr/bin/sway").exists();
+        if !has_niri && !has_sway {
+            return Err(format!("desktop rootfs at {SYSROOT} has neither /usr/bin/niri nor /usr/bin/sway"));
         }
 
         // Bind-mount ROOT_A firmware into host /lib/firmware so late GPU/Wi-Fi drivers (i915, amdgpu,
@@ -294,6 +295,10 @@ mod imp {
         let sysroot_iwd = Path::new(SYSROOT).join("var/lib/iwd");
         if sysroot_iwd.is_dir() {
             let _ = bind_mount(&host_iwd.to_string_lossy(), &sysroot_iwd.to_string_lossy(), false);
+        }
+        // Share DHCPv4 DNS resolution into the read-only desktop rootfs so browsers have live DNS.
+        if Path::new("/etc/resolv.conf").is_file() && Path::new(SYSROOT).join("etc/resolv.conf").exists() {
+            let _ = bind_mount("/etc/resolv.conf", &format!("{SYSROOT}/etc/resolv.conf"), false);
         }
         // Ensure PTY allocation works for unprivileged terminal emulators (foot/ghostty).
         let _ = fs::set_permissions("/dev/ptmx", fs::Permissions::from_mode(0o666));
@@ -367,20 +372,34 @@ mod imp {
             }
         }
 
-        // 3. Start seatd for rootless DRM/input session handoff.
-        if Path::new(SYSROOT).join("usr/bin/seatd").exists() {
-            eprintln!("desktop: starting seatd");
-            let _ = spawn_in_sysroot("/usr/bin/seatd", &["-g", "seat"], None, None, &[], &root_env, Some(Path::new("/run/kiri/seatd.log")));
+        // 3. Start seatd for rootless DRM/input session handoff (Arch: /usr/bin/seatd, Debian: /usr/sbin/seatd).
+        let seatd_bin = if Path::new(SYSROOT).join("usr/bin/seatd").exists() {
+            Some("/usr/bin/seatd")
+        } else if Path::new(SYSROOT).join("usr/sbin/seatd").exists() {
+            Some("/usr/sbin/seatd")
+        } else {
+            None
+        };
+        if let Some(bin) = seatd_bin {
+            eprintln!("desktop: starting seatd ({bin})");
+            let _ = spawn_in_sysroot(bin, &["-g", "seat"], None, None, &[], &root_env, Some(Path::new("/run/kiri/seatd.log")));
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline && !Path::new("/run/seatd.sock").exists() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
 
-        // 4. Start iwd for native ThinkPad Wi-Fi (after D-Bus system bus is live).
-        if Path::new(SYSROOT).join("usr/lib/iwd/iwd").exists() {
-            eprintln!("desktop: starting iwd wireless daemon");
-            let _ = spawn_in_sysroot("/usr/lib/iwd/iwd", &[], None, None, &[], &root_env, Some(Path::new("/run/kiri/iwd.log")));
+        // 4. Start iwd for native Wi-Fi (after D-Bus system bus is live).
+        let iwd_bin = if Path::new(SYSROOT).join("usr/lib/iwd/iwd").exists() {
+            Some("/usr/lib/iwd/iwd")
+        } else if Path::new(SYSROOT).join("usr/libexec/iwd").exists() {
+            Some("/usr/libexec/iwd")
+        } else {
+            None
+        };
+        if let Some(bin) = iwd_bin {
+            eprintln!("desktop: starting iwd wireless daemon ({bin})");
+            let _ = spawn_in_sysroot(bin, &[], None, None, &[], &root_env, Some(Path::new("/run/kiri/iwd.log")));
         }
 
         // Seed ~/.config/kiri/desktop.toml on first boot (never overwrites existing user customizations).
@@ -413,6 +432,8 @@ mod imp {
                 ue.contains("DRIVER=i915") || ue.contains("DRIVER=amdgpu") || ue.contains("DRIVER=xe") || ue.contains("DRIVER=nouveau")
             });
         let is_virtual_gpu = !has_hw_gpu && !Path::new("/dev/dri/renderD128").exists();
+        let use_sway = !has_niri || (is_virtual_gpu && has_sway);
+        let compositor_name = if use_sway { "sway" } else { "niri" };
         let mut user_env: Vec<(&str, String)> = vec![
             ("HOME", user_home_str.clone()),
             ("USER", cfg.user.clone()),
@@ -421,13 +442,17 @@ mod imp {
             ("XDG_RUNTIME_DIR", "/run/user/1000".to_string()),
             ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus".to_string()),
             ("XDG_SESSION_TYPE", "wayland".to_string()),
-            ("XDG_CURRENT_DESKTOP", "niri".to_string()),
+            ("XDG_CURRENT_DESKTOP", compositor_name.to_string()),
             ("XDG_VTNR", "1".to_string()),
             ("LIBSEAT_BACKEND", "seatd".to_string()),
             ("SEATD_SOCK", "/run/seatd.sock".to_string()),
             ("NIRI_LOG", "info".to_string()),
         ];
-        if is_virtual_gpu {
+        if use_sway {
+            user_env.push(("WLR_RENDERER", "pixman".to_string()));
+            user_env.push(("WLR_NO_HARDWARE_CURSORS", "1".to_string()));
+            user_env.push(("WLR_RENDERER_ALLOW_SOFTWARE", "1".to_string()));
+        } else if is_virtual_gpu {
             user_env.push(("LIBGL_ALWAYS_SOFTWARE", "1".to_string()));
             user_env.push(("GALLIUM_DRIVER", "llvmpipe".to_string()));
         }
@@ -460,9 +485,11 @@ mod imp {
             }
         }
 
-        // 6. Compile user's desktop.toml into Niri/foot/Ghostty/GTK/wallpaper/shell-state.json on first boot.
+        // 6. Compile user's desktop.toml into Niri/Sway/Fuzzel/foot/Ghostty/GTK/wallpaper/shell-state.json on first boot.
+        let sway_cfg_exists = host_user_home.join(".config/sway/config").is_file();
         let niri_cfg_text = fs::read_to_string(host_user_home.join(".config/niri/config.kdl")).unwrap_or_default();
         let needs_theme_apply = !host_user_home.join(".config/kiri/shell-state.json").is_file()
+            || !sway_cfg_exists
             || !niri_cfg_text.contains("XF86MonBrightnessUp");
         if needs_theme_apply && Path::new(SYSROOT).join("usr/bin/kiri-theme").exists() {
             eprintln!("desktop: running initial kiri-theme apply for {}", cfg.user);
@@ -511,12 +538,17 @@ mod imp {
             }
         });
 
-        // 5. Supervise Niri Wayland compositor on TTY1.
+        // 7. Supervise Wayland compositor (Niri on bare-metal HW GPU, Sway pixman in VMs).
+        let (comp_bin, comp_args): (&str, &[&str]) = if use_sway {
+            ("/usr/bin/sway", &["--unsupported-gpu"])
+        } else {
+            ("/usr/bin/niri", &[])
+        };
         loop {
-            eprintln!("desktop: launching Niri Wayland session for {} (virtual_gpu={is_virtual_gpu})", cfg.user);
+            eprintln!("desktop: launching {compositor_name} Wayland session for {} (virtual_gpu={is_virtual_gpu})", cfg.user);
             match spawn_in_sysroot(
-                "/usr/bin/niri",
-                &[],
+                comp_bin,
+                comp_args,
                 Some(1000),
                 Some(1000),
                 &extra_gids,
@@ -525,10 +557,10 @@ mod imp {
             ) {
                 Ok(mut child) => {
                     let status = child.wait();
-                    eprintln!("desktop: niri exited ({status:?}), restarting in 2s");
+                    eprintln!("desktop: {compositor_name} exited ({status:?}), restarting in 2s");
                 }
                 Err(e) => {
-                    eprintln!("desktop: failed to start niri ({e}), retrying in 3s");
+                    eprintln!("desktop: failed to start {compositor_name} ({e}), retrying in 3s");
                 }
             }
             std::thread::sleep(Duration::from_secs(2));

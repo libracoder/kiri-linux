@@ -149,8 +149,14 @@ mod imp {
         mount_fs("proc", "/proc", "proc", 0);
         mount_fs("sysfs", "/sys", "sysfs", 0);
         mount_fs("devtmpfs", "/dev", "devtmpfs", 0);
+        mount_fs("tmpfs", "/dev/shm", "tmpfs", 0);
         mount_fs("tmpfs", "/run", "tmpfs", 0);
         mount_fs("tmpfs", "/tmp", "tmpfs", 0);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions("/dev/shm", fs::Permissions::from_mode(0o1777));
+            let _ = fs::set_permissions("/tmp", fs::Permissions::from_mode(0o1777));
+        }
         // cgroup v2 for container limits & eBPF; devpts for container terminals.
         mount_fs("cgroup2", "/sys/fs/cgroup", "cgroup2", 0);
         crate::cgroup::enable_subtree_controllers(std::path::Path::new("/sys/fs/cgroup"));
