@@ -75,6 +75,7 @@ td b{color:var(--ink);font-weight:500}
 .st::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
 .st.ok{color:var(--ok)}.st.warn{color:var(--warn)}.st.bad{color:var(--bad)}.st.off{color:var(--muted)}
 .tag{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:var(--r-s);border:1px solid var(--line-strong);font:500 11px/1 var(--f-mono);color:var(--text-2);white-space:nowrap;margin-right:4px}
+.tag.ha{border-color:var(--ok);color:var(--ok)}
 .slots{display:inline-flex;gap:3px}.slots span{font:600 10px/1 var(--f-mono);padding:4px 5px;border-radius:3px;border:1px solid var(--line-strong);color:var(--muted)}.slots span.run{border-color:var(--ink);color:var(--ink)}
 .muted{color:var(--muted)}
 .note{font-size:12.5px;color:var(--muted);margin-top:10px}
@@ -330,13 +331,18 @@ pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radiu
             <label><input type="checkbox" id="c-cont" checked>Containers</label>
             <label><input type="checkbox" id="c-k3s" checked>Kubernetes (k3s)</label>
           </div></div>
+          <div class="f"><span class="lbl">Container runtime</span><div class="seg" data-seg id="c-runtime">
+            <button type="button" class="on" data-val="kiri"><span>Kiri CRI (default)<small>Kiri Engine serves the CRI and Docker APIs</small></span></button>
+            <button type="button" data-val="containerd"><span>containerd<small>Upstream containerd runtime</small></span></button>
+            <button type="button" data-val="standalone"><span>Standalone Docker / CRI<small>No Kubernetes: Kiri Engine exposes Docker and CRI sockets</small></span></button>
+          </div></div>
           <div class="f" id="c-k3s-ver-wrap"><label for="c-k3s-ver">k3s version</label><input id="c-k3s-ver" class="inp mono" value="v1.31.4+k3s1"></div>
-          <div class="f"><span class="lbl">Free machines</span>
+          <div class="f"><span class="lbl">Free machines <span class="tag ha" id="c-ha-pill" style="display:none;margin-left:8px">HA etcd (3 CP)</span></span>
             <div style="overflow:auto;border:1px solid var(--line);border-radius:var(--r)">
               <table><thead><tr><th>Machine</th><th>Size</th><th>Labels</th><th>Role</th></tr></thead>
               <tbody id="create-mrows"></tbody></table>
             </div>
-            <div class="help">One control plane works for trying it out. Use three for anything that must stay up.</div>
+            <div class="help">One control plane works for trying it out. Use three for anything that must stay up: three control planes form an HA etcd cluster.</div>
           </div>
           <div class="f"><span class="lbl">If an upgrade or change fails</span><div class="seg" data-seg id="c-rollback">
             <button type="button" class="on" data-val="90"><svg class="si" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4.5v4.5h4.5"/></svg><span>Roll back in 90 s<small>Default watchdog timeout</small></span></button>
@@ -384,6 +390,39 @@ pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radiu
         <div class="card">
           <div class="card-h"><h3>Node API mTLS credentials</h3></div>
           <table><thead><tr><th>Machine</th><th>Node API (mesh)</th><th>Action</th></tr></thead><tbody id="access-machines"></tbody></table>
+        </div>
+      </div>
+      <div class="grid g2" style="margin-top:14px">
+        <div class="card">
+          <div class="card-h"><h3>Team users and roles</h3><span id="users-whoami" class="muted" style="font-size:12px"></span></div>
+          <div id="users-new-key" class="banner okb" style="display:none;margin:12px 16px 0"></div>
+          <div id="users-admin-only" class="card-b muted" style="display:none;font-size:13px">Managing team users needs the admin role.</div>
+          <div id="users-panel">
+            <div class="card-b form" style="padding-bottom:6px">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+                <div class="f"><label for="u-name">Name</label><input id="u-name" class="inp" placeholder="Ada Lovelace" style="max-width:180px"></div>
+                <div class="f"><label for="u-email">Email (optional)</label><input id="u-email" class="inp" placeholder="ada@example.com" style="max-width:200px"></div>
+                <div class="f"><label for="u-role">Role</label><select id="u-role" class="sel">
+                  <option value="viewer">Viewer (read only)</option>
+                  <option value="operator" selected>Operator</option>
+                  <option value="admin">Admin</option>
+                </select></div>
+                <button class="btn btn-p" id="btn-create-user">Create API key</button>
+              </div>
+              <div class="help">Keys start with kfu_ and are shown once. Viewers cannot change anything or export credentials; operators run machines and clusters; admins also manage users.</div>
+            </div>
+            <div style="overflow:auto">
+              <table><thead><tr><th>Name</th><th>Role</th><th>Key</th><th>Status</th><th></th></tr></thead>
+              <tbody id="user-rows"></tbody></table>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h3>Join tokens</h3><button class="btn btn-s" data-go="media">New token</button></div>
+          <div style="overflow:auto">
+            <table><thead><tr><th>Token</th><th>Label</th><th>Uses</th><th>Status</th><th></th></tr></thead>
+            <tbody id="access-token-rows"></tbody></table>
+          </div>
         </div>
       </div>
     </section>
@@ -462,6 +501,9 @@ const state = {
   machines: [],
   clusters: [],
   tokens: [],
+  users: [],
+  me: { name: "admin", role: "admin" },
+  newUserKey: null,
   audit: [],
   createRoles: {},
   lastMinted: null,
@@ -687,14 +729,18 @@ function go(id) {
 async function refreshAll(force) {
   if (!state.token) return;
   try {
-    const [overview, machines, clusters, tokens, audit] = await Promise.all([
+    const [overview, machines, clusters, tokens, audit, me] = await Promise.all([
       api("GET", "/api/v1/overview"),
       api("GET", "/api/v1/machines"),
       api("GET", "/api/v1/clusters"),
       api("GET", "/api/v1/tokens"),
-      api("GET", "/api/v1/audit")
+      api("GET", "/api/v1/audit"),
+      api("GET", "/api/v1/whoami").catch(err => { if (err.message === "unauthorized") throw err; return { name: "admin", role: "admin" }; })
     ]);
-    const sig = JSON.stringify([overview, machines, clusters, tokens, audit]);
+    const users = me.role === "admin"
+      ? await api("GET", "/api/v1/users").catch(err => { if (err.message === "unauthorized") throw err; return []; })
+      : [];
+    const sig = JSON.stringify([overview, machines, clusters, tokens, audit, me, users]);
     const changed = sig !== state.lastSig;
     state.lastSig = sig;
     state.overview = overview;
@@ -702,6 +748,8 @@ async function refreshAll(force) {
     state.clusters = clusters;
     state.tokens = tokens;
     state.audit = audit;
+    state.me = me;
+    state.users = users;
     document.getElementById("global-err").style.display = "none";
     renderChrome();
     if (changed || force) renderCurrent();
@@ -717,7 +765,8 @@ async function refreshAll(force) {
 function renderChrome() {
   const ov = state.overview;
   if (!ov) return;
-  document.getElementById("side-role").textContent = "Admin · " + ov.fleet_name;
+  const myRole = state.me.role || "admin";
+  document.getElementById("side-role").textContent = myRole.charAt(0).toUpperCase() + myRole.slice(1) + " · " + ov.fleet_name;
   const badge = document.getElementById("wait-n");
   const activeMachines = state.machines.filter(m => m.state !== "revoked").length;
   if (activeMachines > 0) {
@@ -1007,6 +1056,11 @@ function renderCreate() {
   updateCreatePreview();
 }
 
+function selectedRuntime() {
+  const b = document.querySelector("#c-runtime button.on");
+  return b ? b.dataset.val : "kiri";
+}
+
 function updateCreatePreview() {
   const name = (document.getElementById("cn").value || "prod-edge").trim();
   const k3s = document.getElementById("c-k3s").checked;
@@ -1014,16 +1068,29 @@ function updateCreatePreview() {
   const free = state.machines.filter(m => m.state === "free" && !m.cluster);
   const cps = free.filter(m => state.createRoles[m.id] === "control-plane");
   const workers = free.filter(m => state.createRoles[m.id] === "worker");
+  const runtime = selectedRuntime();
+  document.getElementById("c-ha-pill").style.display = cps.length >= 3 ? "inline-flex" : "none";
   const lines = [
     `+ cluster   ${name}`,
     `+ mesh      WireGuard peer mesh (${state.overview ? state.overview.mesh_cidr : "100.88.0.0/16"}), cluster-scoped`,
     k3s ? `+ k3s       ${k3sVer} (CSPRNG cluster secret generated by kiri-fleetd)` : `  k3s       disabled`
   ];
+  if (k3s && cps.length >= 3) lines.push(`+ etcd      HA embedded etcd across ${cps.length} control planes (first node runs --cluster-init)`);
+  lines.push(runtime === "containerd" ? "+ runtime   containerd"
+    : !k3s ? "+ runtime   Kiri CRI + Docker Engine (standalone, no Kubernetes)"
+    : "+ runtime   Kiri CRI");
   cps.forEach(m => lines.push(`+ ${m.hostname.padEnd(10)} control plane${k3s ? ", k3s server" : ""} (${m.mesh_ip})`));
   workers.forEach(m => lines.push(`+ ${m.hostname.padEnd(10)} worker${k3s ? ", k3s agent" : ""} (${m.mesh_ip})`));
   if (!cps.length && !workers.length) lines.push("  (select at least one free machine)");
   lines.push("  reboots   none");
   document.getElementById("create-preview").textContent = lines.join("\n");
+}
+
+function runtimeLabel(c) {
+  const e = c.runtime_engine || "kiri";
+  if (e === "containerd") return "containerd";
+  if (e === "auto") return "auto";
+  return c.k3s_enabled ? "Kiri CRI" : "Kiri CRI + Docker";
 }
 
 function renderClusterDetail() {
@@ -1098,7 +1165,7 @@ function renderClusterDetail() {
   container.innerHTML = `
     <div class="crumb"><button data-go="clusters">Clusters</button> / ${esc(c.name)}</div>
     <div class="ph">
-      <div><h2>${esc(c.name)}</h2><p>${c.control_plane.length} control plane, ${c.workers.length} worker${c.workers.length === 1 ? "" : "s"} · ${c.k3s_enabled ? "Kubernetes k3s " + esc(c.k3s_version) : "No Kubernetes"} · desired ${esc(c.desired_image)}</p></div>
+      <div><h2>${esc(c.name)}</h2><p>${c.control_plane.length} control plane, ${c.workers.length} worker${c.workers.length === 1 ? "" : "s"} · ${c.k3s_enabled ? "Kubernetes k3s " + esc(c.k3s_version) : "No Kubernetes"} · runtime ${esc(runtimeLabel(c))} · desired ${esc(c.desired_image)}${c.k3s_enabled && c.control_plane.length >= 3 ? ' <span class="tag ha" style="margin-left:6px">HA etcd</span>' : ""}</p></div>
       <div class="acts">
         <button class="btn" data-download-kubeconfig="${esc(c.name)}"${c.k3s_enabled && c.has_kubeconfig ? "" : " disabled"} title="${c.k3s_enabled ? (c.has_kubeconfig ? "Download the admin kubeconfig" : "Available once the control plane reports in") : "Kubernetes is off for this cluster"}"><svg><use href="#i-dl"/></svg>Download kubeconfig</button>
         <button class="btn btn-p" data-open-upgrade="${esc(c.name)}"${ro && (ro.status === "running" || ro.status === "paused") ? " disabled" : ""} title="${ro && (ro.status === "running" || ro.status === "paused") ? "Finish or stop the current rollout first" : "Start a canary rollout"}">Upgrade Kiri Linux</button>
@@ -1277,6 +1344,54 @@ function renderAccess() {
         <td><button class="btn btn-s" data-export-kiri="${esc(m.id)}">Export mTLS config</button></td>
       </tr>`).join("")
     : '<tr><td colspan="3" class="muted">No approved machines yet.</td></tr>';
+
+  renderUsers();
+  document.getElementById("access-token-rows").innerHTML = tokenRowsHtml();
+}
+
+function tokenRowsHtml() {
+  const now = Math.floor(Date.now() / 1000);
+  const canEdit = state.me.role !== "viewer";
+  return state.tokens.length
+    ? state.tokens.map(t => {
+        const expired = now >= t.expires_epoch_secs;
+        const exhausted = t.max_uses > 0 && t.used_count >= t.max_uses;
+        let st = '<span class="st ok">Active</span>';
+        if (t.revoked) st = '<span class="st bad">Revoked</span>';
+        else if (expired) st = '<span class="st off">Expired</span>';
+        else if (exhausted) st = '<span class="st off">Used up</span>';
+        return `<tr>
+          <td class="mono">${esc(t.prefix)}</td>
+          <td>${esc(t.label)}</td>
+          <td class="mono">${t.used_count}/${t.max_uses}</td>
+          <td>${st}</td>
+          <td>${!t.revoked && canEdit ? `<button class="btn btn-s btn-d" data-revoke-token="${esc(t.id)}">Revoke</button>` : ""}</td>
+        </tr>`;
+      }).join("")
+    : '<tr><td colspan="5" class="muted">No join tokens yet.</td></tr>';
+}
+
+function renderUsers() {
+  const isAdmin = state.me.role === "admin";
+  document.getElementById("users-whoami").textContent = "Signed in as " + state.me.name + " (" + state.me.role + ")";
+  document.getElementById("users-panel").style.display = isAdmin ? "block" : "none";
+  document.getElementById("users-admin-only").style.display = isAdmin ? "none" : "block";
+  const keyEl = document.getElementById("users-new-key");
+  if (state.newUserKey && isAdmin) {
+    keyEl.innerHTML = `<b>API key for ${esc(state.newUserKey.name)} (${esc(state.newUserKey.role)}). Shown once.</b><span class="mono" style="word-break:break-all">${esc(state.newUserKey.token)}</span><button class="btn btn-s" data-copy-user-key="1">Copy</button>`;
+    keyEl.style.display = "flex";
+  } else {
+    keyEl.style.display = "none";
+  }
+  document.getElementById("user-rows").innerHTML = state.users.length
+    ? state.users.map(u => `<tr>
+        <td><b>${esc(u.name)}</b>${u.email ? `<br><span class="muted" style="font-size:11px">${esc(u.email)}</span>` : ""}</td>
+        <td><span class="tag">${esc(u.role)}</span></td>
+        <td class="mono">${esc(u.token_prefix)}...</td>
+        <td>${u.revoked ? '<span class="st bad">Revoked</span>' : '<span class="st ok">Active</span>'}</td>
+        <td>${u.revoked ? "" : `<button class="btn btn-s btn-d" data-revoke-user="${esc(u.id)}">Revoke</button>`}</td>
+      </tr>`).join("")
+    : '<tr><td colspan="5" class="muted">No team users yet. The bootstrap admin token always works.</td></tr>';
 }
 
 function renderPager(el, page, totalPages, from, to, total, noun, onPage) {
@@ -1453,6 +1568,23 @@ document.addEventListener("click", async e => {
       toast("Machine revoked and removed from mesh");
       await refreshAll(true);
     } catch (err) { toast("Revoke failed: " + err.message); }
+    return;
+  }
+
+  const revokeUser = e.target.closest("[data-revoke-user]");
+  if (revokeUser) {
+    try {
+      await api("DELETE", "/api/v1/users/" + encodeURIComponent(revokeUser.dataset.revokeUser));
+      toast("User key revoked");
+      await refreshAll(true);
+    } catch (err) { toast("Revoke failed: " + err.message); }
+    return;
+  }
+
+  if (e.target.closest("[data-copy-user-key]")) {
+    if (state.newUserKey) {
+      navigator.clipboard?.writeText(state.newUserKey.token).then(() => toast("Copied API key")).catch(() => toast("Select and copy manually"));
+    }
     return;
   }
 
@@ -1687,9 +1819,39 @@ document.getElementById("btn-mint-token").addEventListener("click", async () => 
 document.getElementById("cn").addEventListener("input", updateCreatePreview);
 document.getElementById("c-k3s").addEventListener("change", () => {
   document.getElementById("c-k3s-ver-wrap").style.display = document.getElementById("c-k3s").checked ? "block" : "none";
+  if (document.getElementById("c-k3s").checked && selectedRuntime() === "standalone") {
+    document.querySelectorAll("#c-runtime button").forEach(b => b.classList.toggle("on", b.dataset.val === "kiri"));
+  }
   updateCreatePreview();
 });
 document.getElementById("c-k3s-ver").addEventListener("input", updateCreatePreview);
+
+document.getElementById("btn-create-user").addEventListener("click", async () => {
+  const name = document.getElementById("u-name").value.trim();
+  const email = document.getElementById("u-email").value.trim();
+  const role = document.getElementById("u-role").value;
+  if (!name) { toast("Give the user a name"); return; }
+  try {
+    const res = await api("POST", "/api/v1/users", { name, email, role });
+    state.newUserKey = { name: res.user.name, role: res.user.role, token: res.token };
+    document.getElementById("u-name").value = "";
+    document.getElementById("u-email").value = "";
+    toast("API key created for " + res.user.name);
+    await refreshAll(true);
+  } catch (err) { toast("Create failed: " + err.message); }
+});
+
+document.getElementById("c-runtime").addEventListener("click", e => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.val === "standalone") {
+    document.getElementById("c-k3s").checked = false;
+    document.getElementById("c-cont").checked = true;
+    document.getElementById("c-k3s-ver-wrap").style.display = "none";
+  }
+  // The generic [data-seg] handler flips the .on class after this runs; preview on next tick.
+  setTimeout(updateCreatePreview, 0);
+});
 
 document.getElementById("btn-create-cluster").addEventListener("click", async () => {
   const errEl = document.getElementById("create-err");
@@ -1698,6 +1860,8 @@ document.getElementById("btn-create-cluster").addEventListener("click", async ()
   const containers_enabled = document.getElementById("c-cont").checked;
   const k3s_enabled = document.getElementById("c-k3s").checked;
   const k3s_version = document.getElementById("c-k3s-ver").value.trim() || "v1.31.4+k3s1";
+  const runtimeVal = selectedRuntime();
+  const runtime_engine = runtimeVal === "standalone" ? "kiri" : runtimeVal;
   const rbBtn = document.querySelector("#c-rollback button.on");
   const rollback_timeout_secs = parseInt(rbBtn ? rbBtn.dataset.val : "90", 10) || 90;
   const free = state.machines.filter(m => m.state === "free" && !m.cluster);
@@ -1707,7 +1871,7 @@ document.getElementById("btn-create-cluster").addEventListener("click", async ()
   if (!control_plane.length) { errEl.innerHTML = "<b>Pick a control plane.</b><span>Choose at least one free machine as Control plane.</span>"; errEl.style.display = "flex"; return; }
   try {
     const cluster = await api("POST", "/api/v1/clusters", {
-      name, control_plane, workers, containers_enabled, k3s_enabled, k3s_version, rollback_timeout_secs
+      name, control_plane, workers, containers_enabled, k3s_enabled: runtimeVal === "standalone" ? false : k3s_enabled, k3s_version, rollback_timeout_secs, runtime_engine
     });
     state.selectedClusterName = cluster.name;
     control_plane.concat(workers).forEach(id => { delete state.createRoles[id]; });

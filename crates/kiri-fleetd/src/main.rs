@@ -18,6 +18,8 @@ Options:
   --public-url <url>    Controller URL printed in join commands (default: https://<listen>)
   --san <ip-or-dns>     Additional TLS certificate SAN (repeatable)
   --admin-token <tok>   Override admin bearer token instead of reading/creating admin.token
+  --releases-dir <path> OS release artifacts: <path>/<version>/<arch>/manifest.json + bundle.tar.gz
+                        (env: KIRI_RELEASES_DIR)
   -h, --help            Print this help message"
     );
 }
@@ -38,6 +40,9 @@ fn run() -> Result<(), String> {
     let mut public_url: Option<String> = None;
     let mut extra_sans: Vec<String> = Vec::new();
     let mut admin_token_override: Option<String> = None;
+    let mut releases_dir: Option<PathBuf> = std::env::var_os("KIRI_RELEASES_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
 
     let mut i = 0;
     while i < args.len() {
@@ -74,6 +79,10 @@ fn run() -> Result<(), String> {
                 admin_token_override = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--releases-dir" if i + 1 < args.len() => {
+                releases_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             other => {
                 return Err(format!("unknown or incomplete option '{other}' (run with --help)"));
             }
@@ -101,6 +110,7 @@ fn run() -> Result<(), String> {
         controller_url,
         extra_sans,
         admin_token_override,
+        releases_dir: releases_dir.clone(),
     })
     .map_err(|e| format!("failed to initialize FleetStore: {e}"))?;
 
@@ -120,6 +130,9 @@ fn run() -> Result<(), String> {
     println!("  Public URL   : {}", startup.controller_url);
     println!("  kiri.ca_fp   : {}", startup.ca_fingerprint);
     println!("  Admin token  : {}", startup.admin_token_path.display());
+    if let Some(dir) = &releases_dir {
+        println!("  Releases dir : {}", dir.display());
+    }
     println!(
         "  Fleet Console: {}/?token={}",
         startup.controller_url, startup.admin_token

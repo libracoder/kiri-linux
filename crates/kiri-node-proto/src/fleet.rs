@@ -254,6 +254,16 @@ pub struct MachineSyncRequest {
     pub logs: BTreeMap<String, Vec<String>>,
 }
 
+/// Signed/verified OS release bundle metadata served by `kiri-fleetd` for real A/B slot flashing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseArtifact {
+    pub image: String,
+    pub arch: String,
+    pub bundle_path: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MachineSyncResponse {
     pub approved: bool,
@@ -268,6 +278,10 @@ pub struct MachineSyncResponse {
     pub desired_config: Option<NodeConfig>,
     #[serde(default)]
     pub desired_upgrade: Option<String>,
+    #[serde(default)]
+    pub desired_upgrade_artifact: Option<ReleaseArtifact>,
+    #[serde(default)]
+    pub drain_before_reboot: bool,
     #[serde(default)]
     pub confirm_trial: bool,
     pub cluster_name: Option<String>,
@@ -321,6 +335,8 @@ pub struct KiriCluster {
     pub containers_enabled: bool,
     pub k3s_enabled: bool,
     pub k3s_version: String,
+    #[serde(default)]
+    pub runtime_engine: Option<String>,
     pub desired_image: String,
     pub rollback_timeout_secs: u64,
     pub created_epoch_secs: u64,
@@ -342,6 +358,39 @@ pub struct CreateClusterRequest {
     pub k3s_version: String,
     #[serde(default = "default_rollback")]
     pub rollback_timeout_secs: u64,
+    #[serde(default)]
+    pub runtime_engine: Option<String>,
+}
+
+/// Team RBAC user token summary (plaintext token is shown only once on creation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamUserSummary {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub role: String,
+    pub token_prefix: String,
+    pub created_epoch_secs: u64,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateUserRequest {
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default = "default_user_role")]
+    pub role: String,
+}
+
+fn default_user_role() -> String {
+    "operator".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateUserResponse {
+    pub token: String,
+    pub user: TeamUserSummary,
 }
 
 fn default_true() -> bool {
@@ -448,6 +497,8 @@ mod tests {
             desired_config_rev: 3,
             desired_config: None,
             desired_upgrade: None,
+            desired_upgrade_artifact: None,
+            drain_before_reboot: false,
             confirm_trial: false,
             cluster_name: Some("prod".into()),
             cluster_role: Some(ClusterRole::ControlPlane),

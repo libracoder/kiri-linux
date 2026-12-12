@@ -31,12 +31,30 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+const OS_VERSION_PATH: &str = "/etc/kiri/os-version";
+const DEFAULT_OS_VERSION: &str = "Kiri Linux 0.2.0";
+
 fn now_epoch_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Reads the running OS version baked into the booted initramfs/rootfs (`/etc/kiri/os-version`),
+/// falling back to the compile-time `KIRI_OS_VERSION` environment variable if set.
+fn resolve_booted_os_version(path: &Path) -> Option<String> {
+    if let Ok(raw) = fs::read_to_string(path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    option_env!("KIRI_OS_VERSION")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +81,7 @@ pub struct NodeEngine {
     pub break_glass_sessions: BTreeMap<String, BreakGlassSession>,
     pub live_tls: Option<Arc<tls::LiveServerTls>>,
     pub pki_persist_dir: Option<PathBuf>,
+    pub os_version_path: PathBuf,
 }
 
 impl NodeEngine {
@@ -71,7 +90,12 @@ impl NodeEngine {
         let mut containers = ContainerManager::new(store_root.clone());
         containers.reconcile(&config.workloads.containers, false);
         let mut k3s = K3sManager::new(store_root.clone(), config.node.hostname.clone());
-        k3s.reconcile(&config.workloads.kubernetes, &config.node.hostname, false);
+        k3s.reconcile_runtime_and_k3s(
+            &config.workloads.runtime,
+            &config.workloads.kubernetes,
+            &config.node.hostname,
+            false,
+        );
         Self {
             config,
             previous_config: None,
@@ -89,6 +113,7 @@ impl NodeEngine {
             break_glass_sessions: BTreeMap::new(),
             live_tls: None,
             pki_persist_dir: None,
+            os_version_path: PathBuf::from(OS_VERSION_PATH),
         }
     }
 
@@ -100,10 +125,20 @@ impl NodeEngine {
         self.containers = ContainerManager::new(store_root.clone());
         self.k3s = K3sManager::new(store_root, self.config.node.hostname.clone());
         // Load persistent A/B boot metadata, evaluate trial-boot watchdog, and mount active read-only slot.
-        let mut ab = AbManager::load_or_init(boot_dir, &self.config.node.image);
+        let booted_os = resolve_booted_os_version(&self.os_version_path);
+        let default_img = booted_os
+            .as_deref()
+            .or_else(|| {
+                let img = self.config.node.image.trim();
+                if img.is_empty() { None } else { Some(img) }
+            })
+            .unwrap_or(DEFAULT_OS_VERSION);
+        let mut ab = AbManager::load_or_init(boot_dir, default_img);
         let rolled_back = ab.on_boot();
         self.active_slot = ab.active_slot();
-        if !ab.active_image().is_empty() {
+        if let Some(os_ver) = booted_os {
+            self.config.node.image = os_ver;
+        } else if !ab.active_image().is_empty() {
             self.config.node.image = ab.active_image().to_string();
         }
         if ab.is_trial() {
@@ -120,8 +155,26 @@ impl NodeEngine {
         self.ab = Some(ab);
         // Mark workloads configured immediately; actual pulls/starts run asynchronously after listeners bind.
         self.containers.reconcile(&self.config.workloads.containers, false);
-        self.k3s.reconcile(&self.config.workloads.kubernetes, &self.config.node.hostname, false);
+        self.k3s.reconcile_runtime_and_k3s(
+            &self.config.workloads.runtime,
+            &self.config.workloads.kubernetes,
+            &self.config.node.hostname,
+            false,
+        );
         self
+    }
+
+    /// Returns the running OS image string, preferring `/etc/kiri/os-version` (trimmed),
+    /// then compile-time `KIRI_OS_VERSION`, then the active node config image, and finally
+    /// `DEFAULT_OS_VERSION`.
+    pub fn active_image(&self) -> String {
+        if let Some(os_ver) = resolve_booted_os_version(&self.os_version_path) {
+            return os_ver;
+        }
+        if !self.config.node.image.trim().is_empty() {
+            return self.config.node.image.clone();
+        }
+        DEFAULT_OS_VERSION.to_string()
     }
 
     fn append_audit(&self, entry: &str) {
@@ -192,13 +245,11 @@ impl NodeEngine {
                 detail: format!("{} vCPU · {} MiB · {}", vm.vcpus, vm.memory_mib, vm.image),
             });
         }
-        if let Some(k8s) = self.k3s.status() {
-            workloads.push(k8s);
-        }
+        workloads.extend(self.k3s.workloads());
 
         NodeStatus {
             hostname: self.config.node.hostname.clone(),
-            image: self.config.node.image.clone(),
+            image: self.active_image(),
             active_slot: self.active_slot,
             boot_state: self.boot_state.clone(),
             config_revision: self.revision,
@@ -306,7 +357,12 @@ impl NodeEngine {
                     self.revision += 1;
                     self.persist_config();
                     self.containers.reconcile(&self.config.workloads.containers, self.execute_workloads);
-                    self.k3s.reconcile(&self.config.workloads.kubernetes, &self.config.node.hostname, self.execute_workloads);
+                    self.k3s.reconcile_runtime_and_k3s(
+                        &self.config.workloads.runtime,
+                        &self.config.workloads.kubernetes,
+                        &self.config.node.hostname,
+                        self.execute_workloads,
+                    );
                 }
                 Response::Applied {
                     revision: self.revision,
@@ -678,18 +734,21 @@ fn main() {
         let hud_ref = Arc::clone(&fleet_hud);
         std::thread::spawn(move || {
             pid1::sync_clock_sntp();
-            let (k8s_spec, k8s_host, k8s_store, exec) = {
+            let (k8s_spec, k8s_store, exec) = {
                 let mut guard = sup.lock().unwrap();
                 let desired = guard.config.workloads.containers.clone();
                 let exec = guard.execute_workloads;
                 guard.containers.reconcile(&desired, exec);
+                let rt_spec = guard.config.workloads.runtime.clone();
                 let k8s_spec = guard.config.workloads.kubernetes.clone();
                 let k8s_host = guard.config.node.hostname.clone();
                 let k8s_store = guard.store_root.clone();
                 if k8s_spec.enabled && exec {
                     guard.k3s.mark_downloading(&k8s_spec, &k8s_host);
+                } else if exec {
+                    guard.k3s.reconcile_runtime_and_k3s(&rt_spec, &k8s_spec, &k8s_host, true);
                 }
-                (k8s_spec, k8s_host, k8s_store, exec)
+                (k8s_spec, k8s_store, exec)
             };
             // Prepare k3s binary outside the NodeEngine mutex so mTLS RPCs stay responsive during download.
             if k8s_spec.enabled && exec {
@@ -697,7 +756,10 @@ fn main() {
                 match k3s::prepare_binary(&k8s_store, ver) {
                     Ok(_) => {
                         let mut guard = sup.lock().unwrap();
-                        guard.k3s.reconcile(&k8s_spec, &k8s_host, true);
+                        let cur_rt = guard.config.workloads.runtime.clone();
+                        let cur_k8s = guard.config.workloads.kubernetes.clone();
+                        let cur_host = guard.config.node.hostname.clone();
+                        guard.k3s.reconcile_runtime_and_k3s(&cur_rt, &cur_k8s, &cur_host, true);
                     }
                     Err(e) => {
                         let mut guard = sup.lock().unwrap();
@@ -857,5 +919,67 @@ image = "nginx:alpine"
             Response::BreakGlassGranted { expires_in_secs, .. } => assert_eq!(expires_in_secs, 900),
             other => panic!("unexpected response: {other:?}"),
         }
+    }
+
+    #[test]
+    fn standalone_runtime_reports_cri_workload_and_logs_without_kubernetes() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let tmp_store = std::env::temp_dir().join(format!("kiri-initd-standalone-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(tmp_store.join("logs")).unwrap();
+        fs::write(tmp_store.join("logs/kiri-cri.log"), "line1\nline2\n").unwrap();
+
+        let mut engine = NodeEngine::new(sample_cfg());
+        engine.store_root = tmp_store.clone();
+        engine.k3s = K3sManager::new(tmp_store.clone(), engine.config.node.hostname.clone());
+
+        let mut desired = sample_cfg();
+        desired.workloads.kubernetes.enabled = false;
+        desired.workloads.runtime.docker_api = true;
+
+        let resp = engine.handle(Request::ApplyConfig { desired, dry_run: false });
+        assert!(matches!(resp, Response::Applied { revision: 2, .. }));
+
+        let st = engine.status();
+        let cri = st
+            .workloads
+            .iter()
+            .find(|w| w.name == "kiri-cri")
+            .expect("kiri-cri workload present when kubernetes is disabled");
+        assert_eq!(cri.kind, "cri");
+        assert_eq!(cri.detail, "socket=unix:///run/kiri/cri.sock mode=standalone");
+        assert!(!st.workloads.iter().any(|w| w.name == "kubernetes"));
+
+        let logs = engine.handle(Request::GetLogs {
+            name: "kiri-cri".into(),
+            tail: 10,
+        });
+        match logs {
+            Response::Logs { name, lines } => {
+                assert_eq!(name, "kiri-cri");
+                assert_eq!(lines, vec!["line1", "line2"]);
+            }
+            other => panic!("unexpected logs response: {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&tmp_store);
+    }
+
+    #[test]
+    fn active_image_reads_os_version_file_when_present() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let ver_path = std::env::temp_dir().join(format!("kiri-os-version-{}-{nanos}", std::process::id()));
+        fs::write(&ver_path, "Kiri Linux 0.2.1\n").unwrap();
+
+        let mut cfg = sample_cfg();
+        cfg.node.image = "Kiri Linux 0.2.0".into();
+        let mut engine = NodeEngine::new(cfg);
+        engine.os_version_path = ver_path.clone();
+
+        assert_eq!(engine.active_image(), "Kiri Linux 0.2.1");
+        assert_eq!(engine.status().image, "Kiri Linux 0.2.1");
+
+        // Removing the file falls back to the configured image.
+        let _ = fs::remove_file(&ver_path);
+        assert_eq!(engine.active_image(), "Kiri Linux 0.2.0");
     }
 }

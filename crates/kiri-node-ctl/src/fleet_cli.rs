@@ -6,7 +6,8 @@
 
 use kiri_node_config::NodeConfig;
 use kiri_node_proto::fleet::{
-    AuditEvent, CreateTokenResponse, ExportKiriConfigResponse, FleetOverview, JoinTokenSummary, KiriCluster, KiriMachine,
+    AuditEvent, CreateTokenResponse, CreateUserResponse, ExportKiriConfigResponse, FleetOverview, JoinTokenSummary, KiriCluster,
+    KiriMachine, ReleaseArtifact, TeamUserSummary,
 };
 use kiri_node_proto::tls;
 use serde::Serialize;
@@ -577,6 +578,31 @@ pub fn clusters_table(clusters: &[KiriCluster]) -> String {
     render_table(&["NAME", "CONTROL PLANE", "WORKERS", "K3S", "IMAGE", "KUBECONFIG", "ROLLOUT"], &rows)
 }
 
+pub fn users_table(users: &[TeamUserSummary]) -> String {
+    let rows: Vec<Vec<String>> = users
+        .iter()
+        .map(|u| {
+            vec![
+                u.id.clone(),
+                u.name.clone(),
+                dash(Some(&u.email)),
+                u.role.clone(),
+                u.token_prefix.clone(),
+                if u.revoked { "revoked".into() } else { "active".into() },
+            ]
+        })
+        .collect();
+    render_table(&["ID", "NAME", "EMAIL", "ROLE", "KEY", "STATE"], &rows)
+}
+
+pub fn releases_table(releases: &[ReleaseArtifact]) -> String {
+    let rows: Vec<Vec<String>> = releases
+        .iter()
+        .map(|r| vec![r.image.clone(), r.arch.clone(), r.size_bytes.to_string(), r.sha256.chars().take(16).collect()])
+        .collect();
+    render_table(&["IMAGE", "ARCH", "SIZE", "SHA256"], &rows)
+}
+
 pub fn tokens_table(tokens: &[JoinTokenSummary]) -> String {
     let rows: Vec<Vec<String>> = tokens
         .iter()
@@ -650,6 +676,10 @@ const VALUE_FLAGS: &[&str] = &[
     "--k3s-version",
     "--rollback-timeout",
     "--tail",
+    "--runtime",
+    "--name",
+    "--email",
+    "--role",
 ];
 const BOOL_FLAGS: &[&str] = &["--json", "--auto-approve", "--no-k8s"];
 
@@ -741,13 +771,19 @@ pub fn fleet_usage() -> &'static str {
   kirictl fleet config apply <machine-id> <file.toml> [--json]
   kirictl fleet config export <machine-id> --out <dir> [--json]
   kirictl fleet cluster create <name> --control-plane <id1[,id2]> [--workers <id3[,id4]>]
-                               [--k3s-version <ver>] [--no-k8s] [--rollback-timeout <secs>] [--json]
+                               [--runtime <auto|kiri|containerd>] [--k3s-version <ver>] [--no-k8s]
+                               [--rollback-timeout <secs>] [--json]
+                               (3 or more control planes form an HA etcd cluster)
   kirictl fleet cluster list [--json]
   kirictl fleet cluster delete <name>
   kirictl fleet cluster upgrade <name> <target-image> [--json]
   kirictl fleet cluster rollout-abort <name> [--json]
   kirictl fleet cluster rollout-retry <name> <machine-id> [--json]
   kirictl fleet cluster kubeconfig <name> [--out <path>]
+  kirictl fleet users list [--json]
+  kirictl fleet users create --name <name> [--email <email>] [--role admin|operator|viewer] [--json]
+  kirictl fleet users revoke <id> [--json]
+  kirictl fleet releases [--json]
   kirictl fleet audit [--tail <n>] [--json]
 
   Every fleet command takes --fleet, --ca-fp and --admin-token, which override the env vars
@@ -914,6 +950,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             if a.flag("--no-k8s") {
                 body["k3s_enabled"] = false.into();
             }
+            if let Some(rt) = a.value("--runtime") {
+                let rt = rt.trim().to_ascii_lowercase();
+                if !matches!(rt.as_str(), "auto" | "kiri" | "containerd") {
+                    return Err(format!("invalid --runtime '{rt}' (use auto, kiri or containerd)"));
+                }
+                body["runtime_engine"] = rt.into();
+            }
             if let Some(t) = a.num::<u64>("--rollback-timeout")? {
                 body["rollback_timeout_secs"] = t.into();
             }
@@ -978,6 +1021,54 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     so.write_all(&r.body).and_then(|_| so.flush()).map_err(|e| e.to_string())?;
                 }
             }
+            Ok(())
+        }
+        ["users", "list"] => {
+            let r = client.get("users")?;
+            if json {
+                return print_json_body(&r);
+            }
+            print!("{}", users_table(&r.json::<Vec<TeamUserSummary>>()?));
+            Ok(())
+        }
+        ["users", "create"] => {
+            let name = a.value("--name").ok_or("usage: kirictl fleet users create --name <name> [--email <email>] [--role admin|operator|viewer]")?;
+            let mut body = serde_json::json!({ "name": name });
+            if let Some(e) = a.value("--email") {
+                body["email"] = e.into();
+            }
+            if let Some(role) = a.value("--role") {
+                let role = role.trim().to_ascii_lowercase();
+                if !matches!(role.as_str(), "admin" | "operator" | "viewer") {
+                    return Err(format!("invalid --role '{role}' (use admin, operator or viewer)"));
+                }
+                body["role"] = role.into();
+            }
+            let r = client.post("users", &body)?;
+            if json {
+                return print_json_body(&r);
+            }
+            let c: CreateUserResponse = r.json()?;
+            println!("API key for {} (shown once): {}", c.user.name, c.token);
+            println!("  id:    {}", c.user.id);
+            println!("  role:  {}", c.user.role);
+            println!("  email: {}", dash(Some(&c.user.email)));
+            Ok(())
+        }
+        ["users", "revoke", id] => {
+            let r = client.delete(&format!("users/{}", encode_segment(id)))?;
+            if json {
+                return print_json_body(&r);
+            }
+            println!("Revoked user {id}");
+            Ok(())
+        }
+        ["releases"] => {
+            let r = client.get("releases")?;
+            if json {
+                return print_json_body(&r);
+            }
+            print!("{}", releases_table(&r.json::<Vec<ReleaseArtifact>>()?));
             Ok(())
         }
         ["audit"] => {
@@ -1306,6 +1397,7 @@ mod tests {
             containers_enabled: true,
             k3s_enabled: true,
             k3s_version: "v1.31.4+k3s1".into(),
+            runtime_engine: None,
             desired_image: "img:2".into(),
             rollback_timeout_secs: 90,
             created_epoch_secs: 0,
@@ -1338,6 +1430,47 @@ mod tests {
         assert_eq!(lines[0], "NAME  CONTROL PLANE  WORKERS  K3S           IMAGE  KUBECONFIG  ROLLOUT");
         assert_eq!(lines[1], "prod  km-1,km-2      -        v1.31.4+k3s1  img:2  yes         paused 1/2 -> img:2");
         assert_eq!(lines[2], "edge  km-1,km-2      km-3     off           img:2  no          -");
+    }
+
+    #[test]
+    fn users_releases_and_runtime_flags_parse_and_render() {
+        let a = FleetArgs::parse(
+            &["users", "create", "--name", "Ada", "--email=ada@example.com", "--role", "viewer", "--runtime", "kiri"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(a.pos, vec!["users", "create"]);
+        assert_eq!(a.value("--name"), Some("Ada"));
+        assert_eq!(a.value("--email"), Some("ada@example.com"));
+        assert_eq!(a.value("--role"), Some("viewer"));
+        assert_eq!(a.value("--runtime"), Some("kiri"));
+
+        let t = users_table(&[TeamUserSummary {
+            id: "usr_1".into(),
+            name: "Ada".into(),
+            email: String::new(),
+            role: "viewer".into(),
+            token_prefix: "kfu_ab12".into(),
+            created_epoch_secs: 0,
+            revoked: false,
+        }]);
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines[0], "ID     NAME  EMAIL  ROLE    KEY       STATE");
+        assert_eq!(lines[1], "usr_1  Ada   -      viewer  kfu_ab12  active");
+
+        let r = releases_table(&[ReleaseArtifact {
+            image: "Kiri Linux 0.2.1".into(),
+            arch: "x86_64".into(),
+            bundle_path: "/v1/releases/0.2.1/x86_64/bundle.tar.gz".into(),
+            sha256: "0123456789abcdef0123456789abcdef".into(),
+            size_bytes: 42,
+        }]);
+        assert!(r.lines().nth(1).unwrap().contains("0123456789abcdef"));
+        assert!(fleet_usage().contains("--runtime <auto|kiri|containerd>"));
+        assert!(fleet_usage().contains("users create"));
+        assert!(fleet_usage().contains("kirictl fleet releases"));
     }
 
     #[test]

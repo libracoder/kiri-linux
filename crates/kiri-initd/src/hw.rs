@@ -17,6 +17,38 @@ pub const LABEL_BOOT: &str = "KIRI_BOOT";
 pub const LABEL_ROOT_A: &str = "ROOT_A";
 pub const LABEL_ROOT_B: &str = "ROOT_B";
 pub const LABEL_STATE: &str = "KIRI_STATE";
+/// GPT names an EFI system partition commonly carries. Used for the boot partition only when no
+/// partition is named `KIRI_BOOT` (matched without regard to case).
+pub const EFI_LABELS: &[&str] = &["EFI", "ESP", "EFI System", "EFI system partition", "EFI-SYSTEM"];
+
+/// Kernel modules a cloud or bare-metal node needs (Hetzner `virtio_scsi` disks, FAT32 ESP,
+/// k3s networking, dm-crypt and dm-verity), loaded when present under `/lib/modules`.
+pub const CLOUD_MODULES: &[&str] = &[
+    "scsi_mod", "sd_mod", "virtio_scsi", "virtio_blk", "virtio_net", "fat", "vfat", "nls_cp437", "nls_iso8859-1", "ext4",
+    "overlay", "wireguard", "vxlan", "bridge", "br_netfilter", "veth", "tun", "nf_tables", "ip_tables", "iptable_filter",
+    "iptable_nat", "nf_conntrack", "xt_MASQUERADE", "xt_conntrack", "xt_comment", "xt_mark", "xt_addrtype", "dm_mod",
+    "dm_crypt", "dm_verity",
+];
+
+/// Helpers the modules above depend on. Loaded first when present so dependency order works
+/// without `modules.dep`.
+const CLOUD_MODULE_DEPS: &[&str] = &[
+    "crc16", "crc32c_generic", "libcrc32c", "mbcache", "jbd2", "x_tables", "nf_defrag_ipv4", "nf_defrag_ipv6", "nf_nat",
+    "udp_tunnel", "ip6_udp_tunnel", "llc", "stp", "dm_bufio", "virtio", "virtio_ring", "virtio_pci",
+];
+
+/// Partition nodes probed for filesystem labels when sysfs gives no GPT names: SATA/SCSI
+/// (Hetzner `virtio_scsi` shows up as `/dev/sda`), virtio, Xen, NVMe and eMMC.
+fn label_probe_candidates() -> Vec<String> {
+    let mut out = Vec::new();
+    for disk in ["sda", "sdb", "sdc", "sdd", "vda", "vdb", "vdc", "vdd", "xvda", "xvdb"] {
+        out.extend((1..=8).map(|n| format!("/dev/{disk}{n}")));
+    }
+    for disk in ["nvme0n1", "nvme1n1", "mmcblk0", "mmcblk1"] {
+        out.extend((1..=8).map(|n| format!("/dev/{disk}p{n}")));
+    }
+    out
+}
 
 /// Whole-disk device nodes used when no labelled partition is found (older images).
 const LEGACY_DISKS: [&str; 3] = ["/dev/vda", "/dev/sda", "/dev/nvme0n1"];
@@ -36,6 +68,9 @@ pub struct DiscoveredDisks {
     pub root_b: Option<String>,
     pub state_part: Option<String>,
     pub fallback_disk: Option<String>,
+    /// A partition with an EFI system partition name. Also used as `boot_part` when no
+    /// `KIRI_BOOT` partition exists.
+    pub efi_part: Option<String>,
 }
 
 /// Reads `DEVNAME` and `PARTNAME` from the text of a `/sys/class/block/*/uevent` file.
@@ -70,13 +105,87 @@ fn assign_partitions(parts: &[(String, String)]) -> DiscoveredDisks {
             LABEL_ROOT_A => &mut disks.root_a,
             LABEL_ROOT_B => &mut disks.root_b,
             LABEL_STATE => &mut disks.state_part,
+            other if EFI_LABELS.iter().any(|l| l.eq_ignore_ascii_case(other)) => &mut disks.efi_part,
             _ => continue,
         };
         if slot.is_none() {
+            let dev = dev.strip_prefix("/dev/").unwrap_or(dev);
             *slot = Some(format!("/dev/{dev}"));
         }
     }
+    if disks.boot_part.is_none() {
+        disks.boot_part = disks.efi_part.clone();
+    }
     disks
+}
+
+/// Reads the filesystem label and type from the first 2 KiB of a partition: ext2/3/4 (label at
+/// superblock offset 120) or FAT12/16/32 (volume label in the boot sector). Returns
+/// `(label, "ext4" | "vfat")`, or `None` for other or unlabelled filesystems.
+pub fn parse_fs_label(head: &[u8]) -> Option<(String, &'static str)> {
+    let clean = |raw: &[u8]| {
+        let s: String = raw.iter().take_while(|b| **b != 0).map(|b| *b as char).collect();
+        let s = s.trim().to_string();
+        (!s.is_empty() && s != "NO NAME").then_some(s)
+    };
+    if head.len() >= 1024 + 136 && head[1024 + 56] == 0x53 && head[1024 + 57] == 0xEF {
+        return clean(&head[1024 + 120..1024 + 136]).map(|l| (l, "ext4"));
+    }
+    if head.len() >= 512 && head[510] == 0x55 && head[511] == 0xAA {
+        if &head[82..87] == b"FAT32" {
+            return clean(&head[71..82]).map(|l| (l, "vfat"));
+        }
+        if &head[54..59] == b"FAT16" || &head[54..59] == b"FAT12" {
+            return clean(&head[43..54]).map(|l| (l, "vfat"));
+        }
+    }
+    None
+}
+
+/// Filesystem type found on `dev` by its superblock (`"ext4"` or `"vfat"`), if readable.
+pub fn probe_fs_type(dev: &str) -> Option<&'static str> {
+    let head = read_head(dev)?;
+    if head.len() >= 1024 + 58 && head[1024 + 56] == 0x53 && head[1024 + 57] == 0xEF {
+        return Some("ext4");
+    }
+    if head.len() >= 512 && head[510] == 0x55 && head[511] == 0xAA && (&head[82..87] == b"FAT32" || &head[54..57] == b"FAT") {
+        return Some("vfat");
+    }
+    None
+}
+
+fn read_head(dev: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut head = vec![0u8; 2048];
+    let mut f = fs::File::open(dev).ok()?;
+    let mut filled = 0;
+    while filled < head.len() {
+        match f.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return None,
+        }
+    }
+    head.truncate(filled);
+    Some(head)
+}
+
+/// Finds Kiri partitions by filesystem label (`mkfs.vfat -n KIRI_BOOT`, `mkfs.ext4 -L
+/// KIRI_STATE`) on the usual partition nodes. Used when sysfs has no GPT partition names.
+fn scan_fs_labels() -> Vec<(String, String)> {
+    let mut parts = Vec::new();
+    if !cfg!(target_os = "linux") {
+        return parts;
+    }
+    for dev in label_probe_candidates() {
+        if !Path::new(&dev).exists() {
+            continue;
+        }
+        if let Some((label, _)) = read_head(&dev).as_deref().and_then(parse_fs_label) {
+            parts.push((dev, label));
+        }
+    }
+    parts
 }
 
 /// The first legacy whole-disk node that exists, in the order of `LEGACY_DISKS`.
@@ -107,6 +216,14 @@ fn scan_partition_uevents() -> Vec<(String, String)> {
 /// than Linux every field is `None`.
 pub fn discover_gpt_partitions() -> DiscoveredDisks {
     let mut disks = assign_partitions(&scan_partition_uevents());
+    if disks.boot_part.is_none() || disks.state_part.is_none() {
+        let by_fs = assign_partitions(&scan_fs_labels());
+        disks.boot_part = disks.boot_part.or(by_fs.boot_part);
+        disks.state_part = disks.state_part.or(by_fs.state_part);
+        disks.root_a = disks.root_a.or(by_fs.root_a);
+        disks.root_b = disks.root_b.or(by_fs.root_b);
+        disks.efi_part = disks.efi_part.or(by_fs.efi_part);
+    }
     if cfg!(target_os = "linux") {
         disks.fallback_disk = legacy_fallback(|path| Path::new(path).exists());
     }
@@ -220,6 +337,86 @@ pub fn load_kernel_modules(dir: &Path) -> usize {
             Ok(false) => eprintln!("hw: already loaded {}", path.display()),
             Err(err) => eprintln!("hw: could not load {}: {err}", path.display()),
         }
+    }
+    loaded
+}
+
+/// Module name for a module file name: `nls_iso8859-1.ko.gz` -> `nls_iso8859_1`. Only `.ko` and
+/// `.ko.gz` count, since those are the formats this loader can read.
+pub fn module_name_from_file(file_name: &str) -> Option<String> {
+    let stem = file_name.strip_suffix(".ko.gz").or_else(|| file_name.strip_suffix(".ko"))?;
+    (!stem.is_empty()).then(|| stem.replace('-', "_"))
+}
+
+/// Indexes every loadable module file under `dir` (searched to depth 6, so both a flat
+/// `/lib/modules` and `/lib/modules/<release>/kernel/...` work) by normalized module name.
+fn index_module_files(dir: &Path) -> std::collections::BTreeMap<String, PathBuf> {
+    let mut index = std::collections::BTreeMap::new();
+    let mut stack = vec![(dir.to_path_buf(), 0u32)];
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else { continue };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ft.is_dir() && depth < 6 {
+                stack.push((path, depth + 1));
+            } else if ft.is_file()
+                && let Some(name) = module_name_from_file(&entry.file_name().to_string_lossy())
+            {
+                index.entry(name).or_insert(path);
+            }
+        }
+    }
+    index
+}
+
+/// Loads each named module found under `dir`, best effort. Names may use `-` or `_`. Modules
+/// already present in `/sys/module` are skipped. Failures are retried for a few passes so that
+/// dependency order does not matter, then reported and ignored: a missing module never fails
+/// boot. Returns how many were loaded now. Always `0` off Linux.
+pub fn load_named_modules(dir: &Path, names: &[&str]) -> usize {
+    if !cfg!(target_os = "linux") {
+        return 0;
+    }
+    let index = index_module_files(dir);
+    let mut pending: Vec<(String, PathBuf)> = Vec::new();
+    for raw in CLOUD_MODULE_DEPS.iter().chain(names.iter()) {
+        let name = raw.replace('-', "_");
+        if Path::new("/sys/module").join(&name).exists() || pending.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
+        match index.get(&name) {
+            Some(path) => pending.push((name, path.clone())),
+            None if names.contains(raw) => eprintln!("hw: module {raw} not on this image (built in or not needed)"),
+            None => {}
+        }
+    }
+    let mut loaded = 0;
+    let mut errors: Vec<(String, String)> = Vec::new();
+    for _pass in 0..4 {
+        let before = pending.len();
+        let mut retry = Vec::new();
+        errors.clear();
+        for (name, path) in pending {
+            match load_module_file(&path) {
+                Ok(true) => {
+                    eprintln!("hw: loaded {name}");
+                    loaded += 1;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    errors.push((name.clone(), err.to_string()));
+                    retry.push((name, path));
+                }
+            }
+        }
+        pending = retry;
+        if pending.is_empty() || pending.len() == before {
+            break;
+        }
+    }
+    for (name, err) in &errors {
+        eprintln!("hw: could not load {name}: {err}");
     }
     loaded
 }
@@ -432,5 +629,80 @@ mod tests {
     #[test]
     fn load_kernel_modules_on_missing_dir_loads_nothing() {
         assert_eq!(load_kernel_modules(Path::new("/nonexistent/kiri-modules")), 0);
+    }
+
+    #[test]
+    fn efi_partition_is_the_boot_fallback_and_kiri_boot_wins() {
+        let only_efi = vec![("sda1".to_string(), "EFI System".to_string()), ("sda2".to_string(), "KIRI_STATE".to_string())];
+        let d = assign_partitions(&only_efi);
+        assert_eq!(d.boot_part.as_deref(), Some("/dev/sda1"));
+        assert_eq!(d.efi_part.as_deref(), Some("/dev/sda1"));
+        assert_eq!(d.state_part.as_deref(), Some("/dev/sda2"));
+
+        let both = vec![("nvme0n1p1".to_string(), "esp".to_string()), ("nvme0n1p2".to_string(), "KIRI_BOOT".to_string())];
+        let d = assign_partitions(&both);
+        assert_eq!(d.boot_part.as_deref(), Some("/dev/nvme0n1p2"));
+        assert_eq!(d.efi_part.as_deref(), Some("/dev/nvme0n1p1"));
+    }
+
+    #[test]
+    fn fs_label_pairs_with_dev_prefix_are_not_doubled() {
+        let parts = vec![("/dev/sda1".to_string(), "KIRI_BOOT".to_string())];
+        assert_eq!(assign_partitions(&parts).boot_part.as_deref(), Some("/dev/sda1"));
+    }
+
+    #[test]
+    fn fs_label_reads_fat32_and_ext4_superblocks() {
+        let mut fat = vec![0u8; 2048];
+        fat[71..82].copy_from_slice(b"KIRI_BOOT  ");
+        fat[82..90].copy_from_slice(b"FAT32   ");
+        fat[510] = 0x55;
+        fat[511] = 0xAA;
+        assert_eq!(parse_fs_label(&fat), Some(("KIRI_BOOT".to_string(), "vfat")));
+
+        let mut ext = vec![0u8; 2048];
+        ext[1024 + 56] = 0x53;
+        ext[1024 + 57] = 0xEF;
+        ext[1024 + 120..1024 + 130].copy_from_slice(b"KIRI_STATE");
+        assert_eq!(parse_fs_label(&ext), Some(("KIRI_STATE".to_string(), "ext4")));
+
+        let mut unnamed = fat.clone();
+        unnamed[71..82].copy_from_slice(b"NO NAME    ");
+        assert_eq!(parse_fs_label(&unnamed), None);
+        assert_eq!(parse_fs_label(&[0u8; 2048]), None);
+        assert_eq!(parse_fs_label(&[]), None);
+    }
+
+    #[test]
+    fn label_probe_covers_hetzner_virtio_and_nvme_nodes() {
+        let c = label_probe_candidates();
+        for dev in ["/dev/sda1", "/dev/sdd8", "/dev/vda1", "/dev/nvme0n1p1", "/dev/nvme0n1p2"] {
+            assert!(c.iter().any(|d| d == dev), "{dev} should be probed");
+        }
+    }
+
+    #[test]
+    fn module_names_normalize_dashes_and_extensions() {
+        assert_eq!(module_name_from_file("nls_iso8859-1.ko").as_deref(), Some("nls_iso8859_1"));
+        assert_eq!(module_name_from_file("virtio_scsi.ko.gz").as_deref(), Some("virtio_scsi"));
+        assert_eq!(module_name_from_file("xt_MASQUERADE.ko").as_deref(), Some("xt_MASQUERADE"));
+        assert_eq!(module_name_from_file("dm-verity.ko.zst"), None);
+        assert_eq!(module_name_from_file(".ko"), None);
+        assert!(CLOUD_MODULES.contains(&"virtio_scsi") && CLOUD_MODULES.contains(&"dm_verity"));
+    }
+
+    #[test]
+    fn module_index_finds_nested_release_trees() {
+        let dir = std::env::temp_dir().join(format!("kiri-hw-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let nested = dir.join("6.8.0/kernel/drivers/scsi");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("virtio_scsi.ko"), b"x").unwrap();
+        fs::write(dir.join("nls_iso8859-1.ko.gz"), b"x").unwrap();
+        let index = index_module_files(&dir);
+        assert_eq!(index.get("virtio_scsi"), Some(&nested.join("virtio_scsi.ko")));
+        assert!(index.contains_key("nls_iso8859_1"));
+        assert_eq!(load_named_modules(Path::new("/nonexistent/kiri-modules"), CLOUD_MODULES), 0);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

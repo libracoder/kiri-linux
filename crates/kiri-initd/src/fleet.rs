@@ -15,11 +15,12 @@ use crate::netlink::{self, WgPeerConfig};
 use crate::console;
 use crate::{NodeEngine, k3s, x25519};
 use kiri_node_config::NodeConfig;
+use crate::ab;
 use kiri_node_proto::fleet::{
     MachineContainer, MachineJoinRequest, MachineJoinResponse, MachineSyncRequest,
-    MachineSyncResponse, MeshPeer, pairing_code, sha256_hex,
+    MachineSyncResponse, MeshPeer, ReleaseArtifact, pairing_code, sha256_hex,
 };
-use kiri_node_proto::{ClientRole, Request, tls};
+use kiri_node_proto::{ClientRole, Request, Slot, tls};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::{ClientConnection, StreamOwned};
 use serde::Serialize;
@@ -28,14 +29,24 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const WG_IFACE: &str = "wg0";
+/// Where the boot partition (`KIRI_BOOT`) is mounted.
+const BOOT_MOUNT: &str = "/boot/kiri";
+/// Release bundles larger than this are refused while downloading.
+const BUNDLE_MAX_BYTES: u64 = 2 << 30;
+/// Wait before retrying a release bundle that failed to download or verify.
+const FLASH_RETRY: Duration = Duration::from_secs(60);
+/// Upper bound for each `kubectl cordon/drain/uncordon` call.
+const KUBECTL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Kubeconfigs `kubectl` may use, in order.
+const KUBECONFIGS: &[&str] = &["/etc/rancher/k3s/k3s.yaml", "/var/lib/kiri/k3s/k3s.yaml"];
 
 /// Effective fleet bootstrap settings merged from `/proc/cmdline` and `[fleet]` in `node.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,6 +451,23 @@ pub fn spawn_agent(
             .filter(|s| !s.is_empty());
         let mut last_peers: Option<Vec<MeshPeer>> = None;
         let mut last_staged_upgrade: Option<String> = None;
+        let mut last_flash_failure: Option<(String, Instant)> = None;
+        let mut last_uncordon_try: Option<Instant> = None;
+        let flashed_marker = fleet_dir.join("flashed-upgrade");
+        let failed_marker = fleet_dir.join("failed-upgrade");
+        let drained_marker = fleet_dir.join("drained-for-upgrade");
+
+        // A bundle flashed before the last reboot that came back rolled back is not retried
+        // automatically, or a broken release would flash and reboot the node forever.
+        {
+            let rolled_back = engine.lock().unwrap().ab.as_ref().is_some_and(|ab| ab.rolled_back_on_boot());
+            if rolled_back && let Ok(img) = fs::read_to_string(&flashed_marker) {
+                let img = img.trim().to_string();
+                eprintln!("fleet: upgrade {img} rolled back on boot; it will not be flashed again automatically");
+                let _ = write_atomic_text(&failed_marker, &img, false);
+            }
+            let _ = fs::remove_file(&flashed_marker);
+        }
 
         // If already joined from a prior boot, bring wg0 up right away before first sync.
         if let Some(ip_str) = &last_mesh_ip
@@ -714,18 +742,68 @@ pub fn spawn_agent(
                         && let Some(target_img) = resp.desired_upgrade
                         && last_staged_upgrade.as_deref() != Some(target_img.as_str())
                     {
-                        let stg = {
-                            let mut guard = engine.lock().unwrap();
-                            guard.handle_as(
-                                ClientRole::Admin,
-                                "kiri-fleetd",
-                                Request::StageUpgrade {
-                                    oci_ref: target_img.clone(),
-                                },
-                            )
-                        };
-                        eprintln!("fleet: staged canary upgrade {target_img}: {stg:?}");
-                        last_staged_upgrade = Some(target_img);
+                        if let Some(artifact) = resp.desired_upgrade_artifact {
+                            let running = engine.lock().unwrap().config.node.image.clone();
+                            let failed_before = fs::read_to_string(&failed_marker).is_ok_and(|s| s.trim() == target_img);
+                            let backing_off = last_flash_failure
+                                .as_ref()
+                                .is_some_and(|(img, at)| *img == target_img && at.elapsed() < FLASH_RETRY);
+                            if running == target_img || running == artifact.image {
+                                last_staged_upgrade = Some(target_img);
+                            } else if failed_before {
+                                if last_flash_failure.as_ref().is_none_or(|(img, _)| *img != target_img) {
+                                    eprintln!("fleet: not flashing {target_img}: it rolled back on this machine before");
+                                    last_flash_failure = Some((target_img.clone(), Instant::now()));
+                                }
+                            } else if !backing_off {
+                                let ctx = FlashContext {
+                                    controller_url: &boot.controller_url,
+                                    ca_fingerprint: &boot.ca_fingerprint,
+                                    machine_id: &identity.machine_id,
+                                    machine_token: machine_token.as_deref().unwrap_or_default(),
+                                };
+                                match flash_release_bundle(&ctx, &engine, &artifact, &target_img) {
+                                    Ok(slot) => {
+                                        let _ = write_atomic_text(&flashed_marker, &target_img, false);
+                                        last_staged_upgrade = Some(target_img.clone());
+                                        last_flash_failure = None;
+                                        if resp.drain_before_reboot {
+                                            let host = engine.lock().unwrap().config.node.hostname.clone();
+                                            if drain_node(&store_root, &host) {
+                                                let _ = write_atomic_text(&drained_marker, &host, false);
+                                            }
+                                        }
+                                        eprintln!(
+                                            "[fleet] flashed real A/B bundle {target_img} (sha256={}) into slot {}, switching GRUB and rebooting",
+                                            &artifact.sha256.to_ascii_lowercase()[..artifact.sha256.len().min(12)],
+                                            ab::slot_letter(slot)
+                                        );
+                                        reboot_into_new_slot();
+                                    }
+                                    Err(e) => {
+                                        eprintln!("fleet: flashing {target_img} failed: {e} (retry in {}s)", FLASH_RETRY.as_secs());
+                                        if let Some(h) = hud.lock().unwrap().as_mut() {
+                                            h.last_error = Some(format!("upgrade {target_img}: {e}"));
+                                        }
+                                        last_flash_failure = Some((target_img, Instant::now()));
+                                    }
+                                }
+                            }
+                        } else {
+                            // No release artifact: metadata-only canary staging, no reboot.
+                            let stg = {
+                                let mut guard = engine.lock().unwrap();
+                                guard.handle_as(
+                                    ClientRole::Admin,
+                                    "kiri-fleetd",
+                                    Request::StageUpgrade {
+                                        oci_ref: target_img.clone(),
+                                    },
+                                )
+                            };
+                            eprintln!("fleet: staged canary upgrade {target_img}: {stg:?}");
+                            last_staged_upgrade = Some(target_img);
+                        }
                     }
 
                     // Confirm trial slot when controller verifies health.
@@ -738,6 +816,19 @@ pub fn spawn_agent(
                                 Request::ConfirmTransaction,
                             );
                             eprintln!("fleet: confirmed trial slot on controller signal");
+                        }
+                    }
+
+                    // A node drained for an upgrade goes back into scheduling once it is no longer
+                    // on trial (confirmed, or rolled back). Retried every 30 s until k3s answers.
+                    if drained_marker.exists()
+                        && !matches!(engine.lock().unwrap().boot_state, kiri_node_proto::BootState::Trial { .. })
+                        && last_uncordon_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                    {
+                        last_uncordon_try = Some(Instant::now());
+                        let host = engine.lock().unwrap().config.node.hostname.clone();
+                        if uncordon_node(&store_root, &host) {
+                            let _ = fs::remove_file(&drained_marker);
                         }
                     }
 
@@ -766,6 +857,270 @@ pub fn spawn_agent(
             std::thread::sleep(SYNC_INTERVAL);
         }
     });
+}
+
+/// Controller connection details used to download a release bundle.
+struct FlashContext<'a> {
+    controller_url: &'a str,
+    ca_fingerprint: &'a str,
+    machine_id: &'a str,
+    machine_token: &'a str,
+}
+
+/// Full URL of a release bundle served by the controller. `bundle_path` must be a path on the
+/// controller (`/v1/releases/...` or `v1/releases/...`); absolute URLs and `..` are refused, so a
+/// response can never point the node at another host.
+pub fn bundle_url(controller_url: &str, bundle_path: &str) -> Result<String, String> {
+    let base = controller_url.trim().trim_end_matches('/');
+    let path = bundle_path.trim();
+    if path.is_empty() || path.contains("://") || path.starts_with("//") {
+        return Err(format!("release bundle path {bundle_path:?} must be a path on the controller"));
+    }
+    if path.split(['/', '?', '#']).any(|seg| seg == "..") || path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("release bundle path {bundle_path:?} is not a clean path"));
+    }
+    let path = path.trim_start_matches('/');
+    Ok(format!("{base}/{path}"))
+}
+
+/// Where to put the downloaded bundle: on `KIRI_BOOT` when it is mounted, else the state disk.
+fn staging_path() -> PathBuf {
+    if is_mount_point(BOOT_MOUNT) {
+        PathBuf::from(BOOT_MOUNT).join("kiri/staging.tar.gz")
+    } else {
+        PathBuf::from("/var/lib/kiri/staging.tar.gz")
+    }
+}
+
+fn is_mount_point(path: &str) -> bool {
+    fs::read_to_string("/proc/mounts").is_ok_and(|m| m.lines().any(|l| l.split_whitespace().nth(1) == Some(path)))
+}
+
+/// Downloads a release bundle over the CA-pinned TLS connection to the controller, streaming it
+/// to `dest` (via `dest.tmp`). Refuses bodies over [`BUNDLE_MAX_BYTES`] or a size that does not
+/// match `expected_size` when the controller gave one.
+fn download_bundle(ctx: &FlashContext<'_>, bundle_path: &str, expected_size: u64, dest: &Path) -> Result<u64, String> {
+    let url = bundle_url(ctx.controller_url, bundle_path)?;
+    let tls_cfg = tls::client_config_pinned_ca_fingerprint(ctx.ca_fingerprint).map_err(|e| e.to_string())?;
+    let agent = ureq::AgentBuilder::new()
+        .tls_config(tls_cfg)
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_read(Duration::from_secs(60))
+        .build();
+    let resp = agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {}", ctx.machine_token))
+        .set("X-Kiri-Machine-Id", ctx.machine_id)
+        .call()
+        .map_err(|e| format!("GET {url}: {e}"))?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = dest.with_extension("gz.tmp");
+    let mut out = fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    let mut reader = resp.into_reader().take(BUNDLE_MAX_BYTES + 1);
+    let n = std::io::copy(&mut reader, &mut out).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("download {url}: {e}")
+    })?;
+    let size_err = if n > BUNDLE_MAX_BYTES {
+        Some(format!("bundle is larger than {BUNDLE_MAX_BYTES} bytes"))
+    } else if expected_size > 0 && n != expected_size {
+        Some(format!("bundle is {n} bytes, controller announced {expected_size}"))
+    } else {
+        None
+    };
+    if let Some(e) = size_err {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    out.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+    drop(out);
+    fs::rename(&tmp, dest).map_err(|e| format!("rename {}: {e}", dest.display()))?;
+    Ok(n)
+}
+
+/// Downloads, verifies and unpacks `artifact` into the inactive slot, stages the A/B trial and
+/// points GRUB at the new slot (current slot as fallback). Returns the slot that was flashed.
+///
+/// The trial metadata is written before grub.cfg, so a failure in between can only leave GRUB on
+/// the old slot (which the boot watchdog treats as a rollback), never the reverse.
+fn flash_release_bundle(
+    ctx: &FlashContext<'_>,
+    engine: &Arc<Mutex<NodeEngine>>,
+    artifact: &ReleaseArtifact,
+    target_img: &str,
+) -> Result<Slot, String> {
+    let (boot_dir, current) = {
+        let guard = engine.lock().unwrap();
+        match guard.ab.as_ref() {
+            Some(ab) => (ab.boot_dir().to_path_buf(), ab.active_slot()),
+            None => (PathBuf::from(BOOT_MOUNT), guard.active_slot),
+        }
+    };
+    let target = current.other();
+    let staging = staging_path();
+    eprintln!(
+        "fleet: downloading release bundle {} ({} bytes, arch {}) to {}",
+        artifact.bundle_path,
+        artifact.size_bytes,
+        artifact.arch,
+        staging.display()
+    );
+    let result = (|| {
+        let bytes = download_bundle(ctx, &artifact.bundle_path, artifact.size_bytes, &staging)?;
+        eprintln!("fleet: downloaded {bytes} bytes, verifying SHA-256 and unpacking into slot {}", ab::slot_letter(target));
+        let report = ab::install_bundle_to_slot(&boot_dir, target, &staging, &artifact.sha256)?;
+        eprintln!(
+            "fleet: slot {} now holds {} ({})",
+            ab::slot_letter(target),
+            report.files.join(", "),
+            report.os_version.as_deref().unwrap_or("no os-version")
+        );
+        Ok::<_, String>(report)
+    })();
+    let _ = fs::remove_file(&staging);
+    let report = result?;
+
+    let staged_slot = {
+        let mut guard = engine.lock().unwrap();
+        let resp = guard.handle_as(ClientRole::Admin, "kiri-fleetd", Request::StageUpgrade { oci_ref: target_img.to_string() });
+        eprintln!("fleet: staged A/B trial for {target_img}: {resp:?}");
+        let ab = guard.ab.as_mut().ok_or("A/B manager is not running")?;
+        if !ab.is_trial() || ab.active_slot() != target {
+            return Err(format!("A/B trial was not staged on slot {}", ab::slot_letter(target)));
+        }
+        ab.record_bundle_digest(target, &report.sha256)?;
+        target
+    };
+
+    if let Err(e) = ab::write_grub_slot_config(&boot_dir, staged_slot, current, "") {
+        let mut guard = engine.lock().unwrap();
+        if let Some(ab) = guard.ab.as_mut() {
+            let _ = ab.rollback();
+        }
+        return Err(format!("switch GRUB to slot {}: {e}", ab::slot_letter(staged_slot)));
+    }
+    Ok(staged_slot)
+}
+
+/// Syncs and restarts the machine into the new slot. Only under PID 1, and not when
+/// `KIRI_AUTO_REBOOT` is `0`, `false` or `no`.
+fn reboot_into_new_slot() {
+    let disabled = std::env::var("KIRI_AUTO_REBOOT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"));
+    if std::process::id() != 1 || disabled {
+        eprintln!("fleet: auto-reboot skipped (not PID 1 or KIRI_AUTO_REBOOT disabled); reboot to boot the new slot");
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: sync(2) takes no arguments; RB_AUTOBOOT is a valid reboot(2) command for PID 1.
+            unsafe {
+                libc::sync();
+                libc::reboot(libc::RB_AUTOBOOT);
+            }
+            eprintln!("fleet: reboot failed: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
+/// `k3s` binary to run `kubectl` through: `/usr/local/bin/k3s`, `/var/lib/kiri/bin/k3s`, or the
+/// newest cached `k3s-<version>` under `<store_root>/bin`.
+fn k3s_binary(store_root: &Path) -> Option<PathBuf> {
+    for p in ["/usr/local/bin/k3s", "/var/lib/kiri/bin/k3s"] {
+        if Path::new(p).is_file() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    let mut cached: Vec<PathBuf> = fs::read_dir(store_root.join("bin"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            name.starts_with("k3s-") && !name.ends_with(".tmp") && p.is_file()
+        })
+        .collect();
+    cached.sort();
+    cached.pop()
+}
+
+/// Runs `k3s kubectl --kubeconfig <cfg> <args>` with a hard timeout. Returns `None` when k3s or a
+/// kubeconfig is missing, else `Some(Ok(stdout))` or `Some(Err(reason))`.
+fn kubectl(store_root: &Path, args: &[&str]) -> Option<Result<String, String>> {
+    let kubeconfig = KUBECONFIGS.iter().find(|p| Path::new(p).is_file())?;
+    let bin = k3s_binary(store_root)?;
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("kubectl").arg("--kubeconfig").arg(kubeconfig).args(args);
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Some(Err(format!("spawn {}: {e}", bin.display()))),
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() >= KUBECTL_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(Err(format!("timed out after {}s", KUBECTL_TIMEOUT.as_secs())));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(e) => return Some(Err(e.to_string())),
+        }
+    }
+    let out = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => return Some(Err(e.to_string())),
+    };
+    if out.status.success() {
+        Some(Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+    } else {
+        Some(Err(String::from_utf8_lossy(&out.stderr).trim().to_string()))
+    }
+}
+
+/// Best-effort `cordon` + `drain` before an upgrade reboot. Returns `true` when the node was
+/// cordoned (so it should be uncordoned after the upgrade settles).
+fn drain_node(store_root: &Path, host: &str) -> bool {
+    match kubectl(store_root, &["cordon", host]) {
+        None => {
+            eprintln!("fleet: drain skipped: no k3s kubeconfig or binary on this node");
+            false
+        }
+        Some(Err(e)) => {
+            eprintln!("fleet: cordon {host} failed: {e}");
+            false
+        }
+        Some(Ok(out)) => {
+            eprintln!("fleet: {out}");
+            match kubectl(
+                store_root,
+                &["drain", host, "--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=45s"],
+            ) {
+                Some(Ok(_)) => eprintln!("fleet: drained {host} before reboot"),
+                Some(Err(e)) => eprintln!("fleet: drain {host} incomplete, rebooting anyway: {e}"),
+                None => {}
+            }
+            true
+        }
+    }
+}
+
+/// Best-effort `uncordon`. Returns `true` once the node is schedulable again (or there is no
+/// Kubernetes on this node to uncordon).
+fn uncordon_node(store_root: &Path, host: &str) -> bool {
+    match kubectl(store_root, &["uncordon", host]) {
+        None => true,
+        Some(Ok(out)) => {
+            eprintln!("fleet: {out}");
+            true
+        }
+        Some(Err(e)) => {
+            eprintln!("fleet: uncordon {host} not done yet: {e}");
+            false
+        }
+    }
 }
 
 fn current_lan_ip(boot: &FleetBootstrap) -> Option<String> {
@@ -906,6 +1261,27 @@ mod tests {
         assert_eq!(boot.hostname_override.as_deref(), Some("node-a"));
         assert_eq!(boot.lan_iface.as_deref(), Some("eth1"));
         assert_eq!(boot.lan_ip.as_deref(), Some("192.168.77.10/24"));
+    }
+
+    #[test]
+    fn bundle_url_joins_controller_and_path() {
+        assert_eq!(
+            bundle_url("https://10.0.2.2:8443/", "/v1/releases/0.2.1/amd64/bundle.tar.gz").unwrap(),
+            "https://10.0.2.2:8443/v1/releases/0.2.1/amd64/bundle.tar.gz"
+        );
+        assert_eq!(bundle_url("https://fleet:8443", "v1/releases/x.tar.gz").unwrap(), "https://fleet:8443/v1/releases/x.tar.gz");
+        assert!(bundle_url("https://fleet:8443", "https://evil.example/x.tar.gz").is_err());
+        assert!(bundle_url("https://fleet:8443", "//evil.example/x.tar.gz").is_err());
+        assert!(bundle_url("https://fleet:8443", "/v1/releases/../../etc/passwd").is_err());
+        assert!(bundle_url("https://fleet:8443", "").is_err());
+        assert!(bundle_url("https://fleet:8443", "/v1/a b").is_err());
+    }
+
+    #[test]
+    fn staging_falls_back_to_state_disk_when_boot_is_not_mounted() {
+        if !is_mount_point(BOOT_MOUNT) {
+            assert_eq!(staging_path(), PathBuf::from("/var/lib/kiri/staging.tar.gz"));
+        }
     }
 
     #[test]

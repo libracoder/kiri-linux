@@ -52,12 +52,14 @@ pub const IFLA_INFO_KIND: u16 = 1;
 pub const IFA_ADDRESS: u16 = 1;
 pub const IFA_LOCAL: u16 = 2;
 
+pub const RTA_DST: u16 = 1;
 pub const RTA_OIF: u16 = 4;
 pub const RTA_GATEWAY: u16 = 5;
 
 pub const RT_TABLE_MAIN: u8 = 254;
 pub const RTPROT_BOOT: u8 = 3;
 pub const RT_SCOPE_UNIVERSE: u8 = 0;
+pub const RT_SCOPE_LINK: u8 = 253;
 pub const RTN_UNICAST: u8 = 1;
 
 pub const GENL_ID_CTRL: u16 = 0x10;
@@ -306,6 +308,37 @@ pub fn ipv4_addr_message(seq: u32, ifindex: u32, ip: Ipv4Addr, prefix_len: u8) -
         .attr(IFA_LOCAL, &octets)
         .attr(IFA_ADDRESS, &octets)
         .finish())
+}
+
+/// `RTM_NEWROUTE` for an on-link IPv4 `/32` host route (`host/32 dev oif scope link`).
+/// Required on cloud networks (such as Hetzner Cloud and GCP) where DHCP issues a `/32`
+/// address whose gateway (e.g. `172.31.1.1`) lies outside the interface prefix.
+pub fn host_route_message(seq: u32, host: Ipv4Addr, oif: u32) -> Vec<u8> {
+    let mut hdr = [0u8; 12];
+    hdr[0] = AF_INET; // rtm_family
+    hdr[1] = 32; // rtm_dst_len
+    hdr[4] = RT_TABLE_MAIN; // rtm_table
+    hdr[5] = RTPROT_BOOT; // rtm_protocol
+    hdr[6] = RT_SCOPE_LINK; // rtm_scope
+    hdr[7] = RTN_UNICAST; // rtm_type
+    NlBuilder::new(RTM_NEWROUTE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, seq)
+        .header(&hdr)
+        .attr(RTA_DST, &host.octets())
+        .attr(RTA_OIF, &oif.to_ne_bytes())
+        .finish()
+}
+
+/// Returns true when `gateway` is outside the subnet `ip/prefix_len` and therefore requires
+/// an explicit on-link `/32` route before the default gateway route can be installed.
+pub fn gateway_outside_subnet(ip: Ipv4Addr, prefix_len: u8, gateway: Ipv4Addr) -> bool {
+    if prefix_len == 0 {
+        return false;
+    }
+    if prefix_len >= 32 {
+        return ip != gateway;
+    }
+    let mask = u32::MAX << (32 - prefix_len);
+    (u32::from(ip) & mask) != (u32::from(gateway) & mask)
 }
 
 /// `RTM_NEWROUTE` for the IPv4 default route (`0.0.0.0/0`) via `gateway`, optionally out of `oif`.
@@ -642,11 +675,24 @@ pub fn add_default_route(gateway: Ipv4Addr, iface: Option<&str>) -> Result<(), S
     sys::send_route(default_route_message(seq, gateway, oif), seq, &format!("default route via {gateway}"), true)
 }
 
+/// Installs an on-link `/32` host route for `host` out of `iface`. Existing routes are not an error.
+pub fn add_host_route(host: Ipv4Addr, iface: &str) -> Result<(), String> {
+    check_ifname(iface)?;
+    let oif = sys::ifindex(iface)?;
+    let seq = next_seq();
+    sys::send_route(host_route_message(seq, host, oif), seq, &format!("host route {host}/32 dev {iface}"), true)
+}
+
 /// Brings `iface` up, assigns its address and, when given, installs the default gateway.
+/// For `/32` or out-of-subnet gateways (such as Hetzner Cloud `172.31.1.1`), adds an on-link
+/// `/32` host route first so the kernel accepts the default route without `ENETUNREACH`.
 pub fn configure_ipv4_interface(iface: &str, ip: Ipv4Addr, prefix_len: u8, gateway: Option<Ipv4Addr>) -> Result<(), String> {
     set_link_up(iface)?;
     add_ipv4_addr(iface, ip, prefix_len)?;
     if let Some(gw) = gateway {
+        if gateway_outside_subnet(ip, prefix_len, gw) {
+            add_host_route(gw, iface)?;
+        }
         add_default_route(gw, Some(iface))?;
     }
     Ok(())
@@ -1077,6 +1123,35 @@ mod tests {
             wg_set_device_message(1, 0x20, "wg0", None, None, false, &[bad_peer])
                 .unwrap_err()
                 .contains("exceeds 32")
+        );
+    }
+
+    #[test]
+    fn onlink_host_route_handles_hetzner_slash32_gateways() {
+        assert!(gateway_outside_subnet(
+            Ipv4Addr::new(46, 224, 10, 20),
+            32,
+            Ipv4Addr::new(172, 31, 1, 1)
+        ));
+        assert!(!gateway_outside_subnet(
+            Ipv4Addr::new(192, 168, 1, 10),
+            24,
+            Ipv4Addr::new(192, 168, 1, 1)
+        ));
+        let msg = host_route_message(99, Ipv4Addr::new(172, 31, 1, 1), 2);
+        let parsed = parse_messages(&msg).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].msg_type, RTM_NEWROUTE);
+        assert_eq!(parsed[0].payload[0], AF_INET);
+        assert_eq!(parsed[0].payload[1], 32);
+        assert_eq!(parsed[0].payload[6], RT_SCOPE_LINK);
+        let attrs = parse_attrs(&parsed[0].payload[12..]).unwrap();
+        assert_eq!(
+            attrs,
+            vec![
+                (RTA_DST, &[172, 31, 1, 1][..]),
+                (RTA_OIF, &2u32.to_ne_bytes()[..]),
+            ]
         );
     }
 

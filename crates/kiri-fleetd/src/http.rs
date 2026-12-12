@@ -1,10 +1,10 @@
 //! Minimal, zero-dependency HTTP/1.1 server for `kiri-fleetd` over rustls TLS
 //! (and optional plain local preview listener).
 
-use crate::state::FleetStore;
+use crate::state::{FleetStore, Principal, TeamRole, is_safe_path_component};
 use kiri_node_proto::fleet::{
-    CreateClusterRequest, CreateTokenRequest, MachineJoinRequest, MachineSyncRequest,
-    PushMachineConfigRequest, UpgradeClusterRequest,
+    CreateClusterRequest, CreateTokenRequest, CreateUserRequest, MachineJoinRequest,
+    MachineSyncRequest, PushMachineConfigRequest, UpgradeClusterRequest,
 };
 use rustls::{ServerConnection, StreamOwned};
 use serde::Serialize;
@@ -17,6 +17,8 @@ use std::time::Duration;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Chunk size used when streaming OS release bundles (never buffered whole in memory).
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 const CONSOLE_HTML: &str = include_str!("../assets/fleet-console.html");
 
@@ -34,6 +36,8 @@ struct HttpResponse {
     content_type: &'static str,
     extra_headers: Vec<(&'static str, &'static str)>,
     body: Vec<u8>,
+    /// When set, the response body is streamed from this open file (exactly `len` bytes).
+    stream: Option<(std::fs::File, u64)>,
 }
 
 impl HttpResponse {
@@ -44,6 +48,7 @@ impl HttpResponse {
             content_type: "application/json; charset=utf-8",
             extra_headers: vec![("Cache-Control", "no-store")],
             body,
+            stream: None,
         }
     }
 
@@ -62,16 +67,30 @@ impl HttpResponse {
             content_type,
             extra_headers: vec![("Cache-Control", "no-store")],
             body: text.into_bytes(),
+            stream: None,
+        }
+    }
+
+    /// A streamed `200 OK` file download with an exact `Content-Length`.
+    fn file(file: std::fs::File, len: u64, content_type: &'static str) -> Self {
+        Self {
+            status: 200,
+            content_type,
+            extra_headers: vec![("Cache-Control", "no-store")],
+            body: Vec::new(),
+            stream: Some((file, len)),
         }
     }
 
     fn write_to<W: Write>(&self, writer: &mut W) -> io::Result<()> {
         let reason = status_reason(self.status);
+        let content_length = self
+            .stream
+            .as_ref()
+            .map_or(self.body.len() as u64, |(_, len)| *len);
         let mut head = format!(
-            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-            self.status,
-            self.content_type,
-            self.body.len()
+            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {content_length}\r\nConnection: close\r\n",
+            self.status, self.content_type,
         );
         for (k, v) in &self.extra_headers {
             head.push_str(&format!("{k}: {v}\r\n"));
@@ -79,6 +98,17 @@ impl HttpResponse {
         head.push_str("\r\n");
         writer.write_all(head.as_bytes())?;
         writer.write_all(&self.body)?;
+        if let Some((file, len)) = &self.stream {
+            let mut reader = io::BufReader::with_capacity(STREAM_CHUNK_BYTES, file).take(*len);
+            let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
+            loop {
+                let n = reader.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&chunk[..n])?;
+            }
+        }
         writer.flush()
     }
 }
@@ -321,35 +351,128 @@ fn dispatch(store: &FleetStore, req: &HttpRequest, remote_ip: Option<String>) ->
         };
     }
 
-    // Admin API (`/api/v1/*`): strictly require valid `Authorization: Bearer <admin-token>`
+    // OS release artifacts (authenticated machine or operator/admin bearer token).
+    if let Some(rest) = req.path.strip_prefix("/v1/releases/") {
+        return dispatch_release(store, req, rest);
+    }
+
+    // Admin API (`/api/v1/*`): require a valid `Authorization: Bearer <admin-or-user-token>`
     if let Some(rest) = req.path.strip_prefix("/api/v1/") {
-        if !check_admin_auth(store, req) {
-            return HttpResponse::error(401, "unauthorized: valid Bearer admin token required");
-        }
-        return dispatch_admin(store, req, rest);
+        let Some(principal) = authenticate(store, req) else {
+            return HttpResponse::error(401, "unauthorized: valid Bearer API token required");
+        };
+        return dispatch_admin(store, req, rest, &principal);
     }
 
     HttpResponse::error(404, "not found")
 }
 
-fn check_admin_auth(store: &FleetStore, req: &HttpRequest) -> bool {
-    let Some(auth) = req.headers.get("authorization") else {
-        return false;
-    };
-    let Some((scheme, token)) = auth.split_once(' ') else {
-        return false;
-    };
+fn bearer_token(req: &HttpRequest) -> Option<&str> {
+    let auth = req.headers.get("authorization")?;
+    let (scheme, token) = auth.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
+        return None;
     }
     let token = token.trim();
-    if token.is_empty() {
-        return false;
-    }
-    store.verify_admin_token(token)
+    (!token.is_empty()).then_some(token)
 }
 
-fn dispatch_admin(store: &FleetStore, req: &HttpRequest, rest: &str) -> HttpResponse {
+/// Resolves the request's bearer token to the root admin or a Team RBAC user.
+fn authenticate(store: &FleetStore, req: &HttpRequest) -> Option<Principal> {
+    store.authenticate_bearer(bearer_token(req)?)
+}
+
+fn forbidden(role: TeamRole, needed: &str) -> HttpResponse {
+    HttpResponse::error(
+        403,
+        format!("forbidden: role '{}' cannot do this (requires {needed})", role.as_str()),
+    )
+}
+
+/// Enforces Team RBAC for `/api/v1/*`: viewers read only, operators operate, admins manage users.
+fn authorize(principal: &Principal, method: &str, segs: &[&str]) -> Result<(), HttpResponse> {
+    let role = principal.role;
+    if segs.first() == Some(&"whoami") && method == "GET" {
+        return Ok(());
+    }
+    if segs.first() == Some(&"users") {
+        return if role == TeamRole::Admin {
+            Ok(())
+        } else {
+            Err(forbidden(role, "admin"))
+        };
+    }
+    let credential_export = method == "GET"
+        && matches!(
+            segs,
+            ["machines", _, "kiri-config"] | ["clusters", _, "kubeconfig"]
+        );
+    if (method != "GET" || credential_export) && role < TeamRole::Operator {
+        return Err(forbidden(role, "operator or admin"));
+    }
+    Ok(())
+}
+
+/// `/v1/releases/<tag>/<arch>/{bundle.tar.gz,manifest.json}`
+fn dispatch_release(store: &FleetStore, req: &HttpRequest, rest: &str) -> HttpResponse {
+    if req.method != "GET" {
+        return HttpResponse::error(405, "method not allowed");
+    }
+    let machine_ok = || {
+        let id = req
+            .headers
+            .get("x-kiri-machine-id")
+            .or_else(|| req.headers.get("x-machine-id"))?;
+        let token = bearer_token(req)?;
+        store.verify_machine_credentials(id, token).then_some(())
+    };
+    let operator_ok = || {
+        authenticate(store, req)
+            .filter(|p| p.role >= TeamRole::Operator)
+            .map(|_| ())
+    };
+    if operator_ok().is_none() && machine_ok().is_none() {
+        return HttpResponse::error(
+            401,
+            "unauthorized: machine credentials or operator/admin Bearer token required",
+        );
+    }
+
+    let segs: Vec<&str> = rest.split('/').collect();
+    let [tag, arch, file] = segs.as_slice() else {
+        return HttpResponse::error(404, "unknown release path");
+    };
+    // Strict allow-list: raw (not percent-decoded) components of `[a-zA-Z0-9._-]` only.
+    if !is_safe_path_component(tag) || !is_safe_path_component(arch) {
+        return HttpResponse::error(400, "invalid release tag or architecture");
+    }
+    match *file {
+        "manifest.json" => match store.release_artifact(tag, arch) {
+            Some(art) => HttpResponse::json(200, &art),
+            None => HttpResponse::error(404, "release not found"),
+        },
+        "bundle.tar.gz" => {
+            let Some(path) = store.release_bundle_file(tag, arch) else {
+                return HttpResponse::error(404, "release not found");
+            };
+            let Ok(file) = std::fs::File::open(&path) else {
+                return HttpResponse::error(404, "release not found");
+            };
+            let Ok(len) = file.metadata().map(|m| m.len()) else {
+                return HttpResponse::error(500, "failed to stat release bundle");
+            };
+            HttpResponse::file(file, len, "application/gzip")
+        }
+        _ => HttpResponse::error(404, "unknown release path"),
+    }
+}
+
+fn dispatch_admin(
+    store: &FleetStore,
+    req: &HttpRequest,
+    rest: &str,
+    principal: &Principal,
+) -> HttpResponse {
     let segs: Vec<String> = rest
         .trim_end_matches('/')
         .split('/')
@@ -357,10 +480,36 @@ fn dispatch_admin(store: &FleetStore, req: &HttpRequest, rest: &str) -> HttpResp
         .map(percent_decode)
         .collect();
     let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    let actor = "admin";
+    let actor = principal.name.as_str();
+
+    if let Err(resp) = authorize(principal, req.method.as_str(), &seg_refs) {
+        return resp;
+    }
 
     match (req.method.as_str(), seg_refs.as_slice()) {
+        ("GET", ["whoami"]) => HttpResponse::json(
+            200,
+            &serde_json::json!({ "name": principal.name, "role": principal.role.as_str() }),
+        ),
         ("GET", ["overview"]) => HttpResponse::json(200, &store.overview()),
+        ("GET", ["releases"]) => HttpResponse::json(200, &store.list_releases()),
+
+        // Team RBAC users (admin only)
+        ("GET", ["users"]) => HttpResponse::json(200, &store.list_users()),
+        ("POST", ["users"]) => {
+            let body: CreateUserRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::error(400, format!("invalid user payload: {e}")),
+            };
+            match store.create_user(body, actor) {
+                Ok(resp) => HttpResponse::json(201, &resp),
+                Err((s, m)) => HttpResponse::error(s, m),
+            }
+        }
+        ("DELETE", ["users", id]) => match store.revoke_user(id, actor) {
+            Ok(resp) => HttpResponse::json(200, &resp),
+            Err((s, m)) => HttpResponse::error(s, m),
+        },
         ("GET", ["audit"]) => HttpResponse::json(200, &store.list_audit()),
 
         // Tokens
@@ -547,6 +696,10 @@ mod tests {
 
     impl TestTlsServer {
         fn start(tag: &str) -> Self {
+            Self::start_with_releases(tag, None)
+        }
+
+        fn start_with_releases(tag: &str, releases_dir: Option<PathBuf>) -> Self {
             let seq = HTTP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -562,6 +715,7 @@ mod tests {
                 controller_url: format!("https://{addr}"),
                 extra_sans: vec!["127.0.0.1".into()],
                 admin_token_override: Some(admin_token.clone()),
+                releases_dir,
             })
             .unwrap();
             let ca_fp = startup.ca_fingerprint.clone();
@@ -592,6 +746,19 @@ mod tests {
         auth_header: Option<&str>,
         body: Option<&[u8]>,
     ) -> Result<(u16, String), String> {
+        tls_request_full(addr, ca_fp, method, path, auth_header, &[], body).map(|(s, _, b)| (s, b))
+    }
+
+    /// Like `tls_request` but sends extra headers and also returns the raw response head.
+    fn tls_request_full(
+        addr: SocketAddr,
+        ca_fp: &str,
+        method: &str,
+        path: &str,
+        auth_header: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<(u16, String, String), String> {
         let cli_cfg = tls::client_config_pinned_ca_fingerprint(ca_fp).map_err(|e| e.to_string())?;
         let sni = tls::server_name_from_addr(&addr.to_string()).map_err(|e| e.to_string())?;
         let tcp = TcpStream::connect(addr).map_err(|e| e.to_string())?;
@@ -611,8 +778,9 @@ mod tests {
         } else {
             String::new()
         };
+        let extra: String = extra_headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_hdr}{content_hdr}Connection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_hdr}{extra}{content_hdr}Connection: close\r\n\r\n"
         );
         stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
         if !payload.is_empty() {
@@ -628,11 +796,11 @@ mod tests {
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|s| s.parse::<u16>().ok())
             .ok_or_else(|| format!("bad HTTP response: {resp}"))?;
-        let resp_body = resp
+        let (head, resp_body) = resp
             .split_once("\r\n\r\n")
-            .map(|(_, b)| b.to_string())
+            .map(|(h, b)| (h.to_string(), b.to_string()))
             .unwrap_or_default();
-        Ok((status, resp_body))
+        Ok((status, head, resp_body))
     }
 
     fn tls_get(addr: SocketAddr, ca_fp: &str, path: &str, auth: Option<&str>) -> Result<(u16, String), String> {
@@ -909,6 +1077,7 @@ mod tests {
                 k3s_enabled: true,
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
+                runtime_engine: None,
             }),
         )
         .unwrap();
@@ -1355,6 +1524,7 @@ dhcp = true
                 k3s_enabled: true,
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
+                runtime_engine: None,
             }),
         )
         .unwrap();
@@ -1418,5 +1588,190 @@ dhcp = true
         assert!(downloaded_kc.contains(&format!("    server: https://{}:6443\n", join_big.mesh_ip)));
         assert!(downloaded_kc.contains(&pad_cert));
         assert!(!downloaded_kc.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn team_rbac_viewer_operator_admin_enforced_over_tls() {
+        let srv = TestTlsServer::start("rbac");
+        let (a, fp) = (srv.addr, srv.ca_fp.as_str());
+        let admin = srv.admin_token.as_str();
+
+        let mut keys = BTreeMap::new();
+        for role in ["viewer", "operator", "admin"] {
+            let (st, body) = tls_json(
+                a,
+                fp,
+                "POST",
+                "/api/v1/users",
+                Some(admin),
+                Some(&serde_json::json!({ "name": format!("u-{role}"), "email": "", "role": role })),
+            )
+            .unwrap();
+            assert_eq!(st, 201, "{body}");
+            let created: kiri_node_proto::fleet::CreateUserResponse = serde_json::from_str(&body).unwrap();
+            assert!(created.token.starts_with("kfu_"));
+            keys.insert(role, created.token);
+        }
+        let get = |path: &str, tok: &str| tls_get(a, fp, path, Some(tok)).unwrap().0;
+        let post = |path: &str, tok: &str| {
+            tls_json(a, fp, "POST", path, Some(tok), Some(&serde_json::json!({}))).unwrap().0
+        };
+
+        // whoami reflects the role for every key (and the root token).
+        let (st, body) = tls_get(a, fp, "/api/v1/whoami", Some(&keys["viewer"])).unwrap();
+        assert_eq!(st, 200);
+        let who: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((who["name"].as_str(), who["role"].as_str()), (Some("u-viewer"), Some("viewer")));
+        let (_, body) = tls_get(a, fp, "/api/v1/whoami", Some(admin)).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["role"], "admin");
+
+        // Viewer: read-only; credential exports and all mutations are 403.
+        let v = keys["viewer"].as_str();
+        assert_eq!(get("/api/v1/overview", v), 200);
+        assert_eq!(get("/api/v1/machines", v), 200);
+        assert_eq!(get("/api/v1/releases", v), 200);
+        assert_eq!(get("/api/v1/machines/km-x/kiri-config", v), 403);
+        assert_eq!(get("/api/v1/clusters/prod/kubeconfig", v), 403);
+        assert_eq!(get("/api/v1/users", v), 403);
+        assert_eq!(post("/api/v1/tokens", v), 403);
+        assert_eq!(post("/api/v1/machines/km-x/approve", v), 403);
+        assert_eq!(
+            tls_json::<()>(a, fp, "DELETE", "/api/v1/tokens/tok_x", Some(v), None).unwrap().0,
+            403
+        );
+
+        // Operator: may operate (404 = authorized but target missing) yet never manage users.
+        let o = keys["operator"].as_str();
+        assert_eq!(post("/api/v1/tokens", o), 201);
+        assert_eq!(get("/api/v1/machines/km-x/kiri-config", o), 404);
+        assert_eq!(get("/api/v1/clusters/prod/kubeconfig", o), 404);
+        assert_eq!(get("/api/v1/users", o), 403);
+        assert_eq!(post("/api/v1/users", o), 403);
+        assert_eq!(
+            tls_json::<()>(a, fp, "DELETE", "/api/v1/users/usr_x", Some(o), None).unwrap().0,
+            403
+        );
+
+        // Admin user: full access including user management.
+        let ad = keys["admin"].as_str();
+        assert_eq!(get("/api/v1/users", ad), 200);
+        assert_eq!(post("/api/v1/tokens", ad), 201);
+
+        // Revoking a user kills the key immediately; unknown keys are 401.
+        let (_, body) = tls_get(a, fp, "/api/v1/users", Some(admin)).unwrap();
+        let users: Vec<kiri_node_proto::fleet::TeamUserSummary> = serde_json::from_str(&body).unwrap();
+        assert_eq!(users.len(), 3);
+        let viewer_id = users.iter().find(|u| u.role == "viewer").unwrap().id.clone();
+        assert!(!body.contains(v), "plaintext keys must never be listed");
+        let (st, _) = tls_json::<()>(a, fp, "DELETE", &format!("/api/v1/users/{viewer_id}"), Some(ad), None).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(get("/api/v1/overview", v), 401);
+        assert_eq!(get("/api/v1/overview", "kfu_unknown"), 401);
+        let actions: Vec<String> = srv.store.list_audit().into_iter().map(|e| e.action).collect();
+        assert!(actions.contains(&"USER_CREATE".to_string()) && actions.contains(&"USER_REVOKE".to_string()));
+    }
+
+    #[test]
+    fn release_bundle_streams_with_exact_length_and_rejects_traversal() {
+        let rel = std::env::temp_dir().join(format!("kiri-fleetd-http-rel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rel);
+        // ~3 MiB of ASCII so it spans many 64 KiB chunks (read_to_string needs valid UTF-8).
+        let bundle: Vec<u8> = (0..3 * 1024 * 1024).map(|i| b'a' + (i % 26) as u8).collect();
+        let sha = kiri_node_proto::fleet::sha256_hex(&bundle);
+        let dir = rel.join("0.2.1").join("x86_64");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bundle.tar.gz"), &bundle).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            format!(r#"{{"image":"Kiri Linux 0.2.1","arch":"x86_64","sha256":"{sha}","size_bytes":{}}}"#, bundle.len()),
+        )
+        .unwrap();
+
+        let srv = TestTlsServer::start_with_releases("rel", Some(rel.clone()));
+        let (a, fp) = (srv.addr, srv.ca_fp.as_str());
+        let admin = format!("Bearer {}", srv.admin_token);
+
+        let (st, head, body) = tls_request_full(
+            a, fp, "GET", "/v1/releases/0.2.1/x86_64/bundle.tar.gz", Some(&admin), &[], None,
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(head.contains(&format!("Content-Length: {}", bundle.len())), "{head}");
+        assert!(head.contains("Content-Type: application/gzip"), "{head}");
+        assert_eq!(body.len(), bundle.len());
+        assert_eq!(kiri_node_proto::fleet::sha256_hex(body.as_bytes()), sha);
+
+        // arch alias resolves to the same release directory.
+        let (st, _, _) = tls_request_full(
+            a, fp, "GET", "/v1/releases/0.2.1/amd64/bundle.tar.gz", Some(&admin), &[], None,
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+
+        let (st, body) = tls_request(a, fp, "GET", "/v1/releases/0.2.1/x86_64/manifest.json", Some(&admin), None).unwrap();
+        assert_eq!(st, 200);
+        let art: kiri_node_proto::fleet::ReleaseArtifact = serde_json::from_str(&body).unwrap();
+        assert_eq!(art.sha256, sha);
+        assert_eq!(art.bundle_path, "/v1/releases/0.2.1/x86_64/bundle.tar.gz");
+
+        // GET /api/v1/releases lists the staged release.
+        let (st, body) = tls_get(a, fp, "/api/v1/releases", Some(&srv.admin_token)).unwrap();
+        assert_eq!(st, 200);
+        let list: Vec<kiri_node_proto::fleet::ReleaseArtifact> = serde_json::from_str(&body).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].size_bytes, bundle.len() as u64);
+
+        // Strict path validation and missing releases.
+        for bad in [
+            "/v1/releases/..%2f..%2fetc/x86_64/bundle.tar.gz",
+            "/v1/releases/../x86_64/bundle.tar.gz",
+            "/v1/releases/0.2.1/x86_64%00/bundle.tar.gz",
+            "/v1/releases/0.2.1/%2e%2e/bundle.tar.gz",
+        ] {
+            let (st, _) = tls_request(a, fp, "GET", bad, Some(&admin), None).unwrap();
+            assert!(st == 400 || st == 404, "{bad} -> {st}");
+        }
+        let (st, _) = tls_request(a, fp, "GET", "/v1/releases/9.9.9/x86_64/bundle.tar.gz", Some(&admin), None).unwrap();
+        assert_eq!(st, 404);
+
+        // Auth: none -> 401, viewer -> 401, unknown machine -> 401.
+        let (st, _) = tls_request(a, fp, "GET", "/v1/releases/0.2.1/x86_64/bundle.tar.gz", None, None).unwrap();
+        assert_eq!(st, 401);
+        let viewer = srv
+            .store
+            .create_user(
+                kiri_node_proto::fleet::CreateUserRequest { name: "v".into(), email: String::new(), role: "viewer".into() },
+                "admin",
+            )
+            .unwrap();
+        let (st, _) = tls_get(a, fp, "/v1/releases/0.2.1/x86_64/manifest.json", Some(&viewer.token)).unwrap();
+        assert_eq!(st, 401);
+        let (st, _, _) = tls_request_full(
+            a, fp, "GET", "/v1/releases/0.2.1/x86_64/manifest.json", Some("Bearer nope"),
+            &[("X-Kiri-Machine-Id", "km-ghost")], None,
+        )
+        .unwrap();
+        assert_eq!(st, 401);
+
+        // A joined machine authenticates with its own machine token.
+        let tok = srv
+            .store
+            .create_token(
+                CreateTokenRequest { label: "rel".into(), labels: BTreeMap::new(), ttl_secs: 600, max_uses: 1, auto_approve: true },
+                "admin",
+            )
+            .unwrap();
+        let joined = srv
+            .store
+            .join_machine(sample_join_req("km-rel", "rel-node", "pubR", &tok.token, "192.168.77.30"), None)
+            .unwrap();
+        let mauth = format!("Bearer {}", joined.machine_token);
+        let (st, _, _) = tls_request_full(
+            a, fp, "GET", "/v1/releases/0.2.1/x86_64/manifest.json", Some(&mauth),
+            &[("X-Kiri-Machine-Id", "km-rel")], None,
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        let _ = std::fs::remove_dir_all(&rel);
     }
 }

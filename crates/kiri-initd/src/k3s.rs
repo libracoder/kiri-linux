@@ -6,7 +6,7 @@
 //! stdout and stderr appended to `<store_root>/logs/kubernetes.log`, restarts it with capped
 //! backoff when it exits, and serves the kubeconfig k3s writes once the API server is up.
 
-use kiri_node_config::KubernetesWorkload;
+use kiri_node_config::{KubernetesWorkload, RuntimeWorkload};
 use kiri_node_proto::WorkloadStatus;
 use ring::digest;
 use std::fs::{self, File};
@@ -27,12 +27,19 @@ const RANCHER_CONFIG_DIR: &str = "/etc/rancher/k3s";
 const RANCHER_NODE_DIR: &str = "/etc/rancher/node";
 #[cfg(target_os = "linux")]
 const KIRI_CRI_SOCKET: &str = "/run/kiri/cri.sock";
-#[cfg(any(target_os = "linux", test))]
 pub const KIRI_CRI_ENDPOINT: &str = "unix:///run/kiri/cri.sock";
 #[cfg(target_os = "linux")]
 const KIRI_DOCKER_SOCKET: &str = "/run/kiri/docker.sock";
 #[cfg(target_os = "linux")]
 const KIRI_CRI_TOML: &str = "/etc/kiri/cri.toml";
+#[cfg(any(target_os = "linux", test))]
+pub const STANDALONE_CNI_CONF_DIR: &str = "/etc/cni/net.d";
+#[cfg(any(target_os = "linux", test))]
+pub const STANDALONE_CNI_CONFLIST_NAME: &str = "10-kiri-bridge.conflist";
+#[cfg(any(target_os = "linux", test))]
+const STANDALONE_CNI_BIN_DIR: &str = "/opt/cni/bin";
+#[cfg(any(target_os = "linux", test))]
+const K3S_FALLBACK_CNI_BIN_DIR: &str = "/var/lib/rancher/k3s/data/cni";
 #[cfg(target_os = "linux")]
 const KIRI_CRI_LOG_RELATIVE: &str = "logs/kiri-cri.log";
 #[cfg(target_os = "linux")]
@@ -142,6 +149,84 @@ pub fn validate_role(role: &str) -> Result<(), String> {
     }
 }
 
+/// Desired CRI endpoint selection for Kubernetes given `[workloads.runtime]` and whether local
+/// Kiri CRI binaries (`kiri` + `kiri-init`) are installed on the node.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CriResolution {
+    /// Start and supervise Kiri CRI (`unix:///run/kiri/cri.sock`) and pass it to k3s.
+    /// When `required` is true (`engine = "kiri"`), startup failure aborts k3s launch instead of
+    /// falling back to embedded containerd.
+    Kiri { endpoint: &'static str, required: bool },
+    /// Use k3s embedded containerd (no `--container-runtime-endpoint` flag).
+    Containerd,
+    /// Use an external CRI socket without launching Kiri CRI.
+    Custom { endpoint: String },
+}
+
+/// Validates `[workloads.runtime]` engine and optional custom CRI endpoint.
+pub fn validate_runtime(runtime: &RuntimeWorkload) -> Result<(), String> {
+    let engine = runtime.engine.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match engine {
+        None | Some("auto" | "kiri" | "containerd") => {
+            if runtime.cri_endpoint.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                return Err("workloads.runtime.cri_endpoint is only valid when engine = \"custom\"".into());
+            }
+            Ok(())
+        }
+        Some("custom") => {
+            let valid = runtime
+                .cri_endpoint
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|ep| ep.starts_with("unix://") && ep.len() > "unix://".len());
+            if valid {
+                Ok(())
+            } else {
+                Err("workloads.runtime.engine = \"custom\" requires a non-empty unix:// cri_endpoint".into())
+            }
+        }
+        Some(other) => Err(format!(
+            "unsupported workloads.runtime.engine '{other}' (expected auto, kiri, containerd, or custom)"
+        )),
+    }
+}
+
+/// Resolves which CRI endpoint k3s should target for a given `[workloads.runtime]`.
+#[cfg(any(target_os = "linux", test))]
+pub fn resolve_cri_endpoint(runtime: &RuntimeWorkload, kiri_binaries_present: bool) -> Result<CriResolution, String> {
+    validate_runtime(runtime)?;
+    match runtime.engine.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("auto") {
+        "auto" => {
+            if kiri_binaries_present {
+                Ok(CriResolution::Kiri {
+                    endpoint: KIRI_CRI_ENDPOINT,
+                    required: false,
+                })
+            } else {
+                Ok(CriResolution::Containerd)
+            }
+        }
+        "kiri" => {
+            if kiri_binaries_present {
+                Ok(CriResolution::Kiri {
+                    endpoint: KIRI_CRI_ENDPOINT,
+                    required: true,
+                })
+            } else {
+                Err("workloads.runtime.engine = \"kiri\" requires kiri and kiri-init binaries on the node".into())
+            }
+        }
+        "containerd" => Ok(CriResolution::Containerd),
+        "custom" => {
+            let endpoint = normalize_opt(&runtime.cri_endpoint)
+                .ok_or_else(|| "workloads.runtime.engine = \"custom\" requires cri_endpoint".to_string())?;
+            Ok(CriResolution::Custom { endpoint })
+        }
+        other => Err(format!("unsupported workloads.runtime.engine '{other}'")),
+    }
+}
+
 /// Builds the GitHub release download URL. GitHub expects `+` in the tag to be percent-encoded.
 pub fn release_url(version: &str, asset: &str) -> String {
     let encoded = version.replace('+', "%2B");
@@ -245,6 +330,11 @@ pub fn build_k3s_args_with_cri(
         format!("--tls-san={hostname}"),
         format!("--node-name={hostname}"),
     ];
+    if spec.cluster_init {
+        args.push("--cluster-init".into());
+    } else if let Some(url) = normalize_opt(&spec.server_url) {
+        args.push(format!("--server={url}"));
+    }
     if let Some(tok) = normalize_opt(&spec.token) {
         args.push(format!("--token={tok}"));
     }
@@ -262,6 +352,40 @@ pub fn build_k3s_args_with_cri(
     args
 }
 
+/// Command-line arguments for `k3s server` or `k3s agent` resolved against `[workloads.runtime]`.
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+pub fn build_k3s_args_with_runtime(
+    spec: &KubernetesWorkload,
+    runtime: &RuntimeWorkload,
+    kiri_binaries_present: bool,
+    data_dir: &Path,
+    kubeconfig_path: &Path,
+    hostname: &str,
+) -> Result<Vec<String>, String> {
+    let resolution = resolve_cri_endpoint(runtime, kiri_binaries_present)?;
+    let ep = match &resolution {
+        CriResolution::Kiri { endpoint, .. } => Some(*endpoint),
+        CriResolution::Containerd => None,
+        CriResolution::Custom { endpoint } => Some(endpoint.as_str()),
+    };
+    Ok(build_k3s_args_with_cri(spec, data_dir, kubeconfig_path, hostname, ep))
+}
+
+/// Appends an additional `--tls-san=<ip>` flag if `ip` is non-empty, not loopback, and not
+/// already present in `args` (so kubeconfig works over both mesh IP and LAN/public IP).
+#[cfg(any(target_os = "linux", test))]
+pub fn append_extra_tls_san(args: &mut Vec<String>, ip: &str) {
+    let ip = ip.trim();
+    if ip.is_empty() || ip == "127.0.0.1" {
+        return;
+    }
+    let flag = format!("--tls-san={ip}");
+    if !args.iter().any(|a| a == &flag) {
+        args.push(flag);
+    }
+}
+
 /// Renders `/etc/kiri/cri.toml` for Kiri's CNCF CRI v1 daemon pointing at k3s's Flannel CNI
 /// configuration and unpacked static CNI plugins.
 #[cfg(any(target_os = "linux", test))]
@@ -271,6 +395,98 @@ pub fn render_kiri_cri_toml(data_dir: &Path) -> String {
         data_dir.display(),
         data_dir.display(),
     )
+}
+
+/// Renders `/etc/kiri/cri.toml` for standalone Kiri CRI + Docker Engine mode (without Kubernetes),
+/// pointing `cni_conf_dir` at `/etc/cni/net.d` and preferring `/opt/cni/bin` for CNI plugins.
+#[cfg(any(target_os = "linux", test))]
+pub fn render_standalone_kiri_cri_toml(data_dir: &Path) -> String {
+    let mut bin_dirs = vec![STANDALONE_CNI_BIN_DIR.to_string()];
+    let k3s_cni = Path::new(K3S_FALLBACK_CNI_BIN_DIR);
+    if k3s_cni.is_dir() {
+        bin_dirs.push(K3S_FALLBACK_CNI_BIN_DIR.to_string());
+    }
+    let local_k3s_bin = data_dir.join("data/current/bin");
+    if local_k3s_bin.is_dir() {
+        bin_dirs.push(local_k3s_bin.display().to_string());
+    }
+    format!(
+        "node = true\ncni_conf_dir = \"{STANDALONE_CNI_CONF_DIR}\"\ncni_bin_dirs = \"{}\"\n",
+        bin_dirs.join(":"),
+    )
+}
+
+/// Renders a standalone CNI v0.4.0 conflist (`kiri0` bridge on `10.88.0.0/16` with host-local
+/// IPAM, loopback, and portmap) for standalone Kiri CRI / `critest` / Docker Engine workloads.
+#[cfg(any(target_os = "linux", test))]
+pub fn render_standalone_cni_conflist() -> String {
+    r#"{
+  "cniVersion": "0.4.0",
+  "name": "kiri-bridge",
+  "plugins": [
+    {
+      "type": "loopback"
+    },
+    {
+      "type": "bridge",
+      "bridge": "kiri0",
+      "isGateway": true,
+      "ipMasq": true,
+      "hairpinMode": true,
+      "ipam": {
+        "type": "host-local",
+        "ranges": [
+          [
+            {
+              "subnet": "10.88.0.0/16",
+              "gateway": "10.88.0.1"
+            }
+          ]
+        ],
+        "routes": [
+          {
+            "dst": "0.0.0.0/0"
+          }
+        ]
+      }
+    },
+    {
+      "type": "portmap",
+      "capabilities": {
+        "portMappings": true
+      }
+    }
+  ]
+}
+"#
+    .to_string()
+}
+
+/// Ensures `cni_conf_dir` contains at least one `.conflist` or `.conf` file by writing
+/// `10-kiri-bridge.conflist` when no CNI network config exists yet. Returns `Ok(true)` if the
+/// default conflist was written, `Ok(false)` if a CNI config was already present.
+#[cfg(any(target_os = "linux", test))]
+pub fn ensure_standalone_cni_config(cni_conf_dir: &Path) -> Result<bool, String> {
+    fs::create_dir_all(cni_conf_dir).map_err(|e| format!("create {}: {e}", cni_conf_dir.display()))?;
+    let entries = fs::read_dir(cni_conf_dir).map_err(|e| format!("read {}: {e}", cni_conf_dir.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && let Some(ext) = path.extension().and_then(|s| s.to_str())
+            && matches!(ext, "conflist" | "conf")
+        {
+            return Ok(false);
+        }
+    }
+    let target = cni_conf_dir.join(STANDALONE_CNI_CONFLIST_NAME);
+    let body = render_standalone_cni_conflist();
+    fs::write(&target, &body).map_err(|e| format!("write {}: {e}", target.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o644));
+    }
+    Ok(true)
 }
 
 /// Replaces the `server:` value in a kubeconfig, keeping indentation, line endings and every other
@@ -312,10 +528,16 @@ pub struct K3sManager {
     pub token: Option<String>,
     pub node_ip: Option<String>,
     pub flannel_iface: Option<String>,
+    pub cluster_init: bool,
+    pub runtime: RuntimeWorkload,
     pub state: String,
     pub pid: Option<u32>,
     pub restarts: u32,
     pub cri_runtime: Option<String>,
+    pub cri_mode: Option<String>,
+    pub cri_state: String,
+    pub cri_pid: Option<u32>,
+    pub cri_restarts: u32,
     child: Option<Child>,
     cri_child: Option<Child>,
     failures: u32,
@@ -334,10 +556,16 @@ impl K3sManager {
             token: None,
             node_ip: None,
             flannel_iface: None,
+            cluster_init: false,
+            runtime: RuntimeWorkload::default(),
             state: "disabled".into(),
             pid: None,
             restarts: 0,
             cri_runtime: None,
+            cri_mode: None,
+            cri_state: "disabled".into(),
+            cri_pid: None,
+            cri_restarts: 0,
             child: None,
             cri_child: None,
             failures: 0,
@@ -345,18 +573,80 @@ impl K3sManager {
         }
     }
 
-    /// Applies the desired `[workloads.kubernetes]` section. With `execute = false` it only records
-    /// the desired state, and any k3s process left from an earlier run is stopped.
+    /// Returns true when `kiri daemon` should run in standalone mode (without k3s using it as its
+    /// CRI), i.e. when Kubernetes is disabled and `docker_api = true` or `engine = "kiri"`, or
+    /// when Kubernetes uses containerd/custom CRI while `docker_api = true`.
+    pub fn wants_standalone_cri(&self) -> bool {
+        let engine = self.runtime.engine.as_deref();
+        if !self.enabled {
+            self.runtime.docker_api || engine == Some("kiri")
+        } else {
+            self.runtime.docker_api && matches!(engine, Some("containerd" | "custom"))
+        }
+    }
+
+    /// Applies the desired `[workloads.kubernetes]` section with default `[workloads.runtime]`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reconcile(&mut self, spec: &KubernetesWorkload, hostname: &str, execute: bool) {
+        self.reconcile_runtime_and_k3s(&RuntimeWorkload::default(), spec, hostname, execute);
+    }
+
+    /// Applies both `[workloads.runtime]` and `[workloads.kubernetes]` sections. With
+    /// `execute = false` it only records the desired state and stops any running child processes.
+    pub fn reconcile_runtime_and_k3s(
+        &mut self,
+        runtime: &RuntimeWorkload,
+        spec: &KubernetesWorkload,
+        hostname: &str,
+        execute: bool,
+    ) {
+        let norm_runtime = RuntimeWorkload {
+            engine: normalize_opt(&runtime.engine),
+            cri_endpoint: normalize_opt(&runtime.cri_endpoint),
+            docker_api: runtime.docker_api,
+        };
+        let runtime_changed = self.runtime != norm_runtime;
+
         if !spec.enabled {
-            self.stop();
+            self.stop_k3s();
             self.hostname = hostname.to_string();
             self.enabled = false;
             self.server_url = None;
             self.token = None;
             self.node_ip = None;
             self.flannel_iface = None;
+            self.cluster_init = false;
             self.state = "disabled".into();
+            self.runtime = norm_runtime;
+
+            if let Err(e) = validate_runtime(&self.runtime) {
+                self.stop_cri();
+                self.cri_mode = None;
+                self.cri_runtime = None;
+                self.cri_state = format!("error: {e}");
+                return;
+            }
+
+            if self.wants_standalone_cri() {
+                let mode_changed = self.cri_mode.as_deref() != Some("standalone");
+                self.cri_mode = Some("standalone".into());
+                self.cri_runtime = Some("kiri-cri".into());
+                if !execute {
+                    self.stop_cri();
+                    self.cri_state = "configured".into();
+                    return;
+                }
+                self.poll_cri_child();
+                if mode_changed || runtime_changed || self.cri_child.is_none() {
+                    self.stop_cri();
+                    self.start_standalone_cri();
+                }
+            } else {
+                self.stop_cri();
+                self.cri_mode = None;
+                self.cri_runtime = None;
+                self.cri_state = "disabled".into();
+            }
             return;
         }
 
@@ -366,8 +656,23 @@ impl K3sManager {
         let token = normalize_opt(&spec.token);
         let node_ip = normalize_opt(&spec.node_ip);
         let flannel_iface = normalize_opt(&spec.flannel_iface);
+        let cluster_init = spec.cluster_init;
+        let was_enabled = self.enabled;
         self.enabled = true;
-        if let Err(e) = validate_role(&role).and_then(|()| validate_version(&version)) {
+
+        let validation = validate_role(&role)
+            .and_then(|()| validate_version(&version))
+            .and_then(|()| validate_runtime(&norm_runtime))
+            .and_then(|()| {
+                if cluster_init && role != "server" {
+                    return Err("cluster_init is only valid when role = \"server\"".into());
+                }
+                if cluster_init && server_url.is_some() {
+                    return Err("cluster_init and server_url cannot both be set".into());
+                }
+                Ok(())
+            });
+        if let Err(e) = validation {
             self.stop();
             self.hostname = hostname.to_string();
             self.role = role;
@@ -376,18 +681,26 @@ impl K3sManager {
             self.token = token;
             self.node_ip = node_ip;
             self.flannel_iface = flannel_iface;
+            self.cluster_init = cluster_init;
+            self.runtime = norm_runtime;
+            self.cri_mode = None;
+            self.cri_state = "disabled".into();
             self.state = format!("error: {e}");
             return;
         }
 
         self.poll_child();
-        let unchanged = self.role == role
+        self.poll_cri_child();
+        let unchanged = was_enabled
+            && self.role == role
             && self.version == version
             && self.hostname == hostname
             && self.server_url == server_url
             && self.token == token
             && self.node_ip == node_ip
-            && self.flannel_iface == flannel_iface;
+            && self.flannel_iface == flannel_iface
+            && self.cluster_init == cluster_init
+            && !runtime_changed;
         self.hostname = hostname.to_string();
         self.role = role;
         self.version = version;
@@ -395,27 +708,73 @@ impl K3sManager {
         self.token = token;
         self.node_ip = node_ip;
         self.flannel_iface = flannel_iface;
+        self.cluster_init = cluster_init;
+        self.runtime = norm_runtime;
 
         if !execute {
             self.stop();
             self.state = "configured".into();
+            if self.wants_standalone_cri() {
+                self.cri_mode = Some("standalone".into());
+                self.cri_runtime = Some("kiri-cri".into());
+                self.cri_state = "configured".into();
+            } else {
+                match self.runtime.engine.as_deref() {
+                    Some("kiri") => {
+                        self.cri_mode = Some("kubernetes".into());
+                        self.cri_runtime = Some("kiri-cri".into());
+                        self.cri_state = "configured".into();
+                    }
+                    Some("containerd") => {
+                        self.cri_mode = None;
+                        self.cri_runtime = Some("containerd".into());
+                        self.cri_state = "disabled".into();
+                    }
+                    Some("custom") => {
+                        self.cri_mode = None;
+                        self.cri_runtime = self.runtime.cri_endpoint.clone();
+                        self.cri_state = "disabled".into();
+                    }
+                    _ => {
+                        self.cri_mode = None;
+                        self.cri_runtime = None;
+                        self.cri_state = "disabled".into();
+                    }
+                }
+            }
             return;
         }
         if unchanged && self.child.is_some() {
+            if self.wants_standalone_cri() && self.cri_child.is_none() {
+                self.start_standalone_cri();
+            }
             return;
         }
-        self.stop();
+        if self.wants_standalone_cri() && self.cri_mode.as_deref() == Some("standalone") && !runtime_changed {
+            self.stop_k3s();
+        } else {
+            self.stop();
+        }
+        if self.wants_standalone_cri() && self.cri_child.is_none() {
+            self.cri_mode = Some("standalone".into());
+            self.start_standalone_cri();
+        }
         self.start_or_schedule();
     }
 
     /// Called on every supervisor tick. Notices exits, promotes `starting` to `running` once the
     /// kubeconfig exists, wires zero-shell iptables symlinks as soon as k3s unpacks its data dir,
-    /// and restarts an exited k3s after its backoff.
+    /// keeps standalone or Kubernetes Kiri CRI alive, and restarts an exited k3s after its backoff.
     pub fn supervise(&mut self, execute: bool) {
+        self.poll_cri_child();
         #[cfg(target_os = "linux")]
-        if self.enabled && execute {
-            ensure_k3s_iptables_symlinks_if_unpacked(&self.data_dir(), &self.store_root.join("bin"));
-            self.supervise_kiri_cri();
+        if execute {
+            if self.enabled {
+                ensure_k3s_iptables_symlinks_if_unpacked(&self.data_dir(), &self.store_root.join("bin"));
+            }
+            if self.wants_standalone_cri() || (self.enabled && self.cri_runtime.as_deref() == Some("kiri-cri")) {
+                self.supervise_kiri_cri();
+            }
         }
         if self.poll_child() && self.enabled && execute {
             self.restarts = self.restarts.saturating_add(1);
@@ -458,6 +817,31 @@ impl K3sManager {
         Ok(lines[start..].iter().map(|l| l.to_string()).collect())
     }
 
+    /// Refreshes and returns the `kiri-cri` workload status when Kiri CRI is active or configured
+    /// in either standalone mode or Kubernetes mode.
+    pub fn cri_status(&mut self) -> Option<WorkloadStatus> {
+        self.poll_cri_child();
+        let mode = self.cri_mode.as_deref()?;
+        Some(WorkloadStatus {
+            name: "kiri-cri".into(),
+            kind: "cri".into(),
+            state: self.cri_state.clone(),
+            detail: format!("socket={KIRI_CRI_ENDPOINT} mode={mode}"),
+        })
+    }
+
+    /// Returns all active workload statuses supervised here (`kiri-cri` and/or `kubernetes`).
+    pub fn workloads(&mut self) -> Vec<WorkloadStatus> {
+        let mut out = Vec::new();
+        if let Some(cri) = self.cri_status() {
+            out.push(cri);
+        }
+        if let Some(k8s) = self.status() {
+            out.push(k8s);
+        }
+        out
+    }
+
     /// Refreshes the live state and reports it, or `None` when Kubernetes is disabled.
     pub fn status(&mut self) -> Option<WorkloadStatus> {
         if !self.enabled {
@@ -497,6 +881,7 @@ impl K3sManager {
         self.token = normalize_opt(&spec.token);
         self.node_ip = normalize_opt(&spec.node_ip);
         self.flannel_iface = normalize_opt(&spec.flannel_iface);
+        self.cluster_init = spec.cluster_init;
         self.state = "downloading".into();
     }
 
@@ -540,6 +925,26 @@ impl K3sManager {
     }
 
     #[cfg(target_os = "linux")]
+    fn start_standalone_cri(&mut self) {
+        match find_kiri_cri_binaries(&self.store_root) {
+            Some((kiri_bin, kiri_init_bin)) => {
+                if let Err(e) = self.ensure_kiri_cri_running(&kiri_bin, &kiri_init_bin, true) {
+                    eprintln!("kiri-cri: standalone startup failed: {e}");
+                    self.cri_state = format!("error: {e}");
+                }
+            }
+            None => {
+                self.cri_state = "error: kiri and kiri-init binaries not found".into();
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start_standalone_cri(&mut self) {
+        self.cri_state = "error: kiri-cri runs only on Linux".into();
+    }
+
+    #[cfg(target_os = "linux")]
     fn spawn_k3s(&mut self, bin: &Path) -> Result<(), String> {
         use std::fs::OpenOptions;
         use std::os::unix::fs::symlink;
@@ -559,24 +964,47 @@ impl K3sManager {
             let _ = symlink(&persist_node_dir, node_link);
         }
 
-        // If Kiri's own static Rust CRI binaries (`kiri` + `kiri-init`) are installed on the node,
-        // launch Kiri CRI on `unix:///run/kiri/cri.sock` and point k3s directly at it (dropping
-        // embedded containerd/runc completely).
-        let cri_endpoint = if let Some((kiri_bin, kiri_init_bin)) = find_kiri_cri_binaries(&self.store_root) {
-            match self.ensure_kiri_cri_running(&kiri_bin, &kiri_init_bin) {
-                Ok(()) => {
-                    self.cri_runtime = Some("kiri-cri".into());
-                    Some(KIRI_CRI_ENDPOINT)
-                }
-                Err(e) => {
-                    eprintln!("k3s: Kiri CRI startup failed ({e}), falling back to embedded containerd");
-                    self.cri_runtime = Some("containerd".into());
-                    None
+        let kiri_bins = find_kiri_cri_binaries(&self.store_root);
+        let resolution = resolve_cri_endpoint(&self.runtime, kiri_bins.is_some())?;
+        let cri_endpoint: Option<String> = match resolution {
+            CriResolution::Kiri { endpoint, required } => {
+                let (kiri_bin, kiri_init_bin) = kiri_bins.expect("kiri binaries checked by resolve_cri_endpoint");
+                match self.ensure_kiri_cri_running(&kiri_bin, &kiri_init_bin, false) {
+                    Ok(()) => {
+                        self.cri_runtime = Some("kiri-cri".into());
+                        Some(endpoint.to_string())
+                    }
+                    Err(e) if required => {
+                        self.cri_state = format!("error: {e}");
+                        return Err(format!("Kiri CRI startup failed (engine=kiri): {e}"));
+                    }
+                    Err(e) => {
+                        eprintln!("k3s: Kiri CRI startup failed ({e}), falling back to embedded containerd");
+                        self.cri_runtime = Some("containerd".into());
+                        self.cri_mode = None;
+                        self.cri_state = "disabled".into();
+                        None
+                    }
                 }
             }
-        } else {
-            self.cri_runtime = Some("containerd".into());
-            None
+            CriResolution::Containerd => {
+                if !self.wants_standalone_cri() {
+                    self.stop_cri();
+                    self.cri_mode = None;
+                    self.cri_state = "disabled".into();
+                }
+                self.cri_runtime = Some("containerd".into());
+                None
+            }
+            CriResolution::Custom { endpoint } => {
+                if !self.wants_standalone_cri() {
+                    self.stop_cri();
+                    self.cri_mode = None;
+                    self.cri_state = "disabled".into();
+                }
+                self.cri_runtime = Some(endpoint.clone());
+                Some(endpoint)
+            }
         };
 
         // Best-effort bridge netfilter sysctl for kube-proxy / flannel.
@@ -589,10 +1017,11 @@ impl K3sManager {
             .map_err(|e| format!("open {}: {e}", log_path.display()))?;
         let _ = writeln!(
             log,
-            "kiri: starting k3s {} as {} (runtime={})",
+            "kiri: starting k3s {} as {} (runtime={}, cluster_init={})",
             self.version,
             self.role,
-            self.cri_runtime.as_deref().unwrap_or("containerd")
+            self.cri_runtime.as_deref().unwrap_or("containerd"),
+            self.cluster_init,
         );
         let log_err = log.try_clone().map_err(|e| format!("clone log handle: {e}"))?;
 
@@ -604,8 +1033,20 @@ impl K3sManager {
             token: self.token.clone(),
             node_ip: self.node_ip.clone(),
             flannel_iface: self.flannel_iface.clone(),
+            cluster_init: self.cluster_init,
         };
-        let args = build_k3s_args_with_cri(&spec, &data_dir, &self.kubeconfig_path(), &self.hostname, cri_endpoint);
+        let mut args = build_k3s_args_with_cri(
+            &spec,
+            &data_dir,
+            &self.kubeconfig_path(),
+            &self.hostname,
+            cri_endpoint.as_deref(),
+        );
+        if self.role == "server"
+            && let Some(lan_ip) = crate::console::detect_primary_ipv4()
+        {
+            append_extra_tls_san(&mut args, &lan_ip.to_string());
+        }
         // Wire zero-shell iptables* symlinks immediately if k3s already unpacked data/<hash>/bin/aux.
         ensure_k3s_iptables_symlinks_if_unpacked(&data_dir, &self.store_root.join("bin"));
         let child = Command::new(bin)
@@ -622,62 +1063,92 @@ impl K3sManager {
     }
 
     #[cfg(target_os = "linux")]
-    fn ensure_kiri_cri_running(&mut self, kiri_bin: &Path, kiri_init_bin: &Path) -> Result<(), String> {
+    fn ensure_kiri_cri_running(
+        &mut self,
+        kiri_bin: &Path,
+        kiri_init_bin: &Path,
+        standalone: bool,
+    ) -> Result<(), String> {
         use std::fs::OpenOptions;
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
 
+        let mode = if standalone { "standalone" } else { "kubernetes" };
         if let Some(child) = self.cri_child.as_mut()
             && matches!(child.try_wait(), Ok(None))
             && Path::new(KIRI_CRI_SOCKET).exists()
+            && self.cri_mode.as_deref() == Some(mode)
         {
+            self.cri_state = "running".into();
             return Ok(());
         }
         if let Some(mut old) = self.cri_child.take() {
-            let _ = old.try_wait();
+            stop_child(&mut old);
         }
+        self.cri_pid = None;
 
         let data_dir = self.data_dir();
-        let cni_conf_dir = data_dir.join("agent/etc/cni/net.d");
+        let k3s_cni_conf_dir = data_dir.join("agent/etc/cni/net.d");
+        let standalone_cni_conf_dir = Path::new(STANDALONE_CNI_CONF_DIR);
         let daemon_home = self.store_root.join("kiri-daemon");
         for dir in [
             Path::new("/etc/kiri"),
+            Path::new("/etc/cni"),
+            standalone_cni_conf_dir,
             Path::new("/run/kiri"),
-            Path::new("/opt/cni/bin"),
+            Path::new(STANDALONE_CNI_BIN_DIR),
             &self.store_root,
-            &data_dir,
-            &data_dir.join("data"),
-            &cni_conf_dir,
             &daemon_home,
             &self.store_root.join("logs"),
         ] {
             let _ = fs::create_dir_all(dir);
         }
+        if !standalone {
+            for dir in [&data_dir, &data_dir.join("data"), &k3s_cni_conf_dir] {
+                let _ = fs::create_dir_all(dir);
+            }
+        }
         // Kiri CRI enforces strict no-group/world-writable ancestor directories for CNI and agent binaries.
         for strict_dir in [
             Path::new("/etc"),
             Path::new("/etc/kiri"),
+            Path::new("/etc/cni"),
+            standalone_cni_conf_dir,
             Path::new("/opt"),
             Path::new("/opt/cni"),
-            Path::new("/opt/cni/bin"),
+            Path::new(STANDALONE_CNI_BIN_DIR),
             Path::new("/var"),
             Path::new("/var/lib"),
             &self.store_root,
-            &data_dir,
-            &data_dir.join("data"),
-            &data_dir.join("agent"),
-            &data_dir.join("agent/etc"),
-            &data_dir.join("agent/etc/cni"),
-            &cni_conf_dir,
         ] {
             let _ = fs::set_permissions(strict_dir, fs::Permissions::from_mode(0o755));
+        }
+        if !standalone {
+            for strict_dir in [
+                &data_dir,
+                &data_dir.join("data"),
+                &data_dir.join("agent"),
+                &data_dir.join("agent/etc"),
+                &data_dir.join("agent/etc/cni"),
+                &k3s_cni_conf_dir,
+            ] {
+                let _ = fs::set_permissions(strict_dir, fs::Permissions::from_mode(0o755));
+            }
         }
         let _ = fs::set_permissions(kiri_bin, fs::Permissions::from_mode(0o755));
         let _ = fs::set_permissions(kiri_init_bin, fs::Permissions::from_mode(0o755));
 
-        let cri_toml = render_kiri_cri_toml(&data_dir);
+        let cri_toml = if standalone {
+            ensure_standalone_cni_config(standalone_cni_conf_dir)?;
+            let _ = fs::write("/proc/sys/net/bridge/bridge-nf-call-iptables", "1\n");
+            let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
+            render_standalone_kiri_cri_toml(&data_dir)
+        } else {
+            render_kiri_cri_toml(&data_dir)
+        };
         fs::write(KIRI_CRI_TOML, &cri_toml).map_err(|e| format!("write {KIRI_CRI_TOML}: {e}"))?;
+        let _ = fs::set_permissions(KIRI_CRI_TOML, fs::Permissions::from_mode(0o644));
 
         // Place `kiri daemon` in its own leaf cgroup with zero subtree_control so Kiri's
         // node-mode cgroup v2 check (`node::check_at_start`) passes on zero-systemd Kiri Linux.
@@ -692,7 +1163,7 @@ impl K3sManager {
             .map_err(|e| format!("open {}: {e}", log_path.display()))?;
         let _ = writeln!(
             log,
-            "kiri-initd: starting Kiri CRI daemon ({} + {}) on {}",
+            "kiri-initd: starting Kiri CRI daemon ({} + {}) on {} (mode={mode}, docker={KIRI_DOCKER_SOCKET})",
             kiri_bin.display(),
             kiri_init_bin.display(),
             KIRI_CRI_ENDPOINT
@@ -713,7 +1184,7 @@ impl K3sManager {
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_err));
 
-        // SAFETY: `pre_exec` only performs raw async-signal-safe write to `/sys/fs/cgroup/kiri-daemon/cgroup.procs`.
+        // SAFETY: `pre_exec` only performs raw async-signal-safe write to `/sys/fs/cgroup/node-cri/cgroup.procs`.
         unsafe {
             let procs_cstr = std::ffi::CString::new(cgroup_procs.to_string_lossy().as_bytes()).unwrap();
             cmd.pre_exec(move || {
@@ -730,8 +1201,13 @@ impl K3sManager {
         let deadline = Instant::now() + KIRI_CRI_SOCKET_WAIT;
         while Instant::now() < deadline {
             if Path::new(KIRI_CRI_SOCKET).exists() {
-                eprintln!("k3s: Kiri CRI ready at {KIRI_CRI_ENDPOINT} (pid={})", child.id());
+                let pid = child.id();
+                eprintln!("kiri-cri: ready at {KIRI_CRI_ENDPOINT} (mode={mode}, pid={pid})");
+                self.cri_pid = Some(pid);
                 self.cri_child = Some(child);
+                self.cri_mode = Some(mode.into());
+                self.cri_runtime = Some("kiri-cri".into());
+                self.cri_state = "running".into();
                 return Ok(());
             }
             if let Ok(Some(status)) = child.try_wait() {
@@ -746,18 +1222,30 @@ impl K3sManager {
 
     #[cfg(target_os = "linux")]
     fn supervise_kiri_cri(&mut self) {
-        if self.cri_runtime.as_deref() != Some("kiri-cri") {
+        let standalone = self.wants_standalone_cri();
+        if !standalone && self.cri_runtime.as_deref() != Some("kiri-cri") {
             return;
         }
         let alive = self
             .cri_child
             .as_mut()
             .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
-        if !alive
-            && let Some((kiri_bin, kiri_init_bin)) = find_kiri_cri_binaries(&self.store_root)
-            && let Err(e) = self.ensure_kiri_cri_running(&kiri_bin, &kiri_init_bin)
-        {
-            eprintln!("k3s: Kiri CRI restart failed: {e}");
+        if alive {
+            if self.cri_state != "running" {
+                self.cri_state = "running".into();
+            }
+            return;
+        }
+        if self.cri_pid.take().is_some() {
+            self.cri_restarts = self.cri_restarts.saturating_add(1);
+        }
+        if let Some((kiri_bin, kiri_init_bin)) = find_kiri_cri_binaries(&self.store_root) {
+            if let Err(e) = self.ensure_kiri_cri_running(&kiri_bin, &kiri_init_bin, standalone) {
+                eprintln!("kiri-cri: restart failed: {e}");
+                self.cri_state = format!("error: {e}");
+            }
+        } else if standalone {
+            self.cri_state = "error: kiri and kiri-init binaries not found".into();
         }
     }
 
@@ -766,7 +1254,7 @@ impl K3sManager {
         Err("k3s runs only on Linux".into())
     }
 
-    /// Checks the child without blocking. Returns true when it has exited since the last check.
+    /// Checks the k3s child without blocking. Returns true when it has exited since the last check.
     fn poll_child(&mut self) -> bool {
         let Some(child) = self.child.as_mut() else {
             return false;
@@ -793,16 +1281,54 @@ impl K3sManager {
         }
     }
 
-    /// Stops the child, if any, and cancels any pending restart.
-    fn stop(&mut self) {
+    /// Checks the Kiri CRI child without blocking. Returns true when it has exited since the last check.
+    fn poll_cri_child(&mut self) -> bool {
+        let Some(child) = self.cri_child.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(None) => {
+                if self.cri_state != "running" {
+                    self.cri_state = "running".into();
+                }
+                false
+            }
+            Ok(Some(status)) => {
+                self.cri_child = None;
+                self.cri_pid = None;
+                self.cri_state = format!("exited: {status}");
+                true
+            }
+            Err(e) => {
+                self.cri_child = None;
+                self.cri_pid = None;
+                self.cri_state = format!("error: wait failed: {e}");
+                true
+            }
+        }
+    }
+
+    /// Stops only the k3s child process and cancels any pending k3s restart.
+    fn stop_k3s(&mut self) {
         if let Some(mut child) = self.child.take() {
             stop_child(&mut child);
         }
+        self.pid = None;
+        self.restart_due = None;
+    }
+
+    /// Stops only the Kiri CRI daemon child process.
+    fn stop_cri(&mut self) {
         if let Some(mut cri) = self.cri_child.take() {
             stop_child(&mut cri);
         }
-        self.pid = None;
-        self.restart_due = None;
+        self.cri_pid = None;
+    }
+
+    /// Stops both k3s and Kiri CRI children, if any, and cancels any pending restart.
+    fn stop(&mut self) {
+        self.stop_k3s();
+        self.stop_cri();
     }
 }
 
@@ -1101,10 +1627,11 @@ mod tests {
             enabled: true,
             role: Some("server".into()),
             version: Some(DEFAULT_K3S_VERSION.into()),
-            server_url: Some("https://ignored-for-server:6443".into()),
+            server_url: None,
             token: Some("k3s-cluster-secret".into()),
             node_ip: Some("10.100.0.10".into()),
             flannel_iface: Some("wg0".into()),
+            cluster_init: false,
         };
         let args = build_k3s_args_from_spec(
             &spec,
@@ -1134,6 +1661,65 @@ mod tests {
     }
 
     #[test]
+    fn ha_primary_server_args_include_cluster_init_and_token() {
+        let spec = KubernetesWorkload {
+            enabled: true,
+            role: Some("server".into()),
+            version: Some(DEFAULT_K3S_VERSION.into()),
+            server_url: None,
+            token: Some("ha-etcd-secret".into()),
+            node_ip: Some("10.100.0.10".into()),
+            flannel_iface: Some("wg0".into()),
+            cluster_init: true,
+        };
+        let mut args = build_k3s_args_from_spec(
+            &spec,
+            Path::new("/var/lib/kiri/k3s"),
+            Path::new("/var/lib/kiri/k3s/k3s.yaml"),
+            "kiri-cp-1",
+        );
+        assert!(args.iter().any(|a| a == "--cluster-init"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--token=ha-etcd-secret"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--node-ip=10.100.0.10"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--advertise-address=10.100.0.10"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--tls-san=10.100.0.10"), "{args:?}");
+        assert!(!args.iter().any(|a| a.starts_with("--server=")), "{args:?}");
+
+        // Extra LAN/public IP is appended safely without duplicating mesh IP or loopback.
+        append_extra_tls_san(&mut args, "192.168.1.50");
+        append_extra_tls_san(&mut args, "10.100.0.10");
+        append_extra_tls_san(&mut args, "127.0.0.1");
+        assert_eq!(args.iter().filter(|a| *a == "--tls-san=192.168.1.50").count(), 1);
+        assert_eq!(args.iter().filter(|a| *a == "--tls-san=10.100.0.10").count(), 1);
+        assert_eq!(args.iter().filter(|a| *a == "--tls-san=127.0.0.1").count(), 1);
+    }
+
+    #[test]
+    fn ha_secondary_server_args_include_server_and_token_without_cluster_init() {
+        let spec = KubernetesWorkload {
+            enabled: true,
+            role: Some("server".into()),
+            version: Some(DEFAULT_K3S_VERSION.into()),
+            server_url: Some("https://10.100.0.10:6443".into()),
+            token: Some("ha-etcd-secret".into()),
+            node_ip: Some("10.100.0.11".into()),
+            flannel_iface: Some("wg0".into()),
+            cluster_init: false,
+        };
+        let args = build_k3s_args_from_spec(
+            &spec,
+            Path::new("/var/lib/kiri/k3s"),
+            Path::new("/var/lib/kiri/k3s/k3s.yaml"),
+            "kiri-cp-2",
+        );
+        assert_eq!(args[0], "server");
+        assert!(args.iter().any(|a| a == "--server=https://10.100.0.10:6443"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--token=ha-etcd-secret"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--tls-san=10.100.0.11"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--cluster-init"), "{args:?}");
+    }
+
+    #[test]
     fn multinode_agent_args_include_server_token_mesh_ip_and_flannel_iface() {
         let spec = KubernetesWorkload {
             enabled: true,
@@ -1143,6 +1729,7 @@ mod tests {
             token: Some("k3s-cluster-secret".into()),
             node_ip: Some("10.100.0.11".into()),
             flannel_iface: Some("wg0".into()),
+            cluster_init: false,
         };
         let args = build_k3s_args_from_spec(
             &spec,
@@ -1310,6 +1897,7 @@ mod tests {
             token: Some("tok-1".into()),
             node_ip: Some("10.100.0.11".into()),
             flannel_iface: Some("wg0".into()),
+            cluster_init: false,
         };
 
         m.reconcile(&base, "kiri-w1", false);
@@ -1443,5 +2031,117 @@ mod tests {
         assert!(rendered.contains("node = true\n"));
         assert!(rendered.contains("cni_conf_dir = \"/var/lib/kiri/k3s/agent/etc/cni/net.d\"\n"));
         assert!(rendered.contains("cni_bin_dirs = \"/var/lib/kiri/k3s/data/current/bin:/opt/cni/bin\"\n"));
+    }
+
+    #[test]
+    fn runtime_engine_selector_produces_expected_cri_flags() {
+        let spec = enabled_spec();
+        let data_dir = Path::new("/var/lib/kiri/k3s");
+        let kc = Path::new("/var/lib/kiri/k3s/k3s.yaml");
+
+        // engine = "kiri" requires Kiri binaries and wires unix:///run/kiri/cri.sock.
+        let rt_kiri = RuntimeWorkload {
+            engine: Some("kiri".into()),
+            ..Default::default()
+        };
+        let args_kiri = build_k3s_args_with_runtime(&spec, &rt_kiri, true, data_dir, kc, "n1").unwrap();
+        assert!(
+            args_kiri
+                .iter()
+                .any(|a| a == "--container-runtime-endpoint=unix:///run/kiri/cri.sock"),
+            "{args_kiri:?}"
+        );
+        assert!(build_k3s_args_with_runtime(&spec, &rt_kiri, false, data_dir, kc, "n1").is_err());
+
+        // engine = "containerd" never passes --container-runtime-endpoint even if Kiri binaries exist.
+        let rt_containerd = RuntimeWorkload {
+            engine: Some("containerd".into()),
+            ..Default::default()
+        };
+        let args_ctrd = build_k3s_args_with_runtime(&spec, &rt_containerd, true, data_dir, kc, "n1").unwrap();
+        assert!(
+            !args_ctrd.iter().any(|a| a.starts_with("--container-runtime-endpoint=")),
+            "{args_ctrd:?}"
+        );
+
+        // engine = "custom" passes the exact custom CRI socket without starting Kiri CRI.
+        let rt_custom = RuntimeWorkload {
+            engine: Some("custom".into()),
+            cri_endpoint: Some("unix:///run/crio/crio.sock".into()),
+            docker_api: false,
+        };
+        let args_custom = build_k3s_args_with_runtime(&spec, &rt_custom, true, data_dir, kc, "n1").unwrap();
+        assert!(
+            args_custom
+                .iter()
+                .any(|a| a == "--container-runtime-endpoint=unix:///run/crio/crio.sock"),
+            "{args_custom:?}"
+        );
+
+        // engine = None / "auto" uses Kiri CRI when present, embedded containerd otherwise.
+        let rt_auto = RuntimeWorkload::default();
+        let args_auto_kiri = build_k3s_args_with_runtime(&spec, &rt_auto, true, data_dir, kc, "n1").unwrap();
+        assert!(
+            args_auto_kiri
+                .iter()
+                .any(|a| a == "--container-runtime-endpoint=unix:///run/kiri/cri.sock")
+        );
+        let args_auto_ctrd = build_k3s_args_with_runtime(&spec, &rt_auto, false, data_dir, kc, "n1").unwrap();
+        assert!(!args_auto_ctrd.iter().any(|a| a.starts_with("--container-runtime-endpoint=")));
+    }
+
+    #[test]
+    fn standalone_runtime_generates_cni_conflist_cri_toml_and_reports_workload() {
+        let dir = TempDir::new("standalone-cri");
+        let cni_dir = dir.0.join("cni/net.d");
+
+        // Writes 10-kiri-bridge.conflist when directory has no CNI configs yet.
+        assert!(ensure_standalone_cni_config(&cni_dir).unwrap());
+        let conflist_path = cni_dir.join(STANDALONE_CNI_CONFLIST_NAME);
+        assert!(conflist_path.is_file());
+        let raw = fs::read_to_string(&conflist_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid CNI JSON");
+        assert_eq!(parsed["cniVersion"], "0.4.0");
+        assert_eq!(parsed["name"], "kiri-bridge");
+        let plugins = parsed["plugins"].as_array().expect("plugins array");
+        assert_eq!(plugins.len(), 3);
+        assert_eq!(plugins[0]["type"], "loopback");
+        assert_eq!(plugins[1]["type"], "bridge");
+        assert_eq!(plugins[1]["bridge"], "kiri0");
+        assert_eq!(plugins[1]["ipam"]["type"], "host-local");
+        assert_eq!(plugins[1]["ipam"]["ranges"][0][0]["subnet"], "10.88.0.0/16");
+        assert_eq!(plugins[2]["type"], "portmap");
+        assert_eq!(plugins[2]["capabilities"]["portMappings"], true);
+
+        // Does not overwrite an existing .conflist/.conf.
+        assert!(!ensure_standalone_cni_config(&cni_dir).unwrap());
+
+        // Standalone cri.toml points cni_conf_dir at /etc/cni/net.d and prefers /opt/cni/bin.
+        let cri_toml = render_standalone_kiri_cri_toml(&dir.0.join("k3s"));
+        assert!(cri_toml.contains("node = true\n"), "{cri_toml}");
+        assert!(cri_toml.contains("cni_conf_dir = \"/etc/cni/net.d\"\n"), "{cri_toml}");
+        assert!(cri_toml.contains("cni_bin_dirs = \"/opt/cni/bin"), "{cri_toml}");
+
+        // Reconciling docker_api = true with k8s.enabled = false reports kiri-cri workload.
+        let mut mgr = K3sManager::new(dir.0.clone(), "kiri-standalone".into());
+        let rt = RuntimeWorkload {
+            engine: None,
+            cri_endpoint: None,
+            docker_api: true,
+        };
+        mgr.reconcile_runtime_and_k3s(&rt, &KubernetesWorkload::default(), "kiri-standalone", false);
+        assert!(!mgr.enabled);
+        assert!(mgr.wants_standalone_cri());
+        let wls = mgr.workloads();
+        assert_eq!(wls.len(), 1);
+        assert_eq!(wls[0].name, "kiri-cri");
+        assert_eq!(wls[0].kind, "cri");
+        assert_eq!(wls[0].state, "configured");
+        assert_eq!(wls[0].detail, "socket=unix:///run/kiri/cri.sock mode=standalone");
+
+        // Logs for kiri-cri are readable even while Kubernetes is disabled.
+        fs::create_dir_all(dir.0.join("logs")).unwrap();
+        fs::write(dir.0.join("logs/kiri-cri.log"), "boot\nready\n").unwrap();
+        assert_eq!(mgr.read_cri_logs(5).unwrap(), ["boot", "ready"]);
     }
 }

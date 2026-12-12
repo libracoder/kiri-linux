@@ -114,18 +114,49 @@ mod imp {
 
     /// Mounts `dev` as ext4, read-write, at `target`. Returns `false` and logs when the mount fails.
     fn mount_ext4(dev: &str, target: &str) -> bool {
-        let _ = fs::create_dir_all(target);
-        let c_src = CString::new(dev).unwrap();
-        let c_tgt = CString::new(target).unwrap();
-        let c_fs = CString::new("ext4").unwrap();
-        // SAFETY: valid NUL-terminated C strings passed to Linux mount(2); no data pointer is passed.
-        let rc = unsafe { libc::mount(c_src.as_ptr(), c_tgt.as_ptr(), c_fs.as_ptr(), 0, ptr::null()) };
-        if rc == 0 {
-            true
-        } else {
-            eprintln!("pid1: {dev} mount at {target} skipped: {}", std::io::Error::last_os_error());
-            false
+        match try_mount(dev, target, "ext4", 0, None) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("pid1: {dev} mount at {target} skipped: {e}");
+                false
+            }
         }
+    }
+
+    fn try_mount(dev: &str, target: &str, fstype: &str, flags: libc::c_ulong, data: Option<&str>) -> std::io::Result<()> {
+        let _ = fs::create_dir_all(target);
+        let c_src = CString::new(dev)?;
+        let c_tgt = CString::new(target)?;
+        let c_fs = CString::new(fstype)?;
+        let c_data = data.map(CString::new).transpose()?;
+        let data_ptr = c_data.as_ref().map_or(ptr::null(), |d| d.as_ptr().cast());
+        // SAFETY: valid NUL-terminated C strings passed to Linux mount(2); data is NUL-terminated or null.
+        let rc = unsafe { libc::mount(c_src.as_ptr(), c_tgt.as_ptr(), c_fs.as_ptr(), flags, data_ptr) };
+        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+
+    /// Mounts the boot partition read-write at `target`. A UEFI ESP is FAT32 (`vfat`, mounted
+    /// with `flush` so slot writes reach the disk promptly); older test disks use ext4. The type
+    /// found in the superblock is tried first, then the other one.
+    fn mount_boot(dev: &str, target: &str) -> Option<&'static str> {
+        let order: [&'static str; 2] = match hw::probe_fs_type(dev) {
+            Some("ext4") => ["ext4", "vfat"],
+            _ => ["vfat", "ext4"],
+        };
+        let mut errors = Vec::new();
+        for fstype in order {
+            let (flags, data) = if fstype == "vfat" {
+                (libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NOATIME, Some("flush,umask=0077"))
+            } else {
+                (libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOATIME, None)
+            };
+            match try_mount(dev, target, fstype, flags, data) {
+                Ok(()) => return Some(fstype),
+                Err(e) => errors.push(format!("{fstype}: {e}")),
+            }
+        }
+        eprintln!("pid1: boot partition {dev} not mounted at {target} ({})", errors.join("; "));
+        None
     }
 
     fn make_mount_shared(target: &str) {
@@ -272,9 +303,9 @@ mod imp {
         let disks = wait_for_disks();
 
         if let Some(boot_dev) = &disks.boot_part
-            && mount_ext4(boot_dev, BOOT_MOUNT)
+            && let Some(fstype) = mount_boot(boot_dev, BOOT_MOUNT)
         {
-            eprintln!("pid1: mounted GPT boot partition {boot_dev} at {BOOT_MOUNT}");
+            eprintln!("pid1: mounted boot partition {boot_dev} ({fstype}, rw) at {BOOT_MOUNT}");
         }
 
         if let Some(state_dev) = &disks.state_part {
@@ -324,9 +355,15 @@ mod imp {
         if mod_dir.is_dir() {
             let n = hw::load_kernel_modules(mod_dir);
             eprintln!("pid1: loaded {n} kernel modules from {MODULES_DIR}");
+            // Cloud and bare-metal drivers (Hetzner virtio_scsi -> /dev/sda, FAT32 ESP, k3s
+            // netfilter, dm-crypt/dm-verity). Missing modules are logged, never fatal.
+            let n = hw::load_named_modules(mod_dir, hw::CLOUD_MODULES);
+            eprintln!("pid1: loaded {n} cloud/bare-metal modules");
         }
 
         let state_mounted = mount_state_disk();
+        let params = crate::fleet::parse_cmdline_params(&fs::read_to_string("/proc/cmdline").unwrap_or_default());
+        log_security_posture(&params);
 
         // Always bring up loopback via rtnetlink.
         if let Err(e) = netlink::configure_ipv4_interface("lo", Ipv4Addr::LOCALHOST, 8, None) {
@@ -336,9 +373,14 @@ mod imp {
         // Write default DNS resolver (QEMU slirp 10.0.2.3 + Cloudflare 1.1.1.1 fallback) before DHCP overrides it.
         let _ = fs::create_dir_all("/etc");
         let _ = fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\nnameserver 1.1.1.1\n");
-        let _ = fs::write(
-            "/etc/os-release",
-            "NAME=\"Kiri Linux\"\nID=kiri\nVERSION=\"0.2.0\"\nVERSION_ID=\"0.2.0\"\nPRETTY_NAME=\"Kiri Linux 0.2.0\"\n",
+        // The initramfs carries the version it was built as; fall back to the 0.2.0 baseline.
+        let os_version = crate::ab::read_os_version(Path::new(crate::ab::OS_VERSION_FILE));
+        let pretty = os_version.clone().unwrap_or_else(|| "Kiri Linux 0.2.0".into());
+        let _ = fs::write("/etc/os-release", super::os_release_text(&pretty));
+        let booted_slot = params.get("kiri.slot").map(String::as_str).unwrap_or("unknown");
+        eprintln!(
+            "pid1: running {pretty} from slot {booted_slot}{}",
+            if os_version.is_none() { " (no /etc/kiri/os-version)" } else { "" }
         );
 
         // Install embedded Mozilla root CA bundle so Go/containerd/k3s/TLS workloads verify
@@ -439,6 +481,120 @@ mod imp {
             }
         }
         // Note: SNTP clock sync runs in a background thread from main() so boot never blocks on UDP/DNS.
+
+        // `kiri.install=/dev/sdX`: install to a local disk now that the network is up.
+        let params = crate::fleet::parse_cmdline_params(&fs::read_to_string("/proc/cmdline").unwrap_or_default());
+        if params.contains_key("kiri.install") {
+            run_installer(&params);
+        }
+    }
+
+    /// Logs the disk-encryption and root-integrity posture asked for on the kernel command line.
+    fn log_security_posture(params: &std::collections::BTreeMap<String, String>) {
+        let tpm = Path::new("/dev/tpmrm0").exists() || Path::new("/dev/tpm0").exists();
+        let dm_crypt = Path::new("/sys/module/dm_crypt").exists();
+        let dm_verity = Path::new("/sys/module/dm_verity").exists();
+        let want_luks = params.get("kiri.encrypt_state").is_some_and(|v| v == "1" || v == "true");
+        let verity_root = params.get("kiri.verity_root").filter(|v| !v.is_empty());
+        if want_luks {
+            eprintln!(
+                "pid1: security: LUKS2 state encryption requested (dm_crypt={}, TPM2={}); KIRI_STATE is mounted {}",
+                if dm_crypt { "loaded" } else { "missing" },
+                if tpm { "present" } else { "absent" },
+                if dm_crypt && tpm { "plain until the LUKS2 unlock hook is enabled" } else { "plain: encryption prerequisites missing" },
+            );
+        }
+        if let Some(hash) = verity_root {
+            let valid = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+            eprintln!(
+                "pid1: security: dm-verity root hash {} ({}, dm_verity={})",
+                &hash[..hash.len().min(12)],
+                if valid { "well-formed SHA-256" } else { "malformed, ignored" },
+                if dm_verity { "loaded" } else { "missing" },
+            );
+        }
+        if !want_luks && verity_root.is_none() {
+            eprintln!(
+                "pid1: security: no kiri.encrypt_state / kiri.verity_root requested (TPM2={}, dm_crypt={}, dm_verity={})",
+                if tpm { "present" } else { "absent" },
+                dm_crypt,
+                dm_verity
+            );
+        }
+    }
+
+    /// Runs the disk installer for `kiri.install=<disk>`. With `kiri.install_url=` (and the
+    /// required `kiri.install_sha256=`) the release bundle is downloaded first; otherwise the
+    /// running `/boot/kiri` slots are copied. Never panics: failures are logged and boot continues.
+    fn run_installer(params: &std::collections::BTreeMap<String, String>) {
+        let target = params.get("kiri.install").cloned().unwrap_or_default();
+        eprintln!("pid1: install: kiri.install={target} requested");
+        let bundle = match (params.get("kiri.install_url"), params.get("kiri.install_sha256")) {
+            (Some(url), Some(sha)) => {
+                let dest = Path::new("/run/kiri/install-bundle.tar.gz");
+                match download_install_bundle(url, dest) {
+                    Ok(bytes) => {
+                        eprintln!("pid1: install: downloaded {bytes} bytes from {url}");
+                        Some((dest.to_path_buf(), sha.clone()))
+                    }
+                    Err(e) => {
+                        eprintln!("pid1: install: download of {url} failed: {e}; install aborted");
+                        return;
+                    }
+                }
+            }
+            (Some(_), None) => {
+                eprintln!("pid1: install: kiri.install_url needs kiri.install_sha256; install aborted");
+                return;
+            }
+            _ => None,
+        };
+        let opts = crate::ab::InstallOptions {
+            target: target.clone(),
+            source_boot_dir: Path::new(BOOT_MOUNT).to_path_buf(),
+            bundle,
+            cmdline: fs::read_to_string("/proc/cmdline").unwrap_or_default(),
+            force: params.get("kiri.install_force").is_some_and(|v| v == "1"),
+        };
+        match crate::ab::install_to_disk(&opts) {
+            Ok(report) => {
+                eprintln!(
+                    "pid1: install: {} done ({} partitions, {} boot files)",
+                    report.target,
+                    report.partitions.len(),
+                    report.boot_files.len()
+                );
+                if params.get("kiri.install_reboot").is_some_and(|v| v == "1") {
+                    eprintln!("pid1: install: kiri.install_reboot=1, rebooting into the installed disk");
+                    // SAFETY: sync(2) and reboot(2) with a valid command; this process is PID 1.
+                    unsafe {
+                        libc::sync();
+                        libc::reboot(libc::RB_AUTOBOOT);
+                    }
+                }
+            }
+            Err(e) => eprintln!("pid1: install: {target} failed: {e}"),
+        }
+        let _ = fs::remove_file("/run/kiri/install-bundle.tar.gz");
+    }
+
+    fn download_install_bundle(url: &str, dest: &Path) -> Result<u64, String> {
+        if !url.starts_with("https://") {
+            return Err("kiri.install_url must use https://".into());
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(60))
+            .build();
+        let resp = agent.get(url).call().map_err(|e| e.to_string())?;
+        let mut reader = std::io::Read::take(resp.into_reader(), 4 << 30);
+        let mut out = fs::File::create(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+        let n = std::io::copy(&mut reader, &mut out).map_err(|e| format!("download: {e}"))?;
+        out.sync_all().map_err(|e| format!("sync {}: {e}", dest.display()))?;
+        Ok(n)
     }
 
     /// Minimal SNTPv4 client (RFC 4330): sends one 48-byte UDP packet and sets CLOCK_REALTIME
@@ -501,6 +657,14 @@ mod imp {
 
 pub use imp::{apply_network_and_hostname, bootstrap_early, sync_clock_sntp};
 
+/// `/etc/os-release` for a pretty name such as `Kiri Linux 0.2.1`.
+#[cfg(any(target_os = "linux", test))]
+fn os_release_text(pretty: &str) -> String {
+    let pretty: String = pretty.chars().filter(|c| !matches!(c, '"' | '\\' | '`' | '$') && !c.is_control()).collect();
+    let version = pretty.rsplit(' ').next().filter(|v| v.starts_with(|c: char| c.is_ascii_digit())).unwrap_or("0.2.0");
+    format!("NAME=\"Kiri Linux\"\nID=kiri\nVERSION=\"{version}\"\nVERSION_ID=\"{version}\"\nPRETTY_NAME=\"{pretty}\"\n")
+}
+
 #[cfg(any(target_os = "linux", test))]
 const CA_BUNDLE_GZ: &[u8] = include_bytes!("../assets/ca-certificates.crt.gz");
 
@@ -535,6 +699,15 @@ pub fn install_ca_bundle(ssl_dir: &std::path::Path) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_release_follows_os_version_file() {
+        let text = os_release_text("Kiri Linux 0.2.1");
+        assert!(text.contains("VERSION_ID=\"0.2.1\""));
+        assert!(text.contains("PRETTY_NAME=\"Kiri Linux 0.2.1\""));
+        assert!(os_release_text("Kiri Linux").contains("VERSION_ID=\"0.2.0\""));
+        assert!(!os_release_text("Kiri \"Linux\" 0.3.0").contains("\"Linux\""));
+    }
 
     #[test]
     fn embedded_ca_bundle_unpacks_valid_pem_roots() {

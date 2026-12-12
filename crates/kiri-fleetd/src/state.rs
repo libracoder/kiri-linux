@@ -4,10 +4,11 @@
 use kiri_node_config::{InterfaceConfig, KubernetesWorkload, NodeConfig, NodeMeta, SCHEMA_V1};
 use kiri_node_proto::fleet::{
     AuditEvent, ClusterRole, ClusterRollout, CreateClusterRequest, CreateTokenRequest,
-    CreateTokenResponse, ExportKiriConfigResponse, FleetOverview, JoinTokenSummary, KiriCluster,
-    KiriMachine, MachineEvent, MachineJoinRequest, MachineJoinResponse, MachineState,
-    MachineSyncRequest, MachineSyncResponse, MeshPeer, RolloutNodeProgress, RolloutNodeStatus,
-    RolloutStatus, UpgradeClusterRequest, pairing_code, sha256_hex,
+    CreateTokenResponse, CreateUserRequest, CreateUserResponse, ExportKiriConfigResponse,
+    FleetOverview, JoinTokenSummary, KiriCluster, KiriMachine, MachineEvent, MachineJoinRequest,
+    MachineJoinResponse, MachineState, MachineSyncRequest, MachineSyncResponse, MeshPeer,
+    ReleaseArtifact, RolloutNodeProgress, RolloutNodeStatus, RolloutStatus, TeamUserSummary,
+    UpgradeClusterRequest, pairing_code, sha256_hex,
 };
 use kiri_node_proto::{ClientRole, tls};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -77,6 +78,8 @@ pub struct FleetStoreConfig {
     pub controller_url: String,
     pub extra_sans: Vec<String>,
     pub admin_token_override: Option<String>,
+    /// Optional OS release artifact directory (`<dir>/<version>/<arch>/{manifest.json,bundle.tar.gz}`).
+    pub releases_dir: Option<PathBuf>,
 }
 
 /// Result returned when opening [`FleetStore`], including startup display info.
@@ -140,6 +143,81 @@ struct StoredCluster {
     kubeconfig_pem: Option<String>,
 }
 
+/// Role of an authenticated API principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TeamRole {
+    Viewer,
+    Operator,
+    Admin,
+}
+
+impl TeamRole {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "viewer" => Some(Self::Viewer),
+            "operator" => Some(Self::Operator),
+            "admin" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Operator => "operator",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+/// An authenticated API caller: the bootstrap root admin or a Team RBAC user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    pub name: String,
+    pub role: TeamRole,
+}
+
+/// Persisted Team RBAC user. Only the SHA-256 hash of the API key is stored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TeamUserRecord {
+    id: String,
+    name: String,
+    #[serde(default)]
+    email: String,
+    role: String,
+    token_hash: String,
+    token_prefix: String,
+    created_epoch_secs: u64,
+    #[serde(default)]
+    revoked: bool,
+}
+
+impl TeamUserRecord {
+    fn summary(&self) -> TeamUserSummary {
+        TeamUserSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            email: self.email.clone(),
+            role: self.role.clone(),
+            token_prefix: self.token_prefix.clone(),
+            created_epoch_secs: self.created_epoch_secs,
+            revoked: self.revoked,
+        }
+    }
+}
+
+/// Lenient on-disk release manifest (`manifest.json`). `bundle_path` is always recomputed.
+#[derive(Debug, Deserialize)]
+struct ReleaseManifestFile {
+    image: String,
+    #[serde(default)]
+    arch: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    size_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FleetStateData {
     fleet_name: String,
@@ -152,6 +230,8 @@ struct FleetStateData {
     clusters: BTreeMap<String, StoredCluster>,
     #[serde(default)]
     audit: Vec<AuditEvent>,
+    #[serde(default)]
+    users: Vec<TeamUserRecord>,
 }
 
 impl FleetStateData {
@@ -163,6 +243,7 @@ impl FleetStateData {
             machines: BTreeMap::new(),
             clusters: BTreeMap::new(),
             audit: Vec::new(),
+            users: Vec::new(),
         }
     }
 }
@@ -178,6 +259,7 @@ pub struct FleetStore {
     ca_fingerprint: String,
     tls_server_config: Arc<ServerConfig>,
     admin_token_hash: String,
+    releases_dir: Option<PathBuf>,
     rng: SystemRandom,
     state: Mutex<FleetStateData>,
 }
@@ -288,6 +370,7 @@ impl FleetStore {
             ca_fingerprint: ca_fingerprint.clone(),
             tls_server_config,
             admin_token_hash,
+            releases_dir: cfg.releases_dir,
             rng,
             state: Mutex::new(state_data),
         });
@@ -327,6 +410,222 @@ impl FleetStore {
     pub fn verify_admin_token(&self, candidate: &str) -> bool {
         let candidate_hash = sha256_hex(candidate.as_bytes());
         ct_eq(candidate_hash.as_bytes(), self.admin_token_hash.as_bytes())
+    }
+
+    /// Resolves a bearer token to a [`Principal`]: the bootstrap root admin token (`kfa_...`)
+    /// or any non-revoked Team user key (`kfu_...`) whose SHA-256 hash matches.
+    pub fn authenticate_bearer(&self, candidate: &str) -> Option<Principal> {
+        let candidate_hash = sha256_hex(candidate.as_bytes());
+        if ct_eq(candidate_hash.as_bytes(), self.admin_token_hash.as_bytes()) {
+            return Some(Principal {
+                name: "admin".into(),
+                role: TeamRole::Admin,
+            });
+        }
+        let data = self.lock_state();
+        let mut found = None;
+        for user in &data.users {
+            // Compare every record so timing does not reveal which hash matched.
+            if ct_eq(candidate_hash.as_bytes(), user.token_hash.as_bytes()) && !user.revoked {
+                found = TeamRole::parse(&user.role).map(|role| Principal {
+                    name: user.name.clone(),
+                    role,
+                });
+            }
+        }
+        found
+    }
+
+    /// Verifies a machine credential (`machine_id` + bearer `machine_token`) without side effects.
+    pub fn verify_machine_credentials(&self, machine_id: &str, machine_token: &str) -> bool {
+        let incoming_hash = sha256_hex(machine_token.as_bytes());
+        let data = self.lock_state();
+        data.machines.get(machine_id).is_some_and(|stored| {
+            stored.machine.state != MachineState::Revoked
+                && ct_eq(stored.token_hash.as_bytes(), incoming_hash.as_bytes())
+        })
+    }
+
+    // ---------------------------------------------------------------------
+    // Team RBAC users
+    // ---------------------------------------------------------------------
+
+    pub fn list_users(&self) -> Vec<TeamUserSummary> {
+        let data = self.lock_state();
+        data.users.iter().map(TeamUserRecord::summary).collect()
+    }
+
+    pub fn create_user(
+        &self,
+        req: CreateUserRequest,
+        actor: &str,
+    ) -> Result<CreateUserResponse, (u16, String)> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+            return Err((400, "user name must be 1-64 printable characters".into()));
+        }
+        let email = req.email.trim().to_string();
+        if email.chars().count() > 254 || email.chars().any(char::is_control) {
+            return Err((400, "user email is invalid".into()));
+        }
+        let role = req.role.trim().to_ascii_lowercase();
+        if TeamRole::parse(&role).is_none() {
+            return Err((400, "role must be one of: admin, operator, viewer".into()));
+        }
+        let id = format!(
+            "usr_{}",
+            random_hex(&self.rng, 6).map_err(|e| (500, e.to_string()))?
+        );
+        let token = format!(
+            "kfu_{}",
+            random_hex(&self.rng, 24).map_err(|e| (500, e.to_string()))?
+        );
+        let record = TeamUserRecord {
+            id: id.clone(),
+            name: name.clone(),
+            email,
+            role: role.clone(),
+            token_hash: sha256_hex(token.as_bytes()),
+            token_prefix: token.chars().take(8).collect(),
+            created_epoch_secs: now_epoch_secs(),
+            revoked: false,
+        };
+        let summary = record.summary();
+        let mut data = self.lock_state();
+        data.users.push(record);
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "USER_CREATE",
+            &id,
+            format!("Created {role} user {name}"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(CreateUserResponse {
+            token,
+            user: summary,
+        })
+    }
+
+    pub fn revoke_user(&self, id: &str, actor: &str) -> Result<TeamUserSummary, (u16, String)> {
+        let mut data = self.lock_state();
+        let Some(user) = data.users.iter_mut().find(|u| u.id == id) else {
+            return Err((404, format!("user '{id}' not found")));
+        };
+        user.revoked = true;
+        let summary = user.summary();
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "USER_REVOKE",
+            id,
+            format!("Revoked {} user {}", summary.role, summary.name),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(summary)
+    }
+
+    // ---------------------------------------------------------------------
+    // OS release artifacts
+    // ---------------------------------------------------------------------
+
+    /// Locates `<releases_dir>/<tag>/<arch>/` trying arch aliases (`amd64`/`x86_64`, `arm64`/`aarch64`).
+    fn release_dir(&self, tag: &str, arch: &str) -> Option<(PathBuf, String)> {
+        let root = self.releases_dir.as_ref()?;
+        if !is_safe_path_component(tag) || !is_safe_path_component(arch) {
+            return None;
+        }
+        arch_candidates(arch).into_iter().find_map(|cand| {
+            let dir = root.join(tag).join(&cand);
+            dir.join("manifest.json")
+                .is_file()
+                .then_some((dir, cand))
+        })
+    }
+
+    /// Reads a release manifest and checks that the bundle exists; `None` when unavailable.
+    pub fn release_artifact(&self, tag: &str, arch: &str) -> Option<ReleaseArtifact> {
+        let (dir, found_arch) = self.release_dir(tag, arch)?;
+        let raw = fs::read_to_string(dir.join("manifest.json")).ok()?;
+        let manifest: ReleaseManifestFile = serde_json::from_str(&raw).ok()?;
+        let bundle_len = fs::metadata(dir.join("bundle.tar.gz"))
+            .ok()
+            .filter(|m| m.is_file())?
+            .len();
+        let sha256 = manifest.sha256.trim().to_ascii_lowercase();
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let size_bytes = if manifest.size_bytes == 0 {
+            bundle_len
+        } else {
+            manifest.size_bytes
+        };
+        let arch_name = if manifest.arch.trim().is_empty() {
+            found_arch
+        } else {
+            manifest.arch.trim().to_string()
+        };
+        Some(ReleaseArtifact {
+            image: manifest.image,
+            bundle_path: format!("/v1/releases/{tag}/{arch}/bundle.tar.gz"),
+            arch: arch_name,
+            sha256,
+            size_bytes,
+        })
+    }
+
+    /// Resolves the target image string (e.g. `Kiri Linux 0.2.1`) to its release for `arch`.
+    pub fn release_for_image(&self, image: &str, arch: &str) -> Option<ReleaseArtifact> {
+        let tag = release_tag_from_image(image)?;
+        let mut art = self.release_artifact(&tag, arch)?;
+        // Always advertise the exact image string the controller asked the node to boot.
+        art.image = image.to_string();
+        Some(art)
+    }
+
+    /// Path to a release bundle for streaming, or `None` (traversal-safe).
+    pub fn release_bundle_file(&self, tag: &str, arch: &str) -> Option<PathBuf> {
+        let (dir, _) = self.release_dir(tag, arch)?;
+        let path = dir.join("bundle.tar.gz");
+        path.is_file().then_some(path)
+    }
+
+    /// Scans `releases_dir` for every `<version>/<arch>` release with a valid manifest and bundle.
+    pub fn list_releases(&self) -> Vec<ReleaseArtifact> {
+        let Some(root) = &self.releases_dir else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let Ok(versions) = fs::read_dir(root) else {
+            return out;
+        };
+        for v in versions.flatten() {
+            let Some(tag) = v.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !is_safe_path_component(&tag) || !v.path().is_dir() {
+                continue;
+            }
+            let Ok(arches) = fs::read_dir(v.path()) else {
+                continue;
+            };
+            for a in arches.flatten() {
+                let Some(arch) = a.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if !is_safe_path_component(&arch) {
+                    continue;
+                }
+                if let Some(art) = self.release_artifact(&tag, &arch) {
+                    out.push(art);
+                }
+            }
+        }
+        out.sort_by(|a, b| (&b.image, &a.arch).cmp(&(&a.image, &b.arch)));
+        out
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, FleetStateData> {
@@ -803,6 +1102,8 @@ impl FleetStore {
                     desired_config_rev: 0,
                     desired_config: None,
                     desired_upgrade: None,
+                    desired_upgrade_artifact: None,
+                    drain_before_reboot: false,
                     confirm_trial: false,
                     cluster_name: None,
                     cluster_role: None,
@@ -985,6 +1286,28 @@ impl FleetStore {
             )
         };
 
+        // Attach the real OS release bundle (sha256 + size) when one is staged for this arch.
+        let (desired_upgrade_artifact, drain_before_reboot) = match desired_upgrade.as_deref() {
+            Some(target) => {
+                let arch = data
+                    .machines
+                    .get(&req.machine_id)
+                    .map(|s| s.machine.arch.clone())
+                    .unwrap_or_default();
+                match self.release_for_image(target, &arch) {
+                    Some(art) => {
+                        let drain = cluster_name
+                            .as_ref()
+                            .and_then(|c| data.clusters.get(c))
+                            .is_some_and(|c| c.cluster.k3s_enabled);
+                        (Some(art), drain)
+                    }
+                    None => (None, false),
+                }
+            }
+            None => (None, false),
+        };
+
         self.persist_locked(&data)
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
 
@@ -998,6 +1321,8 @@ impl FleetStore {
             desired_config_rev,
             desired_config,
             desired_upgrade,
+            desired_upgrade_artifact,
+            drain_before_reboot,
             confirm_trial,
             cluster_name,
             cluster_role,
@@ -1497,6 +1822,15 @@ impl FleetStore {
         if req.control_plane.is_empty() && req.workers.is_empty() {
             return Err((400, "select at least one machine for the cluster".into()));
         }
+        if let Some(engine) = req.runtime_engine.as_deref().map(str::trim)
+            && !engine.is_empty()
+            && !matches!(engine, "auto" | "kiri" | "containerd")
+        {
+            return Err((
+                400,
+                "runtime_engine must be one of: auto, kiri, containerd".into(),
+            ));
+        }
 
         let mut seen = HashSet::new();
         let mut members: Vec<(String, ClusterRole)> = Vec::new();
@@ -1545,6 +1879,13 @@ impl FleetStore {
             }
         }
 
+        let runtime_engine = req
+            .runtime_engine
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_string);
+
         let primary_cp_ip = req
             .control_plane
             .first()
@@ -1590,10 +1931,13 @@ impl FleetStore {
                 let cp_ip = primary_cp_ip
                     .as_deref()
                     .ok_or_else(|| (400, "missing primary control-plane mesh IP".into()))?;
-                let server_url = match role {
-                    ClusterRole::ControlPlane if idx == 0 => None,
+                let ha = req.control_plane.len() > 1;
+                let (server_url, cluster_init) = match role {
+                    // First control plane: bootstraps embedded etcd when HA, SQLite otherwise.
+                    ClusterRole::ControlPlane if idx == 0 => (None, ha),
+                    // Additional control planes join the first one as `server`; workers as `agent`.
                     ClusterRole::ControlPlane | ClusterRole::Worker => {
-                        Some(format!("https://{cp_ip}:6443"))
+                        (Some(format!("https://{cp_ip}:6443")), false)
                     }
                 };
                 workloads.kubernetes = KubernetesWorkload {
@@ -1607,10 +1951,17 @@ impl FleetStore {
                     token: Some(k3s_token.clone()),
                     node_ip: Some(m.mesh_ip.clone()),
                     flannel_iface: Some("wg0".to_string()),
+                    cluster_init,
                 };
             } else {
                 workloads.kubernetes = KubernetesWorkload::default();
             }
+
+            // Container runtime: honor the requested engine; standalone (non-Kubernetes)
+            // clusters boot Kiri CRI + Docker Engine automatically.
+            workloads.runtime.engine = runtime_engine.clone();
+            workloads.runtime.docker_api = !req.k3s_enabled
+                && (req.containers_enabled || runtime_engine.as_deref() == Some("kiri"));
 
             let mut fleet_cfg = stored
                 .desired_config
@@ -1684,6 +2035,7 @@ impl FleetStore {
             containers_enabled: req.containers_enabled,
             k3s_enabled: req.k3s_enabled,
             k3s_version: req.k3s_version,
+            runtime_engine,
             desired_image,
             rollback_timeout_secs: req.rollback_timeout_secs,
             created_epoch_secs: now,
@@ -2058,6 +2410,38 @@ impl FleetStore {
     }
 }
 
+/// True when `s` is a non-empty path component made only of `[a-zA-Z0-9._-]` (and not `.`/`..`).
+pub fn is_safe_path_component(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Derives the release folder name from an image string: `"Kiri Linux 0.2.1"` -> `"0.2.1"`.
+fn release_tag_from_image(image: &str) -> Option<String> {
+    let tag = image.split_whitespace().last()?;
+    is_safe_path_component(tag).then(|| tag.to_string())
+}
+
+/// The requested arch followed by its `amd64`/`x86_64` and `arm64`/`aarch64` alias.
+fn arch_candidates(arch: &str) -> Vec<String> {
+    let mut out = vec![arch.to_string()];
+    let alias = match arch {
+        "amd64" => Some("x86_64"),
+        "x86_64" => Some("amd64"),
+        "arm64" => Some("aarch64"),
+        "aarch64" => Some("arm64"),
+        _ => None,
+    };
+    if let Some(a) = alias {
+        out.push(a.to_string());
+    }
+    out
+}
+
 fn toml_str(val: &str) -> String {
     toml::Value::String(val.to_string()).to_string()
 }
@@ -2312,10 +2696,262 @@ mod tests {
             fleet_name: "Test Fleet".into(),
             controller_url: "https://127.0.0.1:8443".into(),
             extra_sans: vec!["127.0.0.1".into()],
+            releases_dir: None,
             admin_token_override: Some("kfa_test_admin_secret".into()),
         })
         .expect("open store");
         (dir, startup)
+    }
+
+    fn test_store_releases(tag: &str, releases_dir: PathBuf) -> (PathBuf, FleetStartupInfo) {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-fleetd-test-{tag}-{}-{seq}",
+            std::process::id(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let startup = FleetStore::open(FleetStoreConfig {
+            data_dir: dir.clone(),
+            fleet_name: "Test Fleet".into(),
+            controller_url: "https://127.0.0.1:8443".into(),
+            extra_sans: vec!["127.0.0.1".into()],
+            releases_dir: Some(releases_dir),
+            admin_token_override: Some("kfa_test_admin_secret".into()),
+        })
+        .expect("open store");
+        (dir, startup)
+    }
+
+    fn join_n(startup: &FleetStartupInfo, n: usize) -> Vec<MachineJoinResponse> {
+        let tok = startup
+            .store
+            .create_token(CreateTokenRequest {
+                label: "ha".into(),
+                labels: BTreeMap::new(),
+                ttl_secs: 600,
+                max_uses: 20,
+                auto_approve: true,
+            }, "test-admin")
+            .unwrap();
+        (0..n)
+            .map(|i| {
+                startup
+                    .store
+                    .join_machine(
+                        sample_join(&format!("km-{i}"), &format!("node-{i}"), &format!("pub{i}"), &tok.token, &format!("192.168.77.{}:51820", 10 + i)),
+                        None,
+                    )
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn cluster_req(name: &str, cp: &[&str], workers: &[&str], k3s: bool, engine: Option<&str>) -> CreateClusterRequest {
+        CreateClusterRequest {
+            name: name.into(),
+            control_plane: cp.iter().map(|s| s.to_string()).collect(),
+            workers: workers.iter().map(|s| s.to_string()).collect(),
+            containers_enabled: true,
+            k3s_enabled: k3s,
+            k3s_version: "v1.31.4+k3s1".into(),
+            rollback_timeout_secs: 90,
+            runtime_engine: engine.map(str::to_string),
+        }
+    }
+
+    fn sync_cfg(startup: &FleetStartupInfo, j: &MachineJoinResponse, id: &str, host: &str) -> MachineSyncResponse {
+        startup
+            .store
+            .sync_machine(sample_sync(id, &j.machine_token, host, "Kiri Linux 0.2.0", Slot::A, 0, false), None)
+            .unwrap()
+    }
+
+    #[test]
+    fn ha_three_control_planes_use_cluster_init_and_secondaries_join_first() {
+        let (dir, startup) = test_store("ha");
+        let js = join_n(&startup, 4);
+        let cl = startup
+            .store
+            .create_cluster(cluster_req("ha", &["km-0", "km-1", "km-2"], &["km-3"], true, Some("kiri")), "test-admin")
+            .unwrap();
+        assert_eq!(cl.runtime_engine.as_deref(), Some("kiri"));
+
+        let cp0 = sync_cfg(&startup, &js[0], "km-0", "node-0").desired_config.unwrap();
+        let k0 = &cp0.workloads.kubernetes;
+        assert!(k0.cluster_init, "first CP must bootstrap embedded etcd");
+        assert_eq!(k0.role.as_deref(), Some("server"));
+        assert!(k0.server_url.is_none());
+        assert_eq!(cp0.workloads.runtime.engine.as_deref(), Some("kiri"));
+        assert!(!cp0.workloads.runtime.docker_api, "k3s clusters do not need standalone docker_api");
+
+        let token0 = k0.token.clone().unwrap();
+        for i in 1..3 {
+            let cfg = sync_cfg(&startup, &js[i], &format!("km-{i}"), &format!("node-{i}")).desired_config.unwrap();
+            let k = &cfg.workloads.kubernetes;
+            assert_eq!(k.role.as_deref(), Some("server"));
+            assert!(!k.cluster_init);
+            assert_eq!(k.server_url.as_deref(), Some(format!("https://{}:6443", js[0].mesh_ip).as_str()));
+            assert_eq!(k.token.as_deref(), Some(token0.as_str()));
+        }
+        let wk = sync_cfg(&startup, &js[3], "km-3", "node-3").desired_config.unwrap();
+        assert_eq!(wk.workloads.kubernetes.role.as_deref(), Some("agent"));
+        assert!(!wk.workloads.kubernetes.cluster_init);
+        assert_eq!(
+            wk.workloads.kubernetes.server_url.as_deref(),
+            Some(format!("https://{}:6443", js[0].mesh_ip).as_str())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_control_plane_keeps_sqlite_and_standalone_enables_docker_api() {
+        let (dir, startup) = test_store("standalone");
+        let js = join_n(&startup, 3);
+        startup
+            .store
+            .create_cluster(cluster_req("one", &["km-0"], &[], true, None), "test-admin")
+            .unwrap();
+        let one = sync_cfg(&startup, &js[0], "km-0", "node-0").desired_config.unwrap();
+        assert!(!one.workloads.kubernetes.cluster_init, "single CP stays on SQLite");
+        assert!(one.workloads.runtime.engine.is_none());
+
+        // Standalone Kiri CRI + Docker Engine (no Kubernetes).
+        startup
+            .store
+            .create_cluster(cluster_req("solo", &["km-1"], &[], false, Some("kiri")), "test-admin")
+            .unwrap();
+        let solo = sync_cfg(&startup, &js[1], "km-1", "node-1").desired_config.unwrap();
+        assert!(!solo.workloads.kubernetes.enabled);
+        assert_eq!(solo.workloads.runtime.engine.as_deref(), Some("kiri"));
+        assert!(solo.workloads.runtime.docker_api);
+
+        // containerd standalone with containers disabled gets no Docker API.
+        let mut req = cluster_req("plain", &["km-2"], &[], false, Some("containerd"));
+        req.containers_enabled = false;
+        startup.store.create_cluster(req, "test-admin").unwrap();
+        let plain = sync_cfg(&startup, &js[2], "km-2", "node-2").desired_config.unwrap();
+        assert_eq!(plain.workloads.runtime.engine.as_deref(), Some("containerd"));
+        assert!(!plain.workloads.runtime.docker_api);
+
+        let bad = startup
+            .store
+            .create_cluster(cluster_req("bad", &["km-0"], &[], false, Some("rkt")), "test-admin");
+        assert_eq!(bad.unwrap_err().0, 400);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_release(root: &Path, tag: &str, arch_dir: &str, manifest: &str, bundle: &[u8]) {
+        let d = root.join(tag).join(arch_dir);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("manifest.json"), manifest).unwrap();
+        fs::write(d.join("bundle.tar.gz"), bundle).unwrap();
+    }
+
+    #[test]
+    fn release_artifact_is_attached_to_upgrade_sync_with_sha256_and_arch_aliases() {
+        let rel = std::env::temp_dir().join(format!("kiri-fleetd-rel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&rel);
+        let bundle = b"fake bundle bytes for sha256";
+        let sha = sha256_hex(bundle);
+        // Machines report aarch64; the release is staged under the `arm64` alias.
+        write_release(
+            &rel,
+            "0.2.1",
+            "arm64",
+            &format!(r#"{{ "image": "Kiri Linux 0.2.1", "arch": "aarch64", "sha256": "{sha}", "size_bytes": {} }}"#, bundle.len()),
+            bundle,
+        );
+        let (dir, startup) = test_store_releases("rel", rel.clone());
+        let js = join_n(&startup, 2);
+        startup
+            .store
+            .create_cluster(cluster_req("prod", &["km-0"], &["km-1"], true, None), "test-admin")
+            .unwrap();
+        startup
+            .store
+            .upgrade_cluster(
+                "prod",
+                UpgradeClusterRequest { target_image: "Kiri Linux 0.2.1".into(), started_by: None },
+                "test-admin",
+            )
+            .unwrap();
+
+        let sa = startup
+            .store
+            .sync_machine(sample_sync("km-0", &js[0].machine_token, "node-0", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        assert_eq!(sa.desired_upgrade.as_deref(), Some("Kiri Linux 0.2.1"));
+        let art = sa.desired_upgrade_artifact.expect("artifact attached");
+        assert_eq!(art.image, "Kiri Linux 0.2.1");
+        assert_eq!(art.sha256, sha);
+        assert_eq!(art.size_bytes, bundle.len() as u64);
+        assert_eq!(art.bundle_path, "/v1/releases/0.2.1/aarch64/bundle.tar.gz");
+        assert!(sa.drain_before_reboot, "k3s clusters drain before reboot");
+        assert!(startup.store.release_bundle_file("0.2.1", "aarch64").is_some());
+        assert!(startup.store.release_bundle_file("..", "aarch64").is_none());
+        assert!(startup.store.release_bundle_file("0.2.1", "../x").is_none());
+        assert_eq!(startup.store.list_releases().len(), 1);
+
+        // No staged bundle for the target: the sync stays compatible (no artifact).
+        let _ = fs::remove_dir_all(rel.join("0.2.1"));
+        let sa2 = startup
+            .store
+            .sync_machine(sample_sync("km-0", &js[0].machine_token, "node-0", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        assert_eq!(sa2.desired_upgrade.as_deref(), Some("Kiri Linux 0.2.1"));
+        assert!(sa2.desired_upgrade_artifact.is_none());
+        assert!(!sa2.drain_before_reboot);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&rel);
+    }
+
+    #[test]
+    fn release_tag_derivation_and_safe_components() {
+        assert_eq!(release_tag_from_image("Kiri Linux 0.2.1").as_deref(), Some("0.2.1"));
+        assert_eq!(release_tag_from_image("0.2.1").as_deref(), Some("0.2.1"));
+        assert!(release_tag_from_image("Kiri Linux ../etc").is_none());
+        assert!(!is_safe_path_component("a/b"));
+        assert!(!is_safe_path_component(".."));
+        assert!(!is_safe_path_component(""));
+        assert!(is_safe_path_component("0.2.1-rc_1"));
+    }
+
+    #[test]
+    fn team_users_store_only_hashes_authenticate_by_role_and_revoke() {
+        let (dir, startup) = test_store("users");
+        let store = &startup.store;
+        let root = store.authenticate_bearer("kfa_test_admin_secret").unwrap();
+        assert_eq!(root.role, TeamRole::Admin);
+
+        let created = store
+            .create_user(CreateUserRequest { name: "Ada".into(), email: "ada@example.com".into(), role: "viewer".into() }, "admin")
+            .unwrap();
+        assert!(created.token.starts_with("kfu_"));
+        assert!(created.token.starts_with(&created.user.token_prefix));
+        assert_eq!(created.user.token_prefix.len(), 8);
+        let p = store.authenticate_bearer(&created.token).unwrap();
+        assert_eq!((p.name.as_str(), p.role), ("Ada", TeamRole::Viewer));
+        assert!(store.authenticate_bearer("kfu_nope").is_none());
+
+        let on_disk = fs::read_to_string(dir.join("fleet-state.json")).unwrap();
+        assert!(!on_disk.contains(&created.token), "plaintext user key leaked to state file");
+        assert!(on_disk.contains(&sha256_hex(created.token.as_bytes())));
+
+        assert_eq!(
+            store
+                .create_user(CreateUserRequest { name: "x".into(), email: String::new(), role: "root".into() }, "admin")
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(store.list_users().len(), 1);
+        store.revoke_user(&created.user.id, "admin").unwrap();
+        assert!(store.authenticate_bearer(&created.token).is_none());
+        assert!(store.list_users()[0].revoked);
+        assert_eq!(store.revoke_user("usr_missing", "admin").unwrap_err().0, 404);
+        let audit: Vec<String> = store.list_audit().into_iter().map(|e| e.action).collect();
+        assert!(audit.contains(&"USER_CREATE".to_string()) && audit.contains(&"USER_REVOKE".to_string()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn sample_join(id: &str, host: &str, wg_pub: &str, token: &str, ep: &str) -> MachineJoinRequest {
@@ -2454,6 +3090,7 @@ mod tests {
                 k3s_enabled: true,
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
+                runtime_engine: None,
             }, "test-admin")
             .unwrap();
         startup
@@ -2466,6 +3103,7 @@ mod tests {
                 k3s_enabled: false,
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
+                runtime_engine: None,
             }, "test-admin")
             .unwrap();
 
@@ -2544,6 +3182,7 @@ mod tests {
                 k3s_enabled: false,
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
+                runtime_engine: None,
             }, "test-admin")
             .unwrap();
 
@@ -2617,6 +3256,7 @@ mod tests {
                 k3s_enabled: true,
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
+                runtime_engine: None,
             }, "test-admin")
             .unwrap();
 
@@ -2711,6 +3351,7 @@ mod tests {
                 k3s_enabled: false,
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
+                runtime_engine: None,
             }, "test-admin")
             .unwrap();
 
@@ -2873,6 +3514,7 @@ dhcp = true
             fleet_name: "Test Fleet".into(),
             controller_url: "https://127.0.0.1:8443".into(),
             extra_sans: vec!["127.0.0.1".into()],
+            releases_dir: None,
             admin_token_override: Some("kfa_test_admin_secret".into()),
         })
         .expect("reopen store");
@@ -3016,6 +3658,7 @@ dhcp = true
                 k3s_enabled: true,
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
+                runtime_engine: None,
             }, "test-admin")
             .unwrap();
 

@@ -119,11 +119,27 @@ pub struct WireGuardConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkloadsConfig {
     #[serde(default)]
+    pub runtime: RuntimeWorkload,
+    #[serde(default)]
     pub containers: BTreeMap<String, ContainerWorkload>,
     #[serde(default)]
     pub vms: BTreeMap<String, VmWorkload>,
     #[serde(default)]
     pub kubernetes: KubernetesWorkload,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeWorkload {
+    /// Container runtime engine: "auto" (default), "kiri", "containerd", or "custom".
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// Custom CRI socket endpoint when `engine = "custom"` (e.g. `unix:///run/crio/crio.sock`).
+    #[serde(default)]
+    pub cri_endpoint: Option<String>,
+    /// Start Kiri Engine (`unix:///run/kiri/cri.sock` + `unix:///run/kiri/docker.sock`)
+    /// even when Kubernetes is disabled (standalone CRI / Docker host mode).
+    #[serde(default)]
+    pub docker_api: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +248,9 @@ pub struct KubernetesWorkload {
     /// Network interface used by Flannel pod networking (e.g. `wg0`).
     #[serde(default)]
     pub flannel_iface: Option<String>,
+    /// Initialize an embedded etcd HA control plane (`k3s server --cluster-init`).
+    #[serde(default)]
+    pub cluster_init: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +364,42 @@ impl NodeConfig {
         if self.fleet.controller.is_some() && self.fleet.mesh_port == 0 {
             errors.push("fleet.mesh_port must be >= 1 when fleet.controller is set".to_string());
         }
+        if let Some(engine) = self.workloads.runtime.engine.as_deref()
+            && !matches!(engine, "auto" | "kiri" | "containerd" | "custom")
+        {
+            errors.push(format!(
+                "workloads.runtime.engine '{engine}' is invalid; expected one of \"auto\", \"kiri\", \"containerd\", or \"custom\""
+            ));
+        }
+        if self.workloads.runtime.engine.as_deref() == Some("custom") {
+            match self.workloads.runtime.cri_endpoint.as_deref().map(str::trim) {
+                Some(ep) if ep.starts_with("unix://") && ep.len() > "unix://".len() => {}
+                _ => errors.push(
+                    "workloads.runtime.cri_endpoint must be a non-empty unix:// endpoint when workloads.runtime.engine = \"custom\""
+                        .to_string(),
+                ),
+            }
+        } else if self.workloads.runtime.cri_endpoint.is_some() {
+            errors.push(
+                "workloads.runtime.cri_endpoint is only valid when workloads.runtime.engine = \"custom\""
+                    .to_string(),
+            );
+        }
+        let k8s_role = self.workloads.kubernetes.role.as_deref().unwrap_or("server");
+        if self.workloads.kubernetes.cluster_init {
+            if k8s_role != "server" {
+                errors.push(
+                    "workloads.kubernetes.cluster_init is only valid when workloads.kubernetes.role = \"server\""
+                        .to_string(),
+                );
+            }
+            if self.workloads.kubernetes.server_url.is_some() {
+                errors.push(
+                    "workloads.kubernetes.cluster_init and workloads.kubernetes.server_url cannot both be set"
+                        .to_string(),
+                );
+            }
+        }
         if self.workloads.kubernetes.enabled
             && self.workloads.kubernetes.role.as_deref() == Some("agent")
             && (self.workloads.kubernetes.server_url.as_deref().unwrap_or("").trim().is_empty()
@@ -447,14 +502,45 @@ impl NodeConfig {
             });
         }
 
+        if self.workloads.runtime != desired.workloads.runtime {
+            let mut summary = format!(
+                "engine: {} -> {}, docker_api: {} -> {}",
+                self.workloads.runtime.engine.as_deref().unwrap_or("auto"),
+                desired.workloads.runtime.engine.as_deref().unwrap_or("auto"),
+                self.workloads.runtime.docker_api,
+                desired.workloads.runtime.docker_api,
+            );
+            if self.workloads.runtime.cri_endpoint != desired.workloads.runtime.cri_endpoint {
+                summary.push_str(&format!(
+                    ", cri_endpoint: {:?} -> {:?}",
+                    self.workloads.runtime.cri_endpoint, desired.workloads.runtime.cri_endpoint
+                ));
+            }
+            out.items.push(DiffItem {
+                op: DiffOp::Change,
+                path: "workloads.runtime".into(),
+                summary,
+            });
+        }
+
         diff_map(&self.workloads.containers, &desired.workloads.containers, "workloads.containers", &mut out.items);
         diff_map(&self.workloads.vms, &desired.workloads.vms, "workloads.vms", &mut out.items);
 
         if self.workloads.kubernetes != desired.workloads.kubernetes {
+            let mut summary = format!(
+                "enabled: {} -> {}",
+                self.workloads.kubernetes.enabled, desired.workloads.kubernetes.enabled
+            );
+            if self.workloads.kubernetes.cluster_init != desired.workloads.kubernetes.cluster_init {
+                summary.push_str(&format!(
+                    ", cluster_init: {} -> {}",
+                    self.workloads.kubernetes.cluster_init, desired.workloads.kubernetes.cluster_init
+                ));
+            }
             out.items.push(DiffItem {
                 op: DiffOp::Change,
                 path: "workloads.kubernetes".into(),
-                summary: format!("enabled: {} -> {}", self.workloads.kubernetes.enabled, desired.workloads.kubernetes.enabled),
+                summary,
             });
         }
         if self.debug != desired.debug {
@@ -698,5 +784,115 @@ autostart = true
         let mut bad_agent = cfg.clone();
         bad_agent.workloads.kubernetes.server_url = None;
         assert!(bad_agent.validate().is_err());
+    }
+
+    #[test]
+    fn runtime_workload_validation_rules() {
+        let base = NodeConfig::parse_toml(SAMPLE).unwrap();
+
+        // Allowed engine values without custom cri_endpoint pass.
+        for engine in [None, Some("auto"), Some("kiri"), Some("containerd")] {
+            let mut cfg = base.clone();
+            cfg.workloads.runtime.engine = engine.map(str::to_string);
+            assert!(cfg.validate().is_ok(), "engine={engine:?} should be valid");
+        }
+
+        // Unknown engine fails.
+        let mut bad_engine = base.clone();
+        bad_engine.workloads.runtime.engine = Some("podman".into());
+        let err = bad_engine.validate().unwrap_err().to_string();
+        assert!(err.contains("workloads.runtime.engine"), "{err}");
+
+        // Custom engine requires non-empty unix:// cri_endpoint.
+        let mut custom_missing = base.clone();
+        custom_missing.workloads.runtime.engine = Some("custom".into());
+        assert!(custom_missing.validate().unwrap_err().to_string().contains("cri_endpoint"));
+
+        let mut custom_bad_scheme = base.clone();
+        custom_bad_scheme.workloads.runtime.engine = Some("custom".into());
+        custom_bad_scheme.workloads.runtime.cri_endpoint = Some("tcp://127.0.0.1:2375".into());
+        assert!(custom_bad_scheme.validate().unwrap_err().to_string().contains("unix://"));
+
+        let mut custom_empty_path = base.clone();
+        custom_empty_path.workloads.runtime.engine = Some("custom".into());
+        custom_empty_path.workloads.runtime.cri_endpoint = Some("unix://".into());
+        assert!(custom_empty_path.validate().is_err());
+
+        let mut custom_ok = base.clone();
+        custom_ok.workloads.runtime.engine = Some("custom".into());
+        custom_ok.workloads.runtime.cri_endpoint = Some("unix:///run/crio/crio.sock".into());
+        assert!(custom_ok.validate().is_ok());
+
+        // Setting cri_endpoint when engine != "custom" is rejected.
+        let mut unexpected_ep = base.clone();
+        unexpected_ep.workloads.runtime.engine = Some("kiri".into());
+        unexpected_ep.workloads.runtime.cri_endpoint = Some("unix:///run/crio/crio.sock".into());
+        let err = unexpected_ep.validate().unwrap_err().to_string();
+        assert!(err.contains("workloads.runtime.cri_endpoint"), "{err}");
+    }
+
+    #[test]
+    fn kubernetes_cluster_init_validation_rules() {
+        let base = NodeConfig::parse_toml(SAMPLE).unwrap();
+
+        // Primary HA server with cluster_init = true and no server_url is valid.
+        let mut ha_primary = base.clone();
+        ha_primary.workloads.kubernetes.enabled = true;
+        ha_primary.workloads.kubernetes.role = Some("server".into());
+        ha_primary.workloads.kubernetes.cluster_init = true;
+        ha_primary.workloads.kubernetes.token = Some("ha-secret".into());
+        assert!(ha_primary.validate().is_ok());
+
+        // Default role (None -> server) with cluster_init = true is valid.
+        let mut ha_default_role = ha_primary.clone();
+        ha_default_role.workloads.kubernetes.role = None;
+        assert!(ha_default_role.validate().is_ok());
+
+        // Secondary HA server joining with server_url and cluster_init = false is valid.
+        let mut ha_secondary = base.clone();
+        ha_secondary.workloads.kubernetes.enabled = true;
+        ha_secondary.workloads.kubernetes.role = Some("server".into());
+        ha_secondary.workloads.kubernetes.cluster_init = false;
+        ha_secondary.workloads.kubernetes.server_url = Some("https://10.100.0.10:6443".into());
+        ha_secondary.workloads.kubernetes.token = Some("ha-secret".into());
+        assert!(ha_secondary.validate().is_ok());
+
+        // cluster_init = true on an agent is rejected.
+        let mut bad_agent = base.clone();
+        bad_agent.workloads.kubernetes.enabled = true;
+        bad_agent.workloads.kubernetes.role = Some("agent".into());
+        bad_agent.workloads.kubernetes.cluster_init = true;
+        bad_agent.workloads.kubernetes.token = Some("ha-secret".into());
+        let err = bad_agent.validate().unwrap_err().to_string();
+        assert!(err.contains("cluster_init"), "{err}");
+
+        // cluster_init = true AND server_url set on the same server is rejected.
+        let mut both_set = ha_primary.clone();
+        both_set.workloads.kubernetes.server_url = Some("https://10.100.0.10:6443".into());
+        let err = both_set.validate().unwrap_err().to_string();
+        assert!(err.contains("cluster_init") && err.contains("server_url"), "{err}");
+    }
+
+    #[test]
+    fn diff_detects_runtime_and_cluster_init_changes() {
+        let a = NodeConfig::parse_toml(SAMPLE).unwrap();
+
+        let mut b = a.clone();
+        b.workloads.runtime.engine = Some("kiri".into());
+        b.workloads.runtime.docker_api = true;
+        let diff_rt = a.diff(&b);
+        assert_eq!(diff_rt.items.len(), 1);
+        assert_eq!(diff_rt.items[0].path, "workloads.runtime");
+        assert!(diff_rt.items[0].summary.contains("auto -> kiri"), "{}", diff_rt.items[0].summary);
+        assert!(diff_rt.items[0].summary.contains("docker_api: false -> true"), "{}", diff_rt.items[0].summary);
+
+        let mut c = a.clone();
+        c.workloads.kubernetes.enabled = true;
+        c.workloads.kubernetes.role = Some("server".into());
+        c.workloads.kubernetes.cluster_init = true;
+        let diff_ha = a.diff(&c);
+        assert_eq!(diff_ha.items.len(), 1);
+        assert_eq!(diff_ha.items[0].path, "workloads.kubernetes");
+        assert!(diff_ha.items[0].summary.contains("cluster_init: false -> true"), "{}", diff_ha.items[0].summary);
     }
 }
