@@ -1669,74 +1669,49 @@ done
 
             # Execute inside host namespace (/proc/1/root if break-glass chrooted into ephemeral rootfs)
             # to verify zero kubelet, smoke-test /run/kiri/docker.sock, and run full critest v1.37.0.
+            # Redirect verbose critest output to /tmp/critest.log to avoid pipe/frame limits and
+            # emit the Ginkgo summary + any failure tail cleanly.
+            host_script = f"""set -eu
+for _ in $(seq 1 30); do
+  [ -S /run/kiri/cri.sock ] && break
+  sleep 0.5
+done
+[ -S /run/kiri/cri.sock ] || {{ echo "missing /run/kiri/cri.sock" >&2; exit 1; }}
+if ps | grep -E '[k]ubelet|[k]3s server|[k]3s agent' >/dev/null 2>&1; then
+  echo "unexpected kubelet/k3s running on standalone CRI node" >&2
+  exit 1
+fi
+echo "ZERO_KUBELET_OK=1"
+
+if [ -S /run/kiri/docker.sock ]; then
+  ping_out=$(curl -fsS --unix-socket /run/kiri/docker.sock http://localhost/_ping)
+  ver_out=$(curl -fsS --unix-socket /run/kiri/docker.sock http://localhost/version)
+  echo "DOCKER_PING=$ping_out"
+  echo "DOCKER_VERSION=$ver_out"
+fi
+
+if [ ! -x /usr/local/bin/critest ]; then
+  mkdir -p /tmp/ct
+  curl -fsSL "https://github.com/kubernetes-sigs/cri-tools/releases/download/{CRITEST_VERSION}/critest-{CRITEST_VERSION}-linux-amd64.tar.gz" -o /tmp/ct/critest.tgz
+  tar -xzf /tmp/ct/critest.tgz -C /tmp/ct
+  cp /tmp/ct/critest /usr/local/bin/critest
+  chmod 0755 /usr/local/bin/critest
+  rm -rf /tmp/ct
+fi
+
+/usr/local/bin/critest --version
+cd /tmp
+rc=0
+/usr/local/bin/critest --runtime-endpoint=unix:///run/kiri/cri.sock --image-endpoint=unix:///run/kiri/cri.sock --ginkgo.no-color --ginkgo.skip={shlex.quote(CRITEST_EXPECTED_SKIPS)} >/tmp/critest.log 2>&1 || rc=$?
+tail -n 60 /tmp/critest.log
+exit $rc
+"""
             inner_cmd = f"""set -eu
 if [ ! -S /run/kiri/cri.sock ] && [ -S /proc/1/root/run/kiri/cri.sock ]; then
-  exec /usr/sbin/chroot /proc/1/root /bin/sh -s <<'EOF_HOST'
-set -eu
-for _ in $(seq 1 30); do
-  [ -S /run/kiri/cri.sock ] && break
-  sleep 0.5
-done
-[ -S /run/kiri/cri.sock ] || {{ echo "missing /run/kiri/cri.sock" >&2; exit 1; }}
-if ps | grep -E '[k]ubelet|[k]3s server|[k]3s agent' >/dev/null 2>&1; then
-  echo "unexpected kubelet/k3s running on standalone CRI node" >&2
-  exit 1
+  exec /proc/1/root/bin/busybox chroot /proc/1/root /bin/sh -s <<'EOF_HOST'
+{host_script}EOF_HOST
 fi
-echo "ZERO_KUBELET_OK=1"
-
-if [ -S /run/kiri/docker.sock ]; then
-  ping_out=$(curl -fsS --unix-socket /run/kiri/docker.sock http://localhost/_ping)
-  ver_out=$(curl -fsS --unix-socket /run/kiri/docker.sock http://localhost/version)
-  echo "DOCKER_PING=$ping_out"
-  echo "DOCKER_VERSION=$ver_out"
-fi
-
-if [ ! -x /usr/local/bin/critest ]; then
-  mkdir -p /tmp/ct
-  curl -fsSL "https://github.com/kubernetes-sigs/cri-tools/releases/download/{CRITEST_VERSION}/critest-{CRITEST_VERSION}-linux-amd64.tar.gz" -o /tmp/ct/critest.tgz
-  tar -xzf /tmp/ct/critest.tgz -C /tmp/ct
-  cp /tmp/ct/critest /usr/local/bin/critest
-  chmod 0755 /usr/local/bin/critest
-  rm -rf /tmp/ct
-fi
-
-/usr/local/bin/critest --version
-cd /tmp
-/usr/local/bin/critest --runtime-endpoint=unix:///run/kiri/cri.sock --image-endpoint=unix:///run/kiri/cri.sock --ginkgo.no-color --ginkgo.skip={shlex.quote(CRITEST_EXPECTED_SKIPS)}
-EOF_HOST
-fi
-
-for _ in $(seq 1 30); do
-  [ -S /run/kiri/cri.sock ] && break
-  sleep 0.5
-done
-[ -S /run/kiri/cri.sock ] || {{ echo "missing /run/kiri/cri.sock" >&2; exit 1; }}
-if ps | grep -E '[k]ubelet|[k]3s server|[k]3s agent' >/dev/null 2>&1; then
-  echo "unexpected kubelet/k3s running on standalone CRI node" >&2
-  exit 1
-fi
-echo "ZERO_KUBELET_OK=1"
-
-if [ -S /run/kiri/docker.sock ]; then
-  ping_out=$(curl -fsS --unix-socket /run/kiri/docker.sock http://localhost/_ping)
-  ver_out=$(curl -fsS --unix-socket /run/kiri/docker.sock http://localhost/version)
-  echo "DOCKER_PING=$ping_out"
-  echo "DOCKER_VERSION=$ver_out"
-fi
-
-if [ ! -x /usr/local/bin/critest ]; then
-  mkdir -p /tmp/ct
-  curl -fsSL "https://github.com/kubernetes-sigs/cri-tools/releases/download/{CRITEST_VERSION}/critest-{CRITEST_VERSION}-linux-amd64.tar.gz" -o /tmp/ct/critest.tgz
-  tar -xzf /tmp/ct/critest.tgz -C /tmp/ct
-  cp /tmp/ct/critest /usr/local/bin/critest
-  chmod 0755 /usr/local/bin/critest
-  rm -rf /tmp/ct
-fi
-
-/usr/local/bin/critest --version
-cd /tmp
-/usr/local/bin/critest --runtime-endpoint=unix:///run/kiri/cri.sock --image-endpoint=unix:///run/kiri/cri.sock --ginkgo.no-color --ginkgo.skip={shlex.quote(CRITEST_EXPECTED_SKIPS)}
-"""
+{host_script}"""
             log(f"    running official critest {CRITEST_VERSION} (109 specs) + Docker API check on {CRI_NODE_NAME}...")
             ex_res = run_local(
                 [
