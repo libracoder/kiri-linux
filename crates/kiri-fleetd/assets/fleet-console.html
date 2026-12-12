@@ -148,6 +148,23 @@ pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radiu
 .auth-box h2{margin:0 0 6px;font-size:19px;font-weight:500;color:var(--ink)}
 .toast{position:fixed;right:20px;bottom:20px;z-index:90;background:var(--surface-2);border:1px solid var(--line-strong);color:var(--ink);padding:10px 14px;border-radius:var(--r);font-size:13px;display:none}
 .toast.on{display:block}
+.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line)}
+.sbox{flex:1 1 240px;max-width:420px;display:flex;align-items:center;gap:8px;height:32px;padding:0 10px;border:1px solid var(--line-strong);border-radius:var(--r);background:var(--bg);color:var(--muted)}
+.sbox:focus-within{border-color:#2F6FEB;box-shadow:0 0 0 1px rgb(47 111 235 / .35)}
+.sbox svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.6;flex:none}
+.sbox input{flex:1;min-width:0;border:0;background:none;color:var(--ink);font:13px var(--f-text);outline:none}
+.sbox .clr{border:0;background:none;color:var(--muted);padding:0 2px;font-size:15px;line-height:1;display:none}
+.sbox .clr:hover{color:var(--ink)}
+.sbox .clr.on{display:inline-block}
+.sel{height:32px;background:var(--bg);border:1px solid var(--line-strong);border-radius:var(--r);color:var(--ink);padding:0 10px;font:12.5px var(--f-text);cursor:pointer}
+.toolbar .meta{margin-left:auto;font:12px var(--f-mono);color:var(--muted);white-space:nowrap}
+.pager{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 16px;border-top:1px solid var(--line);font-size:12.5px;color:var(--muted)}
+.pager-btns{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.pg{height:28px;min-width:28px;padding:0 9px;border-radius:var(--r-s);border:1px solid var(--line-strong);background:var(--surface);color:var(--text-2);font:500 12px/1 var(--f-mono);display:inline-flex;align-items:center;justify-content:center}
+.pg:hover:not(:disabled){background:var(--surface-2);color:var(--ink)}
+.pg:disabled{opacity:.4;cursor:not-allowed}
+.pg.on{background:#2F6FEB;border-color:#2F6FEB;color:#fff}
+.pg-gap{padding:0 4px;color:var(--muted);font:12px var(--f-mono)}
 </style>
 </head>
 <body>
@@ -265,10 +282,26 @@ pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radiu
       <div class="card" id="waitcard"></div>
       <div class="card" style="margin-top:14px">
         <div class="card-h"><h3>All machines</h3><span id="mcount">0</span></div>
+        <div class="toolbar">
+          <label class="sbox"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input id="m-search" type="search" placeholder="Search host, ID, mesh IP, cluster, label..." autocomplete="off"><button type="button" class="clr" id="m-search-clr" aria-label="Clear search">&times;</button></label>
+          <select class="sel" id="m-status-filter" aria-label="Filter by status">
+            <option value="">All statuses</option>
+            <option value="running">Running</option>
+            <option value="free">Free</option>
+            <option value="revoked">Revoked</option>
+          </select>
+          <select class="sel" id="m-page-size" aria-label="Machines per page">
+            <option value="15" selected>15 / page</option>
+            <option value="25">25 / page</option>
+            <option value="50">50 / page</option>
+          </select>
+          <span class="meta" id="m-filter-meta"></span>
+        </div>
         <div style="overflow:auto">
           <table><thead><tr><th>Machine</th><th>Status</th><th>Cluster</th><th>Kiri Linux</th><th>Copies</th><th>Size</th><th>Mesh IP</th><th>Labels</th><th>Seen</th></tr></thead>
           <tbody id="mrows"></tbody></table>
         </div>
+        <div class="pager" id="m-pager" style="display:none"></div>
       </div>
     </section>
 
@@ -360,7 +393,22 @@ pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radiu
         <div><h2>Audit log</h2><p>Every join, approval, cluster change, config push, rollout, and automatic rollback, persisted to disk.</p></div>
         <div class="acts"><button class="btn" id="btn-export-audit">Export JSON</button></div>
       </div>
-      <div class="card" id="audit-list"></div>
+      <div class="card">
+        <div class="toolbar">
+          <label class="sbox"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input id="audit-search" type="search" placeholder="Search actor, action, machine, detail..." autocomplete="off"><button type="button" class="clr" id="audit-search-clr" aria-label="Clear search">&times;</button></label>
+          <select class="sel" id="audit-action-filter" aria-label="Filter by action">
+            <option value="">All actions</option>
+          </select>
+          <select class="sel" id="audit-page-size" aria-label="Events per page">
+            <option value="20" selected>20 / page</option>
+            <option value="50">50 / page</option>
+            <option value="100">100 / page</option>
+          </select>
+          <span class="meta" id="audit-meta"></span>
+        </div>
+        <div id="audit-list"></div>
+        <div class="pager" id="audit-pager" style="display:none"></div>
+      </div>
     </section>
 
     <!-- SETTINGS -->
@@ -417,7 +465,15 @@ const state = {
   createRoles: {},
   lastMinted: null,
   lastSig: "",
-  pollTimer: null
+  pollTimer: null,
+  auditQuery: "",
+  auditAction: "",
+  auditPage: 1,
+  auditPageSize: 20,
+  machineQuery: "",
+  machineStatus: "",
+  machinePage: 1,
+  machinePageSize: 15
 };
 
 function esc(s) {
@@ -808,12 +864,34 @@ fleet    ${esc(state.overview.controller_url)}
   }
 
   document.getElementById("mcount").textContent = String(others.length);
+  const mq = state.machineQuery.trim().toLowerCase();
+  const filtered = others.filter(m => {
+    if (state.machineStatus && m.state !== state.machineStatus) return false;
+    if (!mq) return true;
+    const lblText = Object.entries(m.labels || {}).map(([k, v]) => `${k}=${v}`).join(" ");
+    const hay = `${m.hostname} ${m.id} ${m.state} ${m.cluster || ""} ${m.role || ""} ${m.mesh_ip} ${m.os_image} ${lblText}`.toLowerCase();
+    return hay.includes(mq);
+  });
+  const totalPages = Math.max(1, Math.ceil(filtered.length / state.machinePageSize));
+  if (state.machinePage > totalPages) state.machinePage = totalPages;
+  const start = (state.machinePage - 1) * state.machinePageSize;
+  const pageItems = filtered.slice(start, start + state.machinePageSize);
+
+  const mMeta = document.getElementById("m-filter-meta");
+  if (mMeta) {
+    mMeta.textContent = (mq || state.machineStatus)
+      ? `${filtered.length} matching of ${others.length}`
+      : `${others.length} total`;
+  }
+
   const tbody = document.getElementById("mrows");
-  if (!others.length) {
-    tbody.innerHTML = '<tr><td colspan="9" class="muted">No approved machines yet.</td></tr>';
+  const mPager = document.getElementById("m-pager");
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="9" class="muted">${others.length ? "No machines match your filter." : "No approved machines yet."}</td></tr>`;
+    if (mPager) mPager.style.display = "none";
     return;
   }
-  tbody.innerHTML = others.map(m => {
+  tbody.innerHTML = pageItems.map(m => {
     const clusterCol = m.cluster
       ? `${esc(m.cluster)} · ${esc(m.role || "node")}`
       : '<span class="muted">not in a cluster</span>';
@@ -831,6 +909,12 @@ fleet    ${esc(state.overview.controller_url)}
       <td class="muted">${fmtAgo(m.last_seen_epoch_secs)}</td>
     </tr>`;
   }).join("");
+  if (mPager) {
+    renderPager(mPager, state.machinePage, totalPages, start + 1, start + pageItems.length, filtered.length, "machines", p => {
+      state.machinePage = p;
+      renderMachines();
+    });
+  }
 }
 
 function renderClusters() {
@@ -1115,16 +1199,89 @@ function renderAccess() {
     : '<tr><td colspan="3" class="muted">No approved machines yet.</td></tr>';
 }
 
-function renderAudit() {
-  const el = document.getElementById("audit-list");
-  if (!state.audit.length) {
-    el.innerHTML = '<div class="card-b muted">No audit events recorded yet.</div>';
+function renderPager(el, page, totalPages, from, to, total, noun, onPage) {
+  if (total === 0) {
+    el.style.display = "none";
     return;
   }
-  el.innerHTML = state.audit.map(ev => `<div class="ev">
+  el.style.display = "flex";
+  const pages = [];
+  for (let p = 1; p <= totalPages; p++) {
+    if (p === 1 || p === totalPages || Math.abs(p - page) <= 1) {
+      pages.push(p);
+    } else if (pages[pages.length - 1] !== "...") {
+      pages.push("...");
+    }
+  }
+  const btns = [
+    `<button type="button" class="pg" data-pg="${page - 1}"${page <= 1 ? " disabled" : ""}>Prev</button>`,
+    ...pages.map(p => p === "..."
+      ? '<span class="pg-gap">...</span>'
+      : `<button type="button" class="pg${p === page ? " on" : ""}" data-pg="${p}">${p}</button>`),
+    `<button type="button" class="pg" data-pg="${page + 1}"${page >= totalPages ? " disabled" : ""}>Next</button>`
+  ].join("");
+  el.innerHTML = `<span>Showing <b>${from}-${to}</b> of <b>${total}</b> ${esc(noun)} (page ${page} of ${totalPages})</span><div class="pager-btns">${btns}</div>`;
+  el.querySelectorAll("button[data-pg]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const target = parseInt(btn.dataset.pg, 10);
+      if (!isNaN(target) && target >= 1 && target <= totalPages && target !== page) onPage(target);
+    });
+  });
+}
+
+function getFilteredAudit() {
+  const q = state.auditQuery.trim().toLowerCase();
+  const act = state.auditAction;
+  return state.audit.filter(ev => {
+    if (act && ev.action !== act) return false;
+    if (!q) return true;
+    const hay = `${ev.actor} ${ev.action} ${ev.detail} ${fmtClock(ev.epoch_secs)}`.toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+function renderAudit() {
+  const sel = document.getElementById("audit-action-filter");
+  if (sel) {
+    const actions = Array.from(new Set(state.audit.map(e => e.action))).sort();
+    const sig = actions.join("|");
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = '<option value="">All actions</option>' + actions.map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join("");
+      sel.value = state.auditAction;
+    }
+  }
+  const filtered = getFilteredAudit();
+  const totalPages = Math.max(1, Math.ceil(filtered.length / state.auditPageSize));
+  if (state.auditPage > totalPages) state.auditPage = totalPages;
+  const start = (state.auditPage - 1) * state.auditPageSize;
+  const pageItems = filtered.slice(start, start + state.auditPageSize);
+
+  const meta = document.getElementById("audit-meta");
+  if (meta) {
+    meta.textContent = (state.auditQuery.trim() || state.auditAction)
+      ? `${filtered.length} matching of ${state.audit.length}`
+      : `${state.audit.length} events`;
+  }
+
+  const el = document.getElementById("audit-list");
+  const pager = document.getElementById("audit-pager");
+  if (!filtered.length) {
+    el.innerHTML = `<div class="card-b muted">${state.audit.length ? "No audit events match your search." : "No audit events recorded yet."}</div>`;
+    if (pager) pager.style.display = "none";
+    return;
+  }
+  el.innerHTML = pageItems.map(ev => `<div class="ev">
     <time>${fmtClock(ev.epoch_secs)}</time>
     <span><b>${esc(ev.actor)}</b> <span class="tag">${esc(ev.action)}</span> ${esc(ev.detail)}</span>
   </div>`).join("");
+  if (pager) {
+    renderPager(pager, state.auditPage, totalPages, start + 1, start + pageItems.length, filtered.length, "events", p => {
+      state.auditPage = p;
+      renderAudit();
+      window.scrollTo({ top: 0 });
+    });
+  }
 }
 
 function renderSettings() {
@@ -1452,7 +1609,60 @@ document.getElementById("btn-create-cluster").addEventListener("click", async ()
 });
 
 document.getElementById("btn-export-audit").addEventListener("click", () => {
-  downloadFile("kiri-fleet-audit.json", JSON.stringify(state.audit, null, 2));
+  const rows = getFilteredAudit();
+  downloadFile("kiri-fleet-audit.json", JSON.stringify(rows, null, 2));
+});
+
+document.getElementById("audit-search").addEventListener("input", e => {
+  state.auditQuery = e.target.value;
+  state.auditPage = 1;
+  document.getElementById("audit-search-clr").classList.toggle("on", !!state.auditQuery);
+  renderAudit();
+});
+document.getElementById("audit-search-clr").addEventListener("click", () => {
+  const inp = document.getElementById("audit-search");
+  inp.value = "";
+  state.auditQuery = "";
+  state.auditPage = 1;
+  document.getElementById("audit-search-clr").classList.remove("on");
+  renderAudit();
+  inp.focus();
+});
+document.getElementById("audit-action-filter").addEventListener("change", e => {
+  state.auditAction = e.target.value;
+  state.auditPage = 1;
+  renderAudit();
+});
+document.getElementById("audit-page-size").addEventListener("change", e => {
+  state.auditPageSize = Math.max(5, parseInt(e.target.value, 10) || 20);
+  state.auditPage = 1;
+  renderAudit();
+});
+
+document.getElementById("m-search").addEventListener("input", e => {
+  state.machineQuery = e.target.value;
+  state.machinePage = 1;
+  document.getElementById("m-search-clr").classList.toggle("on", !!state.machineQuery);
+  renderMachines();
+});
+document.getElementById("m-search-clr").addEventListener("click", () => {
+  const inp = document.getElementById("m-search");
+  inp.value = "";
+  state.machineQuery = "";
+  state.machinePage = 1;
+  document.getElementById("m-search-clr").classList.remove("on");
+  renderMachines();
+  inp.focus();
+});
+document.getElementById("m-status-filter").addEventListener("change", e => {
+  state.machineStatus = e.target.value;
+  state.machinePage = 1;
+  renderMachines();
+});
+document.getElementById("m-page-size").addEventListener("change", e => {
+  state.machinePageSize = Math.max(5, parseInt(e.target.value, 10) || 15);
+  state.machinePage = 1;
+  renderMachines();
 });
 
 function signOut() {
