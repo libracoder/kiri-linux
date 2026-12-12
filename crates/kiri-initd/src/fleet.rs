@@ -16,8 +16,8 @@ use crate::console;
 use crate::{NodeEngine, k3s, x25519};
 use kiri_node_config::NodeConfig;
 use kiri_node_proto::fleet::{
-    MachineJoinRequest, MachineJoinResponse, MachineSyncRequest, MachineSyncResponse, MeshPeer,
-    pairing_code, sha256_hex,
+    MachineContainer, MachineJoinRequest, MachineJoinResponse, MachineSyncRequest,
+    MachineSyncResponse, MeshPeer, pairing_code, sha256_hex,
 };
 use kiri_node_proto::{ClientRole, Request, tls};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -564,15 +564,29 @@ pub fn spawn_agent(
                 }
             }
 
-            // Periodic sync loop: report telemetry, pull cluster-scoped WireGuard peers, apply Kiri Config.
+            // Periodic sync loop: report telemetry, live Kiri CRI containers, WireGuard traffic, and logs.
             let mtok = machine_token.clone().unwrap_or_default();
-            let (status, rolled_back_on_boot, kubeconfig_pem) = {
+            let (status, rolled_back_on_boot, kubeconfig_pem, logs) = {
                 let mut guard = engine.lock().unwrap();
                 let st = guard.status();
                 let rb = guard.ab.as_ref().is_some_and(|ab| ab.rolled_back_on_boot());
                 let kc = guard.k3s.read_kubeconfig().ok();
-                (st, rb, kc)
+                let mut logs = BTreeMap::new();
+                if let Ok(lines) = guard.k3s.read_logs(80)
+                    && !lines.is_empty()
+                {
+                    logs.insert("kubernetes".into(), lines);
+                }
+                if let Ok(lines) = guard.k3s.read_cri_logs(80)
+                    && !lines.is_empty()
+                {
+                    logs.insert("kiri-cri".into(), lines);
+                }
+                (st, rb, kc, logs)
             };
+            let (wg_rx_bytes, wg_tx_bytes) = read_wg_traffic();
+            let wg_peers = last_peers.as_ref().map_or(0, Vec::len);
+            let containers = read_kiri_cri_containers(&store_root);
 
             let sync_req = MachineSyncRequest {
                 machine_id: identity.machine_id.clone(),
@@ -584,6 +598,11 @@ pub fn spawn_agent(
                 applied_fleet_rev,
                 rolled_back_on_boot,
                 kubeconfig_pem,
+                wg_rx_bytes,
+                wg_tx_bytes,
+                wg_peers,
+                containers,
+                logs,
             };
 
             match pinned_post_json::<_, MachineSyncResponse>(
@@ -765,6 +784,108 @@ fn current_lan_ip(boot: &FleetBootstrap) -> Option<String> {
     }
 }
 
+fn read_wg_traffic() -> (u64, u64) {
+    let rx = fs::read_to_string(format!("/sys/class/net/{WG_IFACE}/statistics/rx_bytes"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let tx = fs::read_to_string(format!("/sys/class/net/{WG_IFACE}/statistics/tx_bytes"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    (rx, tx)
+}
+
+#[derive(serde::Deserialize)]
+struct CriPodEntry {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    ip: String,
+}
+
+#[derive(serde::Deserialize)]
+struct CriCtrEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    pod: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    image: String,
+    #[serde(default)]
+    state: i32,
+    #[serde(default)]
+    started: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct CriStoreSnapshot {
+    #[serde(default)]
+    pods: BTreeMap<String, CriPodEntry>,
+    #[serde(default)]
+    containers: BTreeMap<String, CriCtrEntry>,
+}
+
+fn parse_kiri_cri_json(raw: &str) -> Vec<MachineContainer> {
+    let Ok(snap) = serde_json::from_str::<CriStoreSnapshot>(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(snap.containers.len().min(200));
+    for (key, ctr) in snap.containers {
+        let pod = snap.pods.get(&ctr.pod);
+        let state = match ctr.state {
+            1 => "running",
+            0 => "created",
+            _ => "exited",
+        };
+        let full_id = if ctr.id.is_empty() { key } else { ctr.id };
+        let short_id = full_id.chars().take(12).collect::<String>();
+        let started_secs = if ctr.started > 1_000_000_000_000 {
+            (ctr.started / 1_000_000_000) as u64
+        } else if ctr.started > 0 {
+            ctr.started as u64
+        } else {
+            0
+        };
+        out.push(MachineContainer {
+            id: short_id,
+            pod: pod.map(|p| p.name.clone()).unwrap_or_default(),
+            name: ctr.name,
+            namespace: pod.map(|p| p.namespace.clone()).unwrap_or_else(|| "default".into()),
+            image: ctr.image,
+            state: state.into(),
+            ip: pod.map(|p| p.ip.clone()).unwrap_or_default(),
+            started_epoch_secs: started_secs,
+        });
+    }
+    out.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "running" => 0u8,
+            "created" => 1,
+            _ => 2,
+        };
+        rank(&a.state)
+            .cmp(&rank(&b.state))
+            .then_with(|| a.namespace.cmp(&b.namespace))
+            .then_with(|| a.pod.cmp(&b.pod))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out.truncate(200);
+    out
+}
+
+fn read_kiri_cri_containers(store_root: &Path) -> Vec<MachineContainer> {
+    let cri_json = store_root.join("kiri-daemon/.local/share/kiri/containerd/cri.json");
+    match fs::read_to_string(cri_json) {
+        Ok(raw) => parse_kiri_cri_json(&raw),
+        Err(_) => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,5 +940,28 @@ mod tests {
         assert_eq!(wg[0].endpoint, Some("192.168.77.11:51820".parse().unwrap()));
         assert_eq!(wg[0].allowed_ips, vec![(Ipv4Addr::new(100, 88, 0, 11), 32)]);
         assert_eq!(wg[0].keepalive_secs, 25);
+    }
+
+    #[test]
+    fn parses_kiri_cri_json_into_sorted_machine_containers() {
+        let raw = r#"{
+            "pods": {
+                "pod1": {"name": "coredns-abc", "namespace": "kube-system", "ip": "10.42.1.2"},
+                "pod2": {"name": "old-job", "namespace": "default", "ip": "10.42.1.9"}
+            },
+            "containers": {
+                "c2": {"id": "abcdef1234567890", "pod": "pod2", "name": "job", "image": "alpine:3.20", "state": 2, "started": 1700000000000000000},
+                "c1": {"id": "1234567890abcdef", "pod": "pod1", "name": "coredns", "image": "rancher/mirrored-coredns-coredns:1.12.0", "state": 1, "started": 1700000050000000000}
+            }
+        }"#;
+        let list = parse_kiri_cri_json(raw);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].state, "running");
+        assert_eq!(list[0].name, "coredns");
+        assert_eq!(list[0].namespace, "kube-system");
+        assert_eq!(list[0].ip, "10.42.1.2");
+        assert_eq!(list[0].id, "1234567890ab");
+        assert_eq!(list[0].started_epoch_secs, 1_700_000_050);
+        assert_eq!(list[1].state, "exited");
     }
 }

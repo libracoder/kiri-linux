@@ -288,6 +288,7 @@ pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radiu
             <option value="">All statuses</option>
             <option value="running">Running</option>
             <option value="free">Free</option>
+            <option value="offline">Offline</option>
             <option value="revoked">Revoked</option>
           </select>
           <select class="sel" id="m-page-size" aria-label="Machines per page">
@@ -497,6 +498,25 @@ function fmtMem(kib) {
   if (!kib) return "0 GB";
   const gb = kib / (1024 * 1024);
   return gb >= 1 ? gb.toFixed(gb >= 10 ? 0 : 1) + " GB" : Math.round(kib / 1024) + " MB";
+}
+
+function fmtBytes(b) {
+  if (!b) return "0 B";
+  if (b < 1024) return b + " B";
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KiB";
+  if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MiB";
+  return (b / (1024 * 1024 * 1024)).toFixed(2) + " GiB";
+}
+
+function fmtUptime(secs) {
+  if (!secs) return "-";
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${secs % 60}s`;
+  return `${secs}s`;
 }
 
 function fmtAgo(epoch) {
@@ -1106,6 +1126,18 @@ function renderMachineDetail() {
   const slotAImg = m.active_slot === "A" ? m.os_image : (m.standby_image || "standby");
   const slotBImg = m.active_slot === "B" ? m.os_image : (m.standby_image || "standby");
   const events = (m.recent_events || []).slice().reverse();
+  const ctrs = m.containers || [];
+  const runningCtrs = ctrs.filter(c => c.state === "running").length;
+
+  const memTot = m.mem_total_kib || 0;
+  const memUsed = memTot > 0 ? Math.max(0, memTot - (m.mem_available_kib || 0)) : 0;
+  const memPct = memTot > 0 ? Math.min(100, Math.round((memUsed / memTot) * 100)) : 0;
+  const memBarCls = memPct >= 90 ? "bad" : memPct >= 75 ? "warn" : "ok";
+  const load = m.load_avg || [0, 0, 0];
+
+  const offlineBanner = m.state === "offline"
+    ? `<div class="banner warnb"><b>Machine is offline.</b><span>Last heartbeat was ${esc(fmtAgo(m.last_seen_epoch_secs))}. Telemetry and container lists below reflect the last reported snapshot.</span></div>`
+    : "";
 
   const rollbackBanner = m.state === "rolled-back"
     ? `<div class="banner"><b>Rolled back automatically.</b><span>${esc(m.rollback_reason || "Health check failed on new image; returned to previous copy.")}</span></div>`
@@ -1115,18 +1147,62 @@ function renderMachineDetail() {
     ? `<button class="btn btn-p" data-retry-node="${esc(m.id)}" data-cluster="${esc(m.cluster)}">Retry upgrade</button>`
     : "";
 
+  const ctrRows = ctrs.map(c => {
+    const pill = c.state === "running"
+      ? '<span class="st ok">Running</span>'
+      : c.state === "created"
+        ? '<span class="st warn">Created</span>'
+        : '<span class="st off">Exited</span>';
+    const title = c.pod && c.pod !== c.name
+      ? `<b>${esc(c.pod)}</b><br><span class="muted mono" style="font-size:11px">${esc(c.name)} · ${esc(c.id)}</span>`
+      : `<b>${esc(c.name || c.id)}</b><br><span class="muted mono" style="font-size:11px">${esc(c.id)}</span>`;
+    return `<tr>
+      <td>${title}</td>
+      <td><span class="tag">${esc(c.namespace || "default")}</span></td>
+      <td class="mono" style="font-size:12px">${esc(c.image || "-")}</td>
+      <td>${pill}</td>
+      <td class="mono">${esc(c.ip || "-")}</td>
+      <td class="muted">${c.started_epoch_secs ? esc(fmtAgo(c.started_epoch_secs)) : "-"}</td>
+    </tr>`;
+  }).join("");
+
   container.innerHTML = `
     <div class="crumb"><button data-go="machines">Machines</button> / ${esc(m.hostname)}</div>
     <div class="ph">
       <div><h2>${esc(m.hostname)}</h2><p>${m.cluster ? esc(m.cluster + " · " + (m.role || "node")) : "free machine"} · ${esc(m.arch)} · ${m.cpu_cores} cores · ${fmtMem(m.mem_total_kib)} · ${esc(lblText)}</p></div>
       <div class="acts">
+        <button class="btn" data-open-machine-logs="${esc(m.id)}"><svg><use href="#i-log"/></svg>Logs</button>
         <button class="btn" data-open-push-config="${esc(m.id)}"${m.state === "revoked" ? " disabled" : ""}>Push Kiri Config</button>
         <button class="btn" data-export-kiri="${esc(m.id)}"${m.state === "revoked" ? " disabled" : ""}><svg><use href="#i-key"/></svg>Export Kiri Config</button>
         ${retryBtn}
         ${m.state !== "revoked" ? `<button class="btn btn-d" data-revoke-machine="${esc(m.id)}">Revoke</button>` : ""}
       </div>
     </div>
+    ${offlineBanner}
     ${rollbackBanner}
+    <div class="grid g4" style="margin-bottom:14px">
+      <div class="card stat">
+        <small>Memory used</small>
+        <b>${memTot ? fmtMem(memUsed) : "-"}</b>
+        <div class="bar ${memBarCls}" style="margin:6px 0 4px"><i style="width:${memPct}%"></i></div>
+        <i>${memPct}% of ${fmtMem(memTot)}</i>
+      </div>
+      <div class="card stat">
+        <small>CPU load (${m.cpu_cores} cores)</small>
+        <b>${Number(load[0] || 0).toFixed(2)}</b>
+        <i>5m ${Number(load[1] || 0).toFixed(2)} · 15m ${Number(load[2] || 0).toFixed(2)}</i>
+      </div>
+      <div class="card stat">
+        <small>WireGuard wg0 mesh</small>
+        <b>${m.wg_peers || 0} peer${(m.wg_peers || 0) === 1 ? "" : "s"}</b>
+        <i>RX ${fmtBytes(m.wg_rx_bytes || 0)} · TX ${fmtBytes(m.wg_tx_bytes || 0)}</i>
+      </div>
+      <div class="card stat">
+        <small>Uptime &amp; heartbeat</small>
+        <b>${fmtUptime(m.uptime_secs || 0)}</b>
+        <i>seen ${esc(fmtAgo(m.last_seen_epoch_secs))}</i>
+      </div>
+    </div>
     <div class="grid g2">
       <div class="card"><div class="card-h"><h3>Two copies on disk</h3><span>A/B atomic slots</span></div>
         <div class="card-b ab">
@@ -1134,7 +1210,7 @@ function renderMachineDetail() {
           <div class="${m.active_slot === "B" ? "run" : ""}"><small>Copy B · ${m.active_slot === "B" ? "running" : "standby"}</small><b class="mono">${esc(slotBImg)}</b><p class="note" style="margin:6px 0 0">${m.active_slot === "B" ? "Active root slot" : "Kept for instant rollback or next upgrade"}</p></div>
         </div>
       </div>
-      <div class="card"><div class="card-h"><h3>Runs &amp; network</h3></div>
+      <div class="card"><div class="card-h"><h3>Runs &amp; network</h3><span>${m.online ? "heartbeat live" : "heartbeat stale"}</span></div>
         <div class="card-b"><dl class="kv">
           <dt>Status</dt><dd>${statusPill(m.state)}</dd>
           <dt>Machine ID</dt><dd class="mono">${esc(m.id)}</dd>
@@ -1147,8 +1223,12 @@ function renderMachineDetail() {
       </div>
     </div>
     <div class="card" style="margin-top:14px;overflow:auto">
-      <div class="card-h"><h3>Workloads</h3><span>${(m.workloads || []).length} reported</span></div>
-      ${(m.workloads || []).length ? `<table><thead><tr><th>Name</th><th>Kind</th><th>State</th><th>Detail</th></tr></thead><tbody>${(m.workloads || []).map(w => `<tr><td><b>${esc(w.name)}</b></td><td class="mono">${esc(w.kind)}</td><td>${esc(w.state)}</td><td class="muted">${esc(w.detail)}</td></tr>`).join("")}</tbody></table>` : '<div class="card-b muted">No workloads reported yet.</div>'}
+      <div class="card-h"><h3>Containers &amp; pods (Kiri CRI)</h3><span>${runningCtrs} running · ${ctrs.length} total</span></div>
+      ${ctrs.length ? `<table><thead><tr><th>Pod / Container</th><th>Namespace</th><th>Image</th><th>State</th><th>Pod IP</th><th>Started</th></tr></thead><tbody>${ctrRows}</tbody></table>` : '<div class="card-b muted">No containers reported by Kiri CRI yet.</div>'}
+    </div>
+    <div class="card" style="margin-top:14px;overflow:auto">
+      <div class="card-h"><h3>System supervisors</h3><span>${(m.workloads || []).length} reported</span></div>
+      ${(m.workloads || []).length ? `<table><thead><tr><th>Name</th><th>Kind</th><th>State</th><th>Detail</th></tr></thead><tbody>${(m.workloads || []).map(w => `<tr><td><b>${esc(w.name)}</b></td><td class="mono">${esc(w.kind)}</td><td>${esc(w.state)}</td><td class="muted">${esc(w.detail)}</td></tr>`).join("")}</tbody></table>` : '<div class="card-b muted">No supervisors reported yet.</div>'}
     </div>
     <div class="card" style="margin-top:14px">
       <div class="card-h"><h3>What happened</h3><span>machine event log</span></div>
@@ -1479,6 +1559,38 @@ document.addEventListener("click", async e => {
         await refreshAll(true);
       } catch (err) { toast("Upgrade failed: " + err.message); }
     };
+    return;
+  }
+
+  const openLogs = e.target.closest("[data-open-machine-logs]");
+  if (openLogs) {
+    const id = openLogs.dataset.openMachineLogs;
+    const m = state.machines.find(x => x.id === id);
+    const loadLogs = async (preferred) => {
+      try {
+        const res = await api("GET", `/api/v1/machines/${encodeURIComponent(id)}/logs`);
+        const streams = res.streams || {};
+        const names = Object.keys(streams).sort();
+        const active = (preferred && streams[preferred]) ? preferred : (names[0] || "");
+        const tabs = names.map(n => `<button type="button" class="btn btn-s${n === active ? " btn-p" : ""}" data-log-tab="${esc(n)}">${esc(n)} (${(streams[n] || []).length})</button>`).join("");
+        const text = active ? (streams[active] || []).join("\n") : "No logs reported by this machine yet.";
+        openDrawer(`Logs: ${m ? m.hostname : id}`, `
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            ${tabs || '<span class="muted">No log streams yet</span>'}
+            <button type="button" class="btn btn-s" id="btn-refresh-logs" style="margin-left:auto">Refresh</button>
+          </div>
+          <pre class="snip" style="max-height:70vh;white-space:pre-wrap;word-break:break-word">${esc(text)}</pre>
+        `);
+        document.querySelectorAll("[data-log-tab]").forEach(btn => {
+          btn.onclick = () => loadLogs(btn.dataset.logTab);
+        });
+        const refBtn = document.getElementById("btn-refresh-logs");
+        if (refBtn) refBtn.onclick = () => loadLogs(active);
+      } catch (err) {
+        toast("Could not load logs: " + err.message);
+      }
+    };
+    loadLogs();
     return;
   }
 

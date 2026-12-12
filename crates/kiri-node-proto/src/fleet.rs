@@ -86,6 +86,21 @@ pub struct MachineEvent {
     pub detail: String,
 }
 
+/// Live container or Kubernetes pod container reported by Kiri CRI on a Kiri Machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineContainer {
+    pub id: String,
+    pub pod: String,
+    pub name: String,
+    pub namespace: String,
+    pub image: String,
+    pub state: String,
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub started_epoch_secs: u64,
+}
+
 /// Fleet inventory record for a single Kiri Machine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KiriMachine {
@@ -119,6 +134,20 @@ pub struct KiriMachine {
     pub workloads: Vec<WorkloadStatus>,
     #[serde(default)]
     pub recent_events: Vec<MachineEvent>,
+    #[serde(default)]
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub load_avg: [f32; 3],
+    #[serde(default)]
+    pub wg_rx_bytes: u64,
+    #[serde(default)]
+    pub wg_tx_bytes: u64,
+    #[serde(default)]
+    pub wg_peers: usize,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub containers: Vec<MachineContainer>,
 }
 
 /// Public summary of a join token (plaintext secret is never stored or returned after creation).
@@ -213,6 +242,16 @@ pub struct MachineSyncRequest {
     pub rolled_back_on_boot: bool,
     #[serde(default)]
     pub kubeconfig_pem: Option<String>,
+    #[serde(default)]
+    pub wg_rx_bytes: u64,
+    #[serde(default)]
+    pub wg_tx_bytes: u64,
+    #[serde(default)]
+    pub wg_peers: usize,
+    #[serde(default)]
+    pub containers: Vec<MachineContainer>,
+    #[serde(default)]
+    pub logs: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,6 +388,8 @@ pub struct FleetOverview {
     pub free_machines: usize,
     pub cluster_machines: usize,
     pub rolled_back_machines: usize,
+    #[serde(default)]
+    pub offline_machines: usize,
     pub total_clusters: usize,
     pub active_rollouts: usize,
     pub paused_rollouts: usize,

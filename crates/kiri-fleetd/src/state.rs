@@ -24,6 +24,24 @@ use thiserror::Error;
 
 pub const MESH_CIDR: &str = "100.88.0.0/16";
 pub const MESH_PREFIX: u8 = 16;
+const OFFLINE_GRACE_SECS: u64 = 25;
+
+fn effective_machine(m: &KiriMachine, now: u64) -> KiriMachine {
+    let mut out = m.clone();
+    let online = out.state != MachineState::Revoked
+        && out.last_seen_epoch_secs > 0
+        && now.saturating_sub(out.last_seen_epoch_secs) <= OFFLINE_GRACE_SECS;
+    out.online = online;
+    if !online
+        && matches!(
+            out.state,
+            MachineState::Running | MachineState::Free | MachineState::Upgrading
+        )
+    {
+        out.state = MachineState::Offline;
+    }
+    out
+}
 const DEFAULT_OS_IMAGE: &str = "Kiri Linux 0.2.0";
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -110,6 +128,8 @@ struct StoredMachine {
     token_hash: String,
     #[serde(default)]
     desired_config: Option<NodeConfig>,
+    #[serde(default)]
+    logs: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,36 +369,42 @@ impl FleetStore {
     // ---------------------------------------------------------------------
 
     pub fn overview(&self) -> FleetOverview {
+        let now = now_epoch_secs();
         let data = self.lock_state();
         let total_machines = data.machines.len();
         let mut pending_machines = 0usize;
         let mut free_machines = 0usize;
         let mut cluster_machines = 0usize;
         let mut rolled_back_machines = 0usize;
+        let mut offline_machines = 0usize;
         let mut latest_image: Option<String> = None;
 
-        for m in data.machines.values() {
-            match m.machine.state {
+        for stored in data.machines.values() {
+            let eff = effective_machine(&stored.machine, now);
+            if !eff.online && eff.state != MachineState::Revoked {
+                offline_machines += 1;
+            }
+            match eff.state {
                 MachineState::Pending => pending_machines += 1,
                 MachineState::Free => free_machines += 1,
                 MachineState::RolledBack => {
                     rolled_back_machines += 1;
-                    if m.machine.cluster.is_some() {
+                    if eff.cluster.is_some() {
                         cluster_machines += 1;
                     }
                 }
                 MachineState::Running | MachineState::Upgrading | MachineState::Offline => {
-                    if m.machine.cluster.is_some() {
+                    if eff.cluster.is_some() {
                         cluster_machines += 1;
                     }
                 }
                 MachineState::Revoked => {}
             }
-            if !m.machine.os_image.is_empty() {
+            if !eff.os_image.is_empty() {
                 match &latest_image {
-                    None => latest_image = Some(m.machine.os_image.clone()),
-                    Some(cur) if m.machine.os_image > *cur => {
-                        latest_image = Some(m.machine.os_image.clone());
+                    None => latest_image = Some(eff.os_image.clone()),
+                    Some(cur) if eff.os_image > *cur => {
+                        latest_image = Some(eff.os_image.clone());
                     }
                     _ => {}
                 }
@@ -407,6 +433,7 @@ impl FleetStore {
             free_machines,
             cluster_machines,
             rolled_back_machines,
+            offline_machines,
             total_clusters: data.clusters.len(),
             active_rollouts,
             paused_rollouts,
@@ -702,6 +729,13 @@ impl FleetStore {
             rollback_reason: None,
             workloads: Vec::new(),
             recent_events,
+            uptime_secs: 0,
+            load_avg: [0.0; 3],
+            wg_rx_bytes: 0,
+            wg_tx_bytes: 0,
+            wg_peers: 0,
+            online: true,
+            containers: Vec::new(),
         };
 
         if let Some(tok) = data.tokens.get_mut(&token_id) {
@@ -713,6 +747,7 @@ impl FleetStore {
                 machine,
                 token_hash: machine_token_hash,
                 desired_config: existing_desired_cfg,
+                logs: BTreeMap::new(),
             },
         );
 
@@ -795,10 +830,20 @@ impl FleetStore {
             m.cpu_cores = req.status.telemetry.cpu_cores;
             m.mem_total_kib = req.status.telemetry.mem_total_kib;
             m.mem_available_kib = req.status.telemetry.mem_available_kib;
+            m.uptime_secs = req.status.telemetry.uptime_secs;
+            m.load_avg = req.status.telemetry.load_avg;
+            m.wg_rx_bytes = req.wg_rx_bytes;
+            m.wg_tx_bytes = req.wg_tx_bytes;
+            m.wg_peers = req.wg_peers;
+            m.online = true;
             m.workloads = req.status.workloads.clone();
+            m.containers = req.containers.clone();
             m.config_revision = req.status.config_revision;
             m.applied_fleet_rev = req.applied_fleet_rev;
             m.last_seen_epoch_secs = now;
+            if !req.logs.is_empty() {
+                stored.logs = req.logs.clone();
+            }
 
             if req.wg_listen_port != 0 {
                 m.wg_listen_port = req.wg_listen_port;
@@ -1141,17 +1186,31 @@ impl FleetStore {
     // ---------------------------------------------------------------------
 
     pub fn list_machines(&self) -> Vec<KiriMachine> {
+        let now = now_epoch_secs();
         let data = self.lock_state();
-        let mut out: Vec<KiriMachine> = data.machines.values().map(|s| s.machine.clone()).collect();
+        let mut out: Vec<KiriMachine> = data
+            .machines
+            .values()
+            .map(|s| effective_machine(&s.machine, now))
+            .collect();
         out.sort_by(|a, b| a.hostname.cmp(&b.hostname).then_with(|| a.id.cmp(&b.id)));
         out
     }
 
     pub fn get_machine(&self, id: &str) -> Result<KiriMachine, (u16, String)> {
+        let now = now_epoch_secs();
         let data = self.lock_state();
         data.machines
             .get(id)
-            .map(|s| s.machine.clone())
+            .map(|s| effective_machine(&s.machine, now))
+            .ok_or_else(|| (404, format!("machine '{id}' not found")))
+    }
+
+    pub fn get_machine_logs(&self, id: &str) -> Result<BTreeMap<String, Vec<String>>, (u16, String)> {
+        let data = self.lock_state();
+        data.machines
+            .get(id)
+            .map(|s| s.logs.clone())
             .ok_or_else(|| (404, format!("machine '{id}' not found")))
     }
 
@@ -2308,6 +2367,11 @@ mod tests {
             applied_fleet_rev: rev,
             rolled_back_on_boot: rolled_back,
             kubeconfig_pem: None,
+            wg_rx_bytes: 0,
+            wg_tx_bytes: 0,
+            wg_peers: 0,
+            containers: Vec::new(),
+            logs: BTreeMap::new(),
         }
     }
 

@@ -1268,6 +1268,13 @@ mod tests {
             rollback_reason: None,
             workloads: vec![],
             recent_events: vec![],
+            uptime_secs: 0,
+            load_avg: [0.0; 3],
+            wg_rx_bytes: 0,
+            wg_tx_bytes: 0,
+            wg_peers: 0,
+            online: true,
+            containers: vec![],
         }
     }
 

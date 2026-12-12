@@ -420,6 +420,10 @@ fn dispatch_admin(store: &FleetStore, req: &HttpRequest, rest: &str) -> HttpResp
             Ok(resp) => HttpResponse::json(200, &resp),
             Err((s, m)) => HttpResponse::error(s, m),
         },
+        ("GET", ["machines", id, "logs"]) => match store.get_machine_logs(id) {
+            Ok(streams) => HttpResponse::json(200, &serde_json::json!({ "machine_id": id, "streams": streams })),
+            Err((s, m)) => HttpResponse::error(s, m),
+        },
 
         // Clusters & rollouts
         ("GET", ["clusters"]) => HttpResponse::json(200, &store.list_clusters()),
@@ -706,6 +710,11 @@ mod tests {
             applied_fleet_rev: applied_rev,
             rolled_back_on_boot: rolled_back,
             kubeconfig_pem: kubeconfig,
+            wg_rx_bytes: 0,
+            wg_tx_bytes: 0,
+            wg_peers: 0,
+            containers: Vec::new(),
+            logs: std::collections::BTreeMap::new(),
         }
     }
 
@@ -749,6 +758,7 @@ mod tests {
             ("POST", "/api/v1/machines/km-a/revoke"),
             ("POST", "/api/v1/machines/km-a/config"),
             ("GET", "/api/v1/machines/km-a/kiri-config"),
+            ("GET", "/api/v1/machines/km-a/logs"),
             ("GET", "/api/v1/clusters"),
             ("POST", "/api/v1/clusters"),
             ("DELETE", "/api/v1/clusters/prod"),
