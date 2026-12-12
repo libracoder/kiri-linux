@@ -726,12 +726,22 @@ pub fn spawn_agent(
                             )
                         };
                         match apply_resp {
-                            kiri_node_proto::Response::Applied { revision, .. } => {
+                            kiri_node_proto::Response::Applied { revision, diff, .. } => {
                                 applied_fleet_rev = resp.desired_config_rev;
                                 let _ = write_atomic_text(&rev_path, &applied_fleet_rev.to_string(), false);
                                 eprintln!(
                                     "fleet: applied Kiri Config (fleet_rev={applied_fleet_rev}, node_rev={revision})"
                                 );
+                                // Confirm non-upgrade config transactions immediately since the fleet
+                                // agent applied them over a healthy live control-plane connection.
+                                if diff.rollback_armed && !diff.reboot_required {
+                                    let mut guard = engine.lock().unwrap();
+                                    let _ = guard.handle_as(
+                                        ClientRole::Admin,
+                                        "kiri-fleetd",
+                                        Request::ConfirmTransaction,
+                                    );
+                                }
                             }
                             other => eprintln!("fleet: failed applying Kiri Config: {other:?}"),
                         }
@@ -959,6 +969,18 @@ fn flash_release_bundle(
         }
     };
     let target = current.other();
+    if std::process::id() == 1 {
+        let mounted = fs::read_to_string("/proc/mounts")
+            .map(|m| m.lines().any(|l| l.split_whitespace().nth(1) == Some(BOOT_MOUNT)))
+            .unwrap_or(false);
+        if boot_dir != Path::new(BOOT_MOUNT) || !mounted {
+            return Err(format!(
+                "refusing to flash real A/B bundle: {} is not a mounted KIRI_BOOT partition (boot_dir={})",
+                BOOT_MOUNT,
+                boot_dir.display()
+            ));
+        }
+    }
     let staging = staging_path();
     eprintln!(
         "fleet: downloading release bundle {} ({} bytes, arch {}) to {}",

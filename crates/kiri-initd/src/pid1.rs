@@ -145,16 +145,23 @@ mod imp {
         };
         let mut errors = Vec::new();
         for fstype in order {
-            let (flags, data) = if fstype == "vfat" {
-                (libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NOATIME, Some("flush,umask=0077"))
+            if fstype == "vfat" {
+                let flags = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NOATIME;
+                for opts in [Some("flush,umask=0077"), Some("flush,umask=0077,iocharset=iso8859-1"), None] {
+                    match try_mount(dev, target, fstype, flags, opts) {
+                        Ok(()) => return Some(fstype),
+                        Err(e) => errors.push(format!("{fstype}({opts:?}): {e}")),
+                    }
+                }
             } else {
-                (libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOATIME, None)
-            };
-            match try_mount(dev, target, fstype, flags, data) {
-                Ok(()) => return Some(fstype),
-                Err(e) => errors.push(format!("{fstype}: {e}")),
+                let flags = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOATIME;
+                match try_mount(dev, target, fstype, flags, None) {
+                    Ok(()) => return Some(fstype),
+                    Err(e) => errors.push(format!("{fstype}: {e}")),
+                }
             }
         }
+        let _ = fs::remove_dir(target);
         eprintln!("pid1: boot partition {dev} not mounted at {target} ({})", errors.join("; "));
         None
     }

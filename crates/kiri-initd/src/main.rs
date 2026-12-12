@@ -270,13 +270,15 @@ impl NodeEngine {
 
     fn execute_watchdog_rollback(&mut self) {
         if let Some(ab) = self.ab.as_mut() {
-            if let Ok((slot, img)) = ab.rollback() {
+            if ab.is_trial()
+                && let Ok((slot, img)) = ab.rollback()
+            {
                 self.active_slot = slot;
                 if !img.is_empty() {
                     self.config.node.image = img;
                 }
             }
-        } else {
+        } else if self.previous_config.as_ref().is_some_and(|p| p.node.image != self.config.node.image) {
             self.active_slot = self.active_slot.other();
         }
         if let Some(prev) = self.previous_config.take() {
@@ -645,7 +647,10 @@ fn main() {
     {
         engine_inner.revision = rev;
     }
-    let boot_dir = if std::path::Path::new("/boot/kiri").is_dir() {
+    let boot_mounted = fs::read_to_string("/proc/mounts")
+        .map(|m| m.lines().any(|l| l.split_whitespace().nth(1) == Some("/boot/kiri")))
+        .unwrap_or(false);
+    let boot_dir = if boot_mounted || (!is_pid1 && std::path::Path::new("/boot/kiri").is_dir()) {
         PathBuf::from("/boot/kiri")
     } else {
         store_root.join("boot")
