@@ -1371,10 +1371,21 @@ done
             else:
                 snap_res = kubectl_ha(["get", "nodes", "-o", "wide"], check=False)
                 snap = (snap_res.stdout or "") + ("\n" + snap_res.stderr if snap_res.stderr else "")
-                mach_snap = fleet_ctl("machines", check=False).stdout
+                mach_raw = fleet_ctl("machines", check=False).stdout
+                mach_lines: list[str] = []
+                try:
+                    for mm in unwrap_list(json.loads(mach_raw), "machines"):
+                        wk = [(w.get("name"), w.get("state"), w.get("detail")) for w in (mm.get("workloads") or [])]
+                        mach_lines.append(
+                            f"  {mm.get('hostname')} state={mm.get('state')} slot={mm.get('active_slot')} "
+                            f"lan={mm.get('lan_ip')} mesh={mm.get('mesh_ip')} wg_peers={mm.get('wg_peers')} "
+                            f"wg_rx={mm.get('wg_rx_bytes')} wg_tx={mm.get('wg_tx_bytes')} rev={mm.get('applied_fleet_rev')}/{mm.get('desired_fleet_rev')} workloads={wk}"
+                        )
+                except Exception:
+                    mach_lines.append(mach_raw.strip()[:1200])
                 raise E2EError(
                     f"timed out waiting for 3/3 Ready HA etcd nodes on kiri:// runtime:\n"
-                    f"{snap.strip()}\nmachines:\n{mach_snap.strip()[:1200]}"
+                    f"{snap.strip()}\nmachines:\n" + "\n".join(mach_lines)
                 )
 
             metrics.runtime_version = sorted(runtimes)[0]

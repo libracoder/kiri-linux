@@ -542,6 +542,8 @@ pub struct K3sManager {
     cri_child: Option<Child>,
     failures: u32,
     restart_due: Option<Instant>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ha_join_ready_at: Option<Instant>,
 }
 
 impl K3sManager {
@@ -570,6 +572,7 @@ impl K3sManager {
             cri_child: None,
             failures: 0,
             restart_due: None,
+            ha_join_ready_at: None,
         }
     }
 
@@ -908,9 +911,14 @@ impl K3sManager {
     /// Starts k3s. On failure it records the error and schedules a retry under the backoff rules.
     fn start_or_schedule(&mut self) {
         if let Err(e) = self.start() {
-            self.failures = self.failures.saturating_add(1);
-            self.state = format!("error: {e}");
-            self.restart_due = Some(Instant::now() + restart_backoff(self.restarts.saturating_add(self.failures)));
+            if e.starts_with("waiting for primary HA") || e.starts_with("staggering HA etcd join") {
+                self.state = e;
+                self.restart_due = Some(Instant::now() + Duration::from_secs(2));
+            } else {
+                self.failures = self.failures.saturating_add(1);
+                self.state = format!("error: {e}");
+                self.restart_due = Some(Instant::now() + restart_backoff(self.restarts.saturating_add(self.failures)));
+            }
         }
     }
 
@@ -945,12 +953,57 @@ impl K3sManager {
     }
 
     #[cfg(target_os = "linux")]
+    fn check_ha_join_gate(&mut self, data_dir: &Path) -> Result<(), String> {
+        if self.role != "server" || self.cluster_init {
+            return Ok(());
+        }
+        let Some(url) = self.server_url.as_deref() else {
+            return Ok(());
+        };
+        // Once embedded etcd has already initialized locally, do not gate restarts.
+        if data_dir.join("server/db/etcd/member").exists() {
+            return Ok(());
+        }
+        let host_port = url
+            .trim()
+            .strip_prefix("https://")
+            .or_else(|| url.trim().strip_prefix("http://"))
+            .unwrap_or(url.trim())
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if let Ok(addr) = host_port.parse::<std::net::SocketAddr>()
+            && std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err()
+        {
+            return Err(format!("waiting for primary HA control plane at {host_port}"));
+        }
+        // Deterministic stagger across secondary control planes so two nodes never race to add
+        // embedded etcd learner members at the exact same millisecond.
+        let stagger_secs = self
+            .node_ip
+            .as_deref()
+            .and_then(|ip| ip.rsplit('.').next())
+            .and_then(|oct| oct.parse::<u64>().ok())
+            .map(|oct| (oct % 4) * 10)
+            .unwrap_or(6);
+        let ready_at = *self
+            .ha_join_ready_at
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(stagger_secs));
+        if Instant::now() < ready_at {
+            let rem = ready_at.saturating_duration_since(Instant::now()).as_secs().max(1);
+            return Err(format!("staggering HA etcd join ({rem}s remaining)"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     fn spawn_k3s(&mut self, bin: &Path) -> Result<(), String> {
         use std::fs::OpenOptions;
         use std::os::unix::fs::symlink;
         use std::process::{Command, Stdio};
 
         let data_dir = self.data_dir();
+        self.check_ha_join_gate(&data_dir)?;
         for dir in [data_dir.clone(), self.store_root.join("logs"), PathBuf::from(RANCHER_CONFIG_DIR)] {
             fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
