@@ -1,0 +1,823 @@
+//! Kiri Fleet Link & Mesh Agent inside PID 1 (`kiri-initd`).
+//!
+//! Reads bootstrap parameters from `/proc/cmdline` (`kiri.fleet=`, `kiri.ca_fp=`, `kiri.join=`,
+//! `kiri.labels=`, `kiri.hostname=`, `kiri.mesh_port=`, `kiri.endpoint=`, `kiri.lan_iface=`,
+//! `kiri.lan_ip=`) merged with `[fleet]` in `node.toml`.
+//!
+//! On boot, generates a persistent Kiri Machine ID and local X25519 WireGuard keypair (mode 0600,
+//! private key never leaves the machine), connects to `kiri-fleetd` over strict CA-fingerprint-
+//! pinned TLS 1.3, hot-installs its Fleet-signed per-machine mTLS cert, programs kernel `wg0`
+//! peers via pure-Rust `NETLINK_GENERIC`, and reconciles desired Kiri Configs & canary A/B
+//! upgrades with monotonic anti-rollback protection.
+
+use crate::netlink::{self, WgPeerConfig};
+#[cfg(target_os = "linux")]
+use crate::console;
+use crate::{NodeEngine, k3s, x25519};
+use kiri_node_config::NodeConfig;
+use kiri_node_proto::fleet::{
+    MachineJoinRequest, MachineJoinResponse, MachineSyncRequest, MachineSyncResponse, MeshPeer,
+    pairing_code, sha256_hex,
+};
+use kiri_node_proto::{ClientRole, Request, tls};
+use ring::rand::{SecureRandom, SystemRandom};
+use rustls::{ClientConnection, StreamOwned};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const SYNC_INTERVAL: Duration = Duration::from_secs(2);
+const WG_IFACE: &str = "wg0";
+
+/// Effective fleet bootstrap settings merged from `/proc/cmdline` and `[fleet]` in `node.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetBootstrap {
+    pub controller_url: String,
+    pub ca_fingerprint: String,
+    pub join_token: Option<String>,
+    pub labels: BTreeMap<String, String>,
+    pub mesh_port: u16,
+    pub endpoint: Option<String>,
+    pub hostname_override: Option<String>,
+    pub lan_iface: Option<String>,
+    pub lan_ip: Option<String>,
+}
+
+/// Live fleet state surfaced to `/dev/tty0` HUD and console logs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Default)]
+pub struct FleetHudState {
+    pub controller: String,
+    pub machine_id: String,
+    pub pairing_code: String,
+    pub approved: bool,
+    pub revoked: bool,
+    pub mesh_ip: Option<String>,
+    pub peer_count: usize,
+    pub cluster: Option<String>,
+    pub last_error: Option<String>,
+}
+
+/// Parses `kiri.*` kernel command-line parameters (e.g. from `/proc/cmdline`).
+pub fn parse_cmdline_params(cmdline: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for tok in cmdline.split_whitespace() {
+        if let Some((k, v)) = tok.split_once('=')
+            && k.starts_with("kiri.")
+        {
+            out.insert(k.to_string(), v.trim_matches('"').to_string());
+        }
+    }
+    out
+}
+
+/// Parses `key=val,key2=val2` label list.
+pub fn parse_labels(raw: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for item in raw.split(',') {
+        let item = item.trim();
+        if let Some((k, v)) = item.split_once('=')
+            && !k.trim().is_empty()
+        {
+            out.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    out
+}
+
+/// Resolves Fleet bootstrap config from `/proc/cmdline` merged over `cfg.fleet`.
+pub fn detect_bootstrap(cfg: &NodeConfig) -> Option<FleetBootstrap> {
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    detect_bootstrap_from(&cmdline, cfg)
+}
+
+pub fn detect_bootstrap_from(cmdline: &str, cfg: &NodeConfig) -> Option<FleetBootstrap> {
+    let params = parse_cmdline_params(cmdline);
+    let controller_url = params
+        .get("kiri.fleet")
+        .or_else(|| params.get("kiri.controller"))
+        .cloned()
+        .or_else(|| cfg.fleet.controller.clone())?;
+    if controller_url.trim().is_empty() {
+        return None;
+    }
+    let ca_fingerprint = params
+        .get("kiri.ca_fp")
+        .cloned()
+        .or_else(|| cfg.fleet.ca_fingerprint.clone())
+        .unwrap_or_default();
+    let join_token = params
+        .get("kiri.join")
+        .or_else(|| params.get("kiri.token"))
+        .cloned()
+        .or_else(|| cfg.fleet.join_token.clone());
+    let mut labels = cfg.fleet.labels.clone();
+    if let Some(raw_labels) = params.get("kiri.labels") {
+        labels.extend(parse_labels(raw_labels));
+    }
+    let mesh_port = params
+        .get("kiri.mesh_port")
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(cfg.fleet.mesh_port);
+    let endpoint = params
+        .get("kiri.endpoint")
+        .cloned()
+        .or_else(|| cfg.fleet.endpoint.clone());
+    let hostname_override = params.get("kiri.hostname").cloned();
+    let lan_iface = params.get("kiri.lan_iface").cloned();
+    let lan_ip = params.get("kiri.lan_ip").cloned();
+
+    Some(FleetBootstrap {
+        controller_url,
+        ca_fingerprint,
+        join_token,
+        labels,
+        mesh_port: if mesh_port == 0 { 51820 } else { mesh_port },
+        endpoint,
+        hostname_override,
+        lan_iface,
+        lan_ip,
+    })
+}
+
+/// Parses an `https://host:port` URL into `(host, port, host_port_addr)`.
+pub fn parse_controller_url(url: &str) -> Result<(String, u16, String), String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("fleet controller URL must use https:// (got '{url}')"))?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.is_empty() {
+        return Err(format!("empty host in fleet controller URL '{url}'"));
+    }
+    if let Some((h, p)) = authority.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return Ok((h.to_string(), port, format!("{h}:{port}")));
+    }
+    Ok((authority.to_string(), 443, format!("{authority}:443")))
+}
+
+/// Persistent machine identity stored under `<store_root>/fleet/`.
+#[derive(Debug, Clone)]
+pub struct MachineIdentity {
+    pub machine_id: String,
+    pub wg_private_key: [u8; 32],
+    pub wg_public_key_b64: String,
+    pub pairing_code: String,
+}
+
+pub fn load_or_init_identity(fleet_dir: &Path) -> Result<MachineIdentity, String> {
+    fs::create_dir_all(fleet_dir).map_err(|e| format!("create {}: {e}", fleet_dir.display()))?;
+
+    let id_path = fleet_dir.join("machine-id");
+    let machine_id = match fs::read_to_string(&id_path) {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => {
+            let derived = derive_machine_id()?;
+            write_atomic_text(&id_path, &derived, false)?;
+            derived
+        }
+    };
+
+    let wg_path = fleet_dir.join("wg.key");
+    let (wg_private_key, wg_public_key) = match fs::read_to_string(&wg_path) {
+        Ok(b64) if !b64.trim().is_empty() => {
+            let priv_key = x25519::decode_base64(b64.trim())?;
+            let pub_key = x25519::public_key_from_private(priv_key);
+            (priv_key, pub_key)
+        }
+        _ => {
+            let (priv_key, pub_key) = x25519::generate_keypair()?;
+            let encoded = x25519::encode_base64(&priv_key);
+            write_atomic_text(&wg_path, &encoded, true)?;
+            (priv_key, pub_key)
+        }
+    };
+
+    let wg_public_key_b64 = x25519::encode_base64(&wg_public_key);
+    let code = pairing_code(&machine_id, &wg_public_key_b64);
+
+    Ok(MachineIdentity {
+        machine_id,
+        wg_private_key,
+        wg_public_key_b64,
+        pairing_code: code,
+    })
+}
+
+fn derive_machine_id() -> Result<String, String> {
+    if let Ok(raw) = fs::read_to_string("/sys/class/dmi/id/product_uuid") {
+        let trimmed = raw.trim();
+        let boring = trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("00000000-0000-0000-0000-000000000000")
+            || trimmed.eq_ignore_ascii_case("ffffffff-ffff-ffff-ffff-ffffffffffff");
+        if !boring {
+            let digest = sha256_hex(trimmed.as_bytes());
+            return Ok(format!("km-{}", &digest[..12]));
+        }
+    }
+    let mut rnd = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut rnd)
+        .map_err(|_| "CSPRNG failed generating machine-id".to_string())?;
+    let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("km-{}", &hex[..12]))
+}
+
+fn write_atomic_text(path: &Path, content: &str, secret: bool) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(|e| format!("open {}: {e}", tmp.display()))?;
+    f.write_all(content.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    f.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+    drop(f);
+    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Performs a strict CA-fingerprint-pinned HTTPS JSON POST to `kiri-fleetd`.
+pub fn pinned_post_json<Req: Serialize, Resp: DeserializeOwned>(
+    controller_url: &str,
+    ca_fingerprint: &str,
+    path: &str,
+    payload: &Req,
+) -> Result<(u16, Result<Resp, String>), String> {
+    let (host, _port, addr_str) = parse_controller_url(controller_url)?;
+    let cli_cfg = tls::client_config_pinned_ca_fingerprint(ca_fingerprint).map_err(|e| e.to_string())?;
+    let sni = tls::server_name_from_addr(&addr_str).map_err(|e| e.to_string())?;
+
+    let sock_addr: std::net::SocketAddr = std::net::ToSocketAddrs::to_socket_addrs(&addr_str)
+        .map_err(|e| format!("resolve {addr_str}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address resolved for {addr_str}"))?;
+    let tcp = TcpStream::connect_timeout(&sock_addr, CONNECT_TIMEOUT)
+        .map_err(|e| format!("connect {addr_str}: {e}"))?;
+    let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
+
+    let conn = ClientConnection::new(cli_cfg, sni).map_err(|e| format!("TLS init: {e}"))?;
+    let mut stream = StreamOwned::new(conn, tcp);
+
+    let body = serde_json::to_vec(payload).map_err(|e| format!("serialize: {e}"))?;
+    let req_head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(req_head.as_bytes())
+        .and_then(|_| stream.write_all(&body))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("TLS write {path}: {e}"))?;
+
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("malformed HTTP response from {path}"))?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| format!("missing HTTP status from {path}"))?;
+
+    if (200..300).contains(&status) {
+        let parsed = serde_json::from_str::<Resp>(resp_body)
+            .map_err(|e| format!("parse JSON from {path}: {e} (body={resp_body})"));
+        Ok((status, parsed))
+    } else {
+        Ok((status, Err(resp_body.trim().to_string())))
+    }
+}
+
+/// Converts wire [`MeshPeer`] entries into Linux kernel [`WgPeerConfig`] structs.
+pub fn peers_to_wg_configs(peers: &[MeshPeer]) -> Vec<WgPeerConfig> {
+    let mut out = Vec::with_capacity(peers.len());
+    for peer in peers {
+        let Ok(public_key) = x25519::decode_base64(&peer.wg_public_key) else {
+            eprintln!("fleet: skipping peer {} with invalid WireGuard public key", peer.machine_id);
+            continue;
+        };
+        let endpoint = peer
+            .endpoint
+            .as_deref()
+            .and_then(|ep| ep.parse::<SocketAddrV4>().ok());
+        let mut allowed_ips = Vec::new();
+        for cidr in &peer.allowed_ips {
+            if let Some((ip_s, pfx_s)) = cidr.split_once('/')
+                && let (Ok(ip), Ok(pfx)) = (ip_s.parse::<Ipv4Addr>(), pfx_s.parse::<u8>())
+            {
+                allowed_ips.push((ip, pfx));
+            }
+        }
+        if allowed_ips.is_empty()
+            && let Ok(ip) = peer.mesh_ip.parse::<Ipv4Addr>()
+        {
+            allowed_ips.push((ip, 32));
+        }
+        out.push(WgPeerConfig {
+            public_key,
+            endpoint,
+            allowed_ips,
+            keepalive_secs: peer.keepalive_secs,
+        });
+    }
+    out
+}
+
+/// Configures optional secondary backplane LAN NIC specified via `kiri.lan_iface` + `kiri.lan_ip`.
+pub fn configure_optional_lan_nic(boot: &FleetBootstrap) {
+    let (Some(iface), Some(cidr)) = (&boot.lan_iface, &boot.lan_ip) else {
+        return;
+    };
+    let Some((ip_s, pfx_s)) = cidr.split_once('/') else {
+        eprintln!("fleet: invalid kiri.lan_ip '{cidr}' (expected ip/prefix)");
+        return;
+    };
+    let (Ok(ip), Ok(pfx)) = (ip_s.parse::<Ipv4Addr>(), pfx_s.parse::<u8>()) else {
+        eprintln!("fleet: invalid kiri.lan_ip '{cidr}'");
+        return;
+    };
+    match netlink::configure_ipv4_interface(iface, ip, pfx, None) {
+        Ok(()) => eprintln!("fleet: configured backplane NIC {iface} at {ip}/{pfx}"),
+        Err(e) => eprintln!("fleet: failed to configure {iface} at {ip}/{pfx}: {e}"),
+    }
+}
+
+/// Spawns the background Kiri Link + Kiri Mesh agent thread for PID 1.
+pub fn spawn_agent(
+    boot: FleetBootstrap,
+    engine: Arc<Mutex<NodeEngine>>,
+    hud: Arc<Mutex<Option<FleetHudState>>>,
+) {
+    std::thread::spawn(move || {
+        configure_optional_lan_nic(&boot);
+
+        let store_root = { engine.lock().unwrap().store_root.clone() };
+        let fleet_dir = store_root.join("fleet");
+        let identity = match load_or_init_identity(&fleet_dir) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("fleet: failed to initialize machine identity: {e}");
+                return;
+            }
+        };
+
+        // Update hostname if cmdline override was passed (lets 2 VMs share 1 generic initramfs).
+        let active_hostname = if let Some(h) = &boot.hostname_override {
+            let mut guard = engine.lock().unwrap();
+            guard.config.node.hostname = h.clone();
+            guard.persist_config();
+            #[cfg(target_os = "linux")]
+            {
+                let _ = std::fs::write("/proc/sys/kernel/hostname", format!("{h}\n"));
+            }
+            h.clone()
+        } else {
+            engine.lock().unwrap().config.node.hostname.clone()
+        };
+
+        // Ensure unique /etc/machine-id (32 hex chars) and /etc/hosts so k3s/kubelet/containerd
+        // identify each Kiri Machine uniquely even when booted from an identical zero-PKI image.
+        #[cfg(target_os = "linux")]
+        {
+            let mid = &sha256_hex(identity.machine_id.as_bytes())[..32];
+            let _ = std::fs::create_dir_all("/etc");
+            let _ = std::fs::write("/etc/machine-id", format!("{mid}\n"));
+            let _ = std::fs::write(
+                "/etc/hosts",
+                format!("127.0.0.1 localhost {active_hostname}\n::1 localhost\n"),
+            );
+        }
+        let _ = active_hostname;
+
+        {
+            let mut h = hud.lock().unwrap();
+            *h = Some(FleetHudState {
+                controller: boot.controller_url.clone(),
+                machine_id: identity.machine_id.clone(),
+                pairing_code: identity.pairing_code.clone(),
+                ..Default::default()
+            });
+        }
+
+        eprintln!(
+            "fleet: Kiri Link starting (machine={}, pairing_code={}, controller={})",
+            identity.machine_id, identity.pairing_code, boot.controller_url
+        );
+
+        let token_path = fleet_dir.join("machine.token");
+        let rev_path = fleet_dir.join("applied-rev");
+        let mesh_ip_path = fleet_dir.join("mesh-ip");
+
+        let mut machine_token = fs::read_to_string(&token_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut applied_fleet_rev: u64 = fs::read_to_string(&rev_path)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let mut last_mesh_ip: Option<String> = fs::read_to_string(&mesh_ip_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut last_peers: Option<Vec<MeshPeer>> = None;
+        let mut last_staged_upgrade: Option<String> = None;
+
+        // If already joined from a prior boot, bring wg0 up right away before first sync.
+        if let Some(ip_str) = &last_mesh_ip
+            && let Ok(ip) = ip_str.parse::<Ipv4Addr>()
+        {
+            let _ = netlink::configure_wireguard_mesh(
+                WG_IFACE,
+                &identity.wg_private_key,
+                boot.mesh_port,
+                ip,
+                16,
+                &[],
+            );
+        }
+
+        loop {
+            let lan_ip = current_lan_ip(&boot);
+            let reported_endpoint = boot
+                .endpoint
+                .clone()
+                .or_else(|| lan_ip.as_ref().map(|ip| format!("{ip}:{}", boot.mesh_port)));
+
+            if machine_token.is_none() {
+                let Some(join_token) = boot.join_token.clone() else {
+                    eprintln!("fleet: no machine.token and no kiri.join token configured; retrying in 5s");
+                    std::thread::sleep(Duration::from_secs(5));
+                    continue;
+                };
+                let status = { engine.lock().unwrap().status() };
+                let req = MachineJoinRequest {
+                    machine_id: identity.machine_id.clone(),
+                    join_token,
+                    hostname: status.hostname.clone(),
+                    arch: status.telemetry.arch.clone(),
+                    kernel_version: status.telemetry.kernel_version.clone(),
+                    os_image: status.image.clone(),
+                    active_slot: status.active_slot,
+                    cpu_cores: status.telemetry.cpu_cores,
+                    mem_total_kib: status.telemetry.mem_total_kib,
+                    mem_available_kib: status.telemetry.mem_available_kib,
+                    wg_public_key: identity.wg_public_key_b64.clone(),
+                    wg_listen_port: boot.mesh_port,
+                    lan_ip: lan_ip.clone(),
+                    reported_endpoint: reported_endpoint.clone(),
+                    labels: boot.labels.clone(),
+                };
+
+                match pinned_post_json::<_, MachineJoinResponse>(
+                    &boot.controller_url,
+                    &boot.ca_fingerprint,
+                    "/v1/machines/join",
+                    &req,
+                ) {
+                    Ok((_, Ok(resp))) => {
+                        let _ = write_atomic_text(&token_path, &resp.machine_token, true);
+                        let _ = write_atomic_text(&mesh_ip_path, &resp.mesh_ip, false);
+                        machine_token = Some(resp.machine_token.clone());
+                        last_mesh_ip = Some(resp.mesh_ip.clone());
+
+                        // Hot-install Fleet-signed per-machine mTLS cert into live :7443 listener.
+                        let (live_tls, pki_dir) = {
+                            let guard = engine.lock().unwrap();
+                            (guard.live_tls.clone(), guard.pki_persist_dir.clone())
+                        };
+                        if let Some(live) = live_tls {
+                            let res = if let Some(dir) = pki_dir {
+                                live.persist_and_rotate(
+                                    &dir,
+                                    Some(&resp.ca_cert_pem),
+                                    &resp.node_cert_pem,
+                                    &resp.node_key_pem,
+                                )
+                            } else {
+                                live.rotate_from_pem(&resp.ca_cert_pem, &resp.node_cert_pem, &resp.node_key_pem)
+                            };
+                            match res {
+                                Ok(()) => eprintln!("fleet: installed Fleet-signed mTLS cert (mesh_ip={})", resp.mesh_ip),
+                                Err(e) => eprintln!("fleet: failed to install Fleet mTLS cert: {e}"),
+                            }
+                        }
+
+                        if let Ok(ip) = resp.mesh_ip.parse::<Ipv4Addr>() {
+                            match netlink::configure_wireguard_mesh(
+                                WG_IFACE,
+                                &identity.wg_private_key,
+                                boot.mesh_port,
+                                ip,
+                                resp.mesh_prefix,
+                                &[],
+                            ) {
+                                Ok(()) => eprintln!("fleet: wg0 up at {ip}/{} (port {})", resp.mesh_prefix, boot.mesh_port),
+                                Err(e) => eprintln!("fleet: wg0 setup warning: {e}"),
+                            }
+                        }
+
+                        if let Some(h) = hud.lock().unwrap().as_mut() {
+                            h.approved = resp.approved;
+                            h.mesh_ip = Some(resp.mesh_ip.clone());
+                            h.last_error = None;
+                        }
+                        eprintln!(
+                            "fleet: joined {} (pairing_code={}, approved={}, mesh={})",
+                            boot.controller_url, resp.pairing_code, resp.approved, resp.mesh_ip
+                        );
+                    }
+                    Ok((code, Err(msg))) => {
+                        eprintln!("fleet: join rejected (HTTP {code}): {msg}");
+                        if let Some(h) = hud.lock().unwrap().as_mut() {
+                            h.last_error = Some(format!("join HTTP {code}: {msg}"));
+                        }
+                        std::thread::sleep(Duration::from_secs(3));
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("fleet: join transport/TLS error: {e}");
+                        if let Some(h) = hud.lock().unwrap().as_mut() {
+                            h.last_error = Some(e);
+                        }
+                        std::thread::sleep(Duration::from_secs(3));
+                        continue;
+                    }
+                }
+            }
+
+            // Periodic sync loop: report telemetry, pull cluster-scoped WireGuard peers, apply Kiri Config.
+            let mtok = machine_token.clone().unwrap_or_default();
+            let (status, rolled_back_on_boot, kubeconfig_pem) = {
+                let mut guard = engine.lock().unwrap();
+                let st = guard.status();
+                let rb = guard.ab.as_ref().is_some_and(|ab| ab.rolled_back_on_boot());
+                let kc = guard.k3s.read_kubeconfig().ok();
+                (st, rb, kc)
+            };
+
+            let sync_req = MachineSyncRequest {
+                machine_id: identity.machine_id.clone(),
+                machine_token: mtok,
+                status,
+                lan_ip,
+                wg_listen_port: boot.mesh_port,
+                reported_endpoint,
+                applied_fleet_rev,
+                rolled_back_on_boot,
+                kubeconfig_pem,
+            };
+
+            match pinned_post_json::<_, MachineSyncResponse>(
+                &boot.controller_url,
+                &boot.ca_fingerprint,
+                "/v1/machines/sync",
+                &sync_req,
+            ) {
+                Ok((_, Ok(resp))) => {
+                    if resp.revoked {
+                        eprintln!("fleet: machine revoked by controller; stripping all wg0 peers");
+                        if let Some(ip_str) = &last_mesh_ip
+                            && let Ok(ip) = ip_str.parse::<Ipv4Addr>()
+                        {
+                            let _ = netlink::configure_wireguard_mesh(
+                                WG_IFACE,
+                                &identity.wg_private_key,
+                                boot.mesh_port,
+                                ip,
+                                resp.mesh_prefix,
+                                &[],
+                            );
+                        }
+                        last_peers = Some(Vec::new());
+                        if let Some(h) = hud.lock().unwrap().as_mut() {
+                            h.revoked = true;
+                            h.approved = false;
+                            h.peer_count = 0;
+                        }
+                        std::thread::sleep(Duration::from_secs(5));
+                        continue;
+                    }
+
+                    // Hot-update WireGuard wg0 peer table whenever membership or endpoints change.
+                    let ip_changed = last_mesh_ip.as_deref() != Some(resp.mesh_ip.as_str());
+                    let peers_changed = last_peers.as_ref() != Some(&resp.peers);
+                    if (ip_changed || peers_changed)
+                        && let Ok(ip) = resp.mesh_ip.parse::<Ipv4Addr>()
+                    {
+                        let wg_peers = peers_to_wg_configs(&resp.peers);
+                        match netlink::configure_wireguard_mesh(
+                            WG_IFACE,
+                            &identity.wg_private_key,
+                            boot.mesh_port,
+                            ip,
+                            resp.mesh_prefix,
+                            &wg_peers,
+                        ) {
+                            Ok(()) => {
+                                eprintln!(
+                                    "fleet: wg0 synced at {ip}/{} ({} peer(s))",
+                                    resp.mesh_prefix,
+                                    wg_peers.len()
+                                );
+                                let _ = write_atomic_text(&mesh_ip_path, &resp.mesh_ip, false);
+                                last_mesh_ip = Some(resp.mesh_ip.clone());
+                                last_peers = Some(resp.peers.clone());
+                            }
+                            Err(e) => eprintln!("fleet: wg0 peer sync error: {e}"),
+                        }
+                    }
+
+                    // Apply new Kiri Config strictly when desired_config_rev > applied_fleet_rev (anti-rollback).
+                    if resp.approved
+                        && resp.desired_config_rev > applied_fleet_rev
+                        && let Some(mut desired) = resp.desired_config
+                    {
+                        // Pre-download k3s outside the engine mutex so mTLS stays responsive.
+                        if desired.workloads.kubernetes.enabled {
+                            let ver = desired
+                                .workloads
+                                .kubernetes
+                                .version
+                                .as_deref()
+                                .unwrap_or(k3s::DEFAULT_K3S_VERSION);
+                            if let Err(e) = k3s::prepare_binary(&store_root, ver) {
+                                eprintln!("fleet: k3s pre-download warning: {e}");
+                            }
+                        }
+                        // Preserve our active node hostname if desired didn't explicitly rename.
+                        if desired.node.hostname.trim().is_empty() {
+                            desired.node.hostname = engine.lock().unwrap().config.node.hostname.clone();
+                        }
+                        let apply_resp = {
+                            let mut guard = engine.lock().unwrap();
+                            guard.handle_as(
+                                ClientRole::Admin,
+                                "kiri-fleetd",
+                                Request::ApplyConfig {
+                                    desired,
+                                    dry_run: false,
+                                },
+                            )
+                        };
+                        match apply_resp {
+                            kiri_node_proto::Response::Applied { revision, .. } => {
+                                applied_fleet_rev = resp.desired_config_rev;
+                                let _ = write_atomic_text(&rev_path, &applied_fleet_rev.to_string(), false);
+                                eprintln!(
+                                    "fleet: applied Kiri Config (fleet_rev={applied_fleet_rev}, node_rev={revision})"
+                                );
+                            }
+                            other => eprintln!("fleet: failed applying Kiri Config: {other:?}"),
+                        }
+                    }
+
+                    // Stage canary upgrade if requested by controller.
+                    if resp.approved
+                        && let Some(target_img) = resp.desired_upgrade
+                        && last_staged_upgrade.as_deref() != Some(target_img.as_str())
+                    {
+                        let stg = {
+                            let mut guard = engine.lock().unwrap();
+                            guard.handle_as(
+                                ClientRole::Admin,
+                                "kiri-fleetd",
+                                Request::StageUpgrade {
+                                    oci_ref: target_img.clone(),
+                                },
+                            )
+                        };
+                        eprintln!("fleet: staged canary upgrade {target_img}: {stg:?}");
+                        last_staged_upgrade = Some(target_img);
+                    }
+
+                    // Confirm trial slot when controller verifies health.
+                    if resp.approved && resp.confirm_trial {
+                        let mut guard = engine.lock().unwrap();
+                        if matches!(guard.boot_state, kiri_node_proto::BootState::Trial { .. }) {
+                            let _ = guard.handle_as(
+                                ClientRole::Admin,
+                                "kiri-fleetd",
+                                Request::ConfirmTransaction,
+                            );
+                            eprintln!("fleet: confirmed trial slot on controller signal");
+                        }
+                    }
+
+                    if let Some(h) = hud.lock().unwrap().as_mut() {
+                        h.approved = resp.approved;
+                        h.revoked = false;
+                        h.mesh_ip = Some(resp.mesh_ip);
+                        h.peer_count = resp.peers.len();
+                        h.cluster = resp.cluster_name;
+                        h.last_error = None;
+                    }
+                }
+                Ok((code, Err(msg))) => {
+                    eprintln!("fleet: sync rejected (HTTP {code}): {msg}");
+                    if let Some(h) = hud.lock().unwrap().as_mut() {
+                        h.last_error = Some(format!("sync HTTP {code}"));
+                    }
+                }
+                Err(e) => {
+                    if let Some(h) = hud.lock().unwrap().as_mut() {
+                        h.last_error = Some(e);
+                    }
+                }
+            }
+
+            std::thread::sleep(SYNC_INTERVAL);
+        }
+    });
+}
+
+fn current_lan_ip(boot: &FleetBootstrap) -> Option<String> {
+    if let Some(cidr) = &boot.lan_ip
+        && let Some((ip, _)) = cidr.split_once('/')
+    {
+        return Some(ip.to_string());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        console::detect_primary_ipv4().map(|ip| ip.to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cmdline_fleet_params_and_labels() {
+        let cmdline = "console=hvc0 kiri.fleet=https://10.0.2.2:8443 kiri.ca_fp=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa kiri.join=kjt_abc123 kiri.labels=site=ams,rack=2 kiri.hostname=node-a kiri.lan_iface=eth1 kiri.lan_ip=192.168.77.10/24";
+        let cfg = NodeConfig::parse_toml(
+            "schema = \"kiri.node/v1\"\n[node]\nhostname = \"generic\"\nimage = \"Kiri Linux 0.2.0\"\n",
+        )
+        .unwrap();
+        let boot = detect_bootstrap_from(cmdline, &cfg).expect("boot detected");
+        assert_eq!(boot.controller_url, "https://10.0.2.2:8443");
+        assert_eq!(boot.ca_fingerprint.len(), 64);
+        assert_eq!(boot.join_token.as_deref(), Some("kjt_abc123"));
+        assert_eq!(boot.labels.get("site").map(String::as_str), Some("ams"));
+        assert_eq!(boot.labels.get("rack").map(String::as_str), Some("2"));
+        assert_eq!(boot.hostname_override.as_deref(), Some("node-a"));
+        assert_eq!(boot.lan_iface.as_deref(), Some("eth1"));
+        assert_eq!(boot.lan_ip.as_deref(), Some("192.168.77.10/24"));
+    }
+
+    #[test]
+    fn identity_persists_and_derives_consistent_pairing_code() {
+        let dir = std::env::temp_dir().join(format!("kiri-fleet-id-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let id1 = load_or_init_identity(&dir).unwrap();
+        let id2 = load_or_init_identity(&dir).unwrap();
+        assert_eq!(id1.machine_id, id2.machine_id);
+        assert_eq!(id1.wg_private_key, id2.wg_private_key);
+        assert_eq!(id1.wg_public_key_b64, id2.wg_public_key_b64);
+        assert_eq!(id1.pairing_code, id2.pairing_code);
+        assert_eq!(id1.pairing_code.len(), 7);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn converts_mesh_peers_to_wg_configs() {
+        let (_priv_k, pub_k) = x25519::generate_keypair().unwrap();
+        let peers = vec![MeshPeer {
+            machine_id: "km-b".into(),
+            hostname: "node-b".into(),
+            wg_public_key: x25519::encode_base64(&pub_k),
+            mesh_ip: "100.88.0.11".into(),
+            endpoint: Some("192.168.77.11:51820".into()),
+            allowed_ips: vec!["100.88.0.11/32".into()],
+            keepalive_secs: 25,
+        }];
+        let wg = peers_to_wg_configs(&peers);
+        assert_eq!(wg.len(), 1);
+        assert_eq!(wg[0].public_key, pub_k);
+        assert_eq!(wg[0].endpoint, Some("192.168.77.11:51820".parse().unwrap()));
+        assert_eq!(wg[0].allowed_ips, vec![(Ipv4Addr::new(100, 88, 0, 11), 32)]);
+        assert_eq!(wg[0].keepalive_secs, 25);
+    }
+}

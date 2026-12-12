@@ -23,11 +23,53 @@ pub struct NodeConfig {
     pub schema: String,
     pub node: NodeMeta,
     #[serde(default)]
+    pub fleet: FleetConfig,
+    #[serde(default)]
     pub network: NetworkConfig,
     #[serde(default)]
     pub workloads: WorkloadsConfig,
     #[serde(default)]
     pub debug: DebugConfig,
+}
+
+/// Optional Kiri Fleet registration and WireGuard mesh settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetConfig {
+    /// Kiri Fleet controller URL (e.g. `https://fleet.example.com:8443`).
+    #[serde(default)]
+    pub controller: Option<String>,
+    /// Pinned SHA-256 hex fingerprint of the Fleet CA certificate.
+    #[serde(default)]
+    pub ca_fingerprint: Option<String>,
+    /// Short-lived join token (`kjt_...`). Redacted in GetConfig and diffs.
+    #[serde(default)]
+    pub join_token: Option<String>,
+    /// Labels attached to this Kiri Machine (e.g. `site = "ams"`).
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Local UDP listen port for the Kiri Mesh WireGuard interface (`wg0`).
+    #[serde(default = "default_mesh_port")]
+    pub mesh_port: u16,
+    /// Optional explicit WireGuard endpoint (`ip:port`) advertised to sibling peers.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
+impl Default for FleetConfig {
+    fn default() -> Self {
+        Self {
+            controller: None,
+            ca_fingerprint: None,
+            join_token: None,
+            labels: BTreeMap::new(),
+            mesh_port: default_mesh_port(),
+            endpoint: None,
+        }
+    }
+}
+
+fn default_mesh_port() -> u16 {
+    51820
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +220,18 @@ pub struct KubernetesWorkload {
     pub role: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
+    /// Control-plane URL for `agent` nodes (e.g. `https://10.100.0.10:6443`).
+    #[serde(default)]
+    pub server_url: Option<String>,
+    /// Shared cluster join secret. Redacted in GetConfig and diffs.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Advertised node IP (typically the WireGuard mesh IP).
+    #[serde(default)]
+    pub node_ip: Option<String>,
+    /// Network interface used by Flannel pod networking (e.g. `wg0`).
+    #[serde(default)]
+    pub flannel_iface: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,8 +303,14 @@ impl NodeConfig {
     /// Returns a clone with all write-only secrets replaced by `<redacted>`.
     pub fn redacted(&self) -> Self {
         let mut out = self.clone();
+        if out.fleet.join_token.is_some() {
+            out.fleet.join_token = Some(REDACTED.to_string());
+        }
         if out.network.wireguard.private_key.is_some() {
             out.network.wireguard.private_key = Some(REDACTED.to_string());
+        }
+        if out.workloads.kubernetes.token.is_some() {
+            out.workloads.kubernetes.token = Some(REDACTED.to_string());
         }
         for c in out.workloads.containers.values_mut() {
             for (k, v) in c.env.iter_mut() {
@@ -276,6 +336,21 @@ impl NodeConfig {
         }
         if self.node.rollback_timeout_secs < 15 {
             errors.push("node.rollback_timeout_secs must be at least 15 seconds".to_string());
+        }
+        if let Some(fp) = &self.fleet.ca_fingerprint
+            && (fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            errors.push("fleet.ca_fingerprint must be a 64-character SHA-256 hex digest".to_string());
+        }
+        if self.fleet.controller.is_some() && self.fleet.mesh_port == 0 {
+            errors.push("fleet.mesh_port must be >= 1 when fleet.controller is set".to_string());
+        }
+        if self.workloads.kubernetes.enabled
+            && self.workloads.kubernetes.role.as_deref() == Some("agent")
+            && (self.workloads.kubernetes.server_url.as_deref().unwrap_or("").trim().is_empty()
+                || self.workloads.kubernetes.token.as_deref().unwrap_or("").trim().is_empty())
+        {
+            errors.push("workloads.kubernetes agent role requires server_url and token".to_string());
         }
         for (name, iface) in &self.network.interfaces {
             if !iface.dhcp && iface.addresses.is_empty() {
@@ -351,6 +426,16 @@ impl NodeConfig {
                 op: DiffOp::Change,
                 path: "node.image".into(),
                 summary: format!("{} -> {} (A/B slot upgrade)", self.node.image, desired.node.image),
+            });
+        }
+        if self.fleet != desired.fleet {
+            out.items.push(DiffItem {
+                op: DiffOp::Change,
+                path: "fleet".into(),
+                summary: format!(
+                    "controller: {:?} -> {:?}",
+                    self.fleet.controller, desired.fleet.controller
+                ),
             });
         }
         if self.network != desired.network {
@@ -584,5 +669,34 @@ autostart = true
         cfg.workloads.vms.get_mut("db-replica").unwrap().vcpus = 0;
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("vcpus must be >= 1"));
+    }
+
+    #[test]
+    fn fleet_and_multinode_k3s_validation_and_redaction() {
+        let mut cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        cfg.fleet.controller = Some("https://fleet.kiri.local:8443".into());
+        cfg.fleet.ca_fingerprint = Some("a".repeat(64));
+        cfg.fleet.join_token = Some("kjt_secret_token_1234".into());
+        cfg.workloads.kubernetes.enabled = true;
+        cfg.workloads.kubernetes.role = Some("agent".into());
+        cfg.workloads.kubernetes.server_url = Some("https://10.100.0.10:6443".into());
+        cfg.workloads.kubernetes.token = Some("k3s-cluster-secret".into());
+        cfg.workloads.kubernetes.node_ip = Some("10.100.0.11".into());
+        cfg.workloads.kubernetes.flannel_iface = Some("wg0".into());
+        assert!(cfg.validate().is_ok());
+
+        let redacted = cfg.redacted();
+        assert_eq!(redacted.fleet.join_token.as_deref(), Some(REDACTED));
+        assert_eq!(redacted.workloads.kubernetes.token.as_deref(), Some(REDACTED));
+
+        // Bad CA fingerprint is rejected
+        let mut bad_fp = cfg.clone();
+        bad_fp.fleet.ca_fingerprint = Some("not-a-sha256".into());
+        assert!(bad_fp.validate().is_err());
+
+        // Agent without server_url/token is rejected
+        let mut bad_agent = cfg.clone();
+        bad_agent.workloads.kubernetes.server_url = None;
+        assert!(bad_agent.validate().is_err());
     }
 }

@@ -1,0 +1,2991 @@
+//! Persistent atomic Fleet State Manager (`FleetStore`) backed by `<data-dir>/fleet-state.json`
+//! and an fsynced append-only `<data-dir>/audit.log`.
+
+use kiri_node_config::{InterfaceConfig, KubernetesWorkload, NodeConfig, NodeMeta, SCHEMA_V1};
+use kiri_node_proto::fleet::{
+    AuditEvent, ClusterRole, ClusterRollout, CreateClusterRequest, CreateTokenRequest,
+    CreateTokenResponse, ExportKiriConfigResponse, FleetOverview, JoinTokenSummary, KiriCluster,
+    KiriMachine, MachineEvent, MachineJoinRequest, MachineJoinResponse, MachineState,
+    MachineSyncRequest, MachineSyncResponse, MeshPeer, RolloutNodeProgress, RolloutNodeStatus,
+    RolloutStatus, UpgradeClusterRequest, pairing_code, sha256_hex,
+};
+use kiri_node_proto::{ClientRole, tls};
+use ring::rand::{SecureRandom, SystemRandom};
+use rustls::ServerConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+pub const MESH_CIDR: &str = "100.88.0.0/16";
+pub const MESH_PREFIX: u8 = 16;
+const DEFAULT_OS_IMAGE: &str = "Kiri Linux 0.2.0";
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+const MAX_AUDIT_IN_MEMORY: usize = 500;
+const MAX_MACHINE_EVENTS: usize = 64;
+
+#[derive(Debug, Error)]
+pub enum FleetStoreError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("TLS/PKI error: {0}")]
+    Tls(#[from] tls::TlsError),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("random generator error")]
+    Random,
+}
+
+/// Configuration used to open or initialize a [`FleetStore`].
+#[derive(Debug, Clone)]
+pub struct FleetStoreConfig {
+    pub data_dir: PathBuf,
+    pub fleet_name: String,
+    pub controller_url: String,
+    pub extra_sans: Vec<String>,
+    pub admin_token_override: Option<String>,
+}
+
+/// Result returned when opening [`FleetStore`], including startup display info.
+#[derive(Debug)]
+pub struct FleetStartupInfo {
+    pub store: Arc<FleetStore>,
+    pub admin_token: String,
+    pub admin_token_path: PathBuf,
+    pub ca_fingerprint: String,
+    pub controller_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredJoinToken {
+    id: String,
+    token_hash: String,
+    prefix: String,
+    label: String,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    auto_approve: bool,
+    max_uses: u32,
+    used_count: u32,
+    created_epoch_secs: u64,
+    expires_epoch_secs: u64,
+    revoked: bool,
+}
+
+impl StoredJoinToken {
+    fn summary(&self) -> JoinTokenSummary {
+        JoinTokenSummary {
+            id: self.id.clone(),
+            prefix: self.prefix.clone(),
+            label: self.label.clone(),
+            labels: self.labels.clone(),
+            auto_approve: self.auto_approve,
+            max_uses: self.max_uses,
+            used_count: self.used_count,
+            created_epoch_secs: self.created_epoch_secs,
+            expires_epoch_secs: self.expires_epoch_secs,
+            revoked: self.revoked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredMachine {
+    machine: KiriMachine,
+    token_hash: String,
+    #[serde(default)]
+    desired_config: Option<NodeConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCluster {
+    cluster: KiriCluster,
+    k3s_token: String,
+    #[serde(default)]
+    kubeconfig_pem: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FleetStateData {
+    fleet_name: String,
+    next_mesh_host: u32,
+    #[serde(default)]
+    tokens: BTreeMap<String, StoredJoinToken>,
+    #[serde(default)]
+    machines: BTreeMap<String, StoredMachine>,
+    #[serde(default)]
+    clusters: BTreeMap<String, StoredCluster>,
+    #[serde(default)]
+    audit: Vec<AuditEvent>,
+}
+
+impl FleetStateData {
+    fn new(fleet_name: String) -> Self {
+        Self {
+            fleet_name,
+            next_mesh_host: 10,
+            tokens: BTreeMap::new(),
+            machines: BTreeMap::new(),
+            clusters: BTreeMap::new(),
+            audit: Vec::new(),
+        }
+    }
+}
+
+/// Thread-safe, crash-safe control-plane state store for `kiri-fleetd`.
+pub struct FleetStore {
+    data_dir: PathBuf,
+    state_path: PathBuf,
+    audit_path: PathBuf,
+    controller_url: String,
+    ca_cert_pem: String,
+    ca_key_pem: String,
+    ca_fingerprint: String,
+    tls_server_config: Arc<ServerConfig>,
+    admin_token_hash: String,
+    rng: SystemRandom,
+    state: Mutex<FleetStateData>,
+}
+
+impl fmt::Debug for FleetStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FleetStore")
+            .field("data_dir", &self.data_dir)
+            .field("controller_url", &self.controller_url)
+            .field("ca_fingerprint", &self.ca_fingerprint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FleetStore {
+    /// Opens an existing Fleet store in `cfg.data_dir` or initializes PKI, admin token,
+    /// and empty state atomically on first run.
+    pub fn open(cfg: FleetStoreConfig) -> Result<FleetStartupInfo, FleetStoreError> {
+        fs::create_dir_all(&cfg.data_dir)?;
+        let pki_dir = cfg.data_dir.join("pki");
+        fs::create_dir_all(&pki_dir)?;
+
+        let rng = SystemRandom::new();
+
+        // Collect default + user-supplied SANs for the Fleet controller TLS cert.
+        let sans = build_controller_sans(&cfg.controller_url, &cfg.extra_sans);
+
+        let ca_cert_path = pki_dir.join("ca.crt");
+        let ca_key_path = pki_dir.join("ca.key");
+        let server_cert_path = pki_dir.join("server.crt");
+        let server_key_path = pki_dir.join("server.key");
+
+        let (ca_cert_pem, ca_key_pem, server_cert_pem, server_key_pem) =
+            if ca_cert_path.exists() && ca_key_path.exists() {
+                let ca_cert = fs::read_to_string(&ca_cert_path)?;
+                let ca_key = fs::read_to_string(&ca_key_path)?;
+                let (srv_cert, srv_key) =
+                    if server_cert_path.exists() && server_key_path.exists() && cfg.extra_sans.is_empty() {
+                        (
+                            fs::read_to_string(&server_cert_path)?,
+                            fs::read_to_string(&server_key_path)?,
+                        )
+                    } else {
+                        let (cert, key) = tls::issue_node_cert(&ca_cert, &ca_key, "kiri-fleetd", &sans)?;
+                        write_atomic_bytes(&server_cert_path, cert.as_bytes(), false)?;
+                        write_atomic_bytes(&server_key_path, key.as_bytes(), true)?;
+                        (cert, key)
+                    };
+                (ca_cert, ca_key, srv_cert, srv_key)
+            } else {
+                let bundle = tls::PkiBundle::generate("kiri-fleetd", &sans)?;
+                write_atomic_bytes(&ca_cert_path, bundle.ca_cert_pem.as_bytes(), false)?;
+                write_atomic_bytes(&ca_key_path, bundle.ca_key_pem.as_bytes(), true)?;
+                write_atomic_bytes(&server_cert_path, bundle.node_cert_pem.as_bytes(), false)?;
+                write_atomic_bytes(&server_key_path, bundle.node_key_pem.as_bytes(), true)?;
+                (
+                    bundle.ca_cert_pem,
+                    bundle.ca_key_pem,
+                    bundle.node_cert_pem,
+                    bundle.node_key_pem,
+                )
+            };
+
+        let ca_fingerprint = tls::ca_fingerprint_sha256(&ca_cert_pem)?;
+        let tls_server_config =
+            tls::server_config_tls_only_from_pem(&ca_cert_pem, &server_cert_pem, &server_key_pem)?;
+
+        // Admin bearer token (0600 on disk unless overridden via CLI flag).
+        let admin_token_path = cfg.data_dir.join("admin.token");
+        let admin_token = if let Some(tok) = cfg.admin_token_override {
+            let trimmed = tok.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(FleetStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "admin token must not be empty",
+                )));
+            }
+            trimmed
+        } else if admin_token_path.exists() {
+            fs::read_to_string(&admin_token_path)?.trim().to_string()
+        } else {
+            let generated = format!("kfa_{}", random_hex(&rng, 16)?);
+            write_atomic_bytes(&admin_token_path, format!("{generated}\n").as_bytes(), true)?;
+            generated
+        };
+        let admin_token_hash = sha256_hex(admin_token.as_bytes());
+
+        let state_path = cfg.data_dir.join("fleet-state.json");
+        let audit_path = cfg.data_dir.join("audit.log");
+
+        let mut state_data = if state_path.exists() {
+            let raw = fs::read_to_string(&state_path)?;
+            serde_json::from_str::<FleetStateData>(&raw)?
+        } else {
+            FleetStateData::new(cfg.fleet_name.clone())
+        };
+        if !cfg.fleet_name.trim().is_empty() {
+            state_data.fleet_name = cfg.fleet_name;
+        }
+
+        let store = Arc::new(Self {
+            data_dir: cfg.data_dir,
+            state_path,
+            audit_path,
+            controller_url: cfg.controller_url.trim_end_matches('/').to_string(),
+            ca_cert_pem,
+            ca_key_pem,
+            ca_fingerprint: ca_fingerprint.clone(),
+            tls_server_config,
+            admin_token_hash,
+            rng,
+            state: Mutex::new(state_data),
+        });
+
+        // Ensure initial state file exists on disk.
+        {
+            let guard = store.lock_state();
+            store.persist_locked(&guard)?;
+        }
+
+        Ok(FleetStartupInfo {
+            controller_url: store.controller_url.clone(),
+            store,
+            admin_token,
+            admin_token_path,
+            ca_fingerprint,
+        })
+    }
+
+    pub fn tls_server_config(&self) -> Arc<ServerConfig> {
+        Arc::clone(&self.tls_server_config)
+    }
+
+    pub fn controller_url(&self) -> &str {
+        &self.controller_url
+    }
+
+    pub fn ca_fingerprint(&self) -> &str {
+        &self.ca_fingerprint
+    }
+
+    pub fn ca_cert_pem(&self) -> &str {
+        &self.ca_cert_pem
+    }
+
+    /// Constant-time verification of the admin bearer token.
+    pub fn verify_admin_token(&self, candidate: &str) -> bool {
+        let candidate_hash = sha256_hex(candidate.as_bytes());
+        ct_eq(candidate_hash.as_bytes(), self.admin_token_hash.as_bytes())
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, FleetStateData> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn persist_locked(&self, data: &FleetStateData) -> Result<(), FleetStoreError> {
+        let serialized = serde_json::to_vec_pretty(data)?;
+        write_atomic_bytes(&self.state_path, &serialized, true)?;
+        Ok(())
+    }
+
+    fn append_audit_locked(
+        &self,
+        data: &mut FleetStateData,
+        actor: &str,
+        action: &str,
+        target: &str,
+        detail: impl Into<String>,
+    ) {
+        let ev = AuditEvent {
+            epoch_secs: now_epoch_secs(),
+            actor: actor.to_string(),
+            action: action.to_string(),
+            target: target.to_string(),
+            detail: detail.into(),
+        };
+        if let Ok(line) = serde_json::to_string(&ev) {
+            let _ = append_fsync_line(&self.audit_path, &line);
+        }
+        data.audit.push(ev);
+        if data.audit.len() > MAX_AUDIT_IN_MEMORY {
+            let excess = data.audit.len() - MAX_AUDIT_IN_MEMORY;
+            data.audit.drain(0..excess);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Overview & Audit
+    // ---------------------------------------------------------------------
+
+    pub fn overview(&self) -> FleetOverview {
+        let data = self.lock_state();
+        let total_machines = data.machines.len();
+        let mut pending_machines = 0usize;
+        let mut free_machines = 0usize;
+        let mut cluster_machines = 0usize;
+        let mut rolled_back_machines = 0usize;
+        let mut latest_image: Option<String> = None;
+
+        for m in data.machines.values() {
+            match m.machine.state {
+                MachineState::Pending => pending_machines += 1,
+                MachineState::Free => free_machines += 1,
+                MachineState::RolledBack => {
+                    rolled_back_machines += 1;
+                    if m.machine.cluster.is_some() {
+                        cluster_machines += 1;
+                    }
+                }
+                MachineState::Running | MachineState::Upgrading | MachineState::Offline => {
+                    if m.machine.cluster.is_some() {
+                        cluster_machines += 1;
+                    }
+                }
+                MachineState::Revoked => {}
+            }
+            if !m.machine.os_image.is_empty() {
+                match &latest_image {
+                    None => latest_image = Some(m.machine.os_image.clone()),
+                    Some(cur) if m.machine.os_image > *cur => {
+                        latest_image = Some(m.machine.os_image.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut active_rollouts = 0usize;
+        let mut paused_rollouts = 0usize;
+        for c in data.clusters.values() {
+            if let Some(ro) = &c.cluster.rollout {
+                match ro.status {
+                    RolloutStatus::Running => active_rollouts += 1,
+                    RolloutStatus::Paused => paused_rollouts += 1,
+                    RolloutStatus::Completed | RolloutStatus::Aborted => {}
+                }
+            }
+        }
+
+        FleetOverview {
+            fleet_name: data.fleet_name.clone(),
+            controller_url: self.controller_url.clone(),
+            ca_fingerprint: self.ca_fingerprint.clone(),
+            mesh_cidr: MESH_CIDR.to_string(),
+            total_machines,
+            pending_machines,
+            free_machines,
+            cluster_machines,
+            rolled_back_machines,
+            total_clusters: data.clusters.len(),
+            active_rollouts,
+            paused_rollouts,
+            latest_image: latest_image.unwrap_or_else(|| DEFAULT_OS_IMAGE.to_string()),
+        }
+    }
+
+    pub fn list_audit(&self) -> Vec<AuditEvent> {
+        let data = self.lock_state();
+        let mut out = data.audit.clone();
+        out.reverse();
+        out
+    }
+
+    // ---------------------------------------------------------------------
+    // Join Tokens
+    // ---------------------------------------------------------------------
+
+    pub fn create_token(
+        &self,
+        req: CreateTokenRequest,
+        actor: &str,
+    ) -> Result<CreateTokenResponse, (u16, String)> {
+        let token = format!(
+            "kjt_{}",
+            random_hex(&self.rng, 16).map_err(|e| (500, e.to_string()))?
+        );
+        let id = format!(
+            "tok_{}",
+            random_hex(&self.rng, 4).map_err(|e| (500, e.to_string()))?
+        );
+        let token_hash = sha256_hex(token.as_bytes());
+        let last4 = &token[token.len() - 4..];
+        let prefix = format!("kjt_••••{last4}");
+        let now = now_epoch_secs();
+        let expires_epoch_secs = now.saturating_add(req.ttl_secs);
+
+        let label = if req.label.trim().is_empty() {
+            "Join token".to_string()
+        } else {
+            req.label.trim().to_string()
+        };
+
+        let mut kernel_cmdline = format!(
+            "kiri.fleet={} kiri.ca_fp={} kiri.join={}",
+            self.controller_url, self.ca_fingerprint, token
+        );
+        if !req.labels.is_empty() {
+            let pairs: Vec<String> = req.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            kernel_cmdline.push_str(&format!(" kiri.labels={}", pairs.join(",")));
+        }
+
+        let stored = StoredJoinToken {
+            id: id.clone(),
+            token_hash,
+            prefix,
+            label: label.clone(),
+            labels: req.labels,
+            auto_approve: req.auto_approve,
+            max_uses: req.max_uses,
+            used_count: 0,
+            created_epoch_secs: now,
+            expires_epoch_secs,
+            revoked: false,
+        };
+        let summary = stored.summary();
+
+        let mut data = self.lock_state();
+        data.tokens.insert(id.clone(), stored);
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "TOKEN_CREATE",
+            &id,
+            format!(
+                "Created join token '{}' (max_uses={}, auto_approve={})",
+                label, summary.max_uses, summary.auto_approve
+            ),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+
+        Ok(CreateTokenResponse {
+            token,
+            summary,
+            ca_fingerprint: self.ca_fingerprint.clone(),
+            controller_url: self.controller_url.clone(),
+            kernel_cmdline,
+        })
+    }
+
+    pub fn list_tokens(&self) -> Vec<JoinTokenSummary> {
+        let data = self.lock_state();
+        let mut out: Vec<JoinTokenSummary> = data.tokens.values().map(StoredJoinToken::summary).collect();
+        out.sort_by(|a, b| b.created_epoch_secs.cmp(&a.created_epoch_secs).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+
+    pub fn revoke_token(&self, id: &str, actor: &str) -> Result<JoinTokenSummary, (u16, String)> {
+        let mut data = self.lock_state();
+        let summary = {
+            let Some(tok) = data.tokens.get_mut(id) else {
+                return Err((404, format!("join token '{id}' not found")));
+            };
+            tok.revoked = true;
+            tok.summary()
+        };
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "TOKEN_REVOKE",
+            id,
+            format!("Revoked join token {} ({})", summary.prefix, summary.label),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(summary)
+    }
+
+    // ---------------------------------------------------------------------
+    // Machine Enrollment & Sync
+    // ---------------------------------------------------------------------
+
+    pub fn join_machine(
+        &self,
+        req: MachineJoinRequest,
+        remote_ip: Option<String>,
+    ) -> Result<MachineJoinResponse, (u16, String)> {
+        if req.machine_id.trim().is_empty() {
+            return Err((400, "machine_id must not be empty".into()));
+        }
+        if req.wg_public_key.trim().is_empty() {
+            return Err((400, "wg_public_key must not be empty".into()));
+        }
+        if req.join_token.trim().is_empty() {
+            return Err((401, "missing join_token".into()));
+        }
+
+        let now = now_epoch_secs();
+        let incoming_hash = sha256_hex(req.join_token.as_bytes());
+        let mut data = self.lock_state();
+
+        // Find token by constant-time SHA-256 comparison.
+        let matched_token_id = data
+            .tokens
+            .iter()
+            .find(|(_, t)| ct_eq(t.token_hash.as_bytes(), incoming_hash.as_bytes()))
+            .map(|(id, _)| id.clone());
+
+        let Some(token_id) = matched_token_id else {
+            return Err((401, "invalid join token".into()));
+        };
+
+        let (auto_approve, token_labels, token_prefix) = {
+            let tok = data.tokens.get(&token_id).expect("token existed");
+            if tok.revoked {
+                return Err((403, "join token has been revoked".into()));
+            }
+            if now >= tok.expires_epoch_secs {
+                return Err((403, "join token has expired".into()));
+            }
+            if tok.max_uses > 0 && tok.used_count >= tok.max_uses {
+                return Err((403, "join token max uses exceeded".into()));
+            }
+            (tok.auto_approve, tok.labels.clone(), tok.prefix.clone())
+        };
+
+        let hostname = if req.hostname.trim().is_empty() {
+            req.machine_id.trim().to_string()
+        } else {
+            req.hostname.trim().to_string()
+        };
+
+        let pcode = pairing_code(&req.machine_id, &req.wg_public_key);
+        let mesh_ip = if let Some(existing) = data.machines.get(&req.machine_id) {
+            existing.machine.mesh_ip.clone()
+        } else {
+            allocate_mesh_ip(&mut data)?
+        };
+
+        let mut sans = vec![
+            hostname.clone(),
+            req.machine_id.clone(),
+            mesh_ip.clone(),
+            "127.0.0.1".to_string(),
+            "10.0.2.15".to_string(),
+        ];
+        if let Some(lan) = &req.lan_ip
+            && !lan.trim().is_empty()
+        {
+            sans.push(lan.trim().to_string());
+        }
+
+        let (node_cert_pem, node_key_pem) =
+            tls::issue_node_cert(&self.ca_cert_pem, &self.ca_key_pem, &hostname, &sans)
+                .map_err(|e| (500, format!("failed to mint machine certificate: {e}")))?;
+
+        let machine_token = format!(
+            "kmt_{}",
+            random_hex(&self.rng, 16).map_err(|e| (500, e.to_string()))?
+        );
+        let machine_token_hash = sha256_hex(machine_token.as_bytes());
+
+        let mut merged_labels = token_labels;
+        for (k, v) in req.labels {
+            merged_labels.insert(k, v);
+        }
+
+        let wg_port = if req.wg_listen_port == 0 {
+            51820
+        } else {
+            req.wg_listen_port
+        };
+        let clean_lan_ip = req
+            .lan_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let endpoint = req
+            .reported_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| clean_lan_ip.as_deref().map(|ip| format_host_port(ip, wg_port)))
+            .or_else(|| remote_ip.as_deref().map(|ip| format_host_port(ip, wg_port)));
+
+        let initial_state = if let Some(existing) = data.machines.get(&req.machine_id) {
+            match existing.machine.state {
+                MachineState::Pending | MachineState::Revoked => {
+                    if auto_approve {
+                        MachineState::Free
+                    } else {
+                        MachineState::Pending
+                    }
+                }
+                other => other,
+            }
+        } else if auto_approve {
+            MachineState::Free
+        } else {
+            MachineState::Pending
+        };
+
+        let approved = initial_state != MachineState::Pending && initial_state != MachineState::Revoked;
+
+        let join_event = MachineEvent {
+            epoch_secs: now,
+            summary: "Joined fleet".into(),
+            detail: format!(
+                "Enrolled with token {token_prefix}, pairing code {pcode}, mesh IP {mesh_ip} ({})",
+                if approved { "auto-approved" } else { "waiting for approval" }
+            ),
+        };
+
+        let existing_cluster = data.machines.get(&req.machine_id).and_then(|m| m.machine.cluster.clone());
+        let existing_role = data.machines.get(&req.machine_id).and_then(|m| m.machine.role);
+        let existing_desired_rev = data.machines.get(&req.machine_id).map(|m| m.machine.desired_fleet_rev).unwrap_or(0);
+        let existing_desired_cfg = data.machines.get(&req.machine_id).and_then(|m| m.desired_config.clone());
+        let mut recent_events = data
+            .machines
+            .get(&req.machine_id)
+            .map(|m| m.machine.recent_events.clone())
+            .unwrap_or_default();
+        push_machine_event(&mut recent_events, join_event);
+
+        let machine = KiriMachine {
+            id: req.machine_id.clone(),
+            hostname: hostname.clone(),
+            pairing_code: pcode.clone(),
+            arch: req.arch,
+            kernel_version: req.kernel_version,
+            os_image: req.os_image,
+            active_slot: req.active_slot,
+            standby_image: None,
+            cpu_cores: req.cpu_cores,
+            mem_total_kib: req.mem_total_kib,
+            mem_available_kib: req.mem_available_kib,
+            lan_ip: clean_lan_ip,
+            mesh_ip: mesh_ip.clone(),
+            endpoint,
+            wg_public_key: req.wg_public_key,
+            wg_listen_port: wg_port,
+            labels: merged_labels,
+            state: initial_state,
+            cluster: if approved { existing_cluster } else { None },
+            role: if approved { existing_role } else { None },
+            config_revision: 0,
+            applied_fleet_rev: 0,
+            desired_fleet_rev: existing_desired_rev,
+            last_seen_epoch_secs: now,
+            rollback_reason: None,
+            workloads: Vec::new(),
+            recent_events,
+        };
+
+        if let Some(tok) = data.tokens.get_mut(&token_id) {
+            tok.used_count += 1;
+        }
+        data.machines.insert(
+            req.machine_id.clone(),
+            StoredMachine {
+                machine,
+                token_hash: machine_token_hash,
+                desired_config: existing_desired_cfg,
+            },
+        );
+
+        self.append_audit_locked(
+            &mut data,
+            &hostname,
+            "JOIN",
+            &req.machine_id,
+            format!(
+                "Machine {hostname} joined via {token_prefix} (code {pcode}, mesh {mesh_ip}, approved={approved})"
+            ),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+
+        Ok(MachineJoinResponse {
+            machine_id: req.machine_id,
+            pairing_code: pcode,
+            machine_token,
+            approved,
+            ca_cert_pem: self.ca_cert_pem.clone(),
+            node_cert_pem,
+            node_key_pem,
+            mesh_ip,
+            mesh_prefix: MESH_PREFIX,
+        })
+    }
+
+    pub fn sync_machine(
+        &self,
+        req: MachineSyncRequest,
+        remote_ip: Option<String>,
+    ) -> Result<MachineSyncResponse, (u16, String)> {
+        let now = now_epoch_secs();
+        let incoming_hash = sha256_hex(req.machine_token.as_bytes());
+        let mut data = self.lock_state();
+
+        {
+            let Some(stored) = data.machines.get(&req.machine_id) else {
+                return Err((401, "unknown machine_id".into()));
+            };
+            if !ct_eq(stored.token_hash.as_bytes(), incoming_hash.as_bytes()) {
+                return Err((401, "invalid machine_token".into()));
+            }
+            if stored.machine.state == MachineState::Revoked {
+                return Ok(MachineSyncResponse {
+                    approved: false,
+                    revoked: true,
+                    pairing_code: stored.machine.pairing_code.clone(),
+                    mesh_ip: stored.machine.mesh_ip.clone(),
+                    mesh_prefix: MESH_PREFIX,
+                    peers: Vec::new(),
+                    desired_config_rev: 0,
+                    desired_config: None,
+                    desired_upgrade: None,
+                    confirm_trial: false,
+                    cluster_name: None,
+                    cluster_role: None,
+                });
+            }
+        }
+
+        // Update live telemetry.
+        let (cluster_name, cluster_role, current_image, current_hostname, reporting_ip) = {
+            let stored = data.machines.get_mut(&req.machine_id).expect("machine exists");
+            let m = &mut stored.machine;
+            if !req.status.hostname.trim().is_empty() {
+                m.hostname = req.status.hostname.trim().to_string();
+            }
+            if !req.status.image.trim().is_empty() {
+                m.os_image = req.status.image.clone();
+            }
+            m.active_slot = req.status.active_slot;
+            if !req.status.telemetry.arch.is_empty() {
+                m.arch = req.status.telemetry.arch.clone();
+            }
+            if !req.status.telemetry.kernel_version.is_empty() {
+                m.kernel_version = req.status.telemetry.kernel_version.clone();
+            }
+            m.cpu_cores = req.status.telemetry.cpu_cores;
+            m.mem_total_kib = req.status.telemetry.mem_total_kib;
+            m.mem_available_kib = req.status.telemetry.mem_available_kib;
+            m.workloads = req.status.workloads.clone();
+            m.config_revision = req.status.config_revision;
+            m.applied_fleet_rev = req.applied_fleet_rev;
+            m.last_seen_epoch_secs = now;
+
+            if req.wg_listen_port != 0 {
+                m.wg_listen_port = req.wg_listen_port;
+            }
+            if let Some(lan) = &req.lan_ip
+                && !lan.trim().is_empty()
+            {
+                m.lan_ip = Some(lan.trim().to_string());
+            }
+            if let Some(ep) = &req.reported_endpoint
+                && !ep.trim().is_empty()
+            {
+                m.endpoint = Some(ep.trim().to_string());
+            } else if let Some(lan) = &m.lan_ip {
+                m.endpoint = Some(format_host_port(lan, m.wg_listen_port));
+            } else if let Some(rem) = &remote_ip {
+                m.endpoint = Some(format_host_port(rem, m.wg_listen_port));
+            }
+
+            if m.state == MachineState::Offline {
+                m.state = if m.cluster.is_some() {
+                    MachineState::Running
+                } else {
+                    MachineState::Free
+                };
+            }
+
+            let kube_host = if !m.mesh_ip.trim().is_empty() {
+                Some(m.mesh_ip.clone())
+            } else {
+                m.lan_ip.clone()
+            };
+
+            (
+                m.cluster.clone(),
+                m.role,
+                m.os_image.clone(),
+                m.hostname.clone(),
+                kube_host,
+            )
+        };
+
+        // Store kubeconfig if reported by a control-plane machine, rewriting loopback server URLs.
+        if let Some(kc) = req.kubeconfig_pem.as_deref()
+            && !kc.trim().is_empty()
+            && let Some(cname) = &cluster_name
+            && cluster_role == Some(ClusterRole::ControlPlane)
+            && let Some(c) = data.clusters.get_mut(cname)
+        {
+            let normalized = match reporting_ip.as_deref() {
+                Some(host) => rewrite_kubeconfig_server(kc, host),
+                None => kc.to_string(),
+            };
+            c.kubeconfig_pem = Some(normalized);
+            c.cluster.has_kubeconfig = true;
+        }
+
+        // Advance canary rolling upgrade state machine if applicable.
+        let (desired_upgrade, confirm_trial) = if let Some(cname) = &cluster_name {
+            self.advance_rollout_locked(
+                &mut data,
+                cname,
+                &req.machine_id,
+                &current_hostname,
+                &current_image,
+                req.rolled_back_on_boot,
+                now,
+            )
+        } else {
+            if req.rolled_back_on_boot {
+                if let Some(stored) = data.machines.get_mut(&req.machine_id) {
+                    stored.machine.state = MachineState::RolledBack;
+                    stored.machine.rollback_reason =
+                        Some(format!("Rolled back to {current_image} on boot"));
+                    push_machine_event(
+                        &mut stored.machine.recent_events,
+                        MachineEvent {
+                            epoch_secs: now,
+                            summary: "Rolled back on boot".into(),
+                            detail: format!("Returned to {current_image} after boot health check failure"),
+                        },
+                    );
+                }
+                self.append_audit_locked(
+                    &mut data,
+                    &current_hostname,
+                    "ROLLBACK",
+                    &req.machine_id,
+                    format!("Machine {current_hostname} rolled back to {current_image} on boot"),
+                );
+            }
+            (None, false)
+        };
+
+        // Build cluster-scoped WireGuard mesh peers (strict isolation).
+        let (approved, pairing_code_str, mesh_ip, desired_config_rev, desired_config, peers) = {
+            let stored = data.machines.get(&req.machine_id).expect("machine exists");
+            let m = &stored.machine;
+            let approved = m.state != MachineState::Pending && m.state != MachineState::Revoked;
+
+            let peers = if approved
+                && let Some(cname) = &m.cluster
+            {
+                data.machines
+                    .values()
+                    .filter(|other| {
+                        other.machine.id != m.id
+                            && other.machine.cluster.as_deref() == Some(cname.as_str())
+                            && other.machine.state != MachineState::Pending
+                            && other.machine.state != MachineState::Revoked
+                    })
+                    .map(|other| MeshPeer {
+                        machine_id: other.machine.id.clone(),
+                        hostname: other.machine.hostname.clone(),
+                        wg_public_key: other.machine.wg_public_key.clone(),
+                        mesh_ip: other.machine.mesh_ip.clone(),
+                        endpoint: other.machine.endpoint.clone(),
+                        allowed_ips: vec![format!("{}/32", other.machine.mesh_ip)],
+                        keepalive_secs: 25,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let desired_config = if approved && m.desired_fleet_rev > req.applied_fleet_rev {
+                stored.desired_config.clone()
+            } else {
+                None
+            };
+
+            (
+                approved,
+                m.pairing_code.clone(),
+                m.mesh_ip.clone(),
+                m.desired_fleet_rev,
+                desired_config,
+                peers,
+            )
+        };
+
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+
+        Ok(MachineSyncResponse {
+            approved,
+            revoked: false,
+            pairing_code: pairing_code_str,
+            mesh_ip,
+            mesh_prefix: MESH_PREFIX,
+            peers,
+            desired_config_rev,
+            desired_config,
+            desired_upgrade,
+            confirm_trial,
+            cluster_name,
+            cluster_role,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_rollout_locked(
+        &self,
+        data: &mut FleetStateData,
+        cluster_name: &str,
+        machine_id: &str,
+        hostname: &str,
+        current_image: &str,
+        rolled_back_on_boot: bool,
+        now: u64,
+    ) -> (Option<String>, bool) {
+        let Some(stored_cluster) = data.clusters.get(cluster_name) else {
+            return (None, false);
+        };
+        let Some(ro) = stored_cluster.cluster.rollout.clone() else {
+            return (None, false);
+        };
+
+        if matches!(ro.status, RolloutStatus::Completed | RolloutStatus::Aborted) {
+            return (None, false);
+        }
+
+        let mut ro = ro;
+        let Some(node_idx) = ro.nodes.iter().position(|n| n.machine_id == machine_id) else {
+            return (None, false);
+        };
+
+        // 1. Handle automatic A/B rollback detection -> immediately pause rollout.
+        if rolled_back_on_boot {
+            let already_paused_for_node = ro.status == RolloutStatus::Paused
+                && ro.nodes[node_idx].status == RolloutNodeStatus::RolledBack;
+            if !already_paused_for_node {
+                let target = ro.target_image.clone();
+                ro.nodes[node_idx].status = RolloutNodeStatus::RolledBack;
+                ro.nodes[node_idx].detail = format!("Back on {current_image} (rolled back on boot)");
+                ro.status = RolloutStatus::Paused;
+                ro.pause_reason = Some(format!(
+                    "{hostname} failed health check on {target} and rolled back to {current_image}"
+                ));
+
+                if let Some(m) = data.machines.get_mut(machine_id) {
+                    m.machine.state = MachineState::RolledBack;
+                    m.machine.rollback_reason = Some(format!(
+                        "Automatic A/B rollback from {target} to {current_image}"
+                    ));
+                    m.machine.standby_image = Some(target.clone());
+                    push_machine_event(
+                        &mut m.machine.recent_events,
+                        MachineEvent {
+                            epoch_secs: now,
+                            summary: format!("Rolled back to {current_image}"),
+                            detail: format!(
+                                "Boot into {target} failed health check; rollout for {cluster_name} paused"
+                            ),
+                        },
+                    );
+                }
+
+                if let Some(c) = data.clusters.get_mut(cluster_name) {
+                    c.cluster.rollout = Some(ro);
+                }
+
+                self.append_audit_locked(
+                    data,
+                    hostname,
+                    "ROLLBACK",
+                    machine_id,
+                    format!(
+                        "{hostname} rolled back to {current_image} during {cluster_name} upgrade to {target}; rollout paused"
+                    ),
+                );
+            }
+            return (None, false);
+        }
+
+        if ro.status != RolloutStatus::Running {
+            return (None, false);
+        }
+
+        let mut confirm_trial = false;
+        let mut newly_promoted_machine: Option<(String, String)> = None;
+        let mut completed_target: Option<String> = None;
+
+        // 2. If this node is currently Staging/Verifying and reports target_image, mark Done & confirm trial!
+        if matches!(
+            ro.nodes[node_idx].status,
+            RolloutNodeStatus::Staging | RolloutNodeStatus::Verifying
+        ) && current_image == ro.target_image
+        {
+            ro.nodes[node_idx].status = RolloutNodeStatus::Done;
+            ro.nodes[node_idx].detail = format!("On {}, healthy", ro.target_image);
+            confirm_trial = true;
+
+            if let Some(m) = data.machines.get_mut(machine_id) {
+                m.machine.state = MachineState::Running;
+                m.machine.rollback_reason = None;
+                m.machine.standby_image = Some(ro.from_image.clone());
+                if let Some(cfg) = &mut m.desired_config {
+                    cfg.node.image = ro.target_image.clone();
+                }
+                push_machine_event(
+                    &mut m.machine.recent_events,
+                    MachineEvent {
+                        epoch_secs: now,
+                        summary: format!("Upgraded to {}", ro.target_image),
+                        detail: format!(
+                            "Health checks passed; committing slot on {cluster_name}"
+                        ),
+                    },
+                );
+            }
+        }
+
+        // 3. Ensure max_unavailable = 1: if no node is Staging/Verifying, advance to the next Waiting node.
+        let in_flight = ro
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.status, RolloutNodeStatus::Staging | RolloutNodeStatus::Verifying))
+            .count();
+
+        if in_flight == 0 {
+            if let Some(next) = ro.nodes.iter_mut().find(|n| n.status == RolloutNodeStatus::Waiting) {
+                next.status = RolloutNodeStatus::Staging;
+                next.detail = format!("Staging {}", ro.target_image);
+                newly_promoted_machine = Some((next.machine_id.clone(), ro.target_image.clone()));
+            } else if ro.nodes.iter().all(|n| n.status == RolloutNodeStatus::Done) {
+                ro.status = RolloutStatus::Completed;
+                ro.pause_reason = None;
+                completed_target = Some(ro.target_image.clone());
+            }
+        }
+
+        if let Some((next_id, target_img)) = newly_promoted_machine
+            && let Some(m) = data.machines.get_mut(&next_id)
+        {
+            m.machine.state = MachineState::Upgrading;
+            m.machine.standby_image = Some(target_img.clone());
+            push_machine_event(
+                &mut m.machine.recent_events,
+                MachineEvent {
+                    epoch_secs: now,
+                    summary: "Upgrade scheduled".into(),
+                    detail: format!("Selected next in canary rollout to {target_img}"),
+                },
+            );
+        }
+
+        // 4. Decide whether THIS syncing machine should stage an upgrade right now.
+        let desired_upgrade = if ro.status == RolloutStatus::Running
+            && ro.nodes[node_idx].status == RolloutNodeStatus::Staging
+            && current_image != ro.target_image
+        {
+            Some(ro.target_image.clone())
+        } else {
+            None
+        };
+
+        if let Some(c) = data.clusters.get_mut(cluster_name) {
+            if let Some(target_img) = &completed_target {
+                c.cluster.desired_image = target_img.clone();
+            }
+            c.cluster.rollout = Some(ro);
+        }
+
+        if let Some(target_img) = completed_target {
+            self.append_audit_locked(
+                data,
+                "kiri-fleetd",
+                "ROLLOUT_COMPLETE",
+                cluster_name,
+                format!("Cluster {cluster_name} rollout to {target_img} completed"),
+            );
+        }
+
+        (desired_upgrade, confirm_trial)
+    }
+
+    // ---------------------------------------------------------------------
+    // Admin Machine Operations
+    // ---------------------------------------------------------------------
+
+    pub fn list_machines(&self) -> Vec<KiriMachine> {
+        let data = self.lock_state();
+        let mut out: Vec<KiriMachine> = data.machines.values().map(|s| s.machine.clone()).collect();
+        out.sort_by(|a, b| a.hostname.cmp(&b.hostname).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+
+    pub fn get_machine(&self, id: &str) -> Result<KiriMachine, (u16, String)> {
+        let data = self.lock_state();
+        data.machines
+            .get(id)
+            .map(|s| s.machine.clone())
+            .ok_or_else(|| (404, format!("machine '{id}' not found")))
+    }
+
+    pub fn approve_machine(&self, id: &str, actor: &str) -> Result<KiriMachine, (u16, String)> {
+        let now = now_epoch_secs();
+        let mut data = self.lock_state();
+        let (machine, hostname, pcode) = {
+            let Some(stored) = data.machines.get_mut(id) else {
+                return Err((404, format!("machine '{id}' not found")));
+            };
+            if stored.machine.state != MachineState::Pending {
+                return Err((
+                    409,
+                    format!(
+                        "machine '{id}' is in state '{:?}', expected Pending",
+                        stored.machine.state
+                    ),
+                ));
+            }
+            stored.machine.state = MachineState::Free;
+            push_machine_event(
+                &mut stored.machine.recent_events,
+                MachineEvent {
+                    epoch_secs: now,
+                    summary: "Approved".into(),
+                    detail: format!(
+                        "Approved by {actor} (pairing code {})",
+                        stored.machine.pairing_code
+                    ),
+                },
+            );
+            (
+                stored.machine.clone(),
+                stored.machine.hostname.clone(),
+                stored.machine.pairing_code.clone(),
+            )
+        };
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "APPROVE",
+            id,
+            format!("Approved machine {hostname} (code {pcode})"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(machine)
+    }
+
+    pub fn reject_machine(&self, id: &str, actor: &str) -> Result<(), (u16, String)> {
+        let mut data = self.lock_state();
+        let Some(stored) = data.machines.get(id) else {
+            return Err((404, format!("machine '{id}' not found")));
+        };
+        if stored.machine.state != MachineState::Pending {
+            return Err((
+                409,
+                "only Pending machines can be rejected; use revoke for approved machines".into(),
+            ));
+        }
+        let hostname = stored.machine.hostname.clone();
+        let pcode = stored.machine.pairing_code.clone();
+        data.machines.remove(id);
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "REJECT",
+            id,
+            format!("Rejected pending machine {hostname} (code {pcode})"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(())
+    }
+
+    pub fn revoke_machine(&self, id: &str, actor: &str) -> Result<KiriMachine, (u16, String)> {
+        let now = now_epoch_secs();
+        let mut data = self.lock_state();
+
+        let (prev_cluster, hostname) = {
+            let Some(stored) = data.machines.get_mut(id) else {
+                return Err((404, format!("machine '{id}' not found")));
+            };
+            let prev_cluster = stored.machine.cluster.take();
+            stored.machine.role = None;
+            stored.machine.state = MachineState::Revoked;
+            push_machine_event(
+                &mut stored.machine.recent_events,
+                MachineEvent {
+                    epoch_secs: now,
+                    summary: "Revoked".into(),
+                    detail: format!("Revoked by {actor}; removed from cluster mesh"),
+                },
+            );
+            (prev_cluster, stored.machine.hostname.clone())
+        };
+
+        if let Some(cname) = &prev_cluster
+            && let Some(c) = data.clusters.get_mut(cname)
+        {
+            c.cluster.control_plane.retain(|m| m != id);
+            c.cluster.workers.retain(|m| m != id);
+            if let Some(ro) = &mut c.cluster.rollout {
+                ro.nodes.retain(|n| n.machine_id != id);
+            }
+        }
+
+        let machine = data.machines.get(id).expect("machine exists").machine.clone();
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "REVOKE",
+            id,
+            format!("Revoked machine {hostname} and removed from peer mesh"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(machine)
+    }
+
+    pub fn push_machine_config(
+        &self,
+        id: &str,
+        config_toml: &str,
+        actor: &str,
+    ) -> Result<KiriMachine, (u16, String)> {
+        let parsed = NodeConfig::parse_toml(config_toml)
+            .map_err(|e| (400, format!("invalid node config TOML: {e}")))?;
+        let now = now_epoch_secs();
+        let mut data = self.lock_state();
+        let (machine, hostname, rev) = {
+            let Some(stored) = data.machines.get_mut(id) else {
+                return Err((404, format!("machine '{id}' not found")));
+            };
+            if stored.machine.state == MachineState::Revoked {
+                return Err((409, "cannot push config to a revoked machine".into()));
+            }
+            stored.machine.desired_fleet_rev =
+                stored.machine.desired_fleet_rev.max(stored.machine.applied_fleet_rev) + 1;
+            let rev = stored.machine.desired_fleet_rev;
+            stored.desired_config = Some(parsed);
+            push_machine_event(
+                &mut stored.machine.recent_events,
+                MachineEvent {
+                    epoch_secs: now,
+                    summary: format!("Desired config rev {rev} queued"),
+                    detail: format!("Validated and queued by {actor}"),
+                },
+            );
+            (stored.machine.clone(), stored.machine.hostname.clone(), rev)
+        };
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "PUSH_CONFIG",
+            id,
+            format!("Queued desired config rev {rev} for {hostname}"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(machine)
+    }
+
+    pub fn export_kiri_config(
+        &self,
+        id: &str,
+        actor: &str,
+    ) -> Result<ExportKiriConfigResponse, (u16, String)> {
+        let mut data = self.lock_state();
+        let (hostname, mesh_ip, lan_ip) = {
+            let Some(stored) = data.machines.get(id) else {
+                return Err((404, format!("machine '{id}' not found")));
+            };
+            if stored.machine.state == MachineState::Revoked {
+                return Err((409, "cannot export credentials for a revoked machine".into()));
+            }
+            (
+                stored.machine.hostname.clone(),
+                stored.machine.mesh_ip.clone(),
+                stored.machine.lan_ip.clone(),
+            )
+        };
+
+        let cn = format!("fleet-admin-{hostname}");
+        let (client_cert_pem, client_key_pem) =
+            tls::issue_client_cert(&self.ca_cert_pem, &self.ca_key_pem, &cn, ClientRole::Admin)
+                .map_err(|e| (500, format!("failed to issue admin client cert: {e}")))?;
+
+        let addr = format_host_port(&mesh_ip, 7443);
+        let clean_lan = lan_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let lan_line = clean_lan
+            .map(|ip| format!("lan_addr = {}\n", toml_str(&format_host_port(ip, 7443))))
+            .unwrap_or_default();
+
+        let kiri_config_toml = format!(
+            "# Kiri Node mTLS client configuration for {hostname} ({id})\n\
+             # Save ca.crt, client.crt, client.key into a directory and run:\n\
+             #   kirictl status --addr {addr} --pki-dir <dir>\n\
+             \n\
+             [target]\n\
+             machine_id = {}\n\
+             hostname = {}\n\
+             addr = {}\n\
+             mesh_ip = {}\n\
+             {lan_line}\n\
+             [fleet]\n\
+             controller = {}\n\
+             ca_fingerprint = {}\n\
+             \n\
+             [tls]\n\
+             ca_cert = \"ca.crt\"\n\
+             client_cert = \"client.crt\"\n\
+             client_key = \"client.key\"\n\
+             role = \"admin\"\n",
+            toml_str(id),
+            toml_str(&hostname),
+            toml_str(&addr),
+            toml_str(&mesh_ip),
+            toml_str(&self.controller_url),
+            toml_str(&self.ca_fingerprint),
+        );
+
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "EXPORT_KIRI_CONFIG",
+            id,
+            format!("Issued admin mTLS client certificate ({cn}) for {hostname}"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+
+        Ok(ExportKiriConfigResponse {
+            machine_id: id.to_string(),
+            hostname,
+            addr,
+            mesh_ip,
+            ca_cert_pem: self.ca_cert_pem.clone(),
+            client_cert_pem,
+            client_key_pem,
+            kiri_config_toml,
+        })
+    }
+
+    // ---------------------------------------------------------------------
+    // Cluster Operations & Canary Rolling Upgrades
+    // ---------------------------------------------------------------------
+
+    pub fn list_clusters(&self) -> Vec<KiriCluster> {
+        let data = self.lock_state();
+        let mut out: Vec<KiriCluster> = data.clusters.values().map(|s| s.cluster.clone()).collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn create_cluster(
+        &self,
+        req: CreateClusterRequest,
+        actor: &str,
+    ) -> Result<KiriCluster, (u16, String)> {
+        let name = req.name.trim().to_string();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err((
+                400,
+                "cluster name must be non-empty alphanumeric with '-' or '_'".into(),
+            ));
+        }
+        if req.rollback_timeout_secs < 15 {
+            return Err((400, "rollback_timeout_secs must be at least 15 seconds".into()));
+        }
+        if req.k3s_enabled && req.control_plane.is_empty() {
+            return Err((
+                400,
+                "at least one control-plane machine is required when Kubernetes is enabled".into(),
+            ));
+        }
+        if req.control_plane.is_empty() && req.workers.is_empty() {
+            return Err((400, "select at least one machine for the cluster".into()));
+        }
+
+        let mut seen = HashSet::new();
+        let mut members: Vec<(String, ClusterRole)> = Vec::new();
+        for id in &req.control_plane {
+            if !seen.insert(id.clone()) {
+                return Err((400, format!("duplicate machine '{id}' in cluster request")));
+            }
+            members.push((id.clone(), ClusterRole::ControlPlane));
+        }
+        for id in &req.workers {
+            if !seen.insert(id.clone()) {
+                return Err((400, format!("duplicate machine '{id}' in cluster request")));
+            }
+            members.push((id.clone(), ClusterRole::Worker));
+        }
+
+        let k3s_token = format!(
+            "k3s_{}",
+            random_hex(&self.rng, 16).map_err(|e| (500, e.to_string()))?
+        );
+        let now = now_epoch_secs();
+        let mut data = self.lock_state();
+
+        if data.clusters.contains_key(&name) {
+            return Err((409, format!("cluster '{name}' already exists")));
+        }
+
+        for (id, _) in &members {
+            let Some(stored) = data.machines.get(id) else {
+                return Err((404, format!("machine '{id}' not found")));
+            };
+            if stored.machine.state != MachineState::Free {
+                return Err((
+                    409,
+                    format!(
+                        "machine '{}' is not Free (current state: {:?})",
+                        stored.machine.hostname, stored.machine.state
+                    ),
+                ));
+            }
+            if stored.machine.cluster.is_some() {
+                return Err((
+                    409,
+                    format!("machine '{}' is already assigned to a cluster", stored.machine.hostname),
+                ));
+            }
+        }
+
+        let primary_cp_ip = req
+            .control_plane
+            .first()
+            .and_then(|id| data.machines.get(id))
+            .map(|m| m.machine.mesh_ip.clone());
+
+        let desired_image = members
+            .first()
+            .and_then(|(id, _)| data.machines.get(id))
+            .map(|m| m.machine.os_image.clone())
+            .filter(|img| !img.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_OS_IMAGE.to_string());
+
+        // Pre-compile and validate every member's NodeConfig before mutating state.
+        let mut compiled_configs: Vec<(String, ClusterRole, NodeConfig)> = Vec::with_capacity(members.len());
+        for (idx, (id, role)) in members.iter().enumerate() {
+            let stored = data.machines.get(id).expect("validated machine");
+            let m = &stored.machine;
+
+            let mut network = stored
+                .desired_config
+                .as_ref()
+                .map(|c| c.network.clone())
+                .unwrap_or_default();
+            if network.interfaces.is_empty() {
+                network.interfaces.insert(
+                    "eth0".to_string(),
+                    InterfaceConfig {
+                        dhcp: true,
+                        addresses: Vec::new(),
+                        gateway: None,
+                    },
+                );
+            }
+
+            let mut workloads = stored
+                .desired_config
+                .as_ref()
+                .map(|c| c.workloads.clone())
+                .unwrap_or_default();
+
+            if req.k3s_enabled {
+                let cp_ip = primary_cp_ip
+                    .as_deref()
+                    .ok_or_else(|| (400, "missing primary control-plane mesh IP".into()))?;
+                let server_url = match role {
+                    ClusterRole::ControlPlane if idx == 0 => None,
+                    ClusterRole::ControlPlane | ClusterRole::Worker => {
+                        Some(format!("https://{cp_ip}:6443"))
+                    }
+                };
+                workloads.kubernetes = KubernetesWorkload {
+                    enabled: true,
+                    role: Some(match role {
+                        ClusterRole::ControlPlane => "server".to_string(),
+                        ClusterRole::Worker => "agent".to_string(),
+                    }),
+                    version: Some(req.k3s_version.clone()),
+                    server_url,
+                    token: Some(k3s_token.clone()),
+                    node_ip: Some(m.mesh_ip.clone()),
+                    flannel_iface: Some("wg0".to_string()),
+                };
+            } else {
+                workloads.kubernetes = KubernetesWorkload::default();
+            }
+
+            let mut fleet_cfg = stored
+                .desired_config
+                .as_ref()
+                .map(|c| c.fleet.clone())
+                .unwrap_or_default();
+            fleet_cfg.controller = Some(self.controller_url.clone());
+            fleet_cfg.ca_fingerprint = Some(self.ca_fingerprint.clone());
+            fleet_cfg.labels = m.labels.clone();
+            fleet_cfg.mesh_port = if m.wg_listen_port == 0 {
+                51820
+            } else {
+                m.wg_listen_port
+            };
+
+            let effective_hostname = if m.hostname.trim().is_empty() {
+                m.id.clone()
+            } else {
+                m.hostname.trim().to_string()
+            };
+
+            let cfg = NodeConfig {
+                schema: SCHEMA_V1.to_string(),
+                node: NodeMeta {
+                    hostname: effective_hostname,
+                    image: if m.os_image.trim().is_empty() {
+                        desired_image.clone()
+                    } else {
+                        m.os_image.clone()
+                    },
+                    rollback_timeout_secs: req.rollback_timeout_secs,
+                },
+                fleet: fleet_cfg,
+                network,
+                workloads,
+                debug: stored
+                    .desired_config
+                    .as_ref()
+                    .map(|c| c.debug.clone())
+                    .unwrap_or_default(),
+            };
+            cfg.validate()
+                .map_err(|e| (500, format!("compiled NodeConfig invalid for {}: {e}", m.hostname)))?;
+            compiled_configs.push((id.clone(), *role, cfg));
+        }
+
+        // Commit member assignments and desired configs.
+        for (id, role, cfg) in compiled_configs {
+            let stored = data.machines.get_mut(&id).expect("validated machine");
+            stored.machine.cluster = Some(name.clone());
+            stored.machine.role = Some(role);
+            stored.machine.state = MachineState::Running;
+            stored.machine.desired_fleet_rev =
+                stored.machine.desired_fleet_rev.max(stored.machine.applied_fleet_rev) + 1;
+            let rev = stored.machine.desired_fleet_rev;
+            stored.desired_config = Some(cfg);
+            push_machine_event(
+                &mut stored.machine.recent_events,
+                MachineEvent {
+                    epoch_secs: now,
+                    summary: format!("Assigned to cluster {name}"),
+                    detail: format!("Role {}, desired config rev {rev}", role.as_str()),
+                },
+            );
+        }
+
+        let cluster = KiriCluster {
+            name: name.clone(),
+            control_plane: req.control_plane,
+            workers: req.workers,
+            containers_enabled: req.containers_enabled,
+            k3s_enabled: req.k3s_enabled,
+            k3s_version: req.k3s_version,
+            desired_image,
+            rollback_timeout_secs: req.rollback_timeout_secs,
+            created_epoch_secs: now,
+            has_kubeconfig: false,
+            rollout: None,
+        };
+
+        data.clusters.insert(
+            name.clone(),
+            StoredCluster {
+                cluster: cluster.clone(),
+                k3s_token,
+                kubeconfig_pem: None,
+            },
+        );
+
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "CLUSTER_CREATE",
+            &name,
+            format!(
+                "Created cluster {name} ({} control-plane, {} workers, k3s={})",
+                cluster.control_plane.len(),
+                cluster.workers.len(),
+                cluster.k3s_enabled
+            ),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+
+        Ok(cluster)
+    }
+
+    pub fn delete_cluster(&self, name: &str, actor: &str) -> Result<(), (u16, String)> {
+        let now = now_epoch_secs();
+        let mut data = self.lock_state();
+        let Some(removed) = data.clusters.remove(name) else {
+            return Err((404, format!("cluster '{name}' not found")));
+        };
+
+        let member_ids: Vec<String> = removed
+            .cluster
+            .control_plane
+            .into_iter()
+            .chain(removed.cluster.workers)
+            .collect();
+
+        for id in member_ids {
+            if let Some(stored) = data.machines.get_mut(&id)
+                && stored.machine.state != MachineState::Revoked
+            {
+                stored.machine.cluster = None;
+                stored.machine.role = None;
+                stored.machine.state = MachineState::Free;
+                stored.machine.desired_fleet_rev =
+                    stored.machine.desired_fleet_rev.max(stored.machine.applied_fleet_rev) + 1;
+                if let Some(cfg) = &mut stored.desired_config {
+                    cfg.workloads.kubernetes = KubernetesWorkload::default();
+                }
+                push_machine_event(
+                    &mut stored.machine.recent_events,
+                    MachineEvent {
+                        epoch_secs: now,
+                        summary: format!("Released from cluster {name}"),
+                        detail: "Cluster deleted; machine is now Free".into(),
+                    },
+                );
+            }
+        }
+
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "CLUSTER_DELETE",
+            name,
+            format!("Deleted cluster {name} and released member machines"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(())
+    }
+
+    pub fn upgrade_cluster(
+        &self,
+        name: &str,
+        req: UpgradeClusterRequest,
+        actor: &str,
+    ) -> Result<KiriCluster, (u16, String)> {
+        let target_image = req.target_image.trim().to_string();
+        if target_image.is_empty() {
+            return Err((400, "target_image must not be empty".into()));
+        }
+        let started_by = req
+            .started_by
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| actor.to_string());
+
+        let now = now_epoch_secs();
+        let mut data = self.lock_state();
+
+        let (from_image, ordered_ids) = {
+            let Some(stored) = data.clusters.get(name) else {
+                return Err((404, format!("cluster '{name}' not found")));
+            };
+            if let Some(ro) = &stored.cluster.rollout
+                && matches!(ro.status, RolloutStatus::Running | RolloutStatus::Paused)
+            {
+                return Err((
+                    409,
+                    format!(
+                        "cluster '{name}' already has an active rollout ({:?}); abort it first",
+                        ro.status
+                    ),
+                ));
+            }
+            let mut ids: Vec<(String, ClusterRole)> = Vec::new();
+            for id in &stored.cluster.control_plane {
+                ids.push((id.clone(), ClusterRole::ControlPlane));
+            }
+            for id in &stored.cluster.workers {
+                ids.push((id.clone(), ClusterRole::Worker));
+            }
+            (stored.cluster.desired_image.clone(), ids)
+        };
+
+        let mut nodes: Vec<RolloutNodeProgress> = Vec::new();
+        let mut first_staging_id: Option<String> = None;
+
+        for (id, role) in ordered_ids {
+            let Some(m) = data.machines.get(&id) else {
+                continue;
+            };
+            if m.machine.state == MachineState::Revoked {
+                continue;
+            }
+            let (status, detail) = if m.machine.os_image == target_image {
+                (
+                    RolloutNodeStatus::Done,
+                    format!("Already on {target_image}"),
+                )
+            } else if first_staging_id.is_none() {
+                first_staging_id = Some(id.clone());
+                (
+                    RolloutNodeStatus::Staging,
+                    format!("Staging {target_image}"),
+                )
+            } else {
+                (
+                    RolloutNodeStatus::Waiting,
+                    "Waiting for earlier node".to_string(),
+                )
+            };
+            nodes.push(RolloutNodeProgress {
+                machine_id: id,
+                hostname: m.machine.hostname.clone(),
+                role,
+                status,
+                detail,
+            });
+        }
+
+        if nodes.is_empty() {
+            return Err((400, format!("cluster '{name}' has no eligible machines")));
+        }
+
+        let rollout_status = if first_staging_id.is_some() {
+            RolloutStatus::Running
+        } else {
+            RolloutStatus::Completed
+        };
+
+        if let Some(first_id) = &first_staging_id
+            && let Some(m) = data.machines.get_mut(first_id)
+        {
+            m.machine.state = MachineState::Upgrading;
+            m.machine.standby_image = Some(target_image.clone());
+            push_machine_event(
+                &mut m.machine.recent_events,
+                MachineEvent {
+                    epoch_secs: now,
+                    summary: "Canary upgrade started".into(),
+                    detail: format!("Staging {target_image} (first in {name} rollout)"),
+                },
+            );
+        }
+
+        let rollout = ClusterRollout {
+            from_image: from_image.clone(),
+            target_image: target_image.clone(),
+            started_by: started_by.clone(),
+            started_epoch_secs: now,
+            status: rollout_status,
+            pause_reason: None,
+            nodes,
+        };
+
+        let cluster = {
+            let stored = data.clusters.get_mut(name).expect("cluster exists");
+            if rollout_status == RolloutStatus::Completed {
+                stored.cluster.desired_image = target_image.clone();
+            }
+            stored.cluster.rollout = Some(rollout);
+            stored.cluster.clone()
+        };
+
+        self.append_audit_locked(
+            &mut data,
+            &started_by,
+            "UPGRADE_START",
+            name,
+            format!("Started canary rollout for {name}: {from_image} -> {target_image}"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(cluster)
+    }
+
+    pub fn retry_rollout_node(
+        &self,
+        name: &str,
+        machine_id: &str,
+        actor: &str,
+    ) -> Result<KiriCluster, (u16, String)> {
+        let now = now_epoch_secs();
+        let mut data = self.lock_state();
+
+        let (target_image, hostname) = {
+            let Some(stored) = data.clusters.get_mut(name) else {
+                return Err((404, format!("cluster '{name}' not found")));
+            };
+            let Some(ro) = &mut stored.cluster.rollout else {
+                return Err((409, format!("cluster '{name}' has no active rollout")));
+            };
+            if matches!(ro.status, RolloutStatus::Completed | RolloutStatus::Aborted) {
+                return Err((409, format!("rollout for '{name}' is already {:?}", ro.status)));
+            }
+            if ro.nodes.iter().any(|n| {
+                n.machine_id != machine_id
+                    && matches!(n.status, RolloutNodeStatus::Staging | RolloutNodeStatus::Verifying)
+            }) {
+                return Err((
+                    409,
+                    format!("another machine is already staging in rollout for '{name}'"),
+                ));
+            }
+            let Some(node) = ro.nodes.iter_mut().find(|n| n.machine_id == machine_id) else {
+                return Err((404, format!("machine '{machine_id}' is not part of rollout")));
+            };
+            if node.status == RolloutNodeStatus::Done {
+                return Err((
+                    409,
+                    format!("machine '{machine_id}' already completed rollout for '{name}'"),
+                ));
+            }
+            let target_image = ro.target_image.clone();
+            let hostname = node.hostname.clone();
+            node.status = RolloutNodeStatus::Staging;
+            node.detail = format!("Retrying {target_image}");
+            ro.status = RolloutStatus::Running;
+            ro.pause_reason = None;
+            (target_image, hostname)
+        };
+
+        if let Some(m) = data.machines.get_mut(machine_id) {
+            m.machine.state = MachineState::Upgrading;
+            m.machine.rollback_reason = None;
+            m.machine.standby_image = Some(target_image.clone());
+            push_machine_event(
+                &mut m.machine.recent_events,
+                MachineEvent {
+                    epoch_secs: now,
+                    summary: "Upgrade retried".into(),
+                    detail: format!("Retrying {target_image} requested by {actor}"),
+                },
+            );
+        }
+
+        let cluster = data.clusters.get(name).expect("cluster exists").cluster.clone();
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "ROLLOUT_RETRY",
+            name,
+            format!("Retried {hostname} ({machine_id}) in {name} rollout to {target_image}"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(cluster)
+    }
+
+    pub fn abort_rollout(&self, name: &str, actor: &str) -> Result<KiriCluster, (u16, String)> {
+        let now = now_epoch_secs();
+        let mut data = self.lock_state();
+
+        let upgrading_ids: Vec<String> = {
+            let Some(stored) = data.clusters.get_mut(name) else {
+                return Err((404, format!("cluster '{name}' not found")));
+            };
+            let Some(ro) = &mut stored.cluster.rollout else {
+                return Err((409, format!("cluster '{name}' has no rollout to abort")));
+            };
+            if matches!(ro.status, RolloutStatus::Completed | RolloutStatus::Aborted) {
+                return Err((409, format!("rollout for '{name}' is already {:?}", ro.status)));
+            }
+            ro.status = RolloutStatus::Aborted;
+            ro.pause_reason = Some(format!("Aborted by {actor}"));
+            ro.nodes
+                .iter()
+                .filter(|n| matches!(n.status, RolloutNodeStatus::Staging | RolloutNodeStatus::Verifying))
+                .map(|n| n.machine_id.clone())
+                .collect()
+        };
+
+        for id in upgrading_ids {
+            if let Some(m) = data.machines.get_mut(&id)
+                && m.machine.state == MachineState::Upgrading
+            {
+                m.machine.state = MachineState::Running;
+                push_machine_event(
+                    &mut m.machine.recent_events,
+                    MachineEvent {
+                        epoch_secs: now,
+                        summary: "Upgrade aborted".into(),
+                        detail: format!("Cluster {name} rollout aborted by {actor}"),
+                    },
+                );
+            }
+        }
+
+        let cluster = data.clusters.get(name).expect("cluster exists").cluster.clone();
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "ROLLOUT_ABORT",
+            name,
+            format!("Aborted rollout on cluster {name}"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(cluster)
+    }
+
+    pub fn get_cluster_kubeconfig(&self, name: &str) -> Result<String, (u16, String)> {
+        let data = self.lock_state();
+        let Some(stored) = data.clusters.get(name) else {
+            return Err((404, format!("cluster '{name}' not found")));
+        };
+        let raw = stored.kubeconfig_pem.as_deref().ok_or_else(|| {
+            (
+                404,
+                format!("kubeconfig for cluster '{name}' is not ready yet"),
+            )
+        })?;
+        let cp_host = stored
+            .cluster
+            .control_plane
+            .iter()
+            .filter_map(|id| data.machines.get(id))
+            .find(|m| m.machine.state != MachineState::Revoked)
+            .and_then(|m| {
+                if !m.machine.mesh_ip.trim().is_empty() {
+                    Some(m.machine.mesh_ip.as_str())
+                } else {
+                    m.machine.lan_ip.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                }
+            });
+        Ok(match cp_host {
+            Some(host) => rewrite_kubeconfig_server(raw, host),
+            None => raw.to_string(),
+        })
+    }
+}
+
+fn toml_str(val: &str) -> String {
+    toml::Value::String(val.to_string()).to_string()
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+/// Rewrites loopback/unspecified `server:` URLs (e.g. `https://127.0.0.1:6443`) in a kubeconfig
+/// YAML document to `target_host`, preserving indentation, quotes, comments, line endings, and
+/// all embedded certificate/key data byte-for-byte.
+fn rewrite_kubeconfig_server(raw: &str, target_host: &str) -> String {
+    let target_host = target_host.trim();
+    if target_host.is_empty() {
+        return raw.to_string();
+    }
+    let formatted_host = if target_host.contains(':') && !target_host.starts_with('[') {
+        format!("[{target_host}]")
+    } else {
+        target_host.to_string()
+    };
+    let mut out = String::with_capacity(raw.len() + 32);
+    for segment in raw.split_inclusive('\n') {
+        let (line, ending) = if let Some(s) = segment.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = segment.strip_suffix('\n') {
+            (s, "\n")
+        } else {
+            (segment, "")
+        };
+        if let Some(rewritten) = rewrite_kubeconfig_server_line(line, &formatted_host) {
+            out.push_str(&rewritten);
+        } else {
+            out.push_str(line);
+        }
+        out.push_str(ending);
+    }
+    out
+}
+
+fn rewrite_kubeconfig_server_line(line: &str, host: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let after_key = trimmed.strip_prefix("server:")?;
+    let key_and_ws_len = line.len() - after_key.len();
+    let val_ws_len = after_key.len() - after_key.trim_start().len();
+    let prefix = &line[..key_and_ws_len + val_ws_len];
+    let val = after_key.trim_start();
+
+    let (quote, inner, suffix) = if let Some(rest) = val.strip_prefix('"') {
+        let end = rest.find('"')?;
+        ("\"", &rest[..end], &rest[end..])
+    } else if let Some(rest) = val.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        ("'", &rest[..end], &rest[end..])
+    } else {
+        let end = val.find(|c: char| c.is_whitespace() || c == '#').unwrap_or(val.len());
+        ("", &val[..end], &val[end..])
+    };
+
+    let scheme_end = inner.find("://")?;
+    let scheme = &inner[..scheme_end + 3];
+    let rest = &inner[scheme_end + 3..];
+
+    let (authority_host, after_host) = if let Some(bracketed) = rest.strip_prefix('[') {
+        let close = bracketed.find(']')?;
+        (&rest[..close + 2], &rest[close + 2..])
+    } else {
+        let end = rest.find([':', '/', '?']).unwrap_or(rest.len());
+        (&rest[..end], &rest[end..])
+    };
+
+    if matches!(
+        authority_host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "0.0.0.0" | "[::1]"
+    ) {
+        Some(format!("{prefix}{quote}{scheme}{host}{after_host}{suffix}"))
+    } else {
+        None
+    }
+}
+
+fn push_machine_event(events: &mut Vec<MachineEvent>, event: MachineEvent) {
+    events.push(event);
+    if events.len() > MAX_MACHINE_EVENTS {
+        let excess = events.len() - MAX_MACHINE_EVENTS;
+        events.drain(0..excess);
+    }
+}
+
+fn allocate_mesh_ip(state: &mut FleetStateData) -> Result<String, (u16, String)> {
+    let used: HashSet<&str> = state
+        .machines
+        .values()
+        .map(|m| m.machine.mesh_ip.as_str())
+        .collect();
+
+    const MIN_HOST: u32 = 10; // 100.88.0.10
+    const MAX_HOST: u32 = 250 * 256 + 250; // 100.88.250.250
+
+    let start = state.next_mesh_host.clamp(MIN_HOST, MAX_HOST);
+    for offset in 0..=(MAX_HOST - MIN_HOST) {
+        let candidate_num = MIN_HOST + ((start - MIN_HOST + offset) % (MAX_HOST - MIN_HOST + 1));
+        let third = (candidate_num / 256) as u8;
+        let fourth = (candidate_num % 256) as u8;
+        if fourth == 0 || fourth == 255 || (third == 0 && fourth < 10) || third > 250 || (third == 250 && fourth > 250) {
+            continue;
+        }
+        let ip = format!("100.88.{third}.{fourth}");
+        if !used.contains(ip.as_str()) {
+            state.next_mesh_host = if candidate_num >= MAX_HOST {
+                MIN_HOST
+            } else {
+                candidate_num + 1
+            };
+            return Ok(ip);
+        }
+    }
+    Err((503, "mesh IPv4 address pool exhausted".into()))
+}
+
+fn build_controller_sans(controller_url: &str, extra_sans: &[String]) -> Vec<String> {
+    let mut sans = vec![
+        "127.0.0.1".to_string(),
+        "10.0.2.2".to_string(),
+        "localhost".to_string(),
+    ];
+    if let Ok(hostname) = std::env::var("HOSTNAME")
+        && !hostname.trim().is_empty()
+        && !sans.contains(&hostname)
+    {
+        sans.push(hostname);
+    }
+    if let Some(host) = extract_url_host(controller_url)
+        && !sans.contains(&host)
+    {
+        sans.push(host);
+    }
+    for s in extra_sans {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !sans.iter().any(|x| x == trimmed) {
+            sans.push(trimmed.to_string());
+        }
+    }
+    sans
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let stripped = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let authority = stripped.split('/').next()?;
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next()?
+    } else {
+        authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority)
+    };
+    if host.is_empty() || host == "0.0.0.0" {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+fn random_hex(rng: &SystemRandom, num_bytes: usize) -> Result<String, FleetStoreError> {
+    let mut buf = vec![0u8; num_bytes];
+    rng.fill(&mut buf).map_err(|_| FleetStoreError::Random)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn write_atomic_bytes(path: &Path, content: &[u8], secret: bool) -> Result<(), std::io::Error> {
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+
+    let result = (|| -> Result<(), std::io::Error> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        drop(f);
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn append_fsync_line(path: &Path, line: &str) -> Result<(), std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(line.as_bytes())?;
+    f.write_all(b"\n")?;
+    f.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiri_node_proto::{BootState, HostTelemetry, NodeStatus, Slot};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn test_store(tag: &str) -> (PathBuf, FleetStartupInfo) {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-fleetd-test-{tag}-{}-{seq}",
+            std::process::id(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let startup = FleetStore::open(FleetStoreConfig {
+            data_dir: dir.clone(),
+            fleet_name: "Test Fleet".into(),
+            controller_url: "https://127.0.0.1:8443".into(),
+            extra_sans: vec!["127.0.0.1".into()],
+            admin_token_override: Some("kfa_test_admin_secret".into()),
+        })
+        .expect("open store");
+        (dir, startup)
+    }
+
+    fn sample_join(id: &str, host: &str, wg_pub: &str, token: &str, ep: &str) -> MachineJoinRequest {
+        MachineJoinRequest {
+            machine_id: id.into(),
+            join_token: token.into(),
+            hostname: host.into(),
+            arch: "aarch64".into(),
+            kernel_version: "6.18.58".into(),
+            os_image: "Kiri Linux 0.2.0".into(),
+            active_slot: Slot::A,
+            cpu_cores: 4,
+            mem_total_kib: 4 * 1024 * 1024,
+            mem_available_kib: 3 * 1024 * 1024,
+            wg_public_key: wg_pub.into(),
+            wg_listen_port: 51820,
+            lan_ip: Some("192.168.77.10".into()),
+            reported_endpoint: Some(ep.into()),
+            labels: BTreeMap::from([("site".into(), "ams".into())]),
+        }
+    }
+
+    fn sample_sync(id: &str, mtok: &str, host: &str, image: &str, slot: Slot, rev: u64, rolled_back: bool) -> MachineSyncRequest {
+        MachineSyncRequest {
+            machine_id: id.into(),
+            machine_token: mtok.into(),
+            status: NodeStatus {
+                hostname: host.into(),
+                image: image.into(),
+                active_slot: slot,
+                boot_state: BootState::Committed,
+                config_revision: 1,
+                ssh_enabled: false,
+                break_glass_available: true,
+                telemetry: HostTelemetry {
+                    kernel_version: "6.18.58".into(),
+                    arch: "aarch64".into(),
+                    cpu_cores: 4,
+                    mem_total_kib: 4 * 1024 * 1024,
+                    mem_available_kib: 3 * 1024 * 1024,
+                    state_disk_mounted: true,
+                    ..Default::default()
+                },
+                workloads: Vec::new(),
+            },
+            lan_ip: Some("192.168.77.10".into()),
+            wg_listen_port: 51820,
+            reported_endpoint: None,
+            applied_fleet_rev: rev,
+            rolled_back_on_boot: rolled_back,
+            kubeconfig_pem: None,
+        }
+    }
+
+    #[test]
+    fn tokens_are_hashed_and_enforce_max_uses_and_revocation() {
+        let (dir, startup) = test_store("tokens");
+        let created = startup
+            .store
+            .create_token(CreateTokenRequest {
+                label: "one-shot".into(),
+                labels: BTreeMap::new(),
+                ttl_secs: 600,
+                max_uses: 1,
+                auto_approve: false,
+            }, "test-admin")
+            .unwrap();
+        assert!(created.token.starts_with("kjt_"));
+        assert!(created.kernel_cmdline.contains("kiri.ca_fp="));
+        // Plaintext token must never appear on disk.
+        let on_disk = fs::read_to_string(dir.join("fleet-state.json")).unwrap();
+        assert!(!on_disk.contains(&created.token), "plaintext join token leaked to state file");
+
+        let joined = startup
+            .store
+            .join_machine(sample_join("km-a", "node-a", "pubA", &created.token, "192.168.77.10:51820"), None)
+            .unwrap();
+        assert!(!joined.approved);
+        assert!(joined.mesh_ip.starts_with("100.88."));
+
+        // Second use of max_uses=1 token must fail.
+        let second = startup
+            .store
+            .join_machine(sample_join("km-b", "node-b", "pubB", &created.token, "192.168.77.11:51820"), None);
+        assert_eq!(second.unwrap_err().0, 403);
+
+        // Revoked token must fail.
+        let tok2 = startup
+            .store
+            .create_token(CreateTokenRequest {
+                label: "revocable".into(),
+                labels: BTreeMap::new(),
+                ttl_secs: 600,
+                max_uses: 5,
+                auto_approve: true,
+            }, "test-admin")
+            .unwrap();
+        startup.store.revoke_token(&tok2.summary.id, "test-admin").unwrap();
+        let rev_err = startup
+            .store
+            .join_machine(sample_join("km-c", "node-c", "pubC", &tok2.token, "192.168.77.12:51820"), None);
+        assert_eq!(rev_err.unwrap_err().0, 403);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cluster_scoped_mesh_peers_and_revocation() {
+        let (dir, startup) = test_store("mesh");
+        let tok = startup
+            .store
+            .create_token(CreateTokenRequest {
+                label: "lab".into(),
+                labels: BTreeMap::new(),
+                ttl_secs: 600,
+                max_uses: 10,
+                auto_approve: true,
+            }, "test-admin")
+            .unwrap();
+        let ja = startup.store.join_machine(sample_join("km-a", "node-a", "pubA", &tok.token, "192.168.77.10:51820"), None).unwrap();
+        let jb = startup.store.join_machine(sample_join("km-b", "node-b", "pubB", &tok.token, "192.168.77.11:51820"), None).unwrap();
+        let jc = startup.store.join_machine(sample_join("km-c", "node-c", "pubC", &tok.token, "192.168.77.12:51820"), None).unwrap();
+
+        // Cluster prod has A (CP) + B (worker); cluster lab has C only.
+        startup
+            .store
+            .create_cluster(CreateClusterRequest {
+                name: "prod".into(),
+                control_plane: vec!["km-a".into()],
+                workers: vec!["km-b".into()],
+                containers_enabled: true,
+                k3s_enabled: true,
+                k3s_version: "v1.31.4+k3s1".into(),
+                rollback_timeout_secs: 90,
+            }, "test-admin")
+            .unwrap();
+        startup
+            .store
+            .create_cluster(CreateClusterRequest {
+                name: "lab".into(),
+                control_plane: vec!["km-c".into()],
+                workers: vec![],
+                containers_enabled: true,
+                k3s_enabled: false,
+                k3s_version: "v1.31.4+k3s1".into(),
+                rollback_timeout_secs: 90,
+            }, "test-admin")
+            .unwrap();
+
+        // A sees ONLY B (never C from lab); desired config configures k3s server on mesh IP.
+        let sa = startup
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "node-a", "Kiri Linux 0.2.0", Slot::A, 0, false), None)
+            .unwrap();
+        assert_eq!(sa.peers.len(), 1);
+        assert_eq!(sa.peers[0].machine_id, "km-b");
+        let cfg_a = sa.desired_config.expect("desired config for CP");
+        assert!(cfg_a.workloads.kubernetes.enabled);
+        assert_eq!(cfg_a.workloads.kubernetes.role.as_deref(), Some("server"));
+        assert_eq!(cfg_a.workloads.kubernetes.node_ip.as_deref(), Some(ja.mesh_ip.as_str()));
+        assert_eq!(cfg_a.workloads.kubernetes.flannel_iface.as_deref(), Some("wg0"));
+
+        // B sees ONLY A; desired config configures k3s agent pointing to A's mesh IP.
+        let sb = startup
+            .store
+            .sync_machine(sample_sync("km-b", &jb.machine_token, "node-b", "Kiri Linux 0.2.0", Slot::A, 0, false), None)
+            .unwrap();
+        assert_eq!(sb.peers.len(), 1);
+        assert_eq!(sb.peers[0].machine_id, "km-a");
+        let cfg_b = sb.desired_config.expect("desired config for worker");
+        assert_eq!(cfg_b.workloads.kubernetes.role.as_deref(), Some("agent"));
+        assert_eq!(
+            cfg_b.workloads.kubernetes.server_url.as_deref(),
+            Some(format!("https://{}:6443", ja.mesh_ip).as_str())
+        );
+
+        // C sees 0 peers (never leaks prod nodes).
+        let sc = startup
+            .store
+            .sync_machine(sample_sync("km-c", &jc.machine_token, "node-c", "Kiri Linux 0.2.0", Slot::A, 0, false), None)
+            .unwrap();
+        assert!(sc.peers.is_empty());
+
+        // Revoking B immediately strips B from A's peers and returns revoked=true to B.
+        startup.store.revoke_machine("km-b", "test-admin").unwrap();
+        let sa2 = startup
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "node-a", "Kiri Linux 0.2.0", Slot::A, sa.desired_config_rev, false), None)
+            .unwrap();
+        assert!(sa2.peers.is_empty());
+        let sb2 = startup
+            .store
+            .sync_machine(sample_sync("km-b", &jb.machine_token, "node-b", "Kiri Linux 0.2.0", Slot::A, sb.desired_config_rev, false), None)
+            .unwrap();
+        assert!(sb2.revoked);
+        assert!(!sb2.approved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canary_rollout_stages_one_node_and_pauses_on_rollback() {
+        let (dir, startup) = test_store("rollout");
+        let tok = startup
+            .store
+            .create_token(CreateTokenRequest {
+                label: "prod".into(),
+                labels: BTreeMap::new(),
+                ttl_secs: 600,
+                max_uses: 5,
+                auto_approve: true,
+            }, "test-admin")
+            .unwrap();
+        let ja = startup.store.join_machine(sample_join("km-a", "cp-1", "pubA", &tok.token, "192.168.77.10:51820"), None).unwrap();
+        let jb = startup.store.join_machine(sample_join("km-b", "wk-1", "pubB", &tok.token, "192.168.77.11:51820"), None).unwrap();
+        startup
+            .store
+            .create_cluster(CreateClusterRequest {
+                name: "prod".into(),
+                control_plane: vec!["km-a".into()],
+                workers: vec!["km-b".into()],
+                containers_enabled: true,
+                k3s_enabled: false,
+                k3s_version: "v1.31.4+k3s1".into(),
+                rollback_timeout_secs: 90,
+            }, "test-admin")
+            .unwrap();
+
+        let cl = startup
+            .store
+            .upgrade_cluster(
+                "prod",
+                UpgradeClusterRequest {
+                    target_image: "Kiri Linux 0.2.1".into(),
+                    started_by: Some("admin".into()),
+                },
+                "test-admin",
+            )
+            .unwrap();
+        let ro = cl.rollout.expect("rollout started");
+        assert_eq!(ro.status, RolloutStatus::Running);
+        assert_eq!(ro.nodes[0].machine_id, "km-a");
+        assert_eq!(ro.nodes[0].status, RolloutNodeStatus::Staging);
+        assert_eq!(ro.nodes[1].status, RolloutNodeStatus::Waiting);
+
+        // Only km-a receives desired_upgrade; km-b waits!
+        let sa = startup
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "cp-1", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        assert_eq!(sa.desired_upgrade.as_deref(), Some("Kiri Linux 0.2.1"));
+        let sb = startup
+            .store
+            .sync_machine(sample_sync("km-b", &jb.machine_token, "wk-1", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        assert!(sb.desired_upgrade.is_none());
+
+        // km-a reports rolled_back_on_boot=true -> rollout MUST pause and NEVER touch km-b!
+        let _ = startup
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "cp-1", "Kiri Linux 0.2.0", Slot::A, 1, true), None)
+            .unwrap();
+        let cl_paused = startup.store.list_clusters().into_iter().find(|c| c.name == "prod").unwrap();
+        assert_eq!(cl_paused.rollout.as_ref().unwrap().status, RolloutStatus::Paused);
+        let sb_after = startup
+            .store
+            .sync_machine(sample_sync("km-b", &jb.machine_token, "wk-1", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        assert!(sb_after.desired_upgrade.is_none(), "paused rollout must not stage worker");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kubeconfig_rewrites_loopback_and_preserves_certs_and_indentation() {
+        let (dir, startup) = test_store("kubeconfig");
+        let tok = startup
+            .store
+            .create_token(CreateTokenRequest {
+                label: "kc".into(),
+                labels: BTreeMap::new(),
+                ttl_secs: 600,
+                max_uses: 5,
+                auto_approve: true,
+            }, "test-admin")
+            .unwrap();
+        let ja = startup.store.join_machine(sample_join("km-a", "cp-1", "pubA", &tok.token, "192.168.77.10:51820"), None).unwrap();
+        let jb = startup.store.join_machine(sample_join("km-b", "wk-1", "pubB", &tok.token, "192.168.77.11:51820"), None).unwrap();
+
+        startup
+            .store
+            .create_cluster(CreateClusterRequest {
+                name: "prod".into(),
+                control_plane: vec!["km-a".into()],
+                workers: vec!["km-b".into()],
+                containers_enabled: true,
+                k3s_enabled: true,
+                k3s_version: "v1.31.4+k3s1".into(),
+                rollback_timeout_secs: 90,
+            }, "test-admin")
+            .unwrap();
+
+        // Not ready before control-plane reports kubeconfig.
+        assert_eq!(startup.store.get_cluster_kubeconfig("prod").unwrap_err().0, 404);
+
+        // Worker attempting to upload a kubeconfig must be ignored.
+        let mut worker_sync = sample_sync("km-b", &jb.machine_token, "wk-1", "Kiri Linux 0.2.0", Slot::A, 1, false);
+        worker_sync.kubeconfig_pem = Some("apiVersion: v1\nserver: https://127.0.0.1:6443\n".into());
+        startup.store.sync_machine(worker_sync, None).unwrap();
+        assert_eq!(startup.store.get_cluster_kubeconfig("prod").unwrap_err().0, 404);
+
+        // Control-plane reports realistic k3s kubeconfig with loopback server and embedded certs.
+        let raw_kc = concat!(
+            "apiVersion: v1\n",
+            "clusters:\n",
+            "- cluster:\n",
+            "    certificate-authority-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tMTI3LjAuMC4x\n",
+            "    server: https://127.0.0.1:6443\n",
+            "  name: default\n",
+            "contexts:\n",
+            "- context:\n",
+            "    cluster: default\n",
+            "    user: default\n",
+            "  name: default\n",
+            "current-context: default\n",
+            "kind: Config\n",
+            "preferences: {}\n",
+            "users:\n",
+            "- name: default\n",
+            "  user:\n",
+            "    client-certificate-data: LS0tLS1CRUdJTiBDTElFTlQtLS0tLQ==\n",
+            "    client-key-data: LS0tLS1CRUdJTiBLRVktLS0tLQ==\n",
+        );
+        let mut cp_sync = sample_sync("km-a", &ja.machine_token, "cp-1", "Kiri Linux 0.2.0", Slot::A, 1, false);
+        cp_sync.kubeconfig_pem = Some(raw_kc.into());
+        startup.store.sync_machine(cp_sync, None).unwrap();
+
+        let kc = startup.store.get_cluster_kubeconfig("prod").unwrap();
+        let expected_server_line = format!("    server: https://{}:6443\n", ja.mesh_ip);
+        assert!(kc.contains(&expected_server_line), "rewritten kubeconfig missing mesh_ip server line:\n{kc}");
+        assert!(!kc.contains("https://127.0.0.1:6443"), "loopback server URL must be rewritten");
+        // Embedded cert/key lines and indentation must remain byte-for-byte identical.
+        assert!(kc.contains("    certificate-authority-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tMTI3LjAuMC4x\n"));
+        assert!(kc.contains("    client-certificate-data: LS0tLS1CRUdJTiBDTElFTlQtLS0tLQ==\n"));
+        assert!(kc.contains("    client-key-data: LS0tLS1CRUdJTiBLRVktLS0tLQ==\n"));
+        assert!(kc.ends_with('\n'));
+
+        // Verify direct helper edge cases: localhost, 0.0.0.0, [::1], quoted URLs, and non-loopback passthrough.
+        assert_eq!(
+            rewrite_kubeconfig_server("    server: \"https://localhost:6443\" # comment\n", "100.88.0.10"),
+            "    server: \"https://100.88.0.10:6443\" # comment\n"
+        );
+        assert_eq!(
+            rewrite_kubeconfig_server("    server: https://0.0.0.0:6443\r\n", "100.88.0.10"),
+            "    server: https://100.88.0.10:6443\r\n"
+        );
+        assert_eq!(
+            rewrite_kubeconfig_server("    server: https://[::1]:6443\n", "100.88.0.10"),
+            "    server: https://100.88.0.10:6443\n"
+        );
+        assert_eq!(
+            rewrite_kubeconfig_server("    server: https://api.kiri.internal:6443\n", "100.88.0.10"),
+            "    server: https://api.kiri.internal:6443\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canary_rollout_full_lifecycle_confirm_promote_complete_retry_and_abort() {
+        let (dir, startup) = test_store("rollout-full");
+        let tok = startup
+            .store
+            .create_token(CreateTokenRequest {
+                label: "prod".into(),
+                labels: BTreeMap::new(),
+                ttl_secs: 600,
+                max_uses: 5,
+                auto_approve: true,
+            }, "test-admin")
+            .unwrap();
+        let ja = startup.store.join_machine(sample_join("km-a", "cp-1", "pubA", &tok.token, "192.168.77.10:51820"), None).unwrap();
+        let jb = startup.store.join_machine(sample_join("km-b", "wk-1", "pubB", &tok.token, "192.168.77.11:51820"), None).unwrap();
+        let jc = startup.store.join_machine(sample_join("km-c", "wk-2", "pubC", &tok.token, "192.168.77.12:51820"), None).unwrap();
+        startup
+            .store
+            .create_cluster(CreateClusterRequest {
+                name: "prod".into(),
+                control_plane: vec!["km-a".into()],
+                workers: vec!["km-b".into(), "km-c".into()],
+                containers_enabled: true,
+                k3s_enabled: false,
+                k3s_version: "v1.31.4+k3s1".into(),
+                rollback_timeout_secs: 90,
+            }, "test-admin")
+            .unwrap();
+
+        // Start rollout to 0.2.1.
+        startup
+            .store
+            .upgrade_cluster(
+                "prod",
+                UpgradeClusterRequest {
+                    target_image: "Kiri Linux 0.2.1".into(),
+                    started_by: Some("ops".into()),
+                },
+                "test-admin",
+            )
+            .unwrap();
+
+        // While km-a is Staging, retrying km-b must fail with 409 (max_unavailable = 1).
+        assert_eq!(startup.store.retry_rollout_node("prod", "km-b", "test-admin").unwrap_err().0, 409);
+
+        // km-a rolls back on boot -> pauses rollout and sets pause_reason.
+        let sa_rb = startup
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "cp-1", "Kiri Linux 0.2.0", Slot::A, 1, true), None)
+            .unwrap();
+        assert!(sa_rb.desired_upgrade.is_none());
+        assert!(!sa_rb.confirm_trial);
+        let cl_paused = startup.store.list_clusters().into_iter().find(|c| c.name == "prod").unwrap();
+        let ro_paused = cl_paused.rollout.as_ref().unwrap();
+        assert_eq!(ro_paused.status, RolloutStatus::Paused);
+        assert!(ro_paused.pause_reason.as_deref().unwrap_or("").contains("cp-1"));
+        assert_eq!(ro_paused.nodes[0].status, RolloutNodeStatus::RolledBack);
+        assert_eq!(ro_paused.nodes[1].status, RolloutNodeStatus::Waiting);
+        assert_eq!(ro_paused.nodes[2].status, RolloutNodeStatus::Waiting);
+
+        // Retry km-a -> rollout resumes Running and re-stages km-a.
+        let cl_resumed = startup.store.retry_rollout_node("prod", "km-a", "test-admin").unwrap();
+        let ro_resumed = cl_resumed.rollout.as_ref().unwrap();
+        assert_eq!(ro_resumed.status, RolloutStatus::Running);
+        assert!(ro_resumed.pause_reason.is_none());
+        assert_eq!(ro_resumed.nodes[0].status, RolloutNodeStatus::Staging);
+
+        let sa_retry = startup
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "cp-1", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        assert_eq!(sa_retry.desired_upgrade.as_deref(), Some("Kiri Linux 0.2.1"));
+
+        // km-a succeeds on 0.2.1 -> Done, confirm_trial=true, promotes km-b to Staging.
+        let sa_ok = startup
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "cp-1", "Kiri Linux 0.2.1", Slot::B, 1, false), None)
+            .unwrap();
+        assert!(sa_ok.confirm_trial);
+        assert!(sa_ok.desired_upgrade.is_none());
+        let cl_mid = startup.store.list_clusters().into_iter().find(|c| c.name == "prod").unwrap();
+        let ro_mid = cl_mid.rollout.as_ref().unwrap();
+        assert_eq!(ro_mid.nodes[0].status, RolloutNodeStatus::Done);
+        assert_eq!(ro_mid.nodes[1].status, RolloutNodeStatus::Staging);
+        assert_eq!(ro_mid.nodes[2].status, RolloutNodeStatus::Waiting);
+
+        // km-b gets desired_upgrade, km-c still waits.
+        let sb_stage = startup
+            .store
+            .sync_machine(sample_sync("km-b", &jb.machine_token, "wk-1", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        assert_eq!(sb_stage.desired_upgrade.as_deref(), Some("Kiri Linux 0.2.1"));
+        let sc_wait = startup
+            .store
+            .sync_machine(sample_sync("km-c", &jc.machine_token, "wk-2", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        assert!(sc_wait.desired_upgrade.is_none());
+
+        // km-b succeeds -> promotes km-c.
+        let sb_ok = startup
+            .store
+            .sync_machine(sample_sync("km-b", &jb.machine_token, "wk-1", "Kiri Linux 0.2.1", Slot::B, 1, false), None)
+            .unwrap();
+        assert!(sb_ok.confirm_trial);
+
+        // km-c stages and succeeds -> rollout Completed and cluster.desired_image updated.
+        let sc_stage = startup
+            .store
+            .sync_machine(sample_sync("km-c", &jc.machine_token, "wk-2", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        assert_eq!(sc_stage.desired_upgrade.as_deref(), Some("Kiri Linux 0.2.1"));
+        let sc_ok = startup
+            .store
+            .sync_machine(sample_sync("km-c", &jc.machine_token, "wk-2", "Kiri Linux 0.2.1", Slot::B, 1, false), None)
+            .unwrap();
+        assert!(sc_ok.confirm_trial);
+        let cl_done = startup.store.list_clusters().into_iter().find(|c| c.name == "prod").unwrap();
+        assert_eq!(cl_done.desired_image, "Kiri Linux 0.2.1");
+        assert_eq!(cl_done.rollout.as_ref().unwrap().status, RolloutStatus::Completed);
+
+        // Aborting or retrying a Completed rollout must return 409.
+        assert_eq!(startup.store.abort_rollout("prod", "test-admin").unwrap_err().0, 409);
+        assert_eq!(startup.store.retry_rollout_node("prod", "km-a", "test-admin").unwrap_err().0, 409);
+
+        // Start a second upgrade and abort it cleanly.
+        startup
+            .store
+            .upgrade_cluster(
+                "prod",
+                UpgradeClusterRequest {
+                    target_image: "Kiri Linux 0.2.2".into(),
+                    started_by: None,
+                },
+                "test-admin",
+            )
+            .unwrap();
+        assert_eq!(startup.store.get_machine("km-a").unwrap().state, MachineState::Upgrading);
+        let cl_aborted = startup.store.abort_rollout("prod", "test-admin").unwrap();
+        assert_eq!(cl_aborted.rollout.as_ref().unwrap().status, RolloutStatus::Aborted);
+        assert_eq!(startup.store.get_machine("km-a").unwrap().state, MachineState::Running);
+        let sa_after_abort = startup
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "cp-1", "Kiri Linux 0.2.1", Slot::B, 1, false), None)
+            .unwrap();
+        assert!(sa_after_abort.desired_upgrade.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_machine_config_validates_bumps_persists_and_never_delivers_stale_revs() {
+        let (dir, startup) = test_store("push-config");
+        let tok = startup
+            .store
+            .create_token(CreateTokenRequest {
+                label: "cfg".into(),
+                labels: BTreeMap::new(),
+                ttl_secs: 600,
+                max_uses: 5,
+                auto_approve: true,
+            }, "test-admin")
+            .unwrap();
+        let ja = startup.store.join_machine(sample_join("km-a", "node-a", "pubA", &tok.token, "192.168.77.10:51820"), None).unwrap();
+
+        // Invalid TOML must be rejected with 400 and leave desired_fleet_rev untouched.
+        let bad = startup.store.push_machine_config("km-a", "schema = \"invalid/v99\"\n", "test-admin");
+        assert_eq!(bad.unwrap_err().0, 400);
+        assert_eq!(startup.store.get_machine("km-a").unwrap().desired_fleet_rev, 0);
+
+        let valid_toml = r#"
+schema = "kiri.node/v1"
+
+[node]
+hostname = "node-a"
+image = "Kiri Linux 0.2.0"
+
+[network.interfaces.eth0]
+dhcp = true
+"#;
+        let updated = startup.store.push_machine_config("km-a", valid_toml, "test-admin").unwrap();
+        assert_eq!(updated.desired_fleet_rev, 1);
+
+        // Reopen store from disk to verify atomic persistence of desired_config and desired_fleet_rev.
+        drop(startup);
+        let reopened = FleetStore::open(FleetStoreConfig {
+            data_dir: dir.clone(),
+            fleet_name: "Test Fleet".into(),
+            controller_url: "https://127.0.0.1:8443".into(),
+            extra_sans: vec!["127.0.0.1".into()],
+            admin_token_override: Some("kfa_test_admin_secret".into()),
+        })
+        .expect("reopen store");
+
+        // Sync with applied_fleet_rev=0 receives rev 1 config.
+        let s1 = reopened
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "node-a", "Kiri Linux 0.2.0", Slot::A, 0, false), None)
+            .unwrap();
+        assert_eq!(s1.desired_config_rev, 1);
+        assert!(s1.desired_config.is_some());
+
+        // Sync with applied_fleet_rev=1 must NOT re-deliver already-applied config.
+        let s2 = reopened
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "node-a", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        assert_eq!(s2.desired_config_rev, 1);
+        assert!(s2.desired_config.is_none(), "already-applied revision must not be re-delivered");
+
+        // Sync with applied_fleet_rev=5 (ahead of controller) must NEVER deliver stale revision.
+        let s3 = reopened
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "node-a", "Kiri Linux 0.2.0", Slot::A, 5, false), None)
+            .unwrap();
+        assert!(s3.desired_config.is_none(), "stale revision must never be delivered");
+
+        // Next push bumps desired_fleet_rev strictly above applied_fleet_rev (6) and delivers it.
+        let bumped = reopened.store.push_machine_config("km-a", valid_toml, "test-admin").unwrap();
+        assert_eq!(bumped.desired_fleet_rev, 6);
+        let s4 = reopened
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "node-a", "Kiri Linux 0.2.0", Slot::A, 5, false), None)
+            .unwrap();
+        assert_eq!(s4.desired_config_rev, 6);
+        assert!(s4.desired_config.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_kiri_config_issues_valid_admin_mtls_cert_and_toml() {
+        let (dir, startup) = test_store("export-kiri");
+        let tok = startup
+            .store
+            .create_token(CreateTokenRequest {
+                label: "exp".into(),
+                labels: BTreeMap::new(),
+                ttl_secs: 600,
+                max_uses: 5,
+                auto_approve: true,
+            }, "test-admin")
+            .unwrap();
+        let ja = startup.store.join_machine(sample_join("km-a", "node-a", "pubA", &tok.token, "192.168.77.10:51820"), None).unwrap();
+
+        let exp = startup.store.export_kiri_config("km-a", "test-admin").unwrap();
+        assert_eq!(exp.machine_id, "km-a");
+        assert_eq!(exp.hostname, "node-a");
+        assert_eq!(exp.mesh_ip, ja.mesh_ip);
+        assert_eq!(exp.addr, format!("{}:7443", ja.mesh_ip));
+        assert_eq!(exp.ca_cert_pem, startup.store.ca_cert_pem());
+
+        // Validate kiri_config_toml parses as valid TOML with expected sections and fields.
+        let parsed: toml::Value = toml::from_str(&exp.kiri_config_toml).expect("valid TOML");
+        assert_eq!(parsed["target"]["machine_id"].as_str(), Some("km-a"));
+        assert_eq!(parsed["target"]["addr"].as_str(), Some(exp.addr.as_str()));
+        assert_eq!(parsed["target"]["lan_addr"].as_str(), Some("192.168.77.10:7443"));
+        assert_eq!(parsed["fleet"]["ca_fingerprint"].as_str(), Some(startup.ca_fingerprint.as_str()));
+        assert_eq!(parsed["tls"]["role"].as_str(), Some("admin"));
+
+        // Perform a real loopback mTLS handshake using the node's cert and exported admin client cert.
+        let srv_cfg = tls::server_config_from_pem(&ja.ca_cert_pem, &ja.node_cert_pem, &ja.node_key_pem)
+            .expect("node server TLS config");
+        let cli_cfg = tls::client_config_from_pem(&exp.ca_cert_pem, &exp.client_cert_pem, &exp.client_key_pem)
+            .expect("exported admin client TLS config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+            conn.complete_io(&mut tcp).unwrap();
+            let certs = conn.peer_certificates().expect("client cert presented");
+            tls::extract_client_role(certs)
+        });
+        let mut client_tcp = std::net::TcpStream::connect(listen_addr).unwrap();
+        let sni = tls::server_name_from_addr("127.0.0.1:7443").unwrap();
+        let mut cli_conn = rustls::ClientConnection::new(cli_cfg, sni).unwrap();
+        cli_conn.complete_io(&mut client_tcp).unwrap();
+        let role = server_thread.join().unwrap();
+        assert_eq!(role, Some(ClientRole::Admin));
+
+        // Revoked machine cannot export credentials.
+        startup.store.revoke_machine("km-a", "test-admin").unwrap();
+        assert_eq!(startup.store.export_kiri_config("km-a", "test-admin").unwrap_err().0, 409);
+        assert_eq!(startup.store.export_kiri_config("km-missing", "test-admin").unwrap_err().0, 404);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cluster_config_preserves_existing_network_interfaces_and_real_hostname() {
+        let (dir, startup) = test_store("net-hostname");
+        let tok = startup
+            .store
+            .create_token(CreateTokenRequest {
+                label: "net".into(),
+                labels: BTreeMap::new(),
+                ttl_secs: 600,
+                max_uses: 5,
+                auto_approve: true,
+            }, "test-admin")
+            .unwrap();
+        let ja = startup.store.join_machine(sample_join("km-a", "edge-alpha", "pubA", &tok.token, "192.168.77.10:51820"), None).unwrap();
+        let jb = startup.store.join_machine(sample_join("km-b", "edge-beta", "pubB", &tok.token, "192.168.77.11:51820"), None).unwrap();
+        // Machine C joins with an empty hostname -> should fall back to machine_id, never blank.
+        let jc = startup.store.join_machine(sample_join("km-c", "   ", "pubC", &tok.token, "192.168.77.12:51820"), None).unwrap();
+
+        // Pre-configure custom static network interfaces on km-a.
+        let custom_net_toml = r#"
+schema = "kiri.node/v1"
+
+[node]
+hostname = "edge-alpha"
+image = "Kiri Linux 0.2.0"
+
+[network.interfaces.eth0]
+dhcp = false
+addresses = ["10.42.0.10/24"]
+gateway = "10.42.0.1"
+
+[network.interfaces.eth1]
+dhcp = true
+"#;
+        startup.store.push_machine_config("km-a", custom_net_toml, "test-admin").unwrap();
+
+        startup
+            .store
+            .create_cluster(CreateClusterRequest {
+                name: "edge".into(),
+                control_plane: vec!["km-a".into()],
+                workers: vec!["km-b".into(), "km-c".into()],
+                containers_enabled: true,
+                k3s_enabled: true,
+                k3s_version: "v1.31.4+k3s1".into(),
+                rollback_timeout_secs: 90,
+            }, "test-admin")
+            .unwrap();
+
+        // km-a preserves its static eth0 + eth1 interfaces and real hostname.
+        let sa = startup
+            .store
+            .sync_machine(sample_sync("km-a", &ja.machine_token, "edge-alpha", "Kiri Linux 0.2.0", Slot::A, 0, false), None)
+            .unwrap();
+        let cfg_a = sa.desired_config.expect("desired config for km-a");
+        assert_eq!(cfg_a.node.hostname, "edge-alpha");
+        let eth0_a = cfg_a.network.interfaces.get("eth0").expect("eth0 preserved");
+        assert!(!eth0_a.dhcp);
+        assert_eq!(eth0_a.addresses, vec!["10.42.0.10/24".to_string()]);
+        assert_eq!(eth0_a.gateway.as_deref(), Some("10.42.0.1"));
+        assert!(cfg_a.network.interfaces.get("eth1").expect("eth1 preserved").dhcp);
+
+        // km-b has no prior config -> defaults cleanly to eth0: dhcp=true and real hostname.
+        let sb = startup
+            .store
+            .sync_machine(sample_sync("km-b", &jb.machine_token, "edge-beta", "Kiri Linux 0.2.0", Slot::A, 0, false), None)
+            .unwrap();
+        let cfg_b = sb.desired_config.expect("desired config for km-b");
+        assert_eq!(cfg_b.node.hostname, "edge-beta");
+        assert_eq!(cfg_b.network.interfaces.len(), 1);
+        assert!(cfg_b.network.interfaces.get("eth0").expect("default eth0").dhcp);
+
+        // km-c joined with blank hostname -> receives non-blank fallback hostname ("km-c").
+        let sc = startup
+            .store
+            .sync_machine(sample_sync("km-c", &jc.machine_token, "", "Kiri Linux 0.2.0", Slot::A, 0, false), None)
+            .unwrap();
+        let cfg_c = sc.desired_config.expect("desired config for km-c");
+        assert_eq!(cfg_c.node.hostname, "km-c");
+        assert!(cfg_c.validate().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

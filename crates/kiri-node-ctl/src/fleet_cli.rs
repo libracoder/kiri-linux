@@ -1,0 +1,1445 @@
+//! `kirictl fleet ...`: admin client for `kiri-fleetd`.
+//!
+//! Talks HTTP/1.1 over TLS pinned to the Fleet CA's SHA-256 fingerprint, authenticated with
+//! `Authorization: Bearer <admin-token>`. Settings come from `KIRI_CONFIG` (or `~/.kiri/config.toml`),
+//! then the `KIRI_FLEET` / `KIRI_CA_FP` / `KIRI_ADMIN_TOKEN` env vars, then command-line flags.
+
+use kiri_node_config::NodeConfig;
+use kiri_node_proto::fleet::{
+    AuditEvent, CreateTokenResponse, ExportKiriConfigResponse, FleetOverview, JoinTokenSummary, KiriCluster, KiriMachine,
+};
+use kiri_node_proto::tls;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+// -------------------------------------------------------------------------------------------------
+// Settings: config file, env vars, flags
+// -------------------------------------------------------------------------------------------------
+
+/// Defaults for both fleet commands and direct machine commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KiriSettings {
+    pub fleet_url: Option<String>,
+    pub ca_fp: Option<String>,
+    pub admin_token: Option<String>,
+    pub addr: Option<String>,
+    pub pki_dir: Option<PathBuf>,
+    pub role: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SettingsFile<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fleet_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ca_fp: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admin_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    addr: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pki_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'a str>,
+}
+
+/// Where the settings file lives: `KIRI_CONFIG`, else `$HOME/.kiri/config.toml`.
+pub fn config_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(p) = env("KIRI_CONFIG").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    env("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".kiri").join("config.toml"))
+}
+
+fn toml_str(table: &toml::Table, key: &str) -> Option<String> {
+    table.get(key).and_then(|v| v.as_str()).map(str::to_string).filter(|s| !s.is_empty())
+}
+
+fn toml_sub<'a>(table: &'a toml::Table, section: &str) -> Option<&'a toml::Table> {
+    table.get(section).and_then(|v| v.as_table())
+}
+
+/// Parses settings TOML. Accepts the flat format written by `kirictl fleet context set` and the
+/// `kiri-config.toml` written by `kirictl fleet config export` (`[target]`, `[fleet]`, `[tls]`).
+/// A relative `pki_dir` resolves against `base_dir` (the file's folder); the export format's
+/// `pki_dir` is that folder itself.
+pub fn parse_settings(raw: &str, base_dir: Option<&Path>) -> Result<KiriSettings, String> {
+    let table: toml::Table = raw.parse().map_err(|e| format!("invalid settings TOML: {e}"))?;
+    let mut s = KiriSettings {
+        fleet_url: toml_str(&table, "fleet_url"),
+        ca_fp: toml_str(&table, "ca_fp"),
+        admin_token: toml_str(&table, "admin_token"),
+        addr: toml_str(&table, "addr"),
+        pki_dir: toml_str(&table, "pki_dir").map(PathBuf::from),
+        role: toml_str(&table, "role"),
+    };
+    if let Some(target) = toml_sub(&table, "target") {
+        s.addr = s.addr.or_else(|| toml_str(target, "addr"));
+    }
+    if let Some(fleet) = toml_sub(&table, "fleet") {
+        s.fleet_url = s.fleet_url.or_else(|| toml_str(fleet, "controller"));
+        s.ca_fp = s.ca_fp.or_else(|| toml_str(fleet, "ca_fingerprint"));
+    }
+    if let Some(tls_sec) = toml_sub(&table, "tls") {
+        s.role = s.role.or_else(|| toml_str(tls_sec, "role"));
+        if s.pki_dir.is_none() && tls_sec.contains_key("client_cert") {
+            s.pki_dir = Some(PathBuf::from("."));
+        }
+    }
+    if let (Some(dir), Some(base)) = (s.pki_dir.as_ref(), base_dir)
+        && dir.is_relative()
+    {
+        s.pki_dir = Some(if dir == Path::new(".") { base.to_path_buf() } else { base.join(dir) });
+    }
+    Ok(s)
+}
+
+/// Serializes settings in the flat format.
+pub fn render_settings(s: &KiriSettings) -> String {
+    let file = SettingsFile {
+        fleet_url: s.fleet_url.as_deref(),
+        ca_fp: s.ca_fp.as_deref(),
+        admin_token: s.admin_token.as_deref(),
+        addr: s.addr.as_deref(),
+        pki_dir: s.pki_dir.as_ref().map(|p| p.display().to_string()),
+        role: s.role.as_deref(),
+    };
+    toml::to_string(&file).unwrap_or_default()
+}
+
+/// Loads settings from `path`; a missing file gives empty settings.
+pub fn load_settings_file(path: &Path) -> Result<KiriSettings, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => parse_settings(&raw, path.parent()).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(KiriSettings::default()),
+        Err(e) => Err(format!("failed to read {}: {e}", path.display())),
+    }
+}
+
+/// Writes settings to `path` (mode 0600, parent folder created with mode 0700).
+pub fn save_settings_file(path: &Path, s: &KiriSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    write_private(path, render_settings(s).as_bytes())
+}
+
+/// Loads settings from the default file (`KIRI_CONFIG` or `~/.kiri/config.toml`) using the process env.
+pub fn load_default_settings() -> Result<KiriSettings, String> {
+    let env = |k: &str| std::env::var(k).ok();
+    match config_path(&env) {
+        Some(p) => load_settings_file(&p),
+        None => Ok(KiriSettings::default()),
+    }
+}
+
+/// Overrides file settings with `KIRI_FLEET`, `KIRI_CA_FP` and `KIRI_ADMIN_TOKEN`.
+pub fn apply_env(s: &mut KiriSettings, env: &dyn Fn(&str) -> Option<String>) {
+    let get = |k: &str| env(k).filter(|v| !v.is_empty());
+    if let Some(v) = get("KIRI_FLEET") {
+        s.fleet_url = Some(v);
+    }
+    if let Some(v) = get("KIRI_CA_FP") {
+        s.ca_fp = Some(v);
+    }
+    if let Some(v) = get("KIRI_ADMIN_TOKEN") {
+        s.admin_token = Some(v);
+    }
+}
+
+/// Overrides settings with `--fleet`, `--ca-fp` and `--admin-token`.
+fn apply_flags(s: &mut KiriSettings, args: &FleetArgs) {
+    if let Some(v) = args.value("--fleet") {
+        s.fleet_url = Some(v.to_string());
+    }
+    if let Some(v) = args.value("--ca-fp") {
+        s.ca_fp = Some(v.to_string());
+    }
+    if let Some(v) = args.value("--admin-token") {
+        s.admin_token = Some(v.to_string());
+    }
+}
+
+fn validate_ca_fp(fp: &str) -> Result<String, String> {
+    let n = fp.trim().trim_start_matches("sha256:").replace(':', "").to_ascii_lowercase();
+    if n.len() != 64 || !n.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid CA fingerprint '{fp}': expected 64 hex characters (SHA-256)"));
+    }
+    Ok(n)
+}
+
+fn mask_token(tok: &str) -> String {
+    let prefix: String = tok.chars().take(6).collect();
+    if tok.chars().count() <= 6 { "****".into() } else { format!("{prefix}****") }
+}
+
+// -------------------------------------------------------------------------------------------------
+// URL and label parsing
+// -------------------------------------------------------------------------------------------------
+
+/// A parsed `https://host[:port]` fleet URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetUrl {
+    pub host: String,
+    pub port: u16,
+}
+
+impl FleetUrl {
+    /// `host:port`, bracketing IPv6 literals.
+    pub fn authority(&self) -> String {
+        if self.host.contains(':') { format!("[{}]:{}", self.host, self.port) } else { format!("{}:{}", self.host, self.port) }
+    }
+}
+
+/// Parses `https://host[:port][/path]`. Port defaults to 443. Plain `http://` is refused.
+pub fn parse_fleet_url(url: &str) -> Result<FleetUrl, String> {
+    let url = url.trim();
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if url.starts_with("http://") {
+        return Err(format!("fleet URL '{url}' must use https:// (kirictl only talks CA-pinned TLS)"));
+    } else if url.contains("://") {
+        return Err(format!("unsupported scheme in fleet URL '{url}'"));
+    } else {
+        url
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!("fleet URL '{url}' has no host"));
+    }
+    if authority.contains('@') {
+        return Err(format!("fleet URL '{url}' must not carry credentials"));
+    }
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let (h, tail) = after.split_once(']').ok_or_else(|| format!("unterminated IPv6 literal in '{url}'"))?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => Some(p),
+            None if tail.is_empty() => None,
+            None => return Err(format!("invalid authority in fleet URL '{url}'")),
+        };
+        (h.to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), Some(p)),
+            None => (authority.to_string(), None),
+        }
+    };
+    if host.is_empty() {
+        return Err(format!("fleet URL '{url}' has no host"));
+    }
+    let port = match port {
+        Some(p) => p.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| format!("invalid port '{p}' in fleet URL '{url}'"))?,
+        None => 443,
+    };
+    Ok(FleetUrl { host, port })
+}
+
+/// Parses `k=v,k2=v2` into a label map.
+pub fn parse_labels(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (k, v) = part.split_once('=').ok_or_else(|| format!("invalid label '{part}': expected key=value"))?;
+        let k = k.trim();
+        if k.is_empty() {
+            return Err(format!("invalid label '{part}': empty key"));
+        }
+        out.insert(k.to_string(), v.trim().to_string());
+    }
+    Ok(out)
+}
+
+fn parse_id_list(raw: &str) -> Vec<String> {
+    raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+/// Percent-encodes a single path segment (RFC 3986 unreserved characters pass through).
+pub fn encode_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+// -------------------------------------------------------------------------------------------------
+// HTTP over CA-pinned TLS
+// -------------------------------------------------------------------------------------------------
+
+/// A parsed HTTP response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpReply {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl HttpReply {
+    pub fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// Ok for status < 400; otherwise an error naming the status and the server's `error` message.
+    pub fn check(self) -> Result<Self, String> {
+        if self.status < 400 {
+            return Ok(self);
+        }
+        let msg = serde_json::from_slice::<serde_json::Value>(&self.body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .unwrap_or_else(|| {
+                let t = self.body_text();
+                let t = t.trim();
+                if t.is_empty() { "(no body)".into() } else { t.chars().take(500).collect() }
+            });
+        Err(format!("kiri-fleetd returned HTTP {}: {msg}", self.status))
+    }
+
+    pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, String> {
+        serde_json::from_slice(&self.body).map_err(|e| format!("unexpected response from kiri-fleetd: {e}"))
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// Reads one HTTP/1.1 response: headers, then `Content-Length` bytes or everything up to EOF.
+/// A TLS peer that closes without `close_notify` counts as EOF once the body is complete.
+pub fn read_http_response<R: Read>(reader: &mut R) -> Result<HttpReply, String> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let mut eof = false;
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err("response headers too large".into());
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => return Err(if buf.is_empty() { "connection closed with no response".into() } else { "connection closed inside response headers".into() }),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err("connection closed inside response headers".into()),
+            Err(e) => return Err(format!("read error: {e}")),
+        }
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| "response headers are not UTF-8".to_string())?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") {
+        return Err(format!("malformed HTTP status line '{status_line}'"));
+    }
+    let status = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|s| (100..=599).contains(s))
+        .ok_or_else(|| format!("malformed HTTP status line '{status_line}'"))?;
+    let mut headers = HashMap::new();
+    for line in lines.filter(|l| !l.is_empty()) {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    if headers.get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+        return Err("chunked responses are not supported".into());
+    }
+    let content_length = match headers.get("content-length") {
+        Some(v) => Some(v.parse::<usize>().map_err(|_| format!("invalid Content-Length '{v}'"))?),
+        None => None,
+    };
+    if content_length.is_some_and(|n| n > MAX_RESPONSE_BYTES) {
+        return Err("response body too large".into());
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    loop {
+        if let Some(n) = content_length
+            && body.len() >= n
+        {
+            body.truncate(n);
+            break;
+        }
+        if eof {
+            break;
+        }
+        if body.len() > MAX_RESPONSE_BYTES {
+            return Err("response body too large".into());
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => eof = true,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => eof = true,
+            Err(e) => return Err(format!("read error: {e}")),
+        }
+    }
+    if let Some(n) = content_length
+        && body.len() < n
+    {
+        return Err(format!("response body truncated: got {} of {n} bytes", body.len()));
+    }
+    Ok(HttpReply { status, headers, body })
+}
+
+/// Builds the raw request bytes.
+pub fn build_request(method: &str, host: &str, path: &str, token: &str, body: Option<&[u8]>) -> Vec<u8> {
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\nUser-Agent: kirictl\r\nConnection: close\r\n"
+    );
+    if let Some(b) = body {
+        head.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
+    } else if method != "GET" {
+        head.push_str("Content-Length: 0\r\n");
+    }
+    head.push_str("\r\n");
+    let mut out = head.into_bytes();
+    if let Some(b) = body {
+        out.extend_from_slice(b);
+    }
+    out
+}
+
+/// Admin client for one `kiri-fleetd`.
+#[derive(Debug, Clone)]
+pub struct FleetClient {
+    url: FleetUrl,
+    ca_fp: String,
+    token: String,
+}
+
+impl FleetClient {
+    pub fn from_settings(s: &KiriSettings) -> Result<Self, String> {
+        let url = s.fleet_url.as_deref().ok_or("no fleet URL: pass --fleet, set KIRI_FLEET, or run `kirictl fleet context set`")?;
+        let fp = s.ca_fp.as_deref().ok_or("no CA fingerprint: pass --ca-fp, set KIRI_CA_FP, or run `kirictl fleet context set`")?;
+        let token = s
+            .admin_token
+            .as_deref()
+            .ok_or("no admin token: pass --admin-token, set KIRI_ADMIN_TOKEN, or run `kirictl fleet context set`")?;
+        Ok(Self {
+            url: parse_fleet_url(url)?,
+            ca_fp: validate_ca_fp(fp)?,
+            token: token.trim().to_string(),
+        })
+    }
+
+    /// Sends `method /api/v1/<path>` and returns the response, failing on HTTP >= 400.
+    pub fn call(&self, method: &str, api_path: &str, body: Option<&[u8]>) -> Result<HttpReply, String> {
+        let authority = self.url.authority();
+        let cfg = tls::client_config_pinned_ca_fingerprint(&self.ca_fp).map_err(|e| format!("TLS setup failed: {e}"))?;
+        let sni = tls::server_name_from_addr(&authority).map_err(|e| format!("invalid fleet host: {e}"))?;
+        let tcp = TcpStream::connect(&authority).map_err(|e| format!("failed to connect to {authority}: {e}"))?;
+        let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
+        let conn = rustls::ClientConnection::new(cfg, sni).map_err(|e| format!("TLS init error: {e}"))?;
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        let path = format!("/api/v1/{api_path}");
+        let req = build_request(method, &authority, &path, &self.token, body);
+        stream
+            .write_all(&req)
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("TLS error talking to {authority} (is --ca-fp right?): {e}"))?;
+        let reply = read_http_response(&mut stream).map_err(|e| format!("{method} {path}: {e}"))?;
+        reply.check()
+    }
+
+    fn get(&self, p: &str) -> Result<HttpReply, String> {
+        self.call("GET", p, None)
+    }
+
+    fn post<T: Serialize>(&self, p: &str, body: &T) -> Result<HttpReply, String> {
+        let b = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+        self.call("POST", p, Some(&b))
+    }
+
+    fn post_empty(&self, p: &str) -> Result<HttpReply, String> {
+        self.call("POST", p, None)
+    }
+
+    fn delete(&self, p: &str) -> Result<HttpReply, String> {
+        self.call("DELETE", p, None)
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Tables
+// -------------------------------------------------------------------------------------------------
+
+/// Renders left-aligned columns separated by two spaces, no trailing whitespace.
+pub fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i < widths.len() {
+                widths[i] = widths[i].max(cell.chars().count());
+            }
+        }
+    }
+    let line = |cells: Vec<&str>| {
+        let mut s = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            if i + 1 == cells.len() {
+                s.push_str(c);
+            } else {
+                s.push_str(c);
+                s.push_str(&" ".repeat(widths[i] - c.chars().count() + 2));
+            }
+        }
+        s.trim_end().to_string()
+    };
+    let mut out = line(headers.to_vec());
+    out.push('\n');
+    for row in rows {
+        out.push_str(&line(row.iter().map(String::as_str).collect()));
+        out.push('\n');
+    }
+    out
+}
+
+fn dash(o: Option<&str>) -> String {
+    o.filter(|s| !s.is_empty()).unwrap_or("-").to_string()
+}
+
+fn enum_str<T: Serialize>(v: &T) -> String {
+    serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "-".into())
+}
+
+fn labels_str(l: &BTreeMap<String, String>) -> String {
+    if l.is_empty() {
+        return "-".into();
+    }
+    l.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")
+}
+
+pub fn machines_table(machines: &[KiriMachine]) -> String {
+    let rows: Vec<Vec<String>> = machines
+        .iter()
+        .map(|m| {
+            vec![
+                m.id.clone(),
+                m.hostname.clone(),
+                m.pairing_code.clone(),
+                enum_str(&m.state),
+                dash(Some(&m.mesh_ip)),
+                format!("{:?}", m.active_slot),
+                dash(m.cluster.as_deref()),
+                m.role.map(|r| r.as_str().to_string()).unwrap_or_else(|| "-".into()),
+                m.arch.clone(),
+                labels_str(&m.labels),
+            ]
+        })
+        .collect();
+    render_table(&["ID", "HOST", "CODE", "STATE", "MESH IP", "SLOT", "CLUSTER", "ROLE", "ARCH", "LABELS"], &rows)
+}
+
+fn rollout_str(c: &KiriCluster) -> String {
+    match &c.rollout {
+        None => "-".into(),
+        Some(r) => {
+            let done = r.nodes.iter().filter(|n| enum_str(&n.status) == "done").count();
+            format!("{} {done}/{} -> {}", enum_str(&r.status), r.nodes.len(), r.target_image)
+        }
+    }
+}
+
+pub fn clusters_table(clusters: &[KiriCluster]) -> String {
+    let rows: Vec<Vec<String>> = clusters
+        .iter()
+        .map(|c| {
+            vec![
+                c.name.clone(),
+                c.control_plane.join(","),
+                if c.workers.is_empty() { "-".into() } else { c.workers.join(",") },
+                if c.k3s_enabled { c.k3s_version.clone() } else { "off".into() },
+                dash(Some(&c.desired_image)),
+                if c.has_kubeconfig { "yes".into() } else { "no".into() },
+                rollout_str(c),
+            ]
+        })
+        .collect();
+    render_table(&["NAME", "CONTROL PLANE", "WORKERS", "K3S", "IMAGE", "KUBECONFIG", "ROLLOUT"], &rows)
+}
+
+pub fn tokens_table(tokens: &[JoinTokenSummary]) -> String {
+    let rows: Vec<Vec<String>> = tokens
+        .iter()
+        .map(|t| {
+            vec![
+                t.id.clone(),
+                t.prefix.clone(),
+                dash(Some(&t.label)),
+                labels_str(&t.labels),
+                format!("{}/{}", t.used_count, t.max_uses),
+                if t.auto_approve { "yes".into() } else { "no".into() },
+                t.expires_epoch_secs.to_string(),
+                if t.revoked { "revoked".into() } else { "active".into() },
+            ]
+        })
+        .collect();
+    render_table(&["ID", "PREFIX", "LABEL", "LABELS", "USES", "AUTO", "EXPIRES", "STATE"], &rows)
+}
+
+pub fn audit_table(events: &[AuditEvent]) -> String {
+    let rows: Vec<Vec<String>> = events
+        .iter()
+        .map(|e| vec![e.epoch_secs.to_string(), e.actor.clone(), e.action.clone(), e.target.clone(), e.detail.clone()])
+        .collect();
+    render_table(&["TIME", "ACTOR", "ACTION", "TARGET", "DETAIL"], &rows)
+}
+
+fn overview_text(o: &FleetOverview) -> String {
+    let rows = [
+        ("Fleet", o.fleet_name.clone()),
+        ("Controller", o.controller_url.clone()),
+        ("CA fingerprint", o.ca_fingerprint.clone()),
+        ("Mesh CIDR", o.mesh_cidr.clone()),
+        (
+            "Machines",
+            format!(
+                "{} total, {} pending, {} free, {} in clusters, {} rolled back",
+                o.total_machines, o.pending_machines, o.free_machines, o.cluster_machines, o.rolled_back_machines
+            ),
+        ),
+        ("Clusters", o.total_clusters.to_string()),
+        ("Rollouts", format!("{} active, {} paused", o.active_rollouts, o.paused_rollouts)),
+        ("Latest image", dash(Some(&o.latest_image))),
+    ];
+    rows.iter().map(|(k, v)| format!("{k:<16}{v}\n")).collect()
+}
+
+fn machine_line(verb: &str, m: &KiriMachine) -> String {
+    format!("{verb} {} ({}, code {}): state={}, mesh_ip={}", m.id, m.hostname, m.pairing_code, enum_str(&m.state), m.mesh_ip)
+}
+
+fn cluster_line(verb: &str, c: &KiriCluster) -> String {
+    format!("{verb} cluster {}: rollout {}", c.name, rollout_str(c))
+}
+
+// -------------------------------------------------------------------------------------------------
+// Arguments
+// -------------------------------------------------------------------------------------------------
+
+const VALUE_FLAGS: &[&str] = &[
+    "--fleet",
+    "--ca-fp",
+    "--admin-token",
+    "--out",
+    "--label",
+    "--labels",
+    "--ttl",
+    "--max-uses",
+    "--control-plane",
+    "--workers",
+    "--k3s-version",
+    "--rollback-timeout",
+    "--tail",
+];
+const BOOL_FLAGS: &[&str] = &["--json", "--auto-approve", "--no-k8s"];
+
+#[derive(Debug, Default)]
+struct FleetArgs {
+    values: HashMap<String, String>,
+    bools: HashSet<String>,
+    pos: Vec<String>,
+}
+
+impl FleetArgs {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut out = Self::default();
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if let Some((k, v)) = a.split_once('=').filter(|(k, _)| VALUE_FLAGS.contains(k)) {
+                out.values.insert(k.to_string(), v.to_string());
+                i += 1;
+            } else if VALUE_FLAGS.contains(&a) {
+                let v = args.get(i + 1).ok_or_else(|| format!("{a} needs a value"))?;
+                out.values.insert(a.to_string(), v.clone());
+                i += 2;
+            } else if BOOL_FLAGS.contains(&a) {
+                out.bools.insert(a.to_string());
+                i += 1;
+            } else if a.starts_with("--") {
+                return Err(format!("unknown flag '{a}' (see `kirictl fleet help`)"));
+            } else {
+                out.pos.push(a.to_string());
+                i += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    fn value(&self, k: &str) -> Option<&str> {
+        self.values.get(k).map(String::as_str)
+    }
+
+    fn flag(&self, k: &str) -> bool {
+        self.bools.contains(k)
+    }
+
+    fn num<T: std::str::FromStr>(&self, k: &str) -> Result<Option<T>, String> {
+        self.value(k).map(|v| v.parse::<T>().map_err(|_| format!("invalid {k} '{v}'"))).transpose()
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Output helpers
+// -------------------------------------------------------------------------------------------------
+
+fn print_json_body(reply: &HttpReply) -> Result<(), String> {
+    match serde_json::from_slice::<serde_json::Value>(&reply.body) {
+        Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+        Err(_) => println!("{}", reply.body_text()),
+    }
+    Ok(())
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_mode(path, bytes, 0o600)
+}
+
+fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(path)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    f.write_all(bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    // `mode` applies only on create; force it for existing files too.
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| format!("failed to chmod {}: {e}", path.display()))
+}
+
+pub fn fleet_usage() -> &'static str {
+    "Fleet commands (talk to kiri-fleetd over CA-pinned HTTPS with an admin token):
+  kirictl fleet context set --fleet https://host:8443 --ca-fp <sha256> --admin-token <tok> [--out <path>]
+  kirictl fleet context show [--json]
+  kirictl fleet overview [--json]
+  kirictl fleet token create [--label <text>] [--labels k=v,k2=v2] [--ttl <secs>] [--max-uses <n>] [--auto-approve] [--json]
+  kirictl fleet token list [--json]
+  kirictl fleet token revoke <id>
+  kirictl fleet machines [--json]
+  kirictl fleet approve|reject|revoke <machine-id> [--json]
+  kirictl fleet config apply <machine-id> <file.toml> [--json]
+  kirictl fleet config export <machine-id> --out <dir> [--json]
+  kirictl fleet cluster create <name> --control-plane <id1[,id2]> [--workers <id3[,id4]>]
+                               [--k3s-version <ver>] [--no-k8s] [--rollback-timeout <secs>] [--json]
+  kirictl fleet cluster list [--json]
+  kirictl fleet cluster delete <name>
+  kirictl fleet cluster upgrade <name> <target-image> [--json]
+  kirictl fleet cluster rollout-abort <name> [--json]
+  kirictl fleet cluster rollout-retry <name> <machine-id> [--json]
+  kirictl fleet cluster kubeconfig <name> [--out <path>]
+  kirictl fleet audit [--tail <n>] [--json]
+
+  Every fleet command takes --fleet, --ca-fp and --admin-token, which override the env vars
+  KIRI_FLEET, KIRI_CA_FP and KIRI_ADMIN_TOKEN, which override the settings file
+  (KIRI_CONFIG, default ~/.kiri/config.toml)."
+}
+
+// -------------------------------------------------------------------------------------------------
+// Entry point
+// -------------------------------------------------------------------------------------------------
+
+/// Runs `kirictl fleet <args...>`.
+pub fn run(args: &[String]) -> Result<(), String> {
+    let a = FleetArgs::parse(args)?;
+    let pos: Vec<&str> = a.pos.iter().map(String::as_str).collect();
+    let json = a.flag("--json");
+    let env = |k: &str| std::env::var(k).ok();
+
+    if pos.is_empty() || matches!(pos[0], "help" | "-h") {
+        println!("{}", fleet_usage());
+        return Ok(());
+    }
+
+    // Context commands work without a reachable fleet.
+    if pos[0] == "context" {
+        return match pos.get(1).copied() {
+            Some("set") => context_set(&a, &env),
+            Some("show") => context_show(&a, &env, json),
+            _ => Err("usage: kirictl fleet context set|show".into()),
+        };
+    }
+
+    let mut settings = match config_path(&env) {
+        Some(p) => load_settings_file(&p)?,
+        None => KiriSettings::default(),
+    };
+    apply_env(&mut settings, &env);
+    apply_flags(&mut settings, &a);
+    let client = FleetClient::from_settings(&settings)?;
+
+    match pos.as_slice() {
+        ["overview"] => {
+            let r = client.get("overview")?;
+            if json {
+                return print_json_body(&r);
+            }
+            print!("{}", overview_text(&r.json::<FleetOverview>()?));
+            Ok(())
+        }
+        ["token", "create"] => {
+            let mut body = serde_json::Map::new();
+            if let Some(l) = a.value("--label") {
+                body.insert("label".into(), l.into());
+            }
+            if let Some(l) = a.value("--labels") {
+                body.insert("labels".into(), serde_json::to_value(parse_labels(l)?).unwrap_or_default());
+            }
+            if let Some(t) = a.num::<u64>("--ttl")? {
+                body.insert("ttl_secs".into(), t.into());
+            }
+            if let Some(m) = a.num::<u32>("--max-uses")? {
+                body.insert("max_uses".into(), m.into());
+            }
+            if a.flag("--auto-approve") {
+                body.insert("auto_approve".into(), true.into());
+            }
+            let r = client.post("tokens", &serde_json::Value::Object(body))?;
+            if json {
+                return print_json_body(&r);
+            }
+            let t: CreateTokenResponse = r.json()?;
+            println!("Join token (shown once): {}", t.token);
+            println!("  id:          {}", t.summary.id);
+            println!("  label:       {}", dash(Some(&t.summary.label)));
+            println!("  labels:      {}", labels_str(&t.summary.labels));
+            println!("  max uses:    {}", t.summary.max_uses);
+            println!("  auto-approve {}", t.summary.auto_approve);
+            println!("  expires:     {} (epoch secs)", t.summary.expires_epoch_secs);
+            println!("  controller:  {}", t.controller_url);
+            println!("  CA sha256:   {}", t.ca_fingerprint);
+            println!("Kernel command line for new machines:");
+            println!("  {}", t.kernel_cmdline);
+            Ok(())
+        }
+        ["token", "list"] => {
+            let r = client.get("tokens")?;
+            if json {
+                return print_json_body(&r);
+            }
+            print!("{}", tokens_table(&r.json::<Vec<JoinTokenSummary>>()?));
+            Ok(())
+        }
+        ["token", "revoke", id] => {
+            let r = client.delete(&format!("tokens/{}", encode_segment(id)))?;
+            if json {
+                return print_json_body(&r);
+            }
+            println!("Revoked join token {id}");
+            Ok(())
+        }
+        ["machines"] => {
+            let r = client.get("machines")?;
+            if json {
+                return print_json_body(&r);
+            }
+            print!("{}", machines_table(&r.json::<Vec<KiriMachine>>()?));
+            Ok(())
+        }
+        [verb @ ("approve" | "reject" | "revoke"), id] => {
+            let r = client.post_empty(&format!("machines/{}/{verb}", encode_segment(id)))?;
+            if json {
+                return print_json_body(&r);
+            }
+            match *verb {
+                "reject" => println!("Rejected machine {id}"),
+                "approve" => println!("{}", machine_line("Approved", &r.json::<KiriMachine>()?)),
+                _ => println!("{}", machine_line("Revoked", &r.json::<KiriMachine>()?)),
+            }
+            Ok(())
+        }
+        ["config", "apply", id, file] => {
+            let raw = fs::read_to_string(file).map_err(|e| format!("failed to read {file}: {e}"))?;
+            NodeConfig::parse_toml(&raw).map_err(|e| format!("{file}: {e}"))?;
+            let r = client.post(&format!("machines/{}/config", encode_segment(id)), &serde_json::json!({ "config_toml": raw }))?;
+            if json {
+                return print_json_body(&r);
+            }
+            let m: KiriMachine = r.json()?;
+            println!("Pushed {file} to {} ({}): desired fleet rev {}, applied {}", m.id, m.hostname, m.desired_fleet_rev, m.applied_fleet_rev);
+            Ok(())
+        }
+        ["config", "export", id] => {
+            let dir = PathBuf::from(a.value("--out").ok_or("usage: kirictl fleet config export <machine-id> --out <dir>")?);
+            let r = client.get(&format!("machines/{}/kiri-config", encode_segment(id)))?;
+            let e: ExportKiriConfigResponse = r.json()?;
+            let written = export_to_dir(&dir, &e)?;
+            if json {
+                let files: Vec<String> = written.iter().map(|p| p.display().to_string()).collect();
+                let v = serde_json::json!({ "machine_id": e.machine_id, "hostname": e.hostname, "addr": e.addr, "dir": dir.display().to_string(), "files": files });
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                return Ok(());
+            }
+            println!("Exported admin mTLS credentials for {} ({}) to {}", e.hostname, e.machine_id, dir.display());
+            for p in &written {
+                println!("  {}", p.display());
+            }
+            println!("Use them with:");
+            println!("  kirictl status --addr {} --pki-dir {}", e.addr, dir.display());
+            println!("  KIRI_CONFIG={} kirictl status", dir.join("kiri-config.toml").display());
+            Ok(())
+        }
+        ["cluster", "create", name] => {
+            let cp = parse_id_list(a.value("--control-plane").ok_or("cluster create needs --control-plane <id1[,id2]>")?);
+            if cp.is_empty() {
+                return Err("--control-plane needs at least one machine id".into());
+            }
+            let mut body = serde_json::json!({ "name": name, "control_plane": cp });
+            if let Some(w) = a.value("--workers") {
+                body["workers"] = serde_json::to_value(parse_id_list(w)).unwrap_or_default();
+            }
+            if let Some(v) = a.value("--k3s-version") {
+                body["k3s_version"] = v.into();
+            }
+            if a.flag("--no-k8s") {
+                body["k3s_enabled"] = false.into();
+            }
+            if let Some(t) = a.num::<u64>("--rollback-timeout")? {
+                body["rollback_timeout_secs"] = t.into();
+            }
+            let r = client.post("clusters", &body)?;
+            if json {
+                return print_json_body(&r);
+            }
+            let c: KiriCluster = r.json()?;
+            println!("Created cluster {}", c.name);
+            print!("{}", clusters_table(std::slice::from_ref(&c)));
+            Ok(())
+        }
+        ["cluster", "list"] => {
+            let r = client.get("clusters")?;
+            if json {
+                return print_json_body(&r);
+            }
+            print!("{}", clusters_table(&r.json::<Vec<KiriCluster>>()?));
+            Ok(())
+        }
+        ["cluster", "delete", name] => {
+            let r = client.delete(&format!("clusters/{}", encode_segment(name)))?;
+            if json {
+                return print_json_body(&r);
+            }
+            println!("Deleted cluster {name}");
+            Ok(())
+        }
+        ["cluster", "upgrade", name, image] => {
+            let r = client.post(&format!("clusters/{}/upgrade", encode_segment(name)), &serde_json::json!({ "target_image": image }))?;
+            if json {
+                return print_json_body(&r);
+            }
+            println!("{}", cluster_line("Started upgrade of", &r.json::<KiriCluster>()?));
+            Ok(())
+        }
+        ["cluster", "rollout-abort", name] => {
+            let r = client.post_empty(&format!("clusters/{}/rollout/abort", encode_segment(name)))?;
+            if json {
+                return print_json_body(&r);
+            }
+            println!("{}", cluster_line("Aborted rollout of", &r.json::<KiriCluster>()?));
+            Ok(())
+        }
+        ["cluster", "rollout-retry", name, mid] => {
+            let r = client.post_empty(&format!("clusters/{}/rollout/retry/{}", encode_segment(name), encode_segment(mid)))?;
+            if json {
+                return print_json_body(&r);
+            }
+            println!("{}", cluster_line(&format!("Retrying {mid} in"), &r.json::<KiriCluster>()?));
+            Ok(())
+        }
+        ["cluster", "kubeconfig", name] => {
+            let r = client.get(&format!("clusters/{}/kubeconfig", encode_segment(name)))?;
+            match a.value("--out") {
+                Some(out) => {
+                    write_private(Path::new(out), &r.body)?;
+                    eprintln!("Wrote kubeconfig for {name} to {out}");
+                }
+                None => {
+                    let mut so = io::stdout();
+                    so.write_all(&r.body).and_then(|_| so.flush()).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        }
+        ["audit"] => {
+            let r = client.get("audit")?;
+            let mut events: Vec<AuditEvent> = r.json()?;
+            if let Some(n) = a.num::<usize>("--tail")? {
+                events.truncate(n);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&events).unwrap_or_default());
+                return Ok(());
+            }
+            print!("{}", audit_table(&events));
+            Ok(())
+        }
+        _ => Err(format!("unknown fleet command '{}'\n\n{}", a.pos.join(" "), fleet_usage())),
+    }
+}
+
+/// Writes exported credentials into `dir`: `ca.crt`, `client.crt`, `client.key` (0600), `kiri-config.toml`.
+fn export_to_dir(dir: &Path, e: &ExportKiriConfigResponse) -> Result<Vec<PathBuf>, String> {
+    fs::create_dir_all(dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+    let files: [(&str, &str, u32); 4] = [
+        ("ca.crt", &e.ca_cert_pem, 0o644),
+        ("client.crt", &e.client_cert_pem, 0o644),
+        ("client.key", &e.client_key_pem, 0o600),
+        ("kiri-config.toml", &e.kiri_config_toml, 0o600),
+    ];
+    let mut out = Vec::new();
+    for (name, content, mode) in files {
+        let p = dir.join(name);
+        write_mode(&p, content.as_bytes(), mode)?;
+        out.push(p);
+    }
+    Ok(out)
+}
+
+fn context_set(a: &FleetArgs, env: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    let path = match a.value("--out") {
+        Some(p) => PathBuf::from(p),
+        None => config_path(env).ok_or("cannot find a settings path: set HOME or KIRI_CONFIG, or pass --out")?,
+    };
+    let mut s = load_settings_file(&path)?;
+    let fleet = a.value("--fleet").ok_or("context set needs --fleet https://host:port")?;
+    parse_fleet_url(fleet)?;
+    s.fleet_url = Some(fleet.to_string());
+    s.ca_fp = Some(validate_ca_fp(a.value("--ca-fp").ok_or("context set needs --ca-fp <sha256>")?)?);
+    s.admin_token = Some(a.value("--admin-token").ok_or("context set needs --admin-token <tok>")?.trim().to_string());
+    save_settings_file(&path, &s)?;
+    println!("Saved fleet context to {} (mode 0600)", path.display());
+    Ok(())
+}
+
+fn context_show(a: &FleetArgs, env: &dyn Fn(&str) -> Option<String>, json: bool) -> Result<(), String> {
+    let path = config_path(env);
+    let mut s = match &path {
+        Some(p) => load_settings_file(p)?,
+        None => KiriSettings::default(),
+    };
+    apply_env(&mut s, env);
+    apply_flags(&mut s, a);
+    let token = s.admin_token.as_deref().map(mask_token);
+    if json {
+        let v = serde_json::json!({
+            "config_file": path.as_ref().map(|p| p.display().to_string()),
+            "fleet_url": s.fleet_url,
+            "ca_fp": s.ca_fp,
+            "admin_token": token,
+            "addr": s.addr,
+            "pki_dir": s.pki_dir.as_ref().map(|p| p.display().to_string()),
+            "role": s.role,
+        });
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return Ok(());
+    }
+    let unset = || "(not set)".to_string();
+    println!("config file:  {}", path.map(|p| p.display().to_string()).unwrap_or_else(unset));
+    println!("fleet:        {}", s.fleet_url.unwrap_or_else(unset));
+    println!("ca fp:        {}", s.ca_fp.unwrap_or_else(unset));
+    println!("admin token:  {}", token.unwrap_or_else(unset));
+    println!("addr:         {}", s.addr.unwrap_or_else(unset));
+    println!("pki dir:      {}", s.pki_dir.map(|p| p.display().to_string()).unwrap_or_else(unset));
+    println!("role:         {}", s.role.unwrap_or_else(unset));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiri_node_proto::Slot;
+    use kiri_node_proto::fleet::{ClusterRole, ClusterRollout, MachineState, RolloutNodeProgress, RolloutNodeStatus, RolloutStatus};
+    use std::io::Cursor;
+
+    const FP: &str = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("kirictl-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |k: &str| m.get(k).cloned()
+    }
+
+    fn args(v: &[&str]) -> FleetArgs {
+        FleetArgs::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    // ---- settings ----
+
+    #[test]
+    fn config_path_prefers_kiri_config_then_home() {
+        let e = env_of(&[("KIRI_CONFIG", "/x/c.toml"), ("HOME", "/home/u")]);
+        assert_eq!(config_path(&e), Some(PathBuf::from("/x/c.toml")));
+        let e = env_of(&[("HOME", "/home/u")]);
+        assert_eq!(config_path(&e), Some(PathBuf::from("/home/u/.kiri/config.toml")));
+        assert_eq!(config_path(&env_of(&[])), None);
+    }
+
+    #[test]
+    fn settings_save_and_load_roundtrip_with_private_mode() {
+        let d = tmpdir("roundtrip");
+        let p = d.join("sub").join("config.toml");
+        let s = KiriSettings {
+            fleet_url: Some("https://fleet.lan:8443".into()),
+            ca_fp: Some(FP.into()),
+            admin_token: Some("kfa_secret".into()),
+            addr: Some("10.0.0.5:7443".into()),
+            pki_dir: Some(PathBuf::from("/etc/kiri/pki")),
+            role: Some("operator".into()),
+        };
+        save_settings_file(&p, &s).unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(load_settings_file(&p).unwrap(), s);
+        assert_eq!(load_settings_file(&d.join("missing.toml")).unwrap(), KiriSettings::default());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn settings_relative_pki_dir_resolves_against_file_dir() {
+        let s = parse_settings("pki_dir = \"pki\"\n", Some(Path::new("/cfg"))).unwrap();
+        assert_eq!(s.pki_dir, Some(PathBuf::from("/cfg/pki")));
+    }
+
+    #[test]
+    fn settings_parse_exported_kiri_config_format() {
+        let raw = "[target]\nmachine_id = \"km-1\"\naddr = \"100.88.0.10:7443\"\n\n[fleet]\ncontroller = \"https://f:8443\"\nca_fingerprint = \"abc\"\n\n[tls]\nca_cert = \"ca.crt\"\nclient_cert = \"client.crt\"\nclient_key = \"client.key\"\nrole = \"admin\"\n";
+        let s = parse_settings(raw, Some(Path::new("/exp"))).unwrap();
+        assert_eq!(s.addr.as_deref(), Some("100.88.0.10:7443"));
+        assert_eq!(s.fleet_url.as_deref(), Some("https://f:8443"));
+        assert_eq!(s.ca_fp.as_deref(), Some("abc"));
+        assert_eq!(s.role.as_deref(), Some("admin"));
+        assert_eq!(s.pki_dir, Some(PathBuf::from("/exp")));
+        assert!(s.admin_token.is_none());
+    }
+
+    #[test]
+    fn settings_invalid_toml_is_an_error() {
+        assert!(parse_settings("fleet_url = ", None).is_err());
+    }
+
+    #[test]
+    fn precedence_is_file_then_env_then_flags() {
+        let mut s = parse_settings("fleet_url = \"https://file:1\"\nca_fp = \"file\"\nadmin_token = \"file\"\n", None).unwrap();
+        apply_env(&mut s, &env_of(&[("KIRI_FLEET", "https://env:2"), ("KIRI_ADMIN_TOKEN", "env"), ("KIRI_CA_FP", "")]));
+        assert_eq!(s.fleet_url.as_deref(), Some("https://env:2"));
+        assert_eq!(s.admin_token.as_deref(), Some("env"));
+        assert_eq!(s.ca_fp.as_deref(), Some("file"), "empty env var must not override");
+        apply_flags(&mut s, &args(&["machines", "--fleet", "https://flag:3", "--ca-fp=flagfp"]));
+        assert_eq!(s.fleet_url.as_deref(), Some("https://flag:3"));
+        assert_eq!(s.ca_fp.as_deref(), Some("flagfp"));
+        assert_eq!(s.admin_token.as_deref(), Some("env"));
+    }
+
+    #[test]
+    fn client_from_settings_reports_missing_and_bad_values() {
+        let mut s = KiriSettings::default();
+        assert!(FleetClient::from_settings(&s).unwrap_err().contains("fleet URL"));
+        s.fleet_url = Some("https://f:8443".into());
+        assert!(FleetClient::from_settings(&s).unwrap_err().contains("CA fingerprint"));
+        s.ca_fp = Some("nothex".into());
+        s.admin_token = Some("t".into());
+        assert!(FleetClient::from_settings(&s).unwrap_err().contains("64 hex"));
+        s.ca_fp = Some(FP.to_uppercase());
+        let c = FleetClient::from_settings(&s).unwrap();
+        assert_eq!(c.ca_fp, FP);
+        assert_eq!(c.url.authority(), "f:8443");
+    }
+
+    #[test]
+    fn ca_fp_accepts_colon_and_prefix_forms() {
+        let colon: String = FP.as_bytes().chunks(2).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(":");
+        assert_eq!(validate_ca_fp(&colon).unwrap(), FP);
+        assert_eq!(validate_ca_fp(&format!("sha256:{FP}")).unwrap(), FP);
+        assert!(validate_ca_fp("abc").is_err());
+    }
+
+    #[test]
+    fn token_is_masked() {
+        assert_eq!(mask_token("kfa_abcdef123"), "kfa_ab****");
+        assert_eq!(mask_token("abc"), "****");
+    }
+
+    // ---- URL + labels + args ----
+
+    #[test]
+    fn fleet_url_parsing() {
+        assert_eq!(parse_fleet_url("https://fleet.lan:8443").unwrap(), FleetUrl { host: "fleet.lan".into(), port: 8443 });
+        assert_eq!(parse_fleet_url("https://10.0.0.1:9443/console?x=1").unwrap(), FleetUrl { host: "10.0.0.1".into(), port: 9443 });
+        assert_eq!(parse_fleet_url("https://fleet.lan").unwrap().port, 443);
+        assert_eq!(parse_fleet_url("fleet.lan:7000").unwrap().port, 7000);
+        let v6 = parse_fleet_url("https://[::1]:8443").unwrap();
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.authority(), "[::1]:8443");
+        assert_eq!(parse_fleet_url("https://[fd00::1]").unwrap().port, 443);
+        assert!(parse_fleet_url("http://fleet.lan:8443").is_err());
+        assert!(parse_fleet_url("ftp://x").is_err());
+        assert!(parse_fleet_url("https://").is_err());
+        assert!(parse_fleet_url("https://h:notaport").is_err());
+        assert!(parse_fleet_url("https://h:0").is_err());
+        assert!(parse_fleet_url("https://u:p@h:1").is_err());
+        assert!(parse_fleet_url("https://[::1").is_err());
+    }
+
+    #[test]
+    fn label_parsing() {
+        let l = parse_labels("zone=a, rack = r1 ,empty=").unwrap();
+        assert_eq!(l.get("zone").map(String::as_str), Some("a"));
+        assert_eq!(l.get("rack").map(String::as_str), Some("r1"));
+        assert_eq!(l.get("empty").map(String::as_str), Some(""));
+        assert!(parse_labels("").unwrap().is_empty());
+        assert!(parse_labels("novalue").is_err());
+        assert!(parse_labels("=v").is_err());
+        assert_eq!(parse_id_list("a, b,,c"), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn path_segments_are_encoded() {
+        assert_eq!(encode_segment("km-01_a.b~"), "km-01_a.b~");
+        assert_eq!(encode_segment("a/b c"), "a%2Fb%20c");
+    }
+
+    #[test]
+    fn args_parse_values_bools_and_reject_unknown() {
+        let a = args(&["token", "create", "--ttl", "60", "--auto-approve", "--labels=a=b", "--json"]);
+        assert_eq!(a.pos, vec!["token", "create"]);
+        assert_eq!(a.num::<u64>("--ttl").unwrap(), Some(60));
+        assert_eq!(a.value("--labels"), Some("a=b"));
+        assert!(a.flag("--auto-approve") && a.flag("--json"));
+        assert!(a.num::<u32>("--max-uses").unwrap().is_none());
+        let bad = FleetArgs::parse(&["--bogus".to_string()]);
+        assert!(bad.is_err());
+        assert!(FleetArgs::parse(&["--ttl".to_string()]).is_err());
+        assert!(args(&["--ttl", "x"]).num::<u64>("--ttl").is_err());
+    }
+
+    // ---- tables ----
+
+    fn machine(id: &str, host: &str) -> KiriMachine {
+        KiriMachine {
+            id: id.into(),
+            hostname: host.into(),
+            pairing_code: "4F7-K2Q".into(),
+            arch: "x86_64".into(),
+            kernel_version: "6.8".into(),
+            os_image: "img:1".into(),
+            active_slot: Slot::A,
+            standby_image: None,
+            cpu_cores: 4,
+            mem_total_kib: 1,
+            mem_available_kib: 1,
+            lan_ip: None,
+            mesh_ip: "100.88.0.10".into(),
+            endpoint: None,
+            wg_public_key: "k".into(),
+            wg_listen_port: 51820,
+            labels: BTreeMap::new(),
+            state: MachineState::RolledBack,
+            cluster: None,
+            role: None,
+            config_revision: 0,
+            applied_fleet_rev: 0,
+            desired_fleet_rev: 0,
+            last_seen_epoch_secs: 0,
+            rollback_reason: None,
+            workloads: vec![],
+            recent_events: vec![],
+        }
+    }
+
+    #[test]
+    fn machines_table_layout() {
+        let a = machine("km-1", "node-a");
+        let mut b = machine("km-22", "n-b");
+        b.state = MachineState::Running;
+        b.cluster = Some("prod".into());
+        b.role = Some(ClusterRole::ControlPlane);
+        b.active_slot = Slot::B;
+        b.labels = parse_labels("zone=a,rack=r1").unwrap();
+        let t = machines_table(&[a, b]);
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "ID     HOST    CODE     STATE        MESH IP      SLOT  CLUSTER  ROLE           ARCH    LABELS");
+        assert_eq!(lines[1], "km-1   node-a  4F7-K2Q  rolled-back  100.88.0.10  A     -        -              x86_64  -");
+        assert_eq!(lines[2], "km-22  n-b     4F7-K2Q  running      100.88.0.10  B     prod     control-plane  x86_64  rack=r1,zone=a");
+        assert!(lines.iter().all(|l| !l.ends_with(' ')));
+        assert_eq!(machines_table(&[]).lines().count(), 1);
+    }
+
+    #[test]
+    fn clusters_table_layout() {
+        let mut c = KiriCluster {
+            name: "prod".into(),
+            control_plane: vec!["km-1".into(), "km-2".into()],
+            workers: vec![],
+            containers_enabled: true,
+            k3s_enabled: true,
+            k3s_version: "v1.31.4+k3s1".into(),
+            desired_image: "img:2".into(),
+            rollback_timeout_secs: 90,
+            created_epoch_secs: 0,
+            has_kubeconfig: true,
+            rollout: None,
+        };
+        let progress = |id: &str, st| RolloutNodeProgress {
+            machine_id: id.into(),
+            hostname: id.into(),
+            role: ClusterRole::ControlPlane,
+            status: st,
+            detail: String::new(),
+        };
+        let mut edge = c.clone();
+        edge.name = "edge".into();
+        edge.k3s_enabled = false;
+        edge.has_kubeconfig = false;
+        edge.workers = vec!["km-3".into()];
+        c.rollout = Some(ClusterRollout {
+            from_image: "img:1".into(),
+            target_image: "img:2".into(),
+            started_by: "admin".into(),
+            started_epoch_secs: 0,
+            status: RolloutStatus::Paused,
+            pause_reason: None,
+            nodes: vec![progress("km-1", RolloutNodeStatus::Done), progress("km-2", RolloutNodeStatus::RolledBack)],
+        });
+        let t = clusters_table(&[c, edge]);
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines[0], "NAME  CONTROL PLANE  WORKERS  K3S           IMAGE  KUBECONFIG  ROLLOUT");
+        assert_eq!(lines[1], "prod  km-1,km-2      -        v1.31.4+k3s1  img:2  yes         paused 1/2 -> img:2");
+        assert_eq!(lines[2], "edge  km-1,km-2      km-3     off           img:2  no          -");
+    }
+
+    #[test]
+    fn tokens_and_audit_tables_render() {
+        let t = JoinTokenSummary {
+            id: "jt-1".into(),
+            prefix: "kjt_ab".into(),
+            label: "".into(),
+            labels: BTreeMap::new(),
+            auto_approve: true,
+            max_uses: 10,
+            used_count: 2,
+            created_epoch_secs: 1,
+            expires_epoch_secs: 901,
+            revoked: false,
+        };
+        let out = tokens_table(&[t]);
+        assert!(out.lines().nth(1).unwrap().starts_with("jt-1  kjt_ab  -      -       2/10  yes   901      active"));
+        let a = audit_table(&[AuditEvent { epoch_secs: 5, actor: "admin".into(), action: "APPROVE".into(), target: "km-1".into(), detail: "ok".into() }]);
+        assert_eq!(a.lines().nth(1).unwrap(), "5     admin  APPROVE  km-1    ok");
+    }
+
+    // ---- HTTP ----
+
+    #[test]
+    fn http_response_with_content_length() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"a\":true}\nEXTRA";
+        let r = read_http_response(&mut Cursor::new(&raw[..])).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"{\"a\":true}\n");
+        assert_eq!(r.headers.get("content-type").map(String::as_str), Some("application/json"));
+        assert!(r.check().is_ok());
+    }
+
+    #[test]
+    fn http_response_until_eof_and_in_small_reads() {
+        struct Trickle(Vec<u8>, usize);
+        impl Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.1 >= self.0.len() {
+                    // Mimic rustls when the peer drops TCP without close_notify.
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+                }
+                buf[0] = self.0[self.1];
+                self.1 += 1;
+                Ok(1)
+            }
+        }
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/yaml\r\n\r\napiVersion: v1\nkind: Config\n".to_vec();
+        let r = read_http_response(&mut Trickle(raw, 0)).unwrap();
+        assert_eq!(r.body_text(), "apiVersion: v1\nkind: Config\n");
+    }
+
+    #[test]
+    fn http_error_status_surfaces_server_message() {
+        let raw = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 30\r\n\r\n{\"error\":\"unauthorized: nope\"}";
+        let r = read_http_response(&mut Cursor::new(&raw[..])).unwrap();
+        assert_eq!(r.status, 401);
+        assert_eq!(r.check().unwrap_err(), "kiri-fleetd returned HTTP 401: unauthorized: nope");
+        let raw = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 4\r\n\r\noops";
+        let err = read_http_response(&mut Cursor::new(&raw[..])).unwrap().check().unwrap_err();
+        assert_eq!(err, "kiri-fleetd returned HTTP 502: oops");
+    }
+
+    #[test]
+    fn http_malformed_and_truncated_responses_fail() {
+        assert!(read_http_response(&mut Cursor::new(&b""[..])).is_err());
+        assert!(read_http_response(&mut Cursor::new(&b"HTTP/1.1 200 OK\r\nContent-Le"[..])).is_err());
+        assert!(read_http_response(&mut Cursor::new(&b"garbage\r\n\r\n"[..])).is_err());
+        assert!(read_http_response(&mut Cursor::new(&b"HTTP/1.1 abc OK\r\n\r\n"[..])).is_err());
+        assert!(read_http_response(&mut Cursor::new(&b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n"[..])).is_err());
+        let err = read_http_response(&mut Cursor::new(&b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"[..])).unwrap_err();
+        assert!(err.contains("truncated"), "{err}");
+        assert!(read_http_response(&mut Cursor::new(&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..])).is_err());
+    }
+
+    #[test]
+    fn request_bytes_carry_bearer_and_length() {
+        let r = String::from_utf8(build_request("POST", "f:8443", "/api/v1/tokens", "tok", Some(b"{}"))).unwrap();
+        assert!(r.starts_with("POST /api/v1/tokens HTTP/1.1\r\nHost: f:8443\r\nAuthorization: Bearer tok\r\n"));
+        assert!(r.contains("Content-Length: 2\r\n"));
+        assert!(r.ends_with("\r\n\r\n{}"));
+        let d = String::from_utf8(build_request("DELETE", "f", "/api/v1/clusters/x", "t", None)).unwrap();
+        assert!(d.contains("Content-Length: 0\r\n"));
+        let g = String::from_utf8(build_request("GET", "f", "/api/v1/machines", "t", None)).unwrap();
+        assert!(!g.contains("Content-Length"));
+    }
+
+    #[test]
+    fn export_writes_four_files_with_private_key_mode() {
+        let d = tmpdir("export");
+        let out = d.join("creds");
+        let e = ExportKiriConfigResponse {
+            machine_id: "km-1".into(),
+            hostname: "node-a".into(),
+            addr: "100.88.0.10:7443".into(),
+            mesh_ip: "100.88.0.10".into(),
+            ca_cert_pem: "CA".into(),
+            client_cert_pem: "CERT".into(),
+            client_key_pem: "KEY".into(),
+            kiri_config_toml: "[target]\naddr = \"100.88.0.10:7443\"\n[tls]\nclient_cert = \"client.crt\"\nrole = \"admin\"\n".into(),
+        };
+        let files = export_to_dir(&out, &e).unwrap();
+        assert_eq!(files.len(), 4);
+        assert_eq!(fs::read_to_string(out.join("client.key")).unwrap(), "KEY");
+        assert_eq!(fs::metadata(out.join("client.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        let s = load_settings_file(&out.join("kiri-config.toml")).unwrap();
+        assert_eq!(s.addr.as_deref(), Some("100.88.0.10:7443"));
+        assert_eq!(s.pki_dir.as_deref(), Some(out.as_path()));
+        let _ = fs::remove_dir_all(&d);
+    }
+}

@@ -1,5 +1,8 @@
-//! `kiri-node`: CLI for PKI setup, validating, diffing, inspecting, and applying Kiri Linux node configs
-//! over either a local Unix socket or remote mTLS (`--addr` + `--pki-dir`).
+//! `kirictl` (also installed as `kiri-node`): CLI for PKI setup, validating, diffing, inspecting, and
+//! applying Kiri Linux node configs over either a local Unix socket or remote mTLS (`--addr` +
+//! `--pki-dir`), plus `kirictl fleet ...` for managing a whole fleet through `kiri-fleetd`.
+
+mod fleet_cli;
 
 use kiri_node_config::{DiffOp, NodeConfig};
 use kiri_node_proto::{ClientRole, Request, Response, read_frame, tls, write_frame};
@@ -51,26 +54,36 @@ fn load_config(path: &str) -> Result<NodeConfig, String> {
 
 fn print_usage() {
     eprintln!(
-        "Usage:
-  kiri-node pki init [--dir .kiri-pki] [--node kiri-node-01] [--san <ip-or-host>...]
-  kiri-node pki rotate [--addr 127.0.0.1:7443 --pki-dir .kiri-pki --node kiri-node-01 --san <ip>...]
-  kiri-node config validate <file.toml>
-  kiri-node config diff <current.toml> <desired.toml>
-  kiri-node status [--role viewer|operator|break-glass|admin] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node apply <file.toml> [--dry-run] [--role ...] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node stage-upgrade <oci-ref> [--role ...] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node confirm [--role ...] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node rollback [--role ...] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node reboot [--role ...] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node kubeconfig [--role ...] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node logs <container> [--tail 50] [--role ...] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node break-glass --reason <text> [--ttl 900] [--role ...] [--addr ... --pki-dir ... | --socket ...]
-  kiri-node exec --session <id> [--role ...] [--addr ... --pki-dir ... | --socket ...] -- <cmd...>
-  kiri-node audit [--tail 50] [--role ...] [--addr ... --pki-dir ... | --socket ...]"
+        "kirictl: manage Kiri Linux machines directly (mTLS or local socket) or through kiri-fleetd.
+(The same binary also answers to `kiri-node`.)
+
+Machine commands:
+  kirictl pki init [--dir .kiri-pki] [--node kiri-node-01] [--san <ip-or-host>...]
+  kirictl pki rotate [--addr 127.0.0.1:7443 --pki-dir .kiri-pki --node kiri-node-01 --san <ip>...]
+  kirictl config validate <file.toml>
+  kirictl config diff <current.toml> <desired.toml>
+  kirictl status [--role viewer|operator|break-glass|admin] [--addr ... --pki-dir ... | --socket ...]
+  kirictl apply <file.toml> [--dry-run] [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kirictl stage-upgrade <oci-ref> [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kirictl confirm [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kirictl rollback [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kirictl reboot [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kirictl kubeconfig [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kirictl logs <container> [--tail 50] [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kirictl break-glass --reason <text> [--ttl 900] [--role ...] [--addr ... --pki-dir ... | --socket ...]
+  kirictl exec --session <id> [--role ...] [--addr ... --pki-dir ... | --socket ...] -- <cmd...>
+  kirictl audit [--tail 50] [--role ...] [--addr ... --pki-dir ... | --socket ...]
+
+  Defaults for --addr, --pki-dir and --role come from the settings file (KIRI_CONFIG, default
+  ~/.kiri/config.toml; a kiri-config.toml from `kirictl fleet config export` works too).
+  --socket always selects the local socket.
+
+{}",
+        fleet_cli::fleet_usage()
     );
 }
 
-fn main() {
+pub fn main_entry() {
     if let Err(e) = run() {
         eprintln!("error: {e}");
         std::process::exit(1);
@@ -83,11 +96,23 @@ fn run() -> Result<(), String> {
         print_usage();
         std::process::exit(2);
     }
+    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return Ok(());
+    }
+    if args[0] == "fleet" {
+        return fleet_cli::run(&args[1..]);
+    }
 
+    let defaults = fleet_cli::load_default_settings()?;
     let mut socket = "/tmp/kiri-node.sock".to_string();
+    let mut socket_given = false;
     let mut addr: Option<String> = None;
-    let mut pki_dir = PathBuf::from(".kiri-pki");
-    let mut role: Option<ClientRole> = None;
+    let mut pki_dir = defaults.pki_dir.clone().unwrap_or_else(|| PathBuf::from(".kiri-pki"));
+    let mut role: Option<ClientRole> = match defaults.role.as_deref() {
+        Some(r) => Some(ClientRole::parse(r).ok_or_else(|| format!("invalid role '{r}' in settings file (expected viewer|operator|break-glass|admin)"))?),
+        None => None,
+    };
     let mut node_name = "kiri-node-01".to_string();
     let mut sans: Vec<String> = Vec::new();
     let mut dry_run = false;
@@ -107,6 +132,7 @@ fn run() -> Result<(), String> {
             }
             "--socket" if i + 1 < args.len() => {
                 socket = args[i + 1].clone();
+                socket_given = true;
                 i += 2;
             }
             "--addr" if i + 1 < args.len() => {
@@ -158,6 +184,9 @@ fn run() -> Result<(), String> {
         }
     }
 
+    if addr.is_none() && !socket_given {
+        addr = defaults.addr.clone();
+    }
     let target = match addr {
         Some(a) => Target::Mtls {
             addr: a,
@@ -278,7 +307,7 @@ fn run() -> Result<(), String> {
         }
         ["exec"] => {
             if session_id.is_empty() || exec_cmd.is_empty() {
-                return Err("usage: kiri-node exec --session <id> -- <command...>".into());
+                return Err("usage: kirictl exec --session <id> -- <command...>".into());
             }
             let resp = send(&target, &Request::ExecBreakGlass { session_id, command: exec_cmd })?;
             match resp {

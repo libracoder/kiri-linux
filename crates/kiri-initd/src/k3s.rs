@@ -157,14 +157,52 @@ fn is_sha256_hex(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn normalize_opt(opt: &Option<String>) -> Option<String> {
+    opt.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Command-line arguments for `k3s server` (the default) or `k3s agent`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub fn build_k3s_args(role: &str, data_dir: &Path, kubeconfig_path: &Path, hostname: &str) -> Vec<String> {
+    let spec = KubernetesWorkload {
+        enabled: true,
+        role: Some(role.to_string()),
+        ..Default::default()
+    };
+    build_k3s_args_from_spec(&spec, data_dir, kubeconfig_path, hostname)
+}
+
+/// Command-line arguments for `k3s server` or `k3s agent`, including multi-node mesh options.
+#[cfg(any(target_os = "linux", test))]
+pub fn build_k3s_args_from_spec(
+    spec: &KubernetesWorkload,
+    data_dir: &Path,
+    kubeconfig_path: &Path,
+    hostname: &str,
+) -> Vec<String> {
+    let role = spec.role.as_deref().unwrap_or("server");
     let data = format!("--data-dir={}", data_dir.display());
     if role == "agent" {
-        return vec!["agent".into(), data, format!("--node-name={hostname}")];
+        let mut args = vec!["agent".into(), data, format!("--node-name={hostname}")];
+        if let Some(url) = normalize_opt(&spec.server_url) {
+            args.push(format!("--server={url}"));
+        }
+        if let Some(tok) = normalize_opt(&spec.token) {
+            args.push(format!("--token={tok}"));
+        }
+        if let Some(ip) = normalize_opt(&spec.node_ip) {
+            args.push(format!("--node-ip={ip}"));
+        }
+        if let Some(iface) = normalize_opt(&spec.flannel_iface) {
+            args.push(format!("--flannel-iface={iface}"));
+        }
+        return args;
     }
-    vec![
+
+    let mut args = vec![
         "server".into(),
         data,
         format!("--write-kubeconfig={}", kubeconfig_path.display()),
@@ -174,7 +212,19 @@ pub fn build_k3s_args(role: &str, data_dir: &Path, kubeconfig_path: &Path, hostn
         "--tls-san=127.0.0.1".into(),
         format!("--tls-san={hostname}"),
         format!("--node-name={hostname}"),
-    ]
+    ];
+    if let Some(tok) = normalize_opt(&spec.token) {
+        args.push(format!("--token={tok}"));
+    }
+    if let Some(ip) = normalize_opt(&spec.node_ip) {
+        args.push(format!("--node-ip={ip}"));
+        args.push(format!("--advertise-address={ip}"));
+        args.push(format!("--tls-san={ip}"));
+    }
+    if let Some(iface) = normalize_opt(&spec.flannel_iface) {
+        args.push(format!("--flannel-iface={iface}"));
+    }
+    args
 }
 
 /// Replaces the `server:` value in a kubeconfig, keeping indentation, line endings and every other
@@ -212,6 +262,10 @@ pub struct K3sManager {
     pub role: String,
     pub version: String,
     pub hostname: String,
+    pub server_url: Option<String>,
+    pub token: Option<String>,
+    pub node_ip: Option<String>,
+    pub flannel_iface: Option<String>,
     pub state: String,
     pub pid: Option<u32>,
     pub restarts: u32,
@@ -228,6 +282,10 @@ impl K3sManager {
             role: "server".into(),
             version: DEFAULT_K3S_VERSION.into(),
             hostname,
+            server_url: None,
+            token: None,
+            node_ip: None,
+            flannel_iface: None,
             state: "disabled".into(),
             pid: None,
             restarts: 0,
@@ -240,29 +298,53 @@ impl K3sManager {
     /// Applies the desired `[workloads.kubernetes]` section. With `execute = false` it only records
     /// the desired state, and any k3s process left from an earlier run is stopped.
     pub fn reconcile(&mut self, spec: &KubernetesWorkload, hostname: &str, execute: bool) {
-        self.hostname = hostname.to_string();
         if !spec.enabled {
             self.stop();
+            self.hostname = hostname.to_string();
             self.enabled = false;
+            self.server_url = None;
+            self.token = None;
+            self.node_ip = None;
+            self.flannel_iface = None;
             self.state = "disabled".into();
             return;
         }
 
         let role = spec.role.clone().unwrap_or_else(|| "server".into());
         let version = spec.version.clone().unwrap_or_else(|| DEFAULT_K3S_VERSION.into());
+        let server_url = normalize_opt(&spec.server_url);
+        let token = normalize_opt(&spec.token);
+        let node_ip = normalize_opt(&spec.node_ip);
+        let flannel_iface = normalize_opt(&spec.flannel_iface);
         self.enabled = true;
         if let Err(e) = validate_role(&role).and_then(|()| validate_version(&version)) {
             self.stop();
+            self.hostname = hostname.to_string();
             self.role = role;
             self.version = version;
+            self.server_url = server_url;
+            self.token = token;
+            self.node_ip = node_ip;
+            self.flannel_iface = flannel_iface;
             self.state = format!("error: {e}");
             return;
         }
 
         self.poll_child();
-        let unchanged = self.role == role && self.version == version;
+        let unchanged = self.role == role
+            && self.version == version
+            && self.hostname == hostname
+            && self.server_url == server_url
+            && self.token == token
+            && self.node_ip == node_ip
+            && self.flannel_iface == flannel_iface;
+        self.hostname = hostname.to_string();
         self.role = role;
         self.version = version;
+        self.server_url = server_url;
+        self.token = token;
+        self.node_ip = node_ip;
+        self.flannel_iface = flannel_iface;
 
         if !execute {
             self.stop();
@@ -277,8 +359,13 @@ impl K3sManager {
     }
 
     /// Called on every supervisor tick. Notices exits, promotes `starting` to `running` once the
-    /// kubeconfig exists, and restarts an exited k3s after its backoff.
+    /// kubeconfig exists, wires zero-shell iptables symlinks as soon as k3s unpacks its data dir,
+    /// and restarts an exited k3s after its backoff.
     pub fn supervise(&mut self, execute: bool) {
+        #[cfg(target_os = "linux")]
+        if self.enabled && execute {
+            ensure_k3s_iptables_symlinks_if_unpacked(&self.data_dir(), &self.store_root.join("bin"));
+        }
         if self.poll_child() && self.enabled && execute {
             self.restarts = self.restarts.saturating_add(1);
             self.restart_due = Some(Instant::now() + restart_backoff(self.restarts.saturating_add(self.failures)));
@@ -343,6 +430,10 @@ impl K3sManager {
         self.enabled = spec.enabled;
         self.role = spec.role.clone().unwrap_or_else(|| "server".into());
         self.version = spec.version.clone().unwrap_or_else(|| DEFAULT_K3S_VERSION.into());
+        self.server_url = normalize_opt(&spec.server_url);
+        self.token = normalize_opt(&spec.token);
+        self.node_ip = normalize_opt(&spec.node_ip);
+        self.flannel_iface = normalize_opt(&spec.flannel_iface);
         self.state = "downloading".into();
     }
 
@@ -405,7 +496,18 @@ impl K3sManager {
         let _ = writeln!(log, "kiri: starting k3s {} as {}", self.version, self.role);
         let log_err = log.try_clone().map_err(|e| format!("clone log handle: {e}"))?;
 
-        let args = build_k3s_args(&self.role, &data_dir, &self.kubeconfig_path(), &self.hostname);
+        let spec = KubernetesWorkload {
+            enabled: self.enabled,
+            role: Some(self.role.clone()),
+            version: Some(self.version.clone()),
+            server_url: self.server_url.clone(),
+            token: self.token.clone(),
+            node_ip: self.node_ip.clone(),
+            flannel_iface: self.flannel_iface.clone(),
+        };
+        let args = build_k3s_args_from_spec(&spec, &data_dir, &self.kubeconfig_path(), &self.hostname);
+        // Wire zero-shell iptables* symlinks immediately if k3s already unpacked data/<hash>/bin/aux.
+        ensure_k3s_iptables_symlinks_if_unpacked(&data_dir, &self.store_root.join("bin"));
         let child = Command::new(bin)
             .args(&args)
             .env("PATH", SUPERVISOR_PATH)
@@ -431,7 +533,7 @@ impl K3sManager {
         };
         match child.try_wait() {
             Ok(None) => {
-                if self.state == "starting" && self.kubeconfig_path().exists() {
+                if self.state == "starting" && (self.role == "agent" || self.kubeconfig_path().exists()) {
                     self.state = "running".into();
                 }
                 false
@@ -529,6 +631,66 @@ fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Once k3s unpacks its verified `data/<hash>/bin[/aux]` directory, symlinks `iptables*` and
+/// `ip6tables*` directly to k3s's static `xtables-legacy-multi` (or `xtables-nft-multi`) ELF
+/// binary so Flannel and kube-proxy run natively on zero-shell Kiri Linux without `/bin/sh`.
+/// Fast no-op once `/usr/sbin/iptables` is already linked.
+#[cfg(target_os = "linux")]
+fn ensure_k3s_iptables_symlinks_if_unpacked(data_dir: &Path, kiri_bin_dir: &Path) {
+    use std::os::unix::fs::symlink;
+
+    if Path::new("/usr/sbin/iptables").exists() && kiri_bin_dir.join("iptables").exists() {
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(data_dir.join("data")) else {
+        return;
+    };
+    let mut found: Option<(PathBuf, PathBuf)> = None;
+    'outer: for entry in entries.flatten() {
+        let base = entry.path();
+        if !base.is_dir() {
+            continue;
+        }
+        for sub in ["bin/aux", "bin"] {
+            let dir = base.join(sub);
+            for name in ["xtables-legacy-multi", "xtables-nft-multi"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    found = Some((base.clone(), candidate));
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    let Some((data_ver_dir, xtables_bin)) = found else {
+        return;
+    };
+
+    let _ = fs::create_dir_all(kiri_bin_dir);
+    let _ = fs::create_dir_all("/usr/sbin");
+    let bin_dir = data_ver_dir.join("bin");
+    let aux_dir = bin_dir.join("aux");
+    for tool in [
+        "iptables",
+        "iptables-save",
+        "iptables-restore",
+        "ip6tables",
+        "ip6tables-save",
+        "ip6tables-restore",
+    ] {
+        for dir in [kiri_bin_dir, Path::new("/usr/sbin"), bin_dir.as_path(), aux_dir.as_path()] {
+            if dir.is_dir() {
+                let dst = dir.join(tool);
+                let _ = fs::remove_file(&dst);
+                let _ = symlink(&xtables_bin, &dst);
+            }
+        }
+    }
+    eprintln!("k3s: wired zero-shell iptables* symlinks -> {}", xtables_bin.display());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,6 +724,7 @@ mod tests {
             enabled: true,
             role: Some("server".into()),
             version: Some(DEFAULT_K3S_VERSION.into()),
+            ..Default::default()
         }
     }
 
@@ -670,6 +833,75 @@ mod tests {
     fn agent_args_match_expected_flags() {
         let args = build_k3s_args("agent", Path::new("/var/lib/kiri/k3s"), Path::new("/unused"), "kiri-b");
         assert_eq!(args, ["agent", "--data-dir=/var/lib/kiri/k3s", "--node-name=kiri-b"]);
+    }
+
+    #[test]
+    fn multinode_server_args_include_token_mesh_ip_and_flannel_iface() {
+        let spec = KubernetesWorkload {
+            enabled: true,
+            role: Some("server".into()),
+            version: Some(DEFAULT_K3S_VERSION.into()),
+            server_url: Some("https://ignored-for-server:6443".into()),
+            token: Some("k3s-cluster-secret".into()),
+            node_ip: Some("10.100.0.10".into()),
+            flannel_iface: Some("wg0".into()),
+        };
+        let args = build_k3s_args_from_spec(
+            &spec,
+            Path::new("/var/lib/kiri/k3s"),
+            Path::new("/var/lib/kiri/k3s/k3s.yaml"),
+            "kiri-cp",
+        );
+        assert_eq!(
+            args,
+            [
+                "server",
+                "--data-dir=/var/lib/kiri/k3s",
+                "--write-kubeconfig=/var/lib/kiri/k3s/k3s.yaml",
+                "--write-kubeconfig-mode=0600",
+                "--disable=traefik",
+                "--disable=servicelb",
+                "--tls-san=127.0.0.1",
+                "--tls-san=kiri-cp",
+                "--node-name=kiri-cp",
+                "--token=k3s-cluster-secret",
+                "--node-ip=10.100.0.10",
+                "--advertise-address=10.100.0.10",
+                "--tls-san=10.100.0.10",
+                "--flannel-iface=wg0",
+            ]
+        );
+    }
+
+    #[test]
+    fn multinode_agent_args_include_server_token_mesh_ip_and_flannel_iface() {
+        let spec = KubernetesWorkload {
+            enabled: true,
+            role: Some("agent".into()),
+            version: Some(DEFAULT_K3S_VERSION.into()),
+            server_url: Some("https://10.100.0.10:6443".into()),
+            token: Some("k3s-cluster-secret".into()),
+            node_ip: Some("10.100.0.11".into()),
+            flannel_iface: Some("wg0".into()),
+        };
+        let args = build_k3s_args_from_spec(
+            &spec,
+            Path::new("/var/lib/kiri/k3s"),
+            Path::new("/unused"),
+            "kiri-worker-1",
+        );
+        assert_eq!(
+            args,
+            [
+                "agent",
+                "--data-dir=/var/lib/kiri/k3s",
+                "--node-name=kiri-worker-1",
+                "--server=https://10.100.0.10:6443",
+                "--token=k3s-cluster-secret",
+                "--node-ip=10.100.0.11",
+                "--flannel-iface=wg0",
+            ]
+        );
     }
 
     #[test]
@@ -787,6 +1019,7 @@ mod tests {
             enabled: true,
             role: Some("controller".into()),
             version: None,
+            ..Default::default()
         };
         m.reconcile(&bad_role, "kiri-a", false);
         assert!(m.state.starts_with("error: "), "{}", m.state);
@@ -795,9 +1028,100 @@ mod tests {
             enabled: true,
             role: Some("agent".into()),
             version: Some("v1.31.4/../x".into()),
+            ..Default::default()
         };
         m.reconcile(&bad_version, "kiri-a", false);
         assert!(m.state.starts_with("error: "), "{}", m.state);
+    }
+
+    #[test]
+    fn reconcile_tracks_multinode_fields_and_restarts_on_change() {
+        let dir = TempDir::new("multinode-reconcile");
+        let mut m = K3sManager::new(dir.0.clone(), "kiri-w1".into());
+        let cached_bin = binary_path_for(&dir.0, DEFAULT_K3S_VERSION);
+        fs::create_dir_all(cached_bin.parent().unwrap()).unwrap();
+        fs::write(&cached_bin, b"fake-k3s").unwrap();
+
+        let base = KubernetesWorkload {
+            enabled: true,
+            role: Some("agent".into()),
+            version: Some(DEFAULT_K3S_VERSION.into()),
+            server_url: Some("https://10.100.0.10:6443".into()),
+            token: Some("tok-1".into()),
+            node_ip: Some("10.100.0.11".into()),
+            flannel_iface: Some("wg0".into()),
+        };
+
+        m.reconcile(&base, "kiri-w1", false);
+        assert_eq!(m.server_url.as_deref(), Some("https://10.100.0.10:6443"));
+        assert_eq!(m.token.as_deref(), Some("tok-1"));
+        assert_eq!(m.node_ip.as_deref(), Some("10.100.0.11"));
+        assert_eq!(m.flannel_iface.as_deref(), Some("wg0"));
+
+        // Simulate a running child process and confirm unchanged reconcile keeps it alive,
+        // while modifying any multi-node field stops the old child to trigger a restart.
+        let spawn_dummy = || {
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn /bin/sleep")
+        };
+
+        let child = spawn_dummy();
+        let pid = child.id();
+        m.pid = Some(pid);
+        m.child = Some(child);
+        m.state = "running".into();
+
+        // Identical spec must NOT restart the running child.
+        m.reconcile(&base, "kiri-w1", true);
+        assert_eq!(m.pid, Some(pid));
+        assert!(m.child.is_some());
+
+        // Changing any multi-node field must stop the running child and attempt restart.
+        let mut changed_variants = vec![
+            {
+                let mut s = base.clone();
+                s.server_url = Some("https://10.100.0.20:6443".into());
+                s
+            },
+            {
+                let mut s = base.clone();
+                s.token = Some("tok-2".into());
+                s
+            },
+            {
+                let mut s = base.clone();
+                s.node_ip = Some("10.100.0.12".into());
+                s
+            },
+            {
+                let mut s = base.clone();
+                s.flannel_iface = Some("eth0".into());
+                s
+            },
+        ];
+
+        for variant in changed_variants.drain(..) {
+            if m.child.is_none() {
+                let c = spawn_dummy();
+                m.pid = Some(c.id());
+                m.child = Some(c);
+                m.state = "running".into();
+            }
+            let old_pid = m.pid;
+            m.reconcile(&variant, "kiri-w1", true);
+            assert_ne!(m.pid, old_pid, "expected running child to be restarted on spec change");
+            // Reset back to base before testing the next single-field change.
+            m.reconcile(&base, "kiri-w1", false);
+        }
+
+        // Disabling clears stored multi-node fields.
+        m.reconcile(&KubernetesWorkload::default(), "kiri-w1", false);
+        assert_eq!(m.server_url, None);
+        assert_eq!(m.token, None);
+        assert_eq!(m.node_ip, None);
+        assert_eq!(m.flannel_iface, None);
     }
 
     #[test]

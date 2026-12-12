@@ -1,6 +1,7 @@
 //! Transport-agnostic framed control protocol between `kiri-initd` (PID 1) and clients
 //! (`kiri-node` CLI, Kiri Deck, and Kiri Cloud). Works over Unix sockets, vsock, or mTLS/TCP.
 
+pub mod fleet;
 pub mod rbac;
 pub mod tls;
 
@@ -90,6 +91,7 @@ pub struct NodeStatus {
     pub workloads: Vec<WorkloadStatus>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Request {
@@ -131,6 +133,7 @@ pub enum Request {
     Reboot,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Response {

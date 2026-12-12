@@ -1,0 +1,1491 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kiri Linux Fleet Console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+:root{
+  --bg:#0F1419;--bg-alt:#131920;--surface:#171E26;--surface-2:#1D252E;--ink:#F6F2EA;--text-2:#C9CDD2;--muted:#9AA3AE;
+  --line:#26303A;--line-strong:#34404C;--ok:#4cc38a;--ok-wash:#11291f;--warn:#e8b04a;--warn-wash:#2a2312;--bad:#f07b6c;--bad-wash:#2c1714;
+  --f-text:"Instrument Sans",system-ui,sans-serif;--f-mono:"JetBrains Mono",ui-monospace,monospace;--r:6px;--r-s:4px;
+  --ember:#E0B420;--kiri-eyes:#0F1419;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text-2);font:14px/1.5 var(--f-text);min-height:100vh}
+a{color:var(--ink)}
+button{font:inherit;cursor:pointer}
+code,.mono{font-family:var(--f-mono);font-size:12.5px}
+.btn{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 14px;border-radius:6px;border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);font-weight:600;font-size:12.5px;white-space:nowrap;box-shadow:inset 0 1px 0 rgb(255 255 255 / .07),0 1px 0 rgb(0 0 0 / .4)}
+.btn:hover{background:var(--surface-2)}
+.btn:active{transform:translateY(1px);box-shadow:none}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn-p{background:#2F6FEB;color:#fff;border-color:color-mix(in srgb,#2F6FEB 78%,#000);box-shadow:inset 0 1px 0 rgb(255 255 255 / .35),0 1px 0 rgb(0 0 0 / .45)}
+.btn-p:hover{background:#4580F0}
+.btn-s{height:28px;padding:0 11px;font-size:12px}
+.btn-d{color:var(--bad);border-color:#5a2c27}
+.btn svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.6}
+.app{display:grid;grid-template-columns:224px 1fr;min-height:100vh;max-width:1440px;margin:0 auto;border-left:1px solid var(--line);border-right:1px solid var(--line)}
+.side{border-right:1px solid var(--line);background:var(--bg-alt);padding:16px 12px;display:flex;flex-direction:column;gap:2px}
+.brand{display:flex;align-items:center;gap:9px;padding:4px 8px 16px;color:var(--ink);font-weight:600;font-size:14px}
+.brand svg{width:24px;height:24px;flex:none}
+.brand small{display:block;font:400 10.5px/1.2 var(--f-mono);letter-spacing:.06em;color:var(--muted);text-transform:uppercase;margin-top:2px}
+.side .grp{font:500 10.5px/1 var(--f-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);padding:14px 10px 6px}
+.side button{display:flex;align-items:center;gap:10px;width:100%;text-align:left;border:0;background:transparent;color:var(--text-2);padding:7px 10px;border-radius:var(--r-s);font-size:13.5px}
+.side button svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.5;flex:none}
+.side button:hover{background:var(--surface);color:var(--ink)}
+.side button.on{background:var(--surface-2);color:var(--ink)}
+.side .n{margin-left:auto;font:600 10.5px/1 var(--f-mono);padding:3px 6px;border-radius:999px;background:var(--warn-wash);color:var(--warn)}
+.side .foot{margin-top:auto;border-top:1px solid var(--line);padding:16px 12px 0;font-size:12.5px;color:var(--muted)}
+.side .foot b{color:var(--ink);font-weight:500;display:block}
+.chev2{width:14px;height:14px;fill:none;stroke:var(--muted);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.av{width:32px;height:32px;border-radius:50%;flex:none;box-shadow:0 0 0 1px rgb(255 255 255 / .12)}
+.side .foot.me{display:flex;align-items:center;gap:10px;width:100%;text-align:left;border:0;border-top:1px solid var(--line);background:none;color:var(--muted);font-size:12px;padding:14px 8px 4px;cursor:pointer;border-radius:0}
+.side .foot.me:hover{background:none}
+.side .foot.me:hover b{text-decoration:underline}
+.side .foot.me span{flex:1;min-width:0;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.side .foot.me span b{font-size:13px}
+.side .foot.me i{font-style:normal;display:block;overflow:hidden;text-overflow:ellipsis}
+.side .foot.me:hover .chev2{stroke:var(--ink)}
+main{padding:26px 32px 60px;min-width:0}
+.page{display:none}.page.on{display:block}
+.ph{display:flex;align-items:flex-start;justify-content:space-between;gap:20px;margin-bottom:22px;flex-wrap:wrap}
+.ph h2{margin:0;font-size:22px;font-weight:500;color:var(--ink);letter-spacing:-.01em}
+.ph p{margin:4px 0 0;color:var(--muted);font-size:13.5px;max-width:720px}
+.ph .acts{display:flex;gap:8px;flex-wrap:wrap}
+.crumb{font-size:12.5px;color:var(--muted);margin-bottom:6px}.crumb button{border:0;background:none;color:var(--muted);padding:0}.crumb button:hover{color:var(--ink)}
+.card{background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--r)}
+.card-h{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.card-h h3{margin:0;font-size:14px;font-weight:500;color:var(--ink)}
+.card-h span{font-size:12.5px;color:var(--muted)}
+.card-b{padding:16px}
+.grid{display:grid;gap:14px}.g4{grid-template-columns:repeat(4,minmax(0,1fr))}.g2{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:1.4fr 1fr}
+@media(max-width:980px){.app{grid-template-columns:1fr}.side{border-right:0;border-bottom:1px solid var(--line)}.g4,.g2,.g3,.wait,.ab{grid-template-columns:1fr}}
+.stat{padding:14px 16px}.stat small{display:block;font-size:12px;color:var(--muted)}.stat b{display:block;font-size:26px;font-weight:500;color:var(--ink);margin-top:4px;letter-spacing:-.01em;word-break:break-word}.stat i{font-style:normal;font-size:12.5px;color:var(--text-2)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;font:500 10.5px/1 var(--f-mono);letter-spacing:.07em;text-transform:uppercase;color:var(--muted);padding:10px 14px;border-bottom:1px solid var(--line)}
+td{padding:11px 14px;border-bottom:1px solid var(--line);vertical-align:middle;color:var(--text-2)}
+tr:last-child td{border-bottom:0}
+tr.click{cursor:pointer}tr.click:hover td{background:var(--surface-2)}
+td b{color:var(--ink);font-weight:500}
+.st{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;white-space:nowrap}
+.st::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.st.ok{color:var(--ok)}.st.warn{color:var(--warn)}.st.bad{color:var(--bad)}.st.off{color:var(--muted)}
+.tag{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:var(--r-s);border:1px solid var(--line-strong);font:500 11px/1 var(--f-mono);color:var(--text-2);white-space:nowrap;margin-right:4px}
+.slots{display:inline-flex;gap:3px}.slots span{font:600 10px/1 var(--f-mono);padding:4px 5px;border-radius:3px;border:1px solid var(--line-strong);color:var(--muted)}.slots span.run{border-color:var(--ink);color:var(--ink)}
+.muted{color:var(--muted)}
+.note{font-size:12.5px;color:var(--muted);margin-top:10px}
+.wait{display:grid;grid-template-columns:1fr 310px;gap:0}
+.wait-row{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--line);cursor:pointer}
+.wait-row:last-child{border-bottom:0}
+.wait-row.sel{background:var(--surface-2)}
+.wait-row .who{flex:1;min-width:0}.wait-row .who b{color:var(--ink);font-weight:500}.wait-row .who small{display:block;color:var(--muted);font-size:12px}
+.code{font:600 15px/1 var(--f-mono);letter-spacing:.12em;color:var(--ink);padding:7px 10px;border:1px dashed var(--line-strong);border-radius:var(--r-s)}
+.tty{background:#05080b;border-left:1px solid var(--line);padding:14px 16px;font:12px/1.65 var(--f-mono);color:#b9c2cc;white-space:pre-wrap;word-break:break-word}
+.tty .h{color:#fff}.tty .g{color:var(--ok)}.tty .c{color:#fff;letter-spacing:.12em;font-weight:600}
+.form{display:grid;gap:18px}
+.f label,.f .lbl{display:block;font-size:12.5px;color:var(--ink);font-weight:500;margin-bottom:7px}
+.f .help{font-size:12px;color:var(--muted);margin-top:5px}
+.seg{display:flex;flex-wrap:wrap;gap:6px}
+.seg button{border:1px solid var(--line-strong);background:transparent;color:var(--text-2);border-radius:var(--r);padding:8px 12px;font-size:13px;text-align:left;min-width:120px}
+.seg button small{display:block;font-size:11.5px;color:var(--muted)}
+.seg button.on{border-color:var(--ink);color:var(--ink);background:var(--surface-2)}
+.inp,textarea.inp{height:32px;width:100%;max-width:420px;background:var(--bg);border:1px solid var(--line-strong);border-radius:var(--r);color:var(--ink);padding:0 10px;font:13px var(--f-text)}
+textarea.inp{height:auto;max-width:none;padding:10px 12px;font:12px/1.6 var(--f-mono)}
+.chk{display:flex;flex-wrap:wrap;gap:8px}
+.chk label{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:var(--r);padding:6px 10px;font-size:12.5px;color:var(--text-2);font-weight:400;margin:0;cursor:pointer}
+.chk input{accent-color:#2F6FEB}
+pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radius:var(--r-s);padding:10px 12px;font:12px/1.6 var(--f-mono);color:var(--text-2);overflow:auto;white-space:pre-wrap;word-break:break-all}
+.role{display:inline-flex;border:1px solid var(--line-strong);border-radius:var(--r-s);overflow:hidden}
+.role button{border:0;background:transparent;color:var(--muted);font:600 11px/1 var(--f-mono);padding:6px 9px}
+.role button.on{background:#2F6FEB;color:#fff}
+.ro{display:grid;gap:10px}
+.ro-row{display:grid;grid-template-columns:150px 1fr 240px;gap:14px;align-items:center;font-size:13px}
+.bar{height:6px;border-radius:3px;background:var(--surface-2);overflow:hidden}.bar i{display:block;height:100%;background:var(--ink)}
+.bar.bad i{background:var(--bad)}.bar.ok i{background:var(--ok)}.bar.warn i{background:var(--warn)}
+.ev{display:flex;gap:12px;padding:10px 16px;border-bottom:1px solid var(--line);font-size:13px}
+.ev:last-child{border-bottom:0}
+.ev time{font:12px var(--f-mono);color:var(--muted);flex:none;width:72px}
+.ev b{color:var(--ink);font-weight:500}
+.scrim{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;z-index:50}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(580px,100vw);background:var(--bg);border-left:1px solid var(--line-strong);z-index:51;transform:translateX(100%);transition:transform .16s ease;overflow:auto}
+.drawer.on{transform:none}.scrim.on{display:block}
+.modal{position:fixed;left:50%;top:50%;width:min(520px,calc(100vw - 32px));max-height:calc(100vh - 48px);overflow:auto;background:var(--bg);border:1px solid var(--line-strong);border-radius:var(--r);z-index:52;transform:translate(-50%,-48%);opacity:0;pointer-events:none;transition:opacity .14s ease,transform .14s ease;box-shadow:0 18px 60px rgb(0 0 0 / .55)}
+.modal.on{opacity:1;pointer-events:auto;transform:translate(-50%,-50%)}
+.modal .dh{display:flex;justify-content:space-between;align-items:flex-start;padding:18px 20px;border-bottom:1px solid var(--line)}
+.modal .dh h3{margin:0;font-size:17px;font-weight:500;color:var(--ink)}
+.modal .db{padding:18px 20px;display:grid;gap:16px}
+.modal.wide{width:min(680px,calc(100vw - 32px))}
+.btn:disabled:hover{background:var(--surface)}
+.drawer .dh{display:flex;justify-content:space-between;align-items:flex-start;padding:20px 22px;border-bottom:1px solid var(--line)}
+.drawer .dh h3{margin:0;font-size:18px;font-weight:500;color:var(--ink)}
+.drawer .db{padding:18px 22px;display:grid;gap:16px}
+.x{border:0;background:none;color:var(--muted);font-size:20px;line-height:1}
+.ab{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.ab div{border:1px solid var(--line-strong);border-radius:var(--r);padding:12px}
+.ab div.run{border-color:var(--ink)}
+.ab small{display:block;font:500 10.5px/1 var(--f-mono);letter-spacing:.07em;color:var(--muted);text-transform:uppercase;margin-bottom:6px}
+.ab b{color:var(--ink);font-weight:500}
+.kv{display:grid;grid-template-columns:130px 1fr;gap:8px 12px;font-size:13px}.kv dt{color:var(--muted)}.kv dd{margin:0;color:var(--ink);word-break:break-all}
+.banner{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 16px;border:1px solid #5a2c27;background:var(--bad-wash);border-radius:var(--r);font-size:13px;color:var(--text-2);margin-bottom:14px}
+.banner b{color:var(--bad);font-weight:500}
+.okb{border-color:#1f4a39;background:var(--ok-wash)}.okb b{color:var(--ok)}
+.warnb{border-color:#5b481b;background:var(--warn-wash)}.warnb b{color:var(--warn)}
+.auth-box{max-width:480px;margin:70px auto;background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--r);padding:24px}
+.auth-box h2{margin:0 0 6px;font-size:19px;font-weight:500;color:var(--ink)}
+.toast{position:fixed;right:20px;bottom:20px;z-index:90;background:var(--surface-2);border:1px solid var(--line-strong);color:var(--ink);padding:10px 14px;border-radius:var(--r);font-size:13px;display:none}
+.toast.on{display:block}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="kl" viewBox="0 0 64 64"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></symbol>
+  <symbol id="i-media" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.5"/></symbol>
+  <symbol id="i-mach" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="6" rx="1.5"/><rect x="3.5" y="14" width="17" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></symbol>
+  <symbol id="i-clus" viewBox="0 0 24 24"><circle cx="12" cy="5.5" r="2.5"/><circle cx="5.5" cy="17.5" r="2.5"/><circle cx="18.5" cy="17.5" r="2.5"/><path d="M10.8 7.7L6.7 15.3M13.2 7.7l4.1 7.6M8 17.5h8"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+  <symbol id="i-ppl" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5M16 4.8a3.5 3.5 0 0 1 0 6.4M18.5 14.8c1.6.8 2.6 2.5 3 5.2"/></symbol>
+  <symbol id="i-log" viewBox="0 0 24 24"><path d="M6 3.5h9l3.5 3.5v13.5H6z"/><path d="M9 11h7M9 14.5h7M9 18h4"/></symbol>
+  <symbol id="i-set" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7"/></symbol>
+  <symbol id="i-dl" viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l2.5 2.5"/></symbol>
+</svg>
+
+<div id="auth-gate" style="display:none;padding:24px">
+  <div class="auth-box">
+    <div class="brand" style="padding:0 0 16px"><svg aria-hidden="true"><use href="#kl"/></svg><span>Kiri Linux<small>Fleet console</small></span></div>
+    <h2>Connect to Kiri Fleet</h2>
+    <p class="note" style="margin:0 0 16px">Paste the admin bearer token printed at startup or stored in <code class="mono">admin.token</code>. Your browser sends it only to this controller over TLS.</p>
+    <div id="auth-err" class="banner" style="display:none"></div>
+    <form id="auth-form" class="form" style="gap:12px">
+      <div class="f">
+        <label for="auth-tok">Admin token</label>
+        <input id="auth-tok" class="inp mono" type="password" placeholder="kfa_..." autocomplete="off" required>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button type="submit" class="btn btn-p">Connect</button>
+        <span class="muted mono" style="font-size:11.5px" id="auth-url"></span>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="app" id="app-shell">
+  <aside class="side">
+    <div class="brand"><svg aria-hidden="true"><use href="#kl"/></svg><span>Kiri Linux<small>Fleet console</small></span></div>
+    <button data-go="home"><svg><use href="#i-home"/></svg>Home</button>
+    <div class="grp">Fleet</div>
+    <button data-go="machines"><svg><use href="#i-mach"/></svg>Machines<span class="n" id="wait-n" style="display:none">0</span></button>
+    <button data-go="clusters"><svg><use href="#i-clus"/></svg>Clusters</button>
+    <button data-go="media"><svg><use href="#i-media"/></svg>Install images</button>
+    <button data-go="upgrades"><svg><use href="#i-up"/></svg>Upgrades</button>
+    <div class="grp">Team</div>
+    <button data-go="access"><svg><use href="#i-ppl"/></svg>People and access</button>
+    <button data-go="audit"><svg><use href="#i-log"/></svg>Audit log</button>
+    <button data-go="settings"><svg><use href="#i-set"/></svg>Settings</button>
+    <button class="foot me" type="button" id="side-account" aria-haspopup="dialog" aria-label="Connection and admin token"><svg class="av" viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="avg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3B6FD8"/><stop offset="1" stop-color="#7A5BD6"/></linearGradient><clipPath id="avc"><circle cx="16" cy="16" r="16"/></clipPath></defs><circle cx="16" cy="16" r="16" fill="url(#avg)"/><g clip-path="url(#avc)" fill="#F3E3D3"><circle cx="16" cy="12.5" r="5.6"/><path d="M5 31c.8-6.4 5.2-10 11-10s10.2 3.6 11 10z"/></g><path d="M10.6 11.6c.2-4 2.6-6.2 5.6-6.2 3.3 0 5.6 2.2 5.4 6.4-.9-1.6-2.6-2.6-5.4-2.9-2.2-.2-4.3.7-5.6 2.7z" fill="#2B2118"/></svg><span><b>Operator</b><i id="side-role">Admin · Kiri Fleet</i></span><svg class="chev2" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 9l4-4 4 4M8 15l4 4 4-4"/></svg></button>
+  </aside>
+
+  <main>
+    <div id="global-err" class="banner" style="display:none"></div>
+
+    <!-- HOME -->
+    <section class="page" id="p-home">
+      <div class="ph">
+        <div><h2 id="home-title">Fleet</h2><p>Every Kiri Linux machine your team runs, and the clusters they form.</p></div>
+        <div class="acts">
+          <button class="btn" data-go="create"><svg><use href="#i-plus"/></svg>Create cluster</button>
+          <button class="btn btn-p" data-go="media"><svg><use href="#i-dl"/></svg>Make an install image</button>
+        </div>
+      </div>
+      <div class="grid g4" id="home-stats"></div>
+      <div class="grid g3" style="margin-top:14px">
+        <div class="card" id="home-needs"></div>
+        <div class="card" id="home-reach"></div>
+      </div>
+    </section>
+
+    <!-- INSTALL IMAGES / JOIN TOKENS -->
+    <section class="page" id="p-media">
+      <div class="ph"><div><h2>Make an install image</h2><p>Mint a CA-pinned join token and boot arguments. Any machine that boots with them calls home and waits for approval.</p></div></div>
+      <div class="grid g3">
+        <div class="card"><div class="card-b form">
+          <div class="f"><span class="lbl">Boot from</span><div class="seg" data-seg id="media-boot">
+            <button type="button" class="on" data-val="iso">USB or ISO<small>Bare metal, Proxmox, VMware</small></button>
+            <button type="button" data-val="pxe">Network (PXE)<small>Racks, many at once</small></button>
+            <button type="button" data-val="cloud">Cloud image<small>Hetzner, AWS, GCP</small></button>
+            <button type="button" data-val="disk">Disk image<small>qcow2, raw</small></button>
+          </div></div>
+          <div class="f"><span class="lbl">Processor</span><div class="seg" data-seg id="media-arch"><button type="button" class="on" data-val="x86_64">x86_64</button><button type="button" data-val="arm64">arm64</button></div></div>
+          <div class="f"><label for="tok-label">Token label</label><input id="tok-label" class="inp" value="Install image" placeholder="e.g. Rack 2 bare metal"></div>
+          <div class="f"><label for="tok-labels">Labels for machines that boot from it</label><input id="tok-labels" class="inp" value="site=ams, rack=2" placeholder="key=value, key2=value2"><div class="help">Use them to pick machines when you build a cluster.</div></div>
+          <div class="f" style="display:flex;gap:14px;flex-wrap:wrap">
+            <div><label for="tok-uses">Max uses</label><input id="tok-uses" class="inp" type="number" min="1" max="1000" value="10" style="width:120px"></div>
+            <div><label for="tok-ttl">Valid for (seconds)</label><input id="tok-ttl" class="inp" type="number" min="60" max="2592000" value="3600" style="width:150px"></div>
+          </div>
+          <div class="f"><div class="chk"><label><input type="checkbox" id="tok-auto">Auto-approve machines booting with this token</label></div></div>
+          <div><button class="btn btn-p" id="btn-mint-token"><svg><use href="#i-key"/></svg>Mint join token &amp; build args</button></div>
+        </div></div>
+        <div class="card">
+          <div class="card-h"><h3>Kernel arguments &amp; CA pin</h3><span id="mint-meta">ready</span></div>
+          <div class="card-b" style="display:grid;gap:12px" id="mint-out">
+            <p class="note" style="margin:0">Click "Mint join token &amp; build args" to generate a single-view <code class="mono">kjt_</code> token hashed with SHA-256 on the controller.</p>
+            <div><div class="lbl" style="font-size:12.5px;color:var(--ink);margin-bottom:6px">Controller CA pin</div>
+            <pre class="snip" id="media-ca-preview"></pre></div>
+            <button class="btn" data-go="machines">Next: review booting machines</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- MACHINES -->
+    <section class="page" id="p-machines">
+      <div class="ph">
+        <div><h2>Machines</h2><p>Machines that booted with a join token. New ones wait here until someone checks the pairing code and approves them.</p></div>
+        <div class="acts"><button class="btn" data-go="media"><svg><use href="#i-dl"/></svg>Install image</button></div>
+      </div>
+      <div class="card" id="waitcard"></div>
+      <div class="card" style="margin-top:14px">
+        <div class="card-h"><h3>All machines</h3><span id="mcount">0</span></div>
+        <div style="overflow:auto">
+          <table><thead><tr><th>Machine</th><th>Status</th><th>Cluster</th><th>Kiri Linux</th><th>Copies</th><th>Size</th><th>Mesh IP</th><th>Labels</th><th>Seen</th></tr></thead>
+          <tbody id="mrows"></tbody></table>
+        </div>
+      </div>
+    </section>
+
+    <!-- CLUSTERS LIST -->
+    <section class="page" id="p-clusters">
+      <div class="ph">
+        <div><h2>Clusters</h2><p>Groups of machines wired into a private WireGuard Kiri Mesh. With or without Kubernetes.</p></div>
+        <div class="acts"><button class="btn btn-p" data-go="create"><svg><use href="#i-plus"/></svg>Create cluster</button></div>
+      </div>
+      <div class="card" style="overflow:auto">
+        <table><thead><tr><th>Cluster</th><th>Health</th><th>Machines</th><th>Runs</th><th>Kiri Linux</th><th>Kubernetes</th><th>Upgrade</th></tr></thead>
+        <tbody id="crows"></tbody></table>
+      </div>
+    </section>
+
+    <!-- CREATE CLUSTER -->
+    <section class="page" id="p-create">
+      <div class="crumb"><button data-go="clusters">Clusters</button> / Create</div>
+      <div class="ph"><div><h2>Create a cluster</h2><p>Pick free machines and what they run. The controller compiles signed configs and distributes cluster-scoped WireGuard mesh peers.</p></div></div>
+      <div id="create-err" class="banner" style="display:none"></div>
+      <div class="grid g3">
+        <div class="card"><div class="card-b form">
+          <div class="f"><label for="cn">Name</label><input id="cn" class="inp" value="prod-edge" placeholder="prod-edge"></div>
+          <div class="f"><span class="lbl">Runs</span><div class="chk">
+            <label><input type="checkbox" id="c-cont" checked>Containers</label>
+            <label><input type="checkbox" id="c-k3s" checked>Kubernetes (k3s)</label>
+          </div></div>
+          <div class="f" id="c-k3s-ver-wrap"><label for="c-k3s-ver">k3s version</label><input id="c-k3s-ver" class="inp mono" value="v1.31.4+k3s1"></div>
+          <div class="f"><span class="lbl">Free machines</span>
+            <div style="overflow:auto;border:1px solid var(--line);border-radius:var(--r)">
+              <table><thead><tr><th>Machine</th><th>Size</th><th>Labels</th><th>Role</th></tr></thead>
+              <tbody id="create-mrows"></tbody></table>
+            </div>
+            <div class="help">One control plane works for trying it out. Use three for anything that must stay up.</div>
+          </div>
+          <div class="f"><span class="lbl">If an upgrade or change fails</span><div class="seg" data-seg id="c-rollback">
+            <button type="button" class="on" data-val="90">Roll back in 90 s<small>Default watchdog timeout</small></button>
+            <button type="button" data-val="180">Roll back in 180 s<small>Slower hardware / cold pulls</small></button>
+          </div></div>
+          <div style="display:flex;gap:8px">
+            <button class="btn btn-p" id="btn-create-cluster">Create cluster</button>
+            <button class="btn" data-go="clusters">Cancel</button>
+          </div>
+        </div></div>
+        <div class="card"><div class="card-h"><h3>What will happen</h3><span>dry run</span></div><div class="card-b">
+          <pre class="snip" id="create-preview"></pre>
+          <p class="note">Cluster peers are strictly scoped: machines in this cluster never see WireGuard peers from other clusters.</p>
+        </div></div>
+      </div>
+    </section>
+
+    <!-- CLUSTER DETAIL -->
+    <section class="page" id="p-cluster">
+      <div id="cluster-detail-body"></div>
+    </section>
+
+    <!-- MACHINE DETAIL -->
+    <section class="page" id="p-machine">
+      <div id="machine-detail-body"></div>
+    </section>
+
+    <!-- UPGRADES -->
+    <section class="page" id="p-upgrades">
+      <div class="ph"><div><h2>Upgrades</h2><p>Canary rolling upgrades (one machine at a time, control plane first) with automatic A/B rollback protection.</p></div></div>
+      <div class="card" style="overflow:auto">
+        <table><thead><tr><th>Rollout</th><th>Cluster</th><th>Started by</th><th>Result</th><th>When</th></tr></thead>
+        <tbody id="urows"></tbody></table>
+      </div>
+    </section>
+
+    <!-- ACCESS -->
+    <section class="page" id="p-access">
+      <div class="ph"><div><h2>People and access</h2><p>Export cluster kubeconfigs and per-machine mTLS credentials signed by the Fleet CA.</p></div></div>
+      <div class="grid g2">
+        <div class="card">
+          <div class="card-h"><h3>Cluster kubeconfigs</h3></div>
+          <table><thead><tr><th>Cluster</th><th>Status</th><th>Action</th></tr></thead><tbody id="access-clusters"></tbody></table>
+        </div>
+        <div class="card">
+          <div class="card-h"><h3>Node API mTLS credentials</h3></div>
+          <table><thead><tr><th>Machine</th><th>Node API (mesh)</th><th>Action</th></tr></thead><tbody id="access-machines"></tbody></table>
+        </div>
+      </div>
+    </section>
+
+    <!-- AUDIT -->
+    <section class="page" id="p-audit">
+      <div class="ph">
+        <div><h2>Audit log</h2><p>Every join, approval, cluster change, config push, rollout, and automatic rollback, persisted to disk.</p></div>
+        <div class="acts"><button class="btn" id="btn-export-audit">Export JSON</button></div>
+      </div>
+      <div class="card" id="audit-list"></div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="page" id="p-settings">
+      <div class="ph"><div><h2>Settings</h2><p>Join tokens, Fleet CA fingerprint, and controller session settings.</p></div></div>
+      <div class="grid g2">
+        <div class="card">
+          <div class="card-h"><h3>Join tokens</h3><button class="btn btn-s" data-go="media">New token</button></div>
+          <div style="overflow:auto">
+            <table><thead><tr><th>Token</th><th>Label</th><th>Uses</th><th>Status</th><th></th></tr></thead>
+            <tbody id="token-rows"></tbody></table>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h3>Controller identity</h3></div>
+          <div class="card-b" style="font-size:13px">
+            <dl class="kv" id="settings-info"></dl>
+            <div style="margin-top:16px;display:flex;gap:8px">
+              <button class="btn btn-s btn-d" id="btn-sign-out">Disconnect token</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer">
+  <div class="dh"><h3 id="drawer-title">Details</h3><button class="x" id="drawer-close" aria-label="Close">&times;</button></div>
+  <div class="db" id="drawer-body"></div>
+</aside>
+<div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="dh"><h3 id="modal-title">Details</h3><button class="x" id="modal-close" aria-label="Close">&times;</button></div>
+  <div class="db" id="modal-body"></div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const BOOT_CONTROLLER_URL = __KIRI_CONTROLLER_URL__;
+const BOOT_CA_FP = __KIRI_CA_FINGERPRINT__;
+
+const state = {
+  token: "",
+  page: "home",
+  selectedMachineId: null,
+  selectedClusterName: null,
+  selectedPendingId: null,
+  overview: null,
+  machines: [],
+  clusters: [],
+  tokens: [],
+  audit: [],
+  createRoles: {},
+  lastMinted: null,
+  lastSig: "",
+  pollTimer: null
+};
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("on");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("on"), 3000);
+}
+
+function fmtMem(kib) {
+  if (!kib) return "0 GB";
+  const gb = kib / (1024 * 1024);
+  return gb >= 1 ? gb.toFixed(gb >= 10 ? 0 : 1) + " GB" : Math.round(kib / 1024) + " MB";
+}
+
+function fmtAgo(epoch) {
+  if (!epoch) return "never";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - epoch);
+  if (diff < 15) return "now";
+  if (diff < 60) return diff + "s ago";
+  if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+  if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+  return Math.floor(diff / 86400) + "d ago";
+}
+
+function fmtClock(epoch) {
+  if (!epoch) return "--:--";
+  const d = new Date(epoch * 1000);
+  const t = d.toTimeString().slice(0, 8);
+  if (d.toDateString() === new Date().toDateString()) return t;
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " + t.slice(0, 5);
+}
+
+function statusPill(st) {
+  switch (st) {
+    case "running": return '<span class="st ok">Running</span>';
+    case "free": return '<span class="st ok">Free</span>';
+    case "pending": return '<span class="st warn">Waiting</span>';
+    case "upgrading": return '<span class="st warn">Upgrading</span>';
+    case "rolled-back": return '<span class="st bad">Rolled back</span>';
+    case "revoked": return '<span class="st bad">Revoked</span>';
+    default: return '<span class="st off">Offline</span>';
+  }
+}
+
+const DEFAULT_MESH_CIDR = "100.88.0.0/16";
+const DEFAULT_IMAGE = "Kiri Linux 0.2.0";
+
+// "Kiri Linux 0.2.0" -> "0.2.0"; OCI style "ghcr.io/kiri/linux:0.2.0" -> "0.2.0".
+function shortImage(img) {
+  if (!img) return "unknown";
+  const m = String(img).match(/^Kiri Linux\s+(.+)$/i);
+  if (m) return m[1];
+  const idx = img.lastIndexOf(":");
+  return idx > 0 ? img.slice(idx + 1) : img;
+}
+
+// Suggest the next patch version for the upgrade modal ("Kiri Linux 0.2.0" -> "Kiri Linux 0.2.1").
+function nextImage(img) {
+  const base = img || DEFAULT_IMAGE;
+  const m = base.match(/^(.*?)(\d+)\.(\d+)\.(\d+)(.*)$/);
+  if (!m) return "Kiri Linux 0.2.1";
+  return m[1] + m[2] + "." + m[3] + "." + (parseInt(m[4], 10) + 1) + m[5];
+}
+
+function meshCidr() {
+  return (state.overview && state.overview.mesh_cidr) || DEFAULT_MESH_CIDR;
+}
+
+function meshPrefix() {
+  const p = meshCidr().split("/")[1];
+  return p || "16";
+}
+
+function fleetLabel() {
+  return (state.overview && state.overview.fleet_name) || "Kiri Fleet";
+}
+
+function downloadFile(name, text) {
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 500);
+}
+
+function openDrawer(title, html) {
+  document.getElementById("modal").classList.remove("on");
+  document.getElementById("drawer-title").textContent = title;
+  document.getElementById("drawer-body").innerHTML = html;
+  document.getElementById("scrim").classList.add("on");
+  document.getElementById("drawer").classList.add("on");
+}
+
+function closeDrawer() {
+  document.getElementById("drawer").classList.remove("on");
+  if (!document.getElementById("modal").classList.contains("on")) {
+    document.getElementById("scrim").classList.remove("on");
+  }
+}
+
+function openModal(title, html, wide) {
+  closeDrawer();
+  document.getElementById("modal-title").textContent = title;
+  document.getElementById("modal-body").innerHTML = html;
+  document.getElementById("modal").classList.toggle("wide", !!wide);
+  document.getElementById("scrim").classList.add("on");
+  document.getElementById("modal").classList.add("on");
+}
+
+function closeModal() {
+  document.getElementById("modal").classList.remove("on");
+  if (!document.getElementById("drawer").classList.contains("on")) {
+    document.getElementById("scrim").classList.remove("on");
+  }
+}
+
+function closeOverlays() { closeDrawer(); closeModal(); }
+
+document.getElementById("scrim").addEventListener("click", closeOverlays);
+document.getElementById("drawer-close").addEventListener("click", closeDrawer);
+document.getElementById("modal-close").addEventListener("click", closeModal);
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeOverlays(); });
+
+async function api(method, path, body) {
+  const headers = { "Authorization": "Bearer " + state.token };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const resp = await fetch(path, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined
+  });
+  if (resp.status === 401) {
+    showAuthGate("Session token missing or rejected by controller (401).");
+    throw new Error("unauthorized");
+  }
+  const ct = resp.headers.get("content-type") || "";
+  const data = ct.includes("application/json") ? await resp.json() : await resp.text();
+  if (!resp.ok) {
+    const msg = (data && data.error) ? data.error : (typeof data === "string" ? data : "HTTP " + resp.status);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function showAuthGate(errMsg) {
+  if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+  document.getElementById("app-shell").style.display = "none";
+  document.getElementById("auth-gate").style.display = "block";
+  document.getElementById("auth-url").textContent = BOOT_CONTROLLER_URL;
+  const errEl = document.getElementById("auth-err");
+  if (errMsg) {
+    errEl.textContent = errMsg;
+    errEl.style.display = "flex";
+  } else {
+    errEl.style.display = "none";
+  }
+}
+
+function hideAuthGate() {
+  document.getElementById("auth-gate").style.display = "none";
+  document.getElementById("app-shell").style.display = "grid";
+}
+
+const PAGES = ["home", "media", "machines", "clusters", "create", "cluster", "machine", "upgrades", "access", "audit", "settings"];
+
+function go(id) {
+  if (!PAGES.includes(id)) id = "home";
+  state.page = id;
+  document.querySelectorAll(".page").forEach(p => p.classList.toggle("on", p.id === "p-" + id));
+  document.querySelectorAll(".side button[data-go]").forEach(b => {
+    const g = b.dataset.go;
+    b.classList.toggle("on", g === id || ((id === "create" || id === "cluster") && g === "clusters") || (id === "machine" && g === "machines"));
+  });
+  if (location.hash !== "#" + id) history.replaceState(null, "", "#" + id);
+  renderCurrent();
+  window.scrollTo({ top: 0 });
+}
+
+async function refreshAll(force) {
+  if (!state.token) return;
+  try {
+    const [overview, machines, clusters, tokens, audit] = await Promise.all([
+      api("GET", "/api/v1/overview"),
+      api("GET", "/api/v1/machines"),
+      api("GET", "/api/v1/clusters"),
+      api("GET", "/api/v1/tokens"),
+      api("GET", "/api/v1/audit")
+    ]);
+    const sig = JSON.stringify([overview, machines, clusters, tokens, audit]);
+    const changed = sig !== state.lastSig;
+    state.lastSig = sig;
+    state.overview = overview;
+    state.machines = machines;
+    state.clusters = clusters;
+    state.tokens = tokens;
+    state.audit = audit;
+    document.getElementById("global-err").style.display = "none";
+    renderChrome();
+    if (changed || force) renderCurrent();
+  } catch (err) {
+    if (err.message !== "unauthorized") {
+      const ge = document.getElementById("global-err");
+      ge.innerHTML = "<b>Sync error.</b><span>" + esc(err.message) + "</span>";
+      ge.style.display = "flex";
+    }
+  }
+}
+
+function renderChrome() {
+  const ov = state.overview;
+  if (!ov) return;
+  document.getElementById("side-role").textContent = "Admin · " + ov.fleet_name;
+  const badge = document.getElementById("wait-n");
+  if (ov.pending_machines > 0) {
+    badge.textContent = String(ov.pending_machines);
+    badge.style.display = "inline-block";
+  } else {
+    badge.style.display = "none";
+  }
+}
+
+function renderCurrent() {
+  if (!state.overview) return;
+  switch (state.page) {
+    case "home": renderHome(); break;
+    case "media": renderMedia(); break;
+    case "machines": renderMachines(); break;
+    case "clusters": renderClusters(); break;
+    case "create": renderCreate(); break;
+    case "cluster": renderClusterDetail(); break;
+    case "machine": renderMachineDetail(); break;
+    case "upgrades": renderUpgrades(); break;
+    case "access": renderAccess(); break;
+    case "audit": renderAudit(); break;
+    case "settings": renderSettings(); break;
+  }
+}
+
+function renderHome() {
+  const ov = state.overview;
+  document.getElementById("home-title").textContent = ov.fleet_name;
+  const clusterNames = state.clusters.map(c => c.name).join(", ") || "none yet";
+  const rolloutSummary = ov.paused_rollouts > 0
+    ? ov.paused_rollouts + " rollout paused"
+    : ov.active_rollouts > 0
+      ? ov.active_rollouts + " rollout running"
+      : "no active rollout";
+
+  document.getElementById("home-stats").innerHTML = `
+    <div class="card stat"><small>Machines</small><b>${ov.total_machines}</b><i>${ov.cluster_machines} in clusters · ${ov.free_machines} free · ${ov.pending_machines} waiting</i></div>
+    <div class="card stat"><small>Clusters</small><b>${ov.total_clusters}</b><i>${esc(clusterNames)}</i></div>
+    <div class="card stat"><small>Kiri Linux</small><b class="mono" style="font-size:20px">${esc(shortImage(ov.latest_image))}</b><i>${esc(rolloutSummary)}</i></div>
+    <div class="card stat"><small>Rolled back</small><b>${ov.rolled_back_machines}</b><i>${ov.rolled_back_machines ? "automatic A/B safety triggered" : "all nodes healthy"}</i></div>
+  `;
+
+  const needs = [];
+  if (ov.pending_machines > 0) {
+    needs.push(`<div class="ev"><time>now</time><span><b>${ov.pending_machines} machine${ov.pending_machines === 1 ? " is" : "s are"} waiting for approval.</b> Check the pairing code on each screen, then approve. <button class="btn btn-s" data-go="machines" style="margin-left:6px">Review</button></span></div>`);
+  }
+  state.machines.filter(m => m.state === "rolled-back").forEach(m => {
+    needs.push(`<div class="ev"><time>${fmtAgo(m.last_seen_epoch_secs)}</time><span><b>${esc(m.hostname)} rolled back automatically.</b> ${esc(m.rollback_reason || "Health check failed.")} <button class="btn btn-s" data-open-machine="${esc(m.id)}" style="margin-left:6px">See why</button></span></div>`);
+  });
+  state.clusters.filter(c => c.rollout && c.rollout.status === "paused").forEach(c => {
+    needs.push(`<div class="ev"><time>${fmtAgo(c.rollout.started_epoch_secs)}</time><span><b>${esc(c.name)} rollout is paused.</b> ${esc(c.rollout.pause_reason || "")} <button class="btn btn-s" data-open-cluster="${esc(c.name)}" style="margin-left:6px">Open rollout</button></span></div>`);
+  });
+
+  document.getElementById("home-needs").innerHTML = `
+    <div class="card-h"><h3>Needs you</h3><span>${needs.length}</span></div>
+    ${needs.length ? needs.join("") : '<div class="card-b muted" style="font-size:13px">Everything looks calm. Mint a join token in Install images to enroll more Kiri Linux machines.</div>'}
+  `;
+
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const activeTok = state.tokens.find(t => !t.revoked && nowSecs < t.expires_epoch_secs && (t.max_uses === 0 || t.used_count < t.max_uses));
+  document.getElementById("home-reach").innerHTML = `
+    <div class="card-h"><h3>How machines reach you</h3></div>
+    <div class="card-b" style="font-size:13px">
+      <p style="margin:0 0 10px">Each machine calls out over CA-pinned TLS. No inbound ports are required on your nodes.</p>
+      <dl class="kv">
+        <dt>Address</dt><dd class="mono">${esc(ov.controller_url)}</dd>
+        <dt>CA pin</dt><dd class="mono">${esc((ov.ca_fingerprint || "").slice(0, 16))}...${esc((ov.ca_fingerprint || "").slice(-8))}</dd>
+        <dt>Mesh CIDR</dt><dd class="mono">${esc(ov.mesh_cidr || DEFAULT_MESH_CIDR)} (WireGuard)</dd>
+        <dt>Join token</dt><dd class="mono">${activeTok ? esc(activeTok.prefix) : "none"} <button class="btn btn-s" data-go="settings" style="margin-left:6px">Manage</button></dd>
+      </dl>
+    </div>
+  `;
+}
+
+function bootHint() {
+  const boot = (document.querySelector("#media-boot button.on") || {}).dataset;
+  const arch = (document.querySelector("#media-arch button.on") || {}).dataset;
+  const how = {
+    iso: "Append them to the boot line of the Kiri Linux ISO or USB stick",
+    pxe: "Add them to the APPEND line of your PXE entry",
+    cloud: "Pass them as the kernel command line of the cloud image",
+    disk: "Add them to the kernel command line of the disk image"
+  }[boot ? boot.val : "iso"];
+  return how + " (" + (arch ? arch.val : "x86_64") + ").";
+}
+
+function renderMedia() {
+  const ov = state.overview;
+  const el = document.getElementById("media-ca-preview");
+  if (el && ov) {
+    el.textContent = "kiri.fleet=" + ov.controller_url + "\nkiri.ca_fp=" + ov.ca_fingerprint;
+  }
+  if (state.lastMinted && state.renderedMintId !== state.lastMinted.summary.id) {
+    const r = state.lastMinted;
+    state.renderedMintId = r.summary.id;
+    document.getElementById("mint-meta").textContent = r.summary.prefix;
+    document.getElementById("mint-out").innerHTML = `
+      <div class="banner okb" style="margin:0"><b>Join token minted.</b><span>Copy these kernel arguments now. Plaintext is never stored on disk.</span></div>
+      <div>
+        <div class="lbl" style="font-size:12.5px;color:var(--ink);margin-bottom:6px">Boot your Kiri Linux machine with these kernel arguments</div>
+        <pre class="snip" id="minted-cmdline">${esc(r.kernel_cmdline)}</pre>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-p" id="btn-copy-cmdline">Copy kernel args</button>
+        <button class="btn" data-go="machines">Review booting machines</button>
+      </div>
+      <p class="note" style="margin:0">${esc(bootHint())} Token ID <code class="mono">${esc(r.summary.id)}</code> · max uses ${r.summary.max_uses} · auto-approve: ${r.summary.auto_approve ? "yes" : "no"}.</p>
+    `;
+  }
+}
+
+function renderMachines() {
+  const pending = state.machines.filter(m => m.state === "pending");
+  const others = state.machines.filter(m => m.state !== "pending");
+  const waitCard = document.getElementById("waitcard");
+
+  if (!pending.length) {
+    waitCard.innerHTML = `<div class="card-h"><h3>Waiting for approval</h3><span>none</span></div>
+      <div class="card-b muted" style="font-size:13px">No machines are waiting. ${state.overview.free_machines > 0 ? 'You have free machines ready: <button class="btn btn-s" data-go="create" style="margin-left:6px">Create cluster</button>' : 'Mint a join token in <button class="btn btn-s" data-go="media" style="margin-left:6px">Install images</button> to boot a machine.'}</div>`;
+  } else {
+    if (!state.selectedPendingId || !pending.some(m => m.id === state.selectedPendingId)) {
+      state.selectedPendingId = pending[0].id;
+    }
+    const sel = pending.find(m => m.id === state.selectedPendingId) || pending[0];
+    const rowsHtml = pending.map(m => {
+      const lbls = Object.entries(m.labels || {}).map(([k, v]) => `${k}=${v}`).join(", ");
+      const meta = [m.arch || "x86_64", `${m.cpu_cores} cores`, fmtMem(m.mem_total_kib), lbls, m.lan_ip || ""].filter(Boolean).join(" · ");
+      return `<div class="wait-row ${m.id === sel.id ? "sel" : ""}" data-select-pending="${esc(m.id)}">
+        <div class="who"><b>${esc(m.hostname)}</b><small>${esc(meta)}</small></div>
+        <span class="code">${esc(m.pairing_code)}</span>
+        <button class="btn btn-s" data-reject="${esc(m.id)}">Reject</button>
+        <button class="btn btn-p btn-s" data-approve="${esc(m.id)}">Approve</button>
+      </div>`;
+    }).join("");
+
+    const ttyHtml = `<span class="h">Kiri Linux ${esc(shortImage(sel.os_image))}</span>   ${esc(sel.hostname)}
+kiri-init (PID 1)        <span class="g">ok</span>
+network  eth0 ${esc(sel.lan_ip || "dhcp")}  <span class="g">ok</span>
+fleet    ${esc(state.overview.controller_url)}
+         <span class="g">connected</span>, waiting
+
+  pairing code  <span class="c">${esc(sel.pairing_code)}</span>
+
+  Approve this machine in the
+  fleet console. Nothing runs
+  until it is approved.`;
+
+    waitCard.innerHTML = `
+      <div class="card-h"><h3>Waiting for approval</h3><span>Check that the code matches the one on the machine's screen</span></div>
+      <div class="wait"><div>${rowsHtml}</div><div class="tty">${ttyHtml}</div></div>
+    `;
+  }
+
+  document.getElementById("mcount").textContent = String(others.length);
+  const tbody = document.getElementById("mrows");
+  if (!others.length) {
+    tbody.innerHTML = '<tr><td colspan="9" class="muted">No approved machines yet.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = others.map(m => {
+    const clusterCol = m.cluster
+      ? `${esc(m.cluster)} · ${esc(m.role || "node")}`
+      : '<span class="muted">not in a cluster</span>';
+    const slots = `<span class="slots"><span class="${m.active_slot === "A" ? "run" : ""}">A</span><span class="${m.active_slot === "B" ? "run" : ""}">B</span></span>`;
+    const lbls = Object.entries(m.labels || {}).map(([k, v]) => `<span class="tag">${esc(k)}=${esc(v)}</span>`).join("") || '<span class="muted">-</span>';
+    return `<tr class="click" data-open-machine="${esc(m.id)}">
+      <td><b>${esc(m.hostname)}</b><br><span class="muted mono" style="font-size:11px">${esc(m.id)}</span></td>
+      <td>${statusPill(m.state)}</td>
+      <td>${clusterCol}</td>
+      <td class="mono">${esc(shortImage(m.os_image))}</td>
+      <td>${slots}</td>
+      <td>${m.cpu_cores} · ${fmtMem(m.mem_total_kib)}</td>
+      <td class="mono">${esc(m.mesh_ip)}</td>
+      <td>${lbls}</td>
+      <td class="muted">${fmtAgo(m.last_seen_epoch_secs)}</td>
+    </tr>`;
+  }).join("");
+}
+
+function renderClusters() {
+  const tbody = document.getElementById("crows");
+  if (!state.clusters.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="muted">No clusters yet. Click "Create cluster" to group Free machines into a private Kiri Mesh.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = state.clusters.map(c => {
+    const ro = c.rollout;
+    let health = '<span class="st ok">Healthy</span>';
+    let upText = '<span class="muted">none</span>';
+    let imgText = esc(shortImage(c.desired_image));
+    if (ro) {
+      if (ro.status === "paused") {
+        health = '<span class="st warn">Needs you</span>';
+        upText = "Paused: " + esc(ro.pause_reason || "rolled back");
+        imgText = esc(shortImage(ro.from_image)) + " → " + esc(shortImage(ro.target_image));
+      } else if (ro.status === "running") {
+        health = '<span class="st warn">Upgrading</span>';
+        const done = ro.nodes.filter(n => n.status === "done").length;
+        upText = `Running (${done}/${ro.nodes.length})`;
+        imgText = esc(shortImage(ro.from_image)) + " → " + esc(shortImage(ro.target_image));
+      } else if (ro.status === "completed") {
+        upText = "Completed";
+      } else if (ro.status === "aborted") {
+        upText = "Aborted";
+      }
+    }
+    const runs = [c.k3s_enabled ? "Kubernetes" : null, c.containers_enabled ? "Containers" : null].filter(Boolean).join(", ") || "Base OS";
+    const machSummary = `${c.control_plane.length} control plane · ${c.workers.length} worker${c.workers.length === 1 ? "" : "s"}`;
+    return `<tr class="click" data-open-cluster="${esc(c.name)}">
+      <td><b>${esc(c.name)}</b></td>
+      <td>${health}</td>
+      <td>${esc(machSummary)}</td>
+      <td>${esc(runs)}</td>
+      <td class="mono">${imgText}</td>
+      <td class="mono">${c.k3s_enabled ? "k3s " + esc(c.k3s_version) : '<span class="muted">off</span>'}</td>
+      <td>${upText}</td>
+    </tr>`;
+  }).join("");
+}
+
+function renderCreate() {
+  const free = state.machines.filter(m => m.state === "free" && !m.cluster);
+  const tbody = document.getElementById("create-mrows");
+  if (!free.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="muted">No Free machines available. Approve a pending machine first.</td></tr>';
+  } else {
+    free.forEach((m, idx) => {
+      if (!(m.id in state.createRoles)) {
+        state.createRoles[m.id] = idx === 0 ? "control-plane" : "worker";
+      }
+    });
+    tbody.innerHTML = free.map(m => {
+      const role = state.createRoles[m.id] || "out";
+      const lbls = Object.entries(m.labels || {}).map(([k, v]) => `<span class="tag">${esc(k)}=${esc(v)}</span>`).join("") || '<span class="muted">-</span>';
+      return `<tr>
+        <td><b>${esc(m.hostname)}</b><br><span class="muted mono" style="font-size:11px">${esc(m.mesh_ip)}</span></td>
+        <td>${m.cpu_cores} · ${fmtMem(m.mem_total_kib)}</td>
+        <td>${lbls}</td>
+        <td><span class="role" data-role-machine="${esc(m.id)}">
+          <button type="button" data-role="control-plane" class="${role === "control-plane" ? "on" : ""}">Control plane</button>
+          <button type="button" data-role="worker" class="${role === "worker" ? "on" : ""}">Worker</button>
+          <button type="button" data-role="out" class="${role === "out" ? "on" : ""}">Leave out</button>
+        </span></td>
+      </tr>`;
+    }).join("");
+  }
+  updateCreatePreview();
+}
+
+function updateCreatePreview() {
+  const name = (document.getElementById("cn").value || "prod-edge").trim();
+  const k3s = document.getElementById("c-k3s").checked;
+  const k3sVer = (document.getElementById("c-k3s-ver").value || "v1.31.4+k3s1").trim();
+  const free = state.machines.filter(m => m.state === "free" && !m.cluster);
+  const cps = free.filter(m => state.createRoles[m.id] === "control-plane");
+  const workers = free.filter(m => state.createRoles[m.id] === "worker");
+  const lines = [
+    `+ cluster   ${name}`,
+    `+ mesh      WireGuard peer mesh (${state.overview ? state.overview.mesh_cidr : "100.88.0.0/16"}), cluster-scoped`,
+    k3s ? `+ k3s       ${k3sVer} (CSPRNG cluster secret generated by kiri-fleetd)` : `  k3s       disabled`
+  ];
+  cps.forEach(m => lines.push(`+ ${m.hostname.padEnd(10)} control plane${k3s ? ", k3s server" : ""} (${m.mesh_ip})`));
+  workers.forEach(m => lines.push(`+ ${m.hostname.padEnd(10)} worker${k3s ? ", k3s agent" : ""} (${m.mesh_ip})`));
+  if (!cps.length && !workers.length) lines.push("  (select at least one free machine)");
+  lines.push("  reboots   none");
+  document.getElementById("create-preview").textContent = lines.join("\n");
+}
+
+function renderClusterDetail() {
+  const c = state.clusters.find(x => x.name === state.selectedClusterName) || (state.selectedClusterName ? null : state.clusters[0]);
+  const container = document.getElementById("cluster-detail-body");
+  if (!c) {
+    container.innerHTML = '<div class="card"><div class="card-b muted">Cluster not found. <button class="btn btn-s" data-go="clusters">Back to clusters</button></div></div>';
+    return;
+  }
+  state.selectedClusterName = c.name;
+  const ro = c.rollout;
+  let bannerHtml = "";
+  let rolloutCardHtml = "";
+
+  if (ro) {
+    if (ro.status === "paused") {
+      const failedNode = ro.nodes.find(n => n.status === "rolled-back");
+      bannerHtml = `<div class="banner">
+        <b>Rollout paused.</b>
+        <span>${esc(ro.pause_reason || "A node rolled back automatically.")}</span>
+        <span style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap">
+          ${failedNode ? `<button class="btn btn-s" data-open-machine="${esc(failedNode.machine_id)}">See why</button>` : ""}
+          ${failedNode ? `<button class="btn btn-s btn-p" data-retry-node="${esc(failedNode.machine_id)}" data-cluster="${esc(c.name)}">Retry ${esc(failedNode.hostname)}</button>` : ""}
+          <button class="btn btn-s btn-d" data-abort-rollout="${esc(c.name)}">Stop rollout</button>
+        </span>
+      </div>`;
+    } else if (ro.status === "running") {
+      bannerHtml = `<div class="banner warnb">
+        <b>Canary rollout in progress.</b>
+        <span>Upgrading ${esc(c.name)} to ${esc(ro.target_image)} one machine at a time (control plane first).</span>
+        <span style="margin-left:auto"><button class="btn btn-s btn-d" data-abort-rollout="${esc(c.name)}">Stop rollout</button></span>
+      </div>`;
+    } else if (ro.status === "completed") {
+      bannerHtml = `<div class="banner okb"><b>Rollout complete.</b><span>All nodes are running ${esc(ro.target_image)}.</span></div>`;
+    }
+
+    const roRows = ro.nodes.map(n => {
+      let barCls = "";
+      let width = "0%";
+      let stCls = "off";
+      if (n.status === "done") { barCls = "ok"; width = "100%"; stCls = "ok"; }
+      else if (n.status === "rolled-back") { barCls = "bad"; width = "100%"; stCls = "bad"; }
+      else if (n.status === "staging" || n.status === "verifying") { barCls = "warn"; width = "55%"; stCls = "warn"; }
+      return `<div class="ro-row">
+        <b>${esc(n.hostname)} <span class="muted" style="font-weight:400">(${esc(n.role)})</span></b>
+        <div class="bar ${barCls}"><i style="width:${width}"></i></div>
+        <span class="st ${stCls}">${esc(n.detail || n.status)}</span>
+      </div>`;
+    }).join("");
+
+    rolloutCardHtml = `<div class="card" style="margin-top:14px">
+      <div class="card-h"><h3>Upgrade to ${esc(ro.target_image)}</h3><span>one machine at a time · control plane first · ${c.rollback_timeout_secs} s health check</span></div>
+      <div class="card-b ro">${roRows}</div>
+    </div>`;
+  }
+
+  const members = state.machines.filter(m => m.cluster === c.name);
+  const memberRows = members.map(m => {
+    const slots = `<span class="slots"><span class="${m.active_slot === "A" ? "run" : ""}">A</span><span class="${m.active_slot === "B" ? "run" : ""}">B</span></span>`;
+    return `<tr class="click" data-open-machine="${esc(m.id)}">
+      <td><b>${esc(m.hostname)}</b></td>
+      <td>${esc(m.role || "-")}</td>
+      <td>${statusPill(m.state)}</td>
+      <td class="mono">${esc(shortImage(m.os_image))}</td>
+      <td>${slots}</td>
+      <td class="mono">${esc(m.mesh_ip)}</td>
+      <td>${m.cpu_cores} · ${fmtMem(m.mem_total_kib)}</td>
+      <td>${(m.workloads || []).length}</td>
+    </tr>`;
+  }).join("") || '<tr><td colspan="8" class="muted">No active machines in this cluster.</td></tr>';
+
+  container.innerHTML = `
+    <div class="crumb"><button data-go="clusters">Clusters</button> / ${esc(c.name)}</div>
+    <div class="ph">
+      <div><h2>${esc(c.name)}</h2><p>${c.control_plane.length} control plane, ${c.workers.length} worker${c.workers.length === 1 ? "" : "s"} · ${c.k3s_enabled ? "Kubernetes k3s " + esc(c.k3s_version) : "No Kubernetes"} · desired ${esc(c.desired_image)}</p></div>
+      <div class="acts">
+        <button class="btn" data-download-kubeconfig="${esc(c.name)}"${c.k3s_enabled && c.has_kubeconfig ? "" : " disabled"} title="${c.k3s_enabled ? (c.has_kubeconfig ? "Download the admin kubeconfig" : "Available once the control plane reports in") : "Kubernetes is off for this cluster"}"><svg><use href="#i-dl"/></svg>Download kubeconfig</button>
+        <button class="btn btn-p" data-open-upgrade="${esc(c.name)}"${ro && (ro.status === "running" || ro.status === "paused") ? " disabled" : ""} title="${ro && (ro.status === "running" || ro.status === "paused") ? "Finish or stop the current rollout first" : "Start a canary rollout"}">Upgrade Kiri Linux</button>
+        <button class="btn btn-d" data-delete-cluster="${esc(c.name)}">Delete</button>
+      </div>
+    </div>
+    ${bannerHtml}
+    ${rolloutCardHtml}
+    <div class="card" style="margin-top:14px;overflow:auto">
+      <table><thead><tr><th>Machine</th><th>Role</th><th>Status</th><th>Kiri Linux</th><th>Copies</th><th>Mesh IP</th><th>Size</th><th>Workloads</th></tr></thead>
+      <tbody>${memberRows}</tbody></table>
+    </div>
+  `;
+}
+
+function renderMachineDetail() {
+  const m = state.machines.find(x => x.id === state.selectedMachineId) || (state.selectedMachineId ? null : state.machines[0]);
+  const container = document.getElementById("machine-detail-body");
+  if (!m) {
+    container.innerHTML = '<div class="card"><div class="card-b muted">Machine not found. <button class="btn btn-s" data-go="machines">Back to machines</button></div></div>';
+    return;
+  }
+  state.selectedMachineId = m.id;
+  const lblText = Object.entries(m.labels || {}).map(([k, v]) => `${k}=${v}`).join(", ") || "no labels";
+  const slotAImg = m.active_slot === "A" ? m.os_image : (m.standby_image || "standby");
+  const slotBImg = m.active_slot === "B" ? m.os_image : (m.standby_image || "standby");
+  const events = (m.recent_events || []).slice().reverse();
+
+  const rollbackBanner = m.state === "rolled-back"
+    ? `<div class="banner"><b>Rolled back automatically.</b><span>${esc(m.rollback_reason || "Health check failed on new image; returned to previous copy.")}</span></div>`
+    : "";
+
+  const retryBtn = (m.state === "rolled-back" && m.cluster)
+    ? `<button class="btn btn-p" data-retry-node="${esc(m.id)}" data-cluster="${esc(m.cluster)}">Retry upgrade</button>`
+    : "";
+
+  container.innerHTML = `
+    <div class="crumb"><button data-go="machines">Machines</button> / ${esc(m.hostname)}</div>
+    <div class="ph">
+      <div><h2>${esc(m.hostname)}</h2><p>${m.cluster ? esc(m.cluster + " · " + (m.role || "node")) : "free machine"} · ${esc(m.arch)} · ${m.cpu_cores} cores · ${fmtMem(m.mem_total_kib)} · ${esc(lblText)}</p></div>
+      <div class="acts">
+        <button class="btn" data-open-push-config="${esc(m.id)}"${m.state === "revoked" ? " disabled" : ""}>Push Kiri Config</button>
+        <button class="btn" data-export-kiri="${esc(m.id)}"${m.state === "revoked" ? " disabled" : ""}><svg><use href="#i-key"/></svg>Export Kiri Config</button>
+        ${retryBtn}
+        ${m.state !== "revoked" ? `<button class="btn btn-d" data-revoke-machine="${esc(m.id)}">Revoke</button>` : ""}
+      </div>
+    </div>
+    ${rollbackBanner}
+    <div class="grid g2">
+      <div class="card"><div class="card-h"><h3>Two copies on disk</h3><span>A/B atomic slots</span></div>
+        <div class="card-b ab">
+          <div class="${m.active_slot === "A" ? "run" : ""}"><small>Copy A · ${m.active_slot === "A" ? "running" : "standby"}</small><b class="mono">${esc(slotAImg)}</b><p class="note" style="margin:6px 0 0">${m.active_slot === "A" ? "Active root slot" : "Kept for instant rollback or next upgrade"}</p></div>
+          <div class="${m.active_slot === "B" ? "run" : ""}"><small>Copy B · ${m.active_slot === "B" ? "running" : "standby"}</small><b class="mono">${esc(slotBImg)}</b><p class="note" style="margin:6px 0 0">${m.active_slot === "B" ? "Active root slot" : "Kept for instant rollback or next upgrade"}</p></div>
+        </div>
+      </div>
+      <div class="card"><div class="card-h"><h3>Runs &amp; network</h3></div>
+        <div class="card-b"><dl class="kv">
+          <dt>Status</dt><dd>${statusPill(m.state)}</dd>
+          <dt>Machine ID</dt><dd class="mono">${esc(m.id)}</dd>
+          <dt>Pairing code</dt><dd class="mono">${esc(m.pairing_code)}</dd>
+          <dt>Mesh IP</dt><dd class="mono">${esc(m.mesh_ip)}/${esc(meshPrefix())} (WireGuard UDP ${m.wg_listen_port})</dd>
+          <dt>Endpoint</dt><dd class="mono">${esc(m.endpoint || m.lan_ip || "pending")}</dd>
+          <dt>Config rev</dt><dd class="mono">applied ${m.applied_fleet_rev} / desired ${m.desired_fleet_rev}</dd>
+          <dt>Kernel</dt><dd class="mono">${esc(m.kernel_version || "unknown")}</dd>
+        </dl></div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:14px;overflow:auto">
+      <div class="card-h"><h3>Workloads</h3><span>${(m.workloads || []).length} reported</span></div>
+      ${(m.workloads || []).length ? `<table><thead><tr><th>Name</th><th>Kind</th><th>State</th><th>Detail</th></tr></thead><tbody>${(m.workloads || []).map(w => `<tr><td><b>${esc(w.name)}</b></td><td class="mono">${esc(w.kind)}</td><td>${esc(w.state)}</td><td class="muted">${esc(w.detail)}</td></tr>`).join("")}</tbody></table>` : '<div class="card-b muted">No workloads reported yet.</div>'}
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="card-h"><h3>What happened</h3><span>machine event log</span></div>
+      ${events.length ? events.map(ev => `<div class="ev"><time>${fmtClock(ev.epoch_secs)}</time><span><b>${esc(ev.summary)}</b>: ${esc(ev.detail)}</span></div>`).join("") : '<div class="card-b muted">No events recorded yet.</div>'}
+    </div>
+  `;
+}
+
+function renderUpgrades() {
+  const rows = state.clusters.filter(c => c.rollout).map(c => {
+    const ro = c.rollout;
+    const done = ro.nodes.filter(n => n.status === "done").length;
+    const rb = ro.nodes.filter(n => n.status === "rolled-back").length;
+    const wait = ro.nodes.filter(n => n.status === "waiting").length;
+    let st = `<span class="st ok">Done on ${done} machines</span>`;
+    if (ro.status === "paused") st = `<span class="st warn">Paused: ${done} done, ${rb} rolled back, ${wait} waiting</span>`;
+    else if (ro.status === "running") st = `<span class="st warn">Running: ${done}/${ro.nodes.length} done</span>`;
+    else if (ro.status === "aborted") st = `<span class="st off">Aborted</span>`;
+    return `<tr class="click" data-open-cluster="${esc(c.name)}">
+      <td class="mono"><b>${esc(shortImage(ro.from_image))} → ${esc(shortImage(ro.target_image))}</b></td>
+      <td>${esc(c.name)}</td>
+      <td>${esc(ro.started_by)}</td>
+      <td>${st}</td>
+      <td class="muted">${fmtAgo(ro.started_epoch_secs)}</td>
+    </tr>`;
+  });
+  document.getElementById("urows").innerHTML = rows.length
+    ? rows.join("")
+    : '<tr><td colspan="5" class="muted">No upgrades started yet. Open a cluster to start a canary rollout.</td></tr>';
+}
+
+function renderAccess() {
+  document.getElementById("access-clusters").innerHTML = state.clusters.length
+    ? state.clusters.map(c => `<tr>
+        <td><b>${esc(c.name)}</b></td>
+        <td>${c.has_kubeconfig ? '<span class="st ok">Ready</span>' : '<span class="st off">Waiting for control plane</span>'}</td>
+        <td><button class="btn btn-s" data-download-kubeconfig="${esc(c.name)}">Download kubeconfig</button></td>
+      </tr>`).join("")
+    : '<tr><td colspan="3" class="muted">No clusters yet.</td></tr>';
+
+  const activeMachines = state.machines.filter(m => m.state !== "pending" && m.state !== "revoked");
+  document.getElementById("access-machines").innerHTML = activeMachines.length
+    ? activeMachines.map(m => `<tr>
+        <td><b>${esc(m.hostname)}</b></td>
+        <td class="mono">${esc(m.mesh_ip)}:7443</td>
+        <td><button class="btn btn-s" data-export-kiri="${esc(m.id)}">Export mTLS config</button></td>
+      </tr>`).join("")
+    : '<tr><td colspan="3" class="muted">No approved machines yet.</td></tr>';
+}
+
+function renderAudit() {
+  const el = document.getElementById("audit-list");
+  if (!state.audit.length) {
+    el.innerHTML = '<div class="card-b muted">No audit events recorded yet.</div>';
+    return;
+  }
+  el.innerHTML = state.audit.map(ev => `<div class="ev">
+    <time>${fmtClock(ev.epoch_secs)}</time>
+    <span><b>${esc(ev.actor)}</b> <span class="tag">${esc(ev.action)}</span> ${esc(ev.detail)}</span>
+  </div>`).join("");
+}
+
+function renderSettings() {
+  const ov = state.overview;
+  const now = Math.floor(Date.now() / 1000);
+  document.getElementById("token-rows").innerHTML = state.tokens.length
+    ? state.tokens.map(t => {
+        const expired = now >= t.expires_epoch_secs;
+        const exhausted = t.max_uses > 0 && t.used_count >= t.max_uses;
+        let st = '<span class="st ok">Active</span>';
+        if (t.revoked) st = '<span class="st bad">Revoked</span>';
+        else if (expired) st = '<span class="st off">Expired</span>';
+        else if (exhausted) st = '<span class="st off">Used up</span>';
+        return `<tr>
+          <td class="mono">${esc(t.prefix)}</td>
+          <td>${esc(t.label)}</td>
+          <td class="mono">${t.used_count}/${t.max_uses}</td>
+          <td>${st}</td>
+          <td>${!t.revoked ? `<button class="btn btn-s btn-d" data-revoke-token="${esc(t.id)}">Revoke</button>` : ""}</td>
+        </tr>`;
+      }).join("")
+    : '<tr><td colspan="5" class="muted">No join tokens yet.</td></tr>';
+
+  document.getElementById("settings-info").innerHTML = `
+    <dt>Fleet name</dt><dd>${esc(ov.fleet_name)}</dd>
+    <dt>Controller URL</dt><dd class="mono">${esc(ov.controller_url)}</dd>
+    <dt>CA fingerprint</dt><dd class="mono">${esc(ov.ca_fingerprint)}</dd>
+    <dt>Mesh CIDR</dt><dd class="mono">${esc(ov.mesh_cidr || DEFAULT_MESH_CIDR)}</dd>
+  `;
+}
+
+// Event handlers
+document.addEventListener("click", async e => {
+  const goBtn = e.target.closest("[data-go]");
+  if (goBtn) { go(goBtn.dataset.go); return; }
+
+  const openMach = e.target.closest("[data-open-machine]");
+  if (openMach) { state.selectedMachineId = openMach.dataset.openMachine; go("machine"); return; }
+
+  const openClus = e.target.closest("[data-open-cluster]");
+  if (openClus) { state.selectedClusterName = openClus.dataset.openCluster; go("cluster"); return; }
+
+  const selPend = e.target.closest("[data-select-pending]");
+  if (selPend && !e.target.closest("button")) {
+    state.selectedPendingId = selPend.dataset.selectPending;
+    renderMachines();
+    return;
+  }
+
+  const segBtn = e.target.closest("[data-seg] button");
+  if (segBtn) {
+    segBtn.parentNode.querySelectorAll("button").forEach(b => b.classList.remove("on"));
+    segBtn.classList.add("on");
+    return;
+  }
+
+  const roleBtn = e.target.closest("[data-role-machine] button");
+  if (roleBtn) {
+    const wrap = roleBtn.closest("[data-role-machine]");
+    state.createRoles[wrap.dataset.roleMachine] = roleBtn.dataset.role;
+    renderCreate();
+    return;
+  }
+
+  const approveBtn = e.target.closest("[data-approve]");
+  if (approveBtn) {
+    try {
+      await api("POST", "/api/v1/machines/" + encodeURIComponent(approveBtn.dataset.approve) + "/approve");
+      toast("Machine approved");
+      await refreshAll(true);
+    } catch (err) { toast("Approve failed: " + err.message); }
+    return;
+  }
+
+  const rejectBtn = e.target.closest("[data-reject]");
+  if (rejectBtn) {
+    try {
+      await api("POST", "/api/v1/machines/" + encodeURIComponent(rejectBtn.dataset.reject) + "/reject");
+      toast("Machine rejected");
+      await refreshAll(true);
+    } catch (err) { toast("Reject failed: " + err.message); }
+    return;
+  }
+
+  const revokeMach = e.target.closest("[data-revoke-machine]");
+  if (revokeMach) {
+    try {
+      await api("POST", "/api/v1/machines/" + encodeURIComponent(revokeMach.dataset.revokeMachine) + "/revoke");
+      toast("Machine revoked and removed from mesh");
+      await refreshAll(true);
+    } catch (err) { toast("Revoke failed: " + err.message); }
+    return;
+  }
+
+  const revokeTok = e.target.closest("[data-revoke-token]");
+  if (revokeTok) {
+    try {
+      await api("DELETE", "/api/v1/tokens/" + encodeURIComponent(revokeTok.dataset.revokeToken));
+      toast("Join token revoked");
+      await refreshAll(true);
+    } catch (err) { toast("Revoke failed: " + err.message); }
+    return;
+  }
+
+  const retryNode = e.target.closest("[data-retry-node]");
+  if (retryNode) {
+    try {
+      await api("POST", "/api/v1/clusters/" + encodeURIComponent(retryNode.dataset.cluster) + "/rollout/retry/" + encodeURIComponent(retryNode.dataset.retryNode));
+      toast("Retrying node upgrade");
+      await refreshAll(true);
+    } catch (err) { toast("Retry failed: " + err.message); }
+    return;
+  }
+
+  const abortRo = e.target.closest("[data-abort-rollout]");
+  if (abortRo) {
+    try {
+      await api("POST", "/api/v1/clusters/" + encodeURIComponent(abortRo.dataset.abortRollout) + "/rollout/abort");
+      toast("Rollout aborted");
+      await refreshAll(true);
+    } catch (err) { toast("Abort failed: " + err.message); }
+    return;
+  }
+
+  const delClus = e.target.closest("[data-delete-cluster]");
+  if (delClus) {
+    try {
+      await api("DELETE", "/api/v1/clusters/" + encodeURIComponent(delClus.dataset.deleteCluster));
+      toast("Cluster deleted");
+      state.selectedClusterName = null;
+      await refreshAll(true);
+      go("clusters");
+    } catch (err) { toast("Delete failed: " + err.message); }
+    return;
+  }
+
+  const dlKc = e.target.closest("[data-download-kubeconfig]");
+  if (dlKc) {
+    const cname = dlKc.dataset.downloadKubeconfig;
+    try {
+      const kc = await api("GET", "/api/v1/clusters/" + encodeURIComponent(cname) + "/kubeconfig");
+      downloadFile(cname + "-kubeconfig.yaml", typeof kc === "string" ? kc : JSON.stringify(kc, null, 2));
+      toast("Downloaded kubeconfig for " + cname);
+    } catch (err) { toast(err.message); }
+    return;
+  }
+
+  const expKiri = e.target.closest("[data-export-kiri]");
+  if (expKiri) {
+    try {
+      const res = await api("GET", "/api/v1/machines/" + encodeURIComponent(expKiri.dataset.exportKiri) + "/kiri-config");
+      openDrawer("Kiri Config: " + res.hostname, `
+        <p class="note" style="margin:0">Fresh admin client certificate signed by the Fleet CA. Save <code class="mono">ca.crt</code>, <code class="mono">client.crt</code>, and <code class="mono">client.key</code> to connect with <code class="mono">kirictl</code>, for example <code class="mono">kirictl status --addr ${esc(res.addr)} --pki-dir &lt;dir&gt;</code>.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-p btn-s" id="dl-kiri-toml">kiri-config.toml</button>
+          <button class="btn btn-s" id="dl-ca-crt">ca.crt</button>
+          <button class="btn btn-s" id="dl-cli-crt">client.crt</button>
+          <button class="btn btn-s" id="dl-cli-key">client.key</button>
+        </div>
+        <pre class="snip">${esc(res.kiri_config_toml)}</pre>
+      `);
+      document.getElementById("dl-kiri-toml").onclick = () => downloadFile(res.hostname + "-kiri.toml", res.kiri_config_toml);
+      document.getElementById("dl-ca-crt").onclick = () => downloadFile("ca.crt", res.ca_cert_pem);
+      document.getElementById("dl-cli-crt").onclick = () => downloadFile("client.crt", res.client_cert_pem);
+      document.getElementById("dl-cli-key").onclick = () => downloadFile("client.key", res.client_key_pem);
+    } catch (err) { toast("Export failed: " + err.message); }
+    return;
+  }
+
+  const openUp = e.target.closest("[data-open-upgrade]");
+  if (openUp) {
+    const cname = openUp.dataset.openUpgrade;
+    const c = state.clusters.find(x => x.name === cname);
+    openModal("Upgrade Kiri Linux: " + cname, `
+      <div class="form">
+        <div class="f">
+          <label for="up-target">Target image</label>
+          <input id="up-target" class="inp mono" style="max-width:none" value="${esc(nextImage(c ? c.desired_image : DEFAULT_IMAGE))}" placeholder="Kiri Linux 0.2.1">
+          <div class="help">Currently ${esc(c ? c.desired_image : DEFAULT_IMAGE)}. Control plane nodes upgrade first, one machine at a time. If a machine does not come back healthy in ${c ? c.rollback_timeout_secs : 90} s it rolls back to its previous copy and the rollout pauses.</div>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-p" id="btn-start-upgrade">Start canary rollout</button>
+          <button class="btn" id="btn-cancel-drawer">Cancel</button>
+        </div>
+      </div>
+    `);
+    document.getElementById("btn-cancel-drawer").onclick = closeModal;
+    document.getElementById("btn-start-upgrade").onclick = async () => {
+      const target = document.getElementById("up-target").value.trim();
+      try {
+        if (!target) { toast("Enter a target image"); return; }
+        await api("POST", "/api/v1/clusters/" + encodeURIComponent(cname) + "/upgrade", { target_image: target, started_by: "admin" });
+        closeModal();
+        toast("Canary rollout started");
+        await refreshAll(true);
+      } catch (err) { toast("Upgrade failed: " + err.message); }
+    };
+    return;
+  }
+
+  const openPush = e.target.closest("[data-open-push-config]");
+  if (openPush) {
+    const mid = openPush.dataset.openPushConfig;
+    const m = state.machines.find(x => x.id === mid);
+    const sample = `schema = "kiri.node/v1"\n\n[node]\nhostname = ${JSON.stringify(m ? m.hostname : "kiri-linux")}\nimage = ${JSON.stringify(m ? m.os_image : DEFAULT_IMAGE)}\nrollback_timeout_secs = 90\n\n[network.interfaces.eth0]\ndhcp = true\n`;
+    openModal("Push Kiri Config: " + (m ? m.hostname : mid), `
+      <div class="form">
+        <div class="f">
+          <label for="push-toml">Declarative kiri.node/v1 TOML</label>
+          <textarea id="push-toml" class="inp" rows="14" spellcheck="false">${esc(sample)}</textarea>
+          <div class="help">Validated strictly against the kiri.node/v1 schema before queueing for the next machine sync.</div>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-p" id="btn-submit-push">Validate &amp; queue</button>
+          <button class="btn" id="btn-cancel-push">Cancel</button>
+        </div>
+      </div>
+    `, true);
+    document.getElementById("btn-cancel-push").onclick = closeModal;
+    document.getElementById("btn-submit-push").onclick = async () => {
+      const config_toml = document.getElementById("push-toml").value;
+      try {
+        await api("POST", "/api/v1/machines/" + encodeURIComponent(mid) + "/config", { config_toml });
+        closeModal();
+        toast("Config validated and queued");
+        await refreshAll(true);
+      } catch (err) { toast("Config rejected: " + err.message); }
+    };
+    return;
+  }
+
+  if (e.target.closest("#side-account")) {
+    const ov = state.overview || {};
+    const secure = location.protocol === "https:";
+    openModal("Connection", `
+      <dl class="kv">
+        <dt>Signed in as</dt><dd>Operator (Admin)</dd>
+        <dt>Fleet</dt><dd>${esc(ov.fleet_name || "Kiri Fleet")}</dd>
+        <dt>Controller</dt><dd class="mono">${esc(ov.controller_url || BOOT_CONTROLLER_URL)}</dd>
+        <dt>Transport</dt><dd>${secure ? "TLS, CA-pinned by machines" : "Plain HTTP preview listener"}</dd>
+        <dt>CA fingerprint</dt><dd class="mono">${esc(ov.ca_fingerprint || BOOT_CA_FP)}</dd>
+        <dt>Admin token</dt><dd class="mono">${esc(state.token ? state.token.slice(0, 8) + "..." : "none")} (kept in this browser only)</dd>
+      </dl>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn" id="btn-conn-settings">Open settings</button>
+        <button class="btn btn-d" data-sign-out="1">Disconnect token</button>
+      </div>
+    `);
+    document.getElementById("btn-conn-settings").onclick = () => { closeModal(); go("settings"); };
+    return;
+  }
+
+  if (e.target.closest("[data-sign-out]")) {
+    closeOverlays();
+    signOut();
+    return;
+  }
+
+  if (e.target.id === "btn-copy-cmdline") {
+    const txt = document.getElementById("minted-cmdline").textContent;
+    navigator.clipboard?.writeText(txt).then(() => toast("Copied kernel arguments")).catch(() => toast("Select and copy manually"));
+  }
+});
+
+document.getElementById("btn-mint-token").addEventListener("click", async () => {
+  const label = document.getElementById("tok-label").value.trim();
+  const labelsRaw = document.getElementById("tok-labels").value.trim();
+  const labels = {};
+  if (labelsRaw) {
+    labelsRaw.split(",").forEach(pair => {
+      const idx = pair.indexOf("=");
+      if (idx > 0) {
+        const k = pair.slice(0, idx).trim();
+        const v = pair.slice(idx + 1).trim();
+        if (k) labels[k] = v;
+      }
+    });
+  }
+  const max_uses = Math.max(1, parseInt(document.getElementById("tok-uses").value, 10) || 10);
+  const ttl_secs = Math.max(60, parseInt(document.getElementById("tok-ttl").value, 10) || 3600);
+  const auto_approve = document.getElementById("tok-auto").checked;
+  try {
+    state.lastMinted = await api("POST", "/api/v1/tokens", { label, labels, max_uses, ttl_secs, auto_approve });
+    toast("Join token minted");
+    await refreshAll(true);
+  } catch (err) {
+    toast("Mint failed: " + err.message);
+  }
+});
+
+document.getElementById("cn").addEventListener("input", updateCreatePreview);
+document.getElementById("c-k3s").addEventListener("change", () => {
+  document.getElementById("c-k3s-ver-wrap").style.display = document.getElementById("c-k3s").checked ? "block" : "none";
+  updateCreatePreview();
+});
+document.getElementById("c-k3s-ver").addEventListener("input", updateCreatePreview);
+
+document.getElementById("btn-create-cluster").addEventListener("click", async () => {
+  const errEl = document.getElementById("create-err");
+  errEl.style.display = "none";
+  const name = document.getElementById("cn").value.trim();
+  const containers_enabled = document.getElementById("c-cont").checked;
+  const k3s_enabled = document.getElementById("c-k3s").checked;
+  const k3s_version = document.getElementById("c-k3s-ver").value.trim() || "v1.31.4+k3s1";
+  const rbBtn = document.querySelector("#c-rollback button.on");
+  const rollback_timeout_secs = parseInt(rbBtn ? rbBtn.dataset.val : "90", 10) || 90;
+  const free = state.machines.filter(m => m.state === "free" && !m.cluster);
+  const control_plane = free.filter(m => state.createRoles[m.id] === "control-plane").map(m => m.id);
+  const workers = free.filter(m => state.createRoles[m.id] === "worker").map(m => m.id);
+  if (!name) { errEl.innerHTML = "<b>Name needed.</b><span>Give the cluster a name.</span>"; errEl.style.display = "flex"; return; }
+  if (!control_plane.length) { errEl.innerHTML = "<b>Pick a control plane.</b><span>Choose at least one free machine as Control plane.</span>"; errEl.style.display = "flex"; return; }
+  try {
+    const cluster = await api("POST", "/api/v1/clusters", {
+      name, control_plane, workers, containers_enabled, k3s_enabled, k3s_version, rollback_timeout_secs
+    });
+    state.selectedClusterName = cluster.name;
+    control_plane.concat(workers).forEach(id => { delete state.createRoles[id]; });
+    toast("Cluster " + cluster.name + " created");
+    await refreshAll(true);
+    go("cluster");
+  } catch (err) {
+    errEl.innerHTML = "<b>Could not create cluster.</b><span>" + esc(err.message) + "</span>";
+    errEl.style.display = "flex";
+  }
+});
+
+document.getElementById("btn-export-audit").addEventListener("click", () => {
+  downloadFile("kiri-fleet-audit.json", JSON.stringify(state.audit, null, 2));
+});
+
+function signOut() {
+  localStorage.removeItem("kiri_fleet_token");
+  state.token = "";
+  state.lastSig = "";
+  state.overview = null;
+  showAuthGate("");
+}
+
+document.getElementById("btn-sign-out").addEventListener("click", signOut);
+
+document.getElementById("auth-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const tok = document.getElementById("auth-tok").value.trim();
+  if (!tok) return;
+  state.token = tok;
+  try {
+    await api("GET", "/api/v1/overview");
+    localStorage.setItem("kiri_fleet_token", tok);
+    document.getElementById("auth-tok").value = "";
+    hideAuthGate();
+    startSession();
+  } catch (err) {
+    state.token = "";
+    showAuthGate(err.message === "unauthorized" ? "That token was rejected by the controller (401). Check admin.token and try again." : "Could not reach the controller: " + err.message);
+  }
+});
+
+function startSession() {
+  hideAuthGate();
+  refreshAll();
+  if (state.pollTimer) clearInterval(state.pollTimer);
+  state.pollTimer = setInterval(refreshAll, 4000);
+}
+
+(function bootstrap() {
+  const params = new URLSearchParams(location.search);
+  const urlToken = params.get("token");
+  if (urlToken) {
+    localStorage.setItem("kiri_fleet_token", urlToken.trim());
+    params.delete("token");
+    const cleanQuery = params.toString();
+    const cleanUrl = location.pathname + (cleanQuery ? "?" + cleanQuery : "") + location.hash;
+    history.replaceState(null, "", cleanUrl);
+  }
+  const saved = localStorage.getItem("kiri_fleet_token") || "";
+  const initialPage = (location.hash || "#home").slice(1) || "home";
+  go(initialPage);
+  window.addEventListener("hashchange", () => go((location.hash || "#home").slice(1) || "home"));
+
+  if (!saved) {
+    showAuthGate("");
+  } else {
+    state.token = saved;
+    startSession();
+  }
+})();
+</script>
+</body>
+</html>

@@ -3,6 +3,7 @@
 //! Displays the Visor Bot emblem, live IPv4 address, mTLS control endpoint, active A/B root slot,
 //! host telemetry, and running workloads with live eBPF traffic counters.
 
+use crate::fleet::FleetHudState;
 #[cfg(any(target_os = "linux", test))]
 use kiri_node_proto::BootState;
 use kiri_node_proto::NodeStatus;
@@ -17,8 +18,13 @@ use std::net::Ipv4Addr;
 const TTY_PATH: &str = "/dev/tty0";
 
 /// Formats the full-screen ANSI HUD string for `status`. Pure function so it is unit-tested on all hosts.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub fn render_hud(status: &NodeStatus, primary_ip: Option<Ipv4Addr>) -> String {
+    render_hud_with_fleet(status, primary_ip, None)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn render_hud_with_fleet(status: &NodeStatus, primary_ip: Option<Ipv4Addr>, fleet: Option<&FleetHudState>) -> String {
     let mut out = String::with_capacity(2048);
     // Clear screen, move cursor home, hide cursor.
     out.push_str("\x1b[2J\x1b[H\x1b[?25l");
@@ -67,6 +73,33 @@ pub fn render_hud(status: &NodeStatus, primary_ip: Option<Ipv4Addr>) -> String {
         status.telemetry.cpu_cores, mem_used_mib, mem_total_mib, status.telemetry.uptime_secs
     ));
 
+    if let Some(fl) = fleet {
+        out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
+        out.push_str(&format!("  {amber}|{reset} {bold}KIRI FLEET{reset}\n"));
+        out.push_str(&format!("  {amber}|{reset}   Controller   : {} ({})\n", fl.controller, fl.machine_id));
+        if fl.revoked {
+            out.push_str(&format!("  {amber}|{reset}   Status       : \x1b[1;31mREVOKED\x1b[0m\n"));
+        } else if !fl.approved {
+            out.push_str(&format!(
+                "  {amber}|{reset}   Status       : {amber}connected, waiting for approval{reset}\n"
+            ));
+            out.push_str(&format!(
+                "  {amber}|{reset}   Pairing Code : {bold}{amber}{}{reset}  {dim}(approve in Fleet Console or kirictl){reset}\n",
+                fl.pairing_code
+            ));
+        } else {
+            let mesh = fl.mesh_ip.as_deref().unwrap_or("pending");
+            let cl = fl.cluster.as_deref().unwrap_or("free (not in a cluster)");
+            out.push_str(&format!(
+                "  {amber}|{reset}   Status       : {green}approved{reset}  |  cluster: {bold}{cl}{reset}\n"
+            ));
+            out.push_str(&format!(
+                "  {amber}|{reset}   Kiri Mesh    : {cyan}{mesh}{reset}  ({} WireGuard peer(s))\n",
+                fl.peer_count
+            ));
+        }
+    }
+
     if !status.workloads.is_empty() {
         out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
         out.push_str(&format!("  {amber}|{reset} {bold}WORKLOADS & eBPF TELEMETRY{reset}\n"));
@@ -81,7 +114,7 @@ pub fn render_hud(status: &NodeStatus, primary_ip: Option<Ipv4Addr>) -> String {
 
     out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
     out.push_str(&format!(
-        "  {dim}Connect:{reset} {cyan}kiri-node status --addr {ip_str}:7443 --pki-dir dist/pki-thinkpad{reset}\n"
+        "  {dim}Connect:{reset} {cyan}kirictl status --addr {ip_str}:7443 --pki-dir dist/pki{reset}\n"
     ));
     out
 }
@@ -108,16 +141,22 @@ pub fn parse_primary_ipv4_from_fib_trie(fib_trie: &str) -> Option<Ipv4Addr> {
     None
 }
 
+/// Detects the first non-loopback local IPv4 address on Linux.
+#[cfg(target_os = "linux")]
+pub fn detect_primary_ipv4() -> Option<Ipv4Addr> {
+    std::fs::read_to_string("/proc/net/fib_trie")
+        .ok()
+        .and_then(|s| parse_primary_ipv4_from_fib_trie(&s))
+}
+
 /// Renders the HUD directly to `/dev/tty0` when running as PID 1 on Linux.
 #[cfg(target_os = "linux")]
-pub fn draw_tty0(status: &NodeStatus) {
+pub fn draw_tty0(status: &NodeStatus, fleet: Option<&FleetHudState>) {
     if std::process::id() != 1 {
         return;
     }
-    let ip = std::fs::read_to_string("/proc/net/fib_trie")
-        .ok()
-        .and_then(|s| parse_primary_ipv4_from_fib_trie(&s));
-    let hud = render_hud(status, ip);
+    let ip = detect_primary_ipv4();
+    let hud = render_hud_with_fleet(status, ip, fleet);
     if let Ok(mut tty) = OpenOptions::new().write(true).open(TTY_PATH) {
         let _ = tty.write_all(hud.as_bytes());
         let _ = tty.flush();
@@ -125,7 +164,7 @@ pub fn draw_tty0(status: &NodeStatus) {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn draw_tty0(_status: &NodeStatus) {}
+pub fn draw_tty0(_status: &NodeStatus, _fleet: Option<&FleetHudState>) {}
 
 #[cfg(test)]
 mod tests {

@@ -13,7 +13,7 @@
 //! message. `EEXIST` is tolerated where the operation is idempotent by design.
 #![allow(dead_code)]
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 // ---------------------------------------------------------------------------------------------
@@ -26,6 +26,7 @@ pub const NETLINK_GENERIC: i32 = 16;
 pub const NLMSG_HDRLEN: usize = 16;
 pub const NLA_HDRLEN: usize = 4;
 pub const GENL_HDRLEN: usize = 4;
+pub const NLA_F_NESTED: u16 = 0x8000;
 
 pub const NLMSG_ERROR: u16 = 2;
 
@@ -68,8 +69,27 @@ pub const GENL_CTRL_VERSION: u8 = 2;
 pub const WG_FAMILY_NAME: &str = "wireguard";
 pub const WG_GENL_VERSION: u8 = 1;
 pub const WG_CMD_SET_DEVICE: u8 = 1;
+pub const WGDEVICE_A_IFINDEX: u16 = 1;
 pub const WGDEVICE_A_IFNAME: u16 = 2;
 pub const WGDEVICE_A_PRIVATE_KEY: u16 = 3;
+pub const WGDEVICE_A_PUBLIC_KEY: u16 = 4;
+pub const WGDEVICE_A_FLAGS: u16 = 5;
+pub const WGDEVICE_A_LISTEN_PORT: u16 = 6;
+pub const WGDEVICE_A_FWMARK: u16 = 7;
+pub const WGDEVICE_A_PEERS: u16 = 8;
+pub const WGDEVICE_F_REPLACE_PEERS: u32 = 1;
+pub const WGPEER_A_PUBLIC_KEY: u16 = 1;
+pub const WGPEER_A_PRESHARED_KEY: u16 = 2;
+pub const WGPEER_A_FLAGS: u16 = 3;
+pub const WGPEER_A_ENDPOINT: u16 = 4;
+pub const WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL: u16 = 5;
+pub const WGPEER_A_ALLOWEDIPS: u16 = 9;
+pub const WGPEER_F_REMOVE_ME: u32 = 1;
+pub const WGPEER_F_REPLACE_ALLOWEDIPS: u32 = 2;
+pub const WGPEER_F_UPDATE_ONLY: u32 = 4;
+pub const WGALLOWEDIP_A_FAMILY: u16 = 1;
+pub const WGALLOWEDIP_A_IPADDR: u16 = 2;
+pub const WGALLOWEDIP_A_CIDR_MASK: u16 = 3;
 pub const WG_KEY_LEN: usize = 32;
 pub const WG_LINK_KIND: &str = "wireguard";
 
@@ -122,11 +142,11 @@ impl NlBuilder {
         self
     }
 
-    /// Appends a nested attribute whose children are produced by `build`.
+    /// Appends a nested attribute whose children are produced by `build`, setting `NLA_F_NESTED`.
     pub fn nested(mut self, ty: u16, build: impl FnOnce(NlBuilder) -> NlBuilder) -> Self {
         let start = self.buf.len();
         self.buf.extend_from_slice(&0u16.to_ne_bytes()); // rta_len, patched below
-        self.buf.extend_from_slice(&ty.to_ne_bytes());
+        self.buf.extend_from_slice(&(ty | NLA_F_NESTED).to_ne_bytes());
         let mut inner = build(self);
         let len = inner.buf.len() - start;
         let len16 = u16::try_from(len).expect("nested attribute fits in rta_len");
@@ -335,6 +355,23 @@ pub fn parse_family_id(genl_payload: &[u8]) -> Result<u16, String> {
         .ok_or_else(|| "generic netlink reply has no family id".to_string())
 }
 
+/// Configuration for one WireGuard peer in `WG_CMD_SET_DEVICE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgPeerConfig {
+    pub public_key: [u8; WG_KEY_LEN],
+    pub endpoint: Option<SocketAddrV4>,
+    pub allowed_ips: Vec<(Ipv4Addr, u8)>,
+    pub keepalive_secs: u16,
+}
+
+fn sockaddr_in_bytes(addr: SocketAddrV4) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    buf[0..2].copy_from_slice(&u16::from(AF_INET).to_ne_bytes());
+    buf[2..4].copy_from_slice(&addr.port().to_be_bytes());
+    buf[4..8].copy_from_slice(&addr.ip().octets());
+    buf
+}
+
 /// `WG_CMD_SET_DEVICE` that sets the private key of the WireGuard device `name`.
 pub fn wg_set_private_key_message(seq: u32, family_id: u16, name: &str, key: &[u8; WG_KEY_LEN]) -> Result<Vec<u8>, String> {
     check_ifname(name)?;
@@ -343,6 +380,81 @@ pub fn wg_set_private_key_message(seq: u32, family_id: u16, name: &str, key: &[u
         .attr(WGDEVICE_A_IFNAME, &nul_terminated(name))
         .attr(WGDEVICE_A_PRIVATE_KEY, key)
         .finish())
+}
+
+/// `WG_CMD_SET_DEVICE` configuring private key, listen port, replace-peers flag, and full peer list.
+pub fn wg_set_device_message(
+    seq: u32,
+    family_id: u16,
+    name: &str,
+    private_key: Option<&[u8; WG_KEY_LEN]>,
+    listen_port: Option<u16>,
+    replace_peers: bool,
+    peers: &[WgPeerConfig],
+) -> Result<Vec<u8>, String> {
+    check_ifname(name)?;
+    if peers.len() > 0x3fff {
+        return Err(format!("too many WireGuard peers ({}) for one netlink message", peers.len()));
+    }
+    for (pidx, peer) in peers.iter().enumerate() {
+        if peer.allowed_ips.len() > 0x3fff {
+            return Err(format!("peer {pidx} has too many allowed_ips ({})", peer.allowed_ips.len()));
+        }
+        for &(_, prefix_len) in &peer.allowed_ips {
+            if prefix_len > 32 {
+                return Err(format!("WireGuard IPv4 allowed-ip prefix length {prefix_len} exceeds 32"));
+            }
+        }
+    }
+
+    let mut builder = NlBuilder::new(family_id, NLM_F_REQUEST | NLM_F_ACK, seq)
+        .header(&[WG_CMD_SET_DEVICE, WG_GENL_VERSION, 0, 0])
+        .attr(WGDEVICE_A_IFNAME, &nul_terminated(name));
+
+    if replace_peers {
+        builder = builder.attr(WGDEVICE_A_FLAGS, &WGDEVICE_F_REPLACE_PEERS.to_ne_bytes());
+    }
+    if let Some(key) = private_key {
+        builder = builder.attr(WGDEVICE_A_PRIVATE_KEY, key);
+    }
+    if let Some(port) = listen_port {
+        builder = builder.attr(WGDEVICE_A_LISTEN_PORT, &port.to_ne_bytes());
+    }
+    if !peers.is_empty() {
+        builder = builder.nested(WGDEVICE_A_PEERS, |mut peers_nest| {
+            for (idx, peer) in peers.iter().enumerate() {
+                peers_nest = peers_nest.nested(idx as u16, |mut peer_nest| {
+                    peer_nest = peer_nest
+                        .attr(WGPEER_A_PUBLIC_KEY, &peer.public_key)
+                        .attr(WGPEER_A_FLAGS, &WGPEER_F_REPLACE_ALLOWEDIPS.to_ne_bytes());
+                    if let Some(ep) = peer.endpoint {
+                        peer_nest = peer_nest.attr(WGPEER_A_ENDPOINT, &sockaddr_in_bytes(ep));
+                    }
+                    peer_nest = peer_nest.attr(
+                        WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL,
+                        &peer.keepalive_secs.to_ne_bytes(),
+                    );
+                    if !peer.allowed_ips.is_empty() {
+                        peer_nest = peer_nest.nested(WGPEER_A_ALLOWEDIPS, |mut ips_nest| {
+                            for (ip_idx, &(ip, prefix_len)) in peer.allowed_ips.iter().enumerate() {
+                                ips_nest = ips_nest.nested(ip_idx as u16, |entry| {
+                                    entry
+                                        .attr(WGALLOWEDIP_A_FAMILY, &u16::from(AF_INET).to_ne_bytes())
+                                        .attr(WGALLOWEDIP_A_IPADDR, &ip.octets())
+                                        .attr(WGALLOWEDIP_A_CIDR_MASK, &[prefix_len])
+                                });
+                            }
+                            ips_nest
+                        });
+                    }
+                    peer_nest
+                });
+            }
+            peers_nest
+        });
+    }
+
+    Ok(builder.finish())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -555,6 +667,42 @@ pub fn set_wireguard_private_key(name: &str, key: &[u8; WG_KEY_LEN]) -> Result<(
     let seq = next_seq();
     let message = wg_set_private_key_message(seq, family_id, name, key)?;
     sys::send_generic(message, seq, &format!("set wireguard key on {name}"))
+}
+
+/// Creates and configures a WireGuard mesh interface (`wg0`): ensures the link exists, assigns
+/// `mesh_ip/prefix_len`, brings the interface UP, and applies the device key, listen port, and
+/// peer table atomically with `WGDEVICE_F_REPLACE_PEERS`.
+#[cfg(target_os = "linux")]
+pub fn configure_wireguard_mesh(
+    name: &str,
+    private_key: &[u8; WG_KEY_LEN],
+    listen_port: u16,
+    mesh_ip: Ipv4Addr,
+    prefix_len: u8,
+    peers: &[WgPeerConfig],
+) -> Result<(), String> {
+    check_ifname(name)?;
+    ensure_wireguard_link(name)?;
+    add_ipv4_addr(name, mesh_ip, prefix_len)?;
+    set_link_up(name)?;
+    let family_id = sys::send_generic_family_id(next_seq(), WG_FAMILY_NAME)?;
+    let seq = next_seq();
+    let message = wg_set_device_message(seq, family_id, name, Some(private_key), Some(listen_port), true, peers)?;
+    sys::send_generic(message, seq, &format!("configure wireguard mesh on {name}"))
+}
+
+/// Non-Linux stub so `kiri-initd` builds and runs unit tests cleanly on macOS.
+#[cfg(not(target_os = "linux"))]
+pub fn configure_wireguard_mesh(
+    name: &str,
+    private_key: &[u8; WG_KEY_LEN],
+    listen_port: u16,
+    mesh_ip: Ipv4Addr,
+    prefix_len: u8,
+    peers: &[WgPeerConfig],
+) -> Result<(), String> {
+    let _ = (name, private_key, listen_port, mesh_ip, prefix_len, peers);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -774,10 +922,162 @@ mod tests {
     #[test]
     fn wireguard_family_constants_match_kernel_uapi() {
         assert_eq!(WG_FAMILY_NAME, "wireguard");
+        assert_eq!(WG_CMD_SET_DEVICE, 1);
+        assert_eq!(WGDEVICE_A_IFINDEX, 1);
         assert_eq!(WGDEVICE_A_IFNAME, 2);
         assert_eq!(WGDEVICE_A_PRIVATE_KEY, 3);
-        assert_eq!(WG_CMD_SET_DEVICE, 1);
+        assert_eq!(WGDEVICE_A_PUBLIC_KEY, 4);
+        assert_eq!(WGDEVICE_A_FLAGS, 5);
+        assert_eq!(WGDEVICE_A_LISTEN_PORT, 6);
+        assert_eq!(WGDEVICE_A_FWMARK, 7);
+        assert_eq!(WGDEVICE_A_PEERS, 8);
+        assert_eq!(WGDEVICE_F_REPLACE_PEERS, 1);
+        assert_eq!(WGPEER_A_PUBLIC_KEY, 1);
+        assert_eq!(WGPEER_A_PRESHARED_KEY, 2);
+        assert_eq!(WGPEER_A_FLAGS, 3);
+        assert_eq!(WGPEER_A_ENDPOINT, 4);
+        assert_eq!(WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, 5);
+        assert_eq!(WGPEER_A_ALLOWEDIPS, 9);
+        assert_eq!(WGPEER_F_REMOVE_ME, 1);
+        assert_eq!(WGPEER_F_REPLACE_ALLOWEDIPS, 2);
+        assert_eq!(WGPEER_F_UPDATE_ONLY, 4);
+        assert_eq!(WGALLOWEDIP_A_FAMILY, 1);
+        assert_eq!(WGALLOWEDIP_A_IPADDR, 2);
+        assert_eq!(WGALLOWEDIP_A_CIDR_MASK, 3);
         assert_eq!(WG_KEY_LEN, 32);
+        assert_eq!(NLA_F_NESTED, 0x8000);
+    }
+
+    fn parse_attrs_raw(buf: &[u8]) -> Vec<(u16, &[u8])> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        while offset < buf.len() {
+            let rest = &buf[offset..];
+            let len = u16::from_ne_bytes([rest[0], rest[1]]) as usize;
+            let raw_ty = u16::from_ne_bytes([rest[2], rest[3]]);
+            out.push((raw_ty, &rest[NLA_HDRLEN..len]));
+            offset += align4(len).min(rest.len());
+        }
+        out
+    }
+
+    #[test]
+    fn wg_set_device_message_encodes_device_and_nested_peers() {
+        let priv_key = [0x11u8; WG_KEY_LEN];
+        let peer1_key = [0x22u8; WG_KEY_LEN];
+        let peer2_key = [0x33u8; WG_KEY_LEN];
+        let peers = vec![
+            WgPeerConfig {
+                public_key: peer1_key,
+                endpoint: Some(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 51820)),
+                allowed_ips: vec![
+                    (Ipv4Addr::new(10, 100, 0, 10), 32),
+                    (Ipv4Addr::new(10, 42, 1, 0), 24),
+                ],
+                keepalive_secs: 25,
+            },
+            WgPeerConfig {
+                public_key: peer2_key,
+                endpoint: None,
+                allowed_ips: vec![(Ipv4Addr::new(10, 100, 0, 11), 32)],
+                keepalive_secs: 0,
+            },
+        ];
+
+        let msg = wg_set_device_message(99, 0x2a, "wg0", Some(&priv_key), Some(51820), true, &peers).unwrap();
+        assert_eq!(u32_at(&msg, 0) as usize, msg.len());
+        assert_eq!(u16_at(&msg, 4), 0x2a);
+        assert_eq!(u16_at(&msg, 6), NLM_F_REQUEST | NLM_F_ACK);
+        assert_eq!(u32_at(&msg, 8), 99);
+        assert_eq!(msg[16], WG_CMD_SET_DEVICE);
+        assert_eq!(msg[17], WG_GENL_VERSION);
+
+        let top_raw = parse_attrs_raw(&msg[20..]);
+        assert_eq!(top_raw.len(), 5);
+        assert_eq!(top_raw[0], (WGDEVICE_A_IFNAME, &b"wg0\0"[..]));
+        assert_eq!(top_raw[1], (WGDEVICE_A_FLAGS, &WGDEVICE_F_REPLACE_PEERS.to_ne_bytes()[..]));
+        assert_eq!(top_raw[2], (WGDEVICE_A_PRIVATE_KEY, &priv_key[..]));
+        assert_eq!(top_raw[3], (WGDEVICE_A_LISTEN_PORT, &51820u16.to_ne_bytes()[..]));
+        assert_eq!(top_raw[4].0, WGDEVICE_A_PEERS | NLA_F_NESTED);
+
+        let peer_items = parse_attrs_raw(top_raw[4].1);
+        assert_eq!(peer_items.len(), 2);
+        assert_eq!(peer_items[0].0, NLA_F_NESTED);
+        assert_eq!(peer_items[1].0, 1 | NLA_F_NESTED);
+
+        // Verify peer 0 fields including sockaddr_in endpoint byte order and allowedips array.
+        let p0 = parse_attrs_raw(peer_items[0].1);
+        assert_eq!(p0.len(), 5);
+        assert_eq!(p0[0], (WGPEER_A_PUBLIC_KEY, &peer1_key[..]));
+        assert_eq!(p0[1], (WGPEER_A_FLAGS, &WGPEER_F_REPLACE_ALLOWEDIPS.to_ne_bytes()[..]));
+        assert_eq!(p0[2].0, WGPEER_A_ENDPOINT);
+        let ep = p0[2].1;
+        assert_eq!(ep.len(), 16);
+        assert_eq!(u16::from_ne_bytes([ep[0], ep[1]]), u16::from(AF_INET));
+        assert_eq!(u16::from_be_bytes([ep[2], ep[3]]), 51820);
+        assert_eq!(&ep[4..8], &[198, 51, 100, 10]);
+        assert_eq!(&ep[8..16], &[0u8; 8]);
+        assert_eq!(p0[3], (WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, &25u16.to_ne_bytes()[..]));
+        assert_eq!(p0[4].0, WGPEER_A_ALLOWEDIPS | NLA_F_NESTED);
+
+        let p0_ips = parse_attrs_raw(p0[4].1);
+        assert_eq!(p0_ips.len(), 2);
+        assert_eq!(p0_ips[0].0, NLA_F_NESTED);
+        assert_eq!(p0_ips[1].0, 1 | NLA_F_NESTED);
+        assert_eq!(
+            parse_attrs(p0_ips[0].1).unwrap(),
+            vec![
+                (WGALLOWEDIP_A_FAMILY, &u16::from(AF_INET).to_ne_bytes()[..]),
+                (WGALLOWEDIP_A_IPADDR, &[10, 100, 0, 10][..]),
+                (WGALLOWEDIP_A_CIDR_MASK, &[32u8][..]),
+            ]
+        );
+        assert_eq!(
+            parse_attrs(p0_ips[1].1).unwrap(),
+            vec![
+                (WGALLOWEDIP_A_FAMILY, &u16::from(AF_INET).to_ne_bytes()[..]),
+                (WGALLOWEDIP_A_IPADDR, &[10, 42, 1, 0][..]),
+                (WGALLOWEDIP_A_CIDR_MASK, &[24u8][..]),
+            ]
+        );
+
+        // Verify peer 1 without endpoint.
+        let p1 = parse_attrs_raw(peer_items[1].1);
+        assert_eq!(p1.len(), 4);
+        assert_eq!(p1[0], (WGPEER_A_PUBLIC_KEY, &peer2_key[..]));
+        assert_eq!(p1[1], (WGPEER_A_FLAGS, &WGPEER_F_REPLACE_ALLOWEDIPS.to_ne_bytes()[..]));
+        assert_eq!(p1[2], (WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, &0u16.to_ne_bytes()[..]));
+        assert_eq!(p1[3].0, WGPEER_A_ALLOWEDIPS | NLA_F_NESTED);
+    }
+
+    #[test]
+    fn wg_set_device_message_validates_inputs_and_optional_fields() {
+        // Minimal clear-peers message without private key or listen port.
+        let msg = wg_set_device_message(7, 0x20, "wg0", None, None, true, &[]).unwrap();
+        let attrs = parse_attrs(&msg[20..]).unwrap();
+        assert_eq!(
+            attrs,
+            vec![
+                (WGDEVICE_A_IFNAME, &b"wg0\0"[..]),
+                (WGDEVICE_A_FLAGS, &WGDEVICE_F_REPLACE_PEERS.to_ne_bytes()[..]),
+            ]
+        );
+
+        // Rejects invalid interface name.
+        assert!(wg_set_device_message(1, 0x20, "", None, None, false, &[]).is_err());
+
+        // Rejects IPv4 CIDR prefix > 32.
+        let bad_peer = WgPeerConfig {
+            public_key: [0x44u8; WG_KEY_LEN],
+            endpoint: None,
+            allowed_ips: vec![(Ipv4Addr::new(10, 100, 0, 1), 33)],
+            keepalive_secs: 0,
+        };
+        assert!(
+            wg_set_device_message(1, 0x20, "wg0", None, None, false, &[bad_peer])
+                .unwrap_err()
+                .contains("exceeds 32")
+        );
     }
 
     #[test]

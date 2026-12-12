@@ -162,6 +162,7 @@ fn ca_params(common_name: &str) -> CertificateParams {
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.distinguished_name.push(DnType::CommonName, common_name);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.use_authority_key_identifier_extension = true;
     params
 }
 
@@ -172,6 +173,7 @@ fn node_params(node_name: &str, extra_sans: &[String]) -> CertificateParams {
     params.distinguished_name.push(DnType::CommonName, node_name);
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.use_authority_key_identifier_extension = true;
 
     let mut sans: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
     if !node_name.is_empty() && !sans.iter().any(|s| s == node_name) {
@@ -200,6 +202,7 @@ fn client_params(common_name: &str, role: ClientRole) -> CertificateParams {
     params.distinguished_name.push(DnType::OrganizationalUnitName, format!("{ROLE_OU_PREFIX}{}", role.as_str()));
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    params.use_authority_key_identifier_extension = true;
     params
 }
 
@@ -297,6 +300,102 @@ fn root_store(ca_pem: &str) -> Result<RootCertStore, TlsError> {
 #[allow(deprecated)]
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Computes the lowercase hex SHA-256 fingerprint of the first certificate in `ca_pem`.
+pub fn ca_fingerprint_sha256(ca_pem: &str) -> Result<String, TlsError> {
+    let certs = parse_certs(ca_pem)?;
+    Ok(crate::fleet::sha256_hex(certs[0].as_ref()))
+}
+
+/// Builds a server `ServerConfig` that presents `[server_cert, ca_cert]` without requiring client
+/// certificates at the TLS layer (used by `kiri-fleetd` for CA-pinned bootstrap + token/admin APIs).
+pub fn server_config_tls_only_from_pem(ca_pem: &str, server_cert_pem: &str, server_key_pem: &str) -> Result<Arc<ServerConfig>, TlsError> {
+    let mut certs = parse_certs(server_cert_pem)?;
+    certs.extend(parse_certs(ca_pem)?);
+    let key = parse_key(server_key_pem)?;
+    let cfg = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    Ok(Arc::new(cfg))
+}
+
+#[derive(Debug)]
+struct CaFingerprintVerifier {
+    expected_fp_hex: String,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for CaFingerprintVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let leaf_fp = crate::fleet::sha256_hex(end_entity.as_ref());
+        if leaf_fp == self.expected_fp_hex {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        let Some(matched_ca) = intermediates
+            .iter()
+            .find(|c| crate::fleet::sha256_hex(c.as_ref()) == self.expected_fp_hex)
+        else {
+            return Err(rustls::Error::General(format!(
+                "fleet TLS CA fingerprint mismatch (expected {})",
+                self.expected_fp_hex
+            )));
+        };
+        ensure_der_issued_by(end_entity.as_ref(), matched_ca.as_ref())
+            .map_err(|e| rustls::Error::General(e.to_string()))?;
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Builds a TLS `ClientConfig` pinned strictly to a Fleet CA's SHA-256 fingerprint.
+/// Verifies that the server presents that exact CA in its chain and that the leaf cert
+/// is cryptographically signed by that CA, completely immune to rogue CAs or epoch-0 clocks.
+pub fn client_config_pinned_ca_fingerprint(expected_ca_fp_hex: &str) -> Result<Arc<ClientConfig>, TlsError> {
+    let normalized = expected_ca_fp_hex.trim().to_ascii_lowercase();
+    if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(TlsError::Certificate("CA fingerprint must be a 64-character SHA-256 hex string".into()));
+    }
+    let prov = provider();
+    let verifier = Arc::new(CaFingerprintVerifier {
+        expected_fp_hex: normalized,
+        provider: prov.clone(),
+    });
+    let cfg = ClientConfig::builder_with_provider(prov)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
 }
 
 /// Builds a strict mTLS `ServerConfig` requiring client certificates signed by `ca_pem`.
@@ -549,15 +648,11 @@ fn string_value(tag: u8, value: &[u8]) -> Option<String> {
     }
 }
 
-/// Checks that the certificate's issuer Name equals the CA subject AND cryptographically verifies
-/// the certificate signature against the CA public key (Ed25519 or ECDSA P-256 SHA-256).
-fn ensure_issued_by(cert_pem: &str, ca_pem: &str) -> Result<(), TlsError> {
-    let cert = parse_certs(cert_pem)?;
-    let ca = parse_certs(ca_pem)?;
-    let Some(leaf) = cert_fields(cert[0].as_ref()) else {
+fn ensure_der_issued_by(leaf_der: &[u8], ca_der: &[u8]) -> Result<(), TlsError> {
+    let Some(leaf) = cert_fields(leaf_der) else {
         return Err(TlsError::Certificate("node certificate is malformed".into()));
     };
-    let Some(ca_f) = cert_fields(ca[0].as_ref()) else {
+    let Some(ca_f) = cert_fields(ca_der) else {
         return Err(TlsError::Certificate("CA certificate is malformed".into()));
     };
     if leaf.issuer != ca_f.subject {
@@ -575,6 +670,14 @@ fn ensure_issued_by(cert_pem: &str, ca_pem: &str) -> Result<(), TlsError> {
         .verify(leaf.tbs, leaf.sig_bytes)
         .map_err(|_| TlsError::Certificate("node certificate signature failed verification against CA".into()))?;
     Ok(())
+}
+
+/// Checks that the certificate's issuer Name equals the CA subject AND cryptographically verifies
+/// the certificate signature against the CA public key (Ed25519 or ECDSA P-256 SHA-256).
+fn ensure_issued_by(cert_pem: &str, ca_pem: &str) -> Result<(), TlsError> {
+    let cert = parse_certs(cert_pem)?;
+    let ca = parse_certs(ca_pem)?;
+    ensure_der_issued_by(cert[0].as_ref(), ca[0].as_ref())
 }
 
 /// A live mTLS server config that can be hot-swapped without restarting the listener.
@@ -972,5 +1075,44 @@ mod tests {
             Ok(_) => panic!("mismatched node key must be refused"),
         };
         assert!(matches!(err, TlsError::Rustls(_)), "got {err}");
+    }
+
+    #[test]
+    fn pinned_ca_fingerprint_accepts_matching_and_rejects_wrong_ca() {
+        let pki = PkiBundle::generate("kiri-fleetd", &["127.0.0.1".into()]).unwrap();
+        let fp = ca_fingerprint_sha256(&pki.ca_cert_pem).unwrap();
+        assert_eq!(fp.len(), 64);
+
+        let srv_cfg = server_config_tls_only_from_pem(&pki.ca_cert_pem, &pki.node_cert_pem, &pki.node_key_pem).unwrap();
+        let good_cli = client_config_pinned_ca_fingerprint(&fp).unwrap();
+        let bad_cli = client_config_pinned_ca_fingerprint(&"0".repeat(64)).unwrap();
+
+        let run_handshake = |cli_cfg: Arc<ClientConfig>| -> Result<(), rustls::Error> {
+            let mut client = rustls::ClientConnection::new(cli_cfg, server_name_from_addr("127.0.0.1:8443").unwrap())?;
+            let mut server = rustls::ServerConnection::new(srv_cfg.clone())?;
+            let mut c2s = Vec::new();
+            let mut s2c = Vec::new();
+            for _ in 0..16 {
+                c2s.clear();
+                client.write_tls(&mut c2s).unwrap();
+                if !c2s.is_empty() {
+                    server.read_tls(&mut c2s.as_slice()).unwrap();
+                    server.process_new_packets()?;
+                }
+                s2c.clear();
+                server.write_tls(&mut s2c).unwrap();
+                if !s2c.is_empty() {
+                    client.read_tls(&mut s2c.as_slice()).unwrap();
+                    client.process_new_packets()?;
+                }
+                if !client.is_handshaking() && !server.is_handshaking() {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        };
+
+        assert!(run_handshake(good_cli).is_ok(), "matching CA pin must succeed");
+        assert!(run_handshake(bad_cli).is_err(), "wrong CA pin must fail handshake");
     }
 }

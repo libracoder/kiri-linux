@@ -10,6 +10,7 @@ mod container;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod dhcp;
 mod ebpf;
+mod fleet;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod hw;
 mod k3s;
@@ -18,6 +19,7 @@ mod oci;
 mod pid1;
 mod seccomp;
 mod telemetry;
+mod x25519;
 
 use ab::AbManager;
 use container::ContainerManager;
@@ -574,6 +576,8 @@ fn main() {
         });
     pid1::apply_network_and_hostname(&cfg);
 
+    let fleet_boot = fleet::detect_bootstrap(&cfg);
+
     let hostname = cfg.node.hostname.clone();
     let store_root = if state_disk_mounted { PathBuf::from("/var/lib/kiri") } else { PathBuf::from("/tmp/kiri") };
     let mut engine_inner = NodeEngine::new(cfg);
@@ -621,17 +625,36 @@ fn main() {
         } else {
             seed_dir.clone()
         };
-        let live = Arc::new(tls::LiveServerTls::from_dir(&active_pki_dir).or_else(|e| {
-            if active_pki_dir != seed_dir {
-                eprintln!("pid1: persisted PKI at {} unreadable ({e}), falling back to {}", active_pki_dir.display(), seed_dir.display());
-                tls::LiveServerTls::from_dir(&seed_dir)
-            } else {
-                Err(e)
-            }
-        }).unwrap_or_else(|e| {
-            eprintln!("failed to load mTLS PKI from {}: {e}", active_pki_dir.display());
-            std::process::exit(1);
-        }));
+        let live = Arc::new(
+            tls::LiveServerTls::from_dir(&active_pki_dir)
+                .or_else(|e| {
+                    if active_pki_dir != seed_dir {
+                        eprintln!(
+                            "pid1: persisted PKI at {} unreadable ({e}), falling back to {}",
+                            active_pki_dir.display(),
+                            seed_dir.display()
+                        );
+                        tls::LiveServerTls::from_dir(&seed_dir)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .or_else(|e| {
+                    if fleet_boot.is_some() {
+                        // Generic fleet image with zero pre-baked PKI: start with an ephemeral
+                        // bootstrap cert until Kiri Link installs the Fleet-signed mTLS cert.
+                        eprintln!("pid1: zero-PKI fleet boot ({e}); waiting for Fleet-signed mTLS cert");
+                        let tmp_pki = tls::PkiBundle::generate(&hostname, &[])?;
+                        tls::LiveServerTls::from_pem(&tmp_pki.ca_cert_pem, &tmp_pki.node_cert_pem, &tmp_pki.node_key_pem)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .unwrap_or_else(|e| {
+                    eprintln!("failed to load mTLS PKI from {}: {e}", active_pki_dir.display());
+                    std::process::exit(1);
+                }),
+        );
         engine_inner.live_tls = Some(Arc::clone(&live));
         engine_inner.pki_persist_dir = Some(persist_target);
         Some(live)
@@ -640,11 +663,17 @@ fn main() {
     };
 
     let engine = Arc::new(Mutex::new(engine_inner));
+    let fleet_hud: Arc<Mutex<Option<fleet::FleetHudState>>> = Arc::new(Mutex::new(None));
     let mut handles = Vec::new();
+
+    if let Some(boot) = fleet_boot {
+        fleet::spawn_agent(boot, Arc::clone(&engine), Arc::clone(&fleet_hud));
+    }
 
     // Background boot worker + supervisor: syncs SNTP clock, starts workloads, then supervises every 2s.
     if is_pid1 {
         let sup = Arc::clone(&engine);
+        let hud_ref = Arc::clone(&fleet_hud);
         std::thread::spawn(move || {
             pid1::sync_clock_sntp();
             let (k8s_spec, k8s_host, k8s_store, exec) = {
@@ -684,7 +713,8 @@ fn main() {
                     guard.k3s.supervise(exec);
                     guard.status()
                 };
-                console::draw_tty0(&status);
+                let fl_snapshot = hud_ref.lock().unwrap().clone();
+                console::draw_tty0(&status, fl_snapshot.as_ref());
             }
         });
     }
