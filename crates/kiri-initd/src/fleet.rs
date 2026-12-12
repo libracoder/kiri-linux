@@ -258,6 +258,11 @@ fn write_atomic_text(path: &Path, content: &str, secret: bool) -> Result<(), Str
     f.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
     drop(f);
     fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
@@ -779,8 +784,11 @@ pub fn spawn_agent(
                                         last_flash_failure = None;
                                         if resp.drain_before_reboot {
                                             let host = engine.lock().unwrap().config.node.hostname.clone();
-                                            if drain_node(&store_root, &host) {
-                                                let _ = write_atomic_text(&drained_marker, &host, false);
+                                            // Persist marker before cordoning so even a timeout during drain
+                                            // guarantees automatic uncordon after reboot.
+                                            let _ = write_atomic_text(&drained_marker, &host, false);
+                                            if !drain_node(&store_root, &host) {
+                                                let _ = fs::remove_file(&drained_marker);
                                             }
                                         }
                                         eprintln!(
@@ -836,7 +844,11 @@ pub fn spawn_agent(
                         && last_uncordon_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
                     {
                         last_uncordon_try = Some(Instant::now());
-                        let host = engine.lock().unwrap().config.node.hostname.clone();
+                        let host = fs::read_to_string(&drained_marker)
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| engine.lock().unwrap().config.node.hostname.clone());
                         if uncordon_node(&store_root, &host) {
                             let _ = fs::remove_file(&drained_marker);
                         }

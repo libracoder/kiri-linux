@@ -1412,33 +1412,53 @@ impl FleetStore {
         let mut newly_promoted_machine: Option<(String, String)> = None;
         let mut completed_target: Option<String> = None;
 
-        // 2. If this node is currently Staging/Verifying and reports target_image, mark Done & confirm trial!
+        // 2. If this node is currently Staging/Verifying and reports target_image, confirm its
+        //    trial slot immediately; on Kubernetes nodes wait until k3s is running and settled
+        //    (uptime >= 20s) before marking Done and promoting the next canary node so HA
+        //    embedded etcd never loses quorum mid-rollout.
+        let k8s_not_settled = data.machines.get(machine_id).is_some_and(|m| {
+            let has_k8s = m.machine.workloads.iter().any(|w| w.name == "kubernetes");
+            if !has_k8s {
+                return false;
+            }
+            let k8s_running = m
+                .machine
+                .workloads
+                .iter()
+                .any(|w| w.name == "kubernetes" && w.state == "running");
+            !k8s_running || m.machine.uptime_secs < 20
+        });
         if matches!(
             ro.nodes[node_idx].status,
             RolloutNodeStatus::Staging | RolloutNodeStatus::Verifying
         ) && current_image == ro.target_image
         {
-            ro.nodes[node_idx].status = RolloutNodeStatus::Done;
-            ro.nodes[node_idx].detail = format!("On {}, healthy", ro.target_image);
             confirm_trial = true;
+            if k8s_not_settled {
+                ro.nodes[node_idx].status = RolloutNodeStatus::Verifying;
+                ro.nodes[node_idx].detail = format!("On {}, waiting for Kubernetes", ro.target_image);
+            } else {
+                ro.nodes[node_idx].status = RolloutNodeStatus::Done;
+                ro.nodes[node_idx].detail = format!("On {}, healthy", ro.target_image);
 
-            if let Some(m) = data.machines.get_mut(machine_id) {
-                m.machine.state = MachineState::Running;
-                m.machine.rollback_reason = None;
-                m.machine.standby_image = Some(ro.from_image.clone());
-                if let Some(cfg) = &mut m.desired_config {
-                    cfg.node.image = ro.target_image.clone();
+                if let Some(m) = data.machines.get_mut(machine_id) {
+                    m.machine.state = MachineState::Running;
+                    m.machine.rollback_reason = None;
+                    m.machine.standby_image = Some(ro.from_image.clone());
+                    if let Some(cfg) = &mut m.desired_config {
+                        cfg.node.image = ro.target_image.clone();
+                    }
+                    push_machine_event(
+                        &mut m.machine.recent_events,
+                        MachineEvent {
+                            epoch_secs: now,
+                            summary: format!("Upgraded to {}", ro.target_image),
+                            detail: format!(
+                                "Health checks passed; committing slot on {cluster_name}"
+                            ),
+                        },
+                    );
                 }
-                push_machine_event(
-                    &mut m.machine.recent_events,
-                    MachineEvent {
-                        epoch_secs: now,
-                        summary: format!("Upgraded to {}", ro.target_image),
-                        detail: format!(
-                            "Health checks passed; committing slot on {cluster_name}"
-                        ),
-                    },
-                );
             }
         }
 
