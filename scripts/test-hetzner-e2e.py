@@ -1667,11 +1667,14 @@ done
             )
             sess_id = json.loads(bg_res.stdout)["session_id"]
 
-            # Execute inside host namespace (/proc/1/root if break-glass chrooted into ephemeral rootfs)
-            # to verify zero kubelet, smoke-test /run/kiri/docker.sock, and run full critest v1.37.0.
-            # Redirect verbose critest output to /tmp/critest.log to avoid pipe/frame limits and
-            # emit the Ginkgo summary + any failure tail cleanly.
-            host_script = f"""set -eu
+            # Run critest in PID 1's REAL host mount namespace via nsenter (never break-glass's
+            # private unshared mount namespace, which breaks mount propagation & readonly mount
+            # tests). Launch detached from the controller VM inside Hetzner and poll /tmp/critest.done
+            # so long-running specs never trip residential NAT idle-TCP timeouts.
+            cri_id = machine_ids[CRI_NODE_NAME]
+            cri_ip = node_ips[CRI_NODE_NAME]
+            host_runner = f"""#!/bin/sh
+set -eu
 for _ in $(seq 1 30); do
   [ -S /run/kiri/cri.sock ] && break
   sleep 0.5
@@ -1702,37 +1705,67 @@ fi
 /usr/local/bin/critest --version
 cd /tmp
 rc=0
-/usr/local/bin/critest --runtime-endpoint=unix:///run/kiri/cri.sock --image-endpoint=unix:///run/kiri/cri.sock --ginkgo.no-color --ginkgo.skip={shlex.quote(CRITEST_EXPECTED_SKIPS)} >/tmp/critest.log 2>&1 || rc=$?
-tail -n 60 /tmp/critest.log
-exit $rc
+/usr/local/bin/critest --runtime-endpoint=unix:///run/kiri/cri.sock --image-endpoint=unix:///run/kiri/cri.sock --ginkgo.no-color --ginkgo.skip={shlex.quote(CRITEST_EXPECTED_SKIPS)} || rc=$?
+echo "CRITEST_RC=$rc"
+echo "$rc" > /tmp/critest.done
 """
-            inner_cmd = f"""set -eu
-if [ ! -S /run/kiri/cri.sock ] && [ -S /proc/1/root/run/kiri/cri.sock ]; then
-  exec /proc/1/root/bin/busybox chroot /proc/1/root /bin/sh -s <<'EOF_HOST'
-{host_script}EOF_HOST
-fi
-{host_script}"""
-            log(f"    running official critest {CRITEST_VERSION} (109 specs) + Docker API check on {CRI_NODE_NAME}...")
-            ex_res = run_local(
-                [
-                    str(host_kirictl),
-                    "exec",
-                    "--session",
-                    sess_id,
-                    "--addr",
-                    direct_addr,
-                    "--pki-dir",
-                    str(direct_dir),
-                    "--",
-                    "/bin/sh",
-                    "-c",
-                    inner_cmd,
-                ],
-                check=False,
-                timeout=900,
-                secrets=all_secrets,
+            launch_cmd = (
+                "set -eu\n"
+                "cat > /proc/1/root/tmp/run-critest.sh <<'EOF_RUN'\n"
+                f"{host_runner}"
+                "EOF_RUN\n"
+                "chmod 0755 /proc/1/root/tmp/run-critest.sh\n"
+                "rm -f /proc/1/root/tmp/critest.done /proc/1/root/tmp/critest.log\n"
+                "/proc/1/root/bin/busybox chroot /proc/1/root /usr/bin/nsenter --mount=/proc/1/ns/mnt -- /bin/sh -c "
+                "'nohup /tmp/run-critest.sh >/tmp/critest.log 2>&1 </dev/null &'\n"
+                "echo CRITEST_LAUNCHED=1\n"
             )
-            combined = (ex_res.stdout or "") + "\n" + (ex_res.stderr or "")
+            log(f"    launching official critest {CRITEST_VERSION} + Docker API check on {CRI_NODE_NAME} (host mount ns)...")
+            ctrl_launch_script = f"""set -euo pipefail
+TOK=$(cat /var/lib/kiri-fleet/admin.token)
+CA=$(find /var/lib/kiri-fleet -name ca.crt | head -n 1)
+FP=$(openssl x509 -in "$CA" -outform der | sha256sum | awk '{{print $1}}')
+rm -rf /tmp/cri-pki && mkdir -p /tmp/cri-pki
+kirictl fleet config export {shlex.quote(cri_id)} --out /tmp/cri-pki --fleet https://127.0.0.1:9443 --ca-fp "$FP" --admin-token "$TOK" >/dev/null
+SID=$(kirictl break-glass --addr {shlex.quote(direct_addr)} --pki-dir /tmp/cri-pki --reason "hetzner-e2e-critest-v1.37.0" --ttl 900 | python3 -c 'import sys,json; print(json.load(sys.stdin)["session_id"])')
+echo "BG_SID=$SID"
+kirictl exec --addr {shlex.quote(direct_addr)} --pki-dir /tmp/cri-pki --session "$SID" -- /bin/sh -c {shlex.quote(launch_cmd)}
+"""
+            launch_res = ssh_run(ctrl_ip, ssh_identity, ctrl_launch_script, timeout=60)
+            if "CRITEST_LAUNCHED=1" not in launch_res.stdout:
+                raise E2EError(f"failed to launch detached critest on {CRI_NODE_NAME}:\n{launch_res.stdout}\n{launch_res.stderr}")
+            bg_sid = ""
+            for line in launch_res.stdout.splitlines():
+                if line.startswith("BG_SID="):
+                    bg_sid = line.split("=", 1)[1].strip()
+
+            poll_deadline = time.time() + 900.0
+            combined = ""
+            critest_rc = -1
+            while time.time() < poll_deadline:
+                time.sleep(15.0)
+                poll_cmd = (
+                    f"set -euo pipefail\n"
+                    f"kirictl exec --addr {shlex.quote(direct_addr)} --pki-dir /tmp/cri-pki --session {shlex.quote(bg_sid)} -- "
+                    f"/bin/sh -c 'if [ -f /proc/1/root/tmp/critest.done ]; then "
+                    f"echo DONE_RC=$(cat /proc/1/root/tmp/critest.done); "
+                    f"grep -E \"ZERO_KUBELET_OK=|DOCKER_PING=|DOCKER_VERSION=|critest version\" /proc/1/root/tmp/critest.log || true; "
+                    f"echo ===TAIL===; tail -n 60 /proc/1/root/tmp/critest.log; "
+                    f"else echo STILL_RUNNING=1; tail -n 1 /proc/1/root/tmp/critest.log 2>/dev/null || true; fi'\n"
+                )
+                pres = ssh_run(ctrl_ip, ssh_identity, poll_cmd, check=False, timeout=45)
+                if "DONE_RC=" in pres.stdout:
+                    combined = pres.stdout
+                    for line in pres.stdout.splitlines():
+                        if line.startswith("DONE_RC="):
+                            try:
+                                critest_rc = int(line.split("=", 1)[1].strip())
+                            except ValueError:
+                                critest_rc = 1
+                    break
+            else:
+                raise E2EError(f"timed out waiting 900s for critest {CRITEST_VERSION} on {CRI_NODE_NAME}")
+
             if "ZERO_KUBELET_OK=1" not in combined:
                 tail = "\n".join(combined.strip().splitlines()[-30:])
                 raise E2EError(f"standalone CRI precheck failed on {CRI_NODE_NAME}:\n{tail}")
@@ -1756,7 +1789,7 @@ fi
             else:
                 metrics.docker_api_summary = "socket not enabled"
 
-            # Parse Ginkgo summary: e.g. "Ran 105 of 109 Specs in ... -- 105 Passed | 0 Failed | 0 Pending | 4 Skipped"
+            # Parse Ginkgo summary: e.g. "Ran 107 of 142 Specs in ... -- 107 Passed | 0 Failed | 0 Pending | 35 Skipped"
             ran_match = re.findall(r"Ran\s+(\d+)\s+of\s+(\d+)\s+Specs", combined)
             counts_match = re.findall(
                 r"(\d+)\s+Passed\s*\|\s*(\d+)\s+Failed\s*\|\s*(\d+)\s+Pending\s*\|\s*(\d+)\s+Skipped",
@@ -1764,14 +1797,14 @@ fi
             )
             if not counts_match:
                 tail = "\n".join(combined.strip().splitlines()[-35:])
-                raise E2EError(f"could not parse critest Ginkgo summary (rc={ex_res.returncode}):\n{tail}")
+                raise E2EError(f"could not parse critest Ginkgo summary (rc={critest_rc}):\n{tail}")
 
             passed_n, failed_n, pending_n, skipped_n = (int(x) for x in counts_match[-1])
             total_specs = int(ran_match[-1][1]) if ran_match else (passed_n + failed_n + pending_n + skipped_n)
             metrics.critest_summary = (
-                f"{passed_n}/{total_specs} Passed, {failed_n} Failed, {skipped_n} Skipped (critest {CRITEST_VERSION})"
+                f"{passed_n}/{passed_n + failed_n} Passed ({total_specs} total, {failed_n} Failed, {skipped_n} Skipped, critest {CRITEST_VERSION})"
             )
-            if ex_res.returncode != 0 or failed_n != 0:
+            if critest_rc != 0 or failed_n != 0:
                 tail = "\n".join(combined.strip().splitlines()[-35:])
                 raise E2EError(f"critest {CRITEST_VERSION} had failures ({metrics.critest_summary}):\n{tail}")
 

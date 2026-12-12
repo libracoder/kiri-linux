@@ -864,22 +864,30 @@ def ensure_alpine_userspace(cache: Path, index: dict[str, ApkRecord]) -> AlpineU
         "libxtables",
         "iptables-legacy",
         "iptables",
+        "util-linux-misc",
     )
     extra_map: dict[str, tuple[int, bytes, str]] = {}
     for pkg in ipt_pkgs:
         if pkg not in index:
             continue
         apk = fetch_apk(cache, index, pkg)
-        members = extract_from_apk(
-            apk,
-            lambda n, info: (info.isfile() or info.issym())
-            and (
-                n.startswith(("lib/", "usr/lib/", "etc/ssl/", "sbin/xtables", "usr/sbin/xtables"))
-                or "libxt_" in n
-                or "libipt_" in n
-                or "libip6t_" in n
-            ),
-        )
+        if pkg == "util-linux-misc":
+            members = extract_from_apk(
+                apk,
+                lambda n, info: info.isfile()
+                and n in ("usr/bin/ipcmk", "usr/bin/ipcrm", "usr/bin/ipcs", "usr/bin/nsenter"),
+            )
+        else:
+            members = extract_from_apk(
+                apk,
+                lambda n, info: (info.isfile() or info.issym())
+                and (
+                    n.startswith(("lib/", "usr/lib/", "etc/ssl/", "sbin/xtables", "usr/sbin/xtables"))
+                    or "libxt_" in n
+                    or "libipt_" in n
+                    or "libip6t_" in n
+                ),
+            )
         for name, (info, data) in members.items():
             if info.issym():
                 extra_map[name] = (0o120777, b"", info.linkname)

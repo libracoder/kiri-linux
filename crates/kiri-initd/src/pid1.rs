@@ -345,7 +345,9 @@ mod imp {
         mount_fs("devtmpfs", "/dev", "devtmpfs", 0);
         mount_fs("tmpfs", "/dev/shm", "tmpfs", 0);
         mount_fs("tmpfs", "/run", "tmpfs", 0);
+        make_mount_shared("/run");
         mount_fs("tmpfs", "/tmp", "tmpfs", 0);
+        make_mount_shared("/tmp");
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions("/dev/shm", fs::Permissions::from_mode(0o1777));
