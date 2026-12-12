@@ -281,7 +281,7 @@ def write_image(output: Path, layout: Layout, images: dict[str, Path]) -> None:
     os.replace(partial, output)
 
 
-def build(output: Path, size_mib: int, image_tag: str, init_bin: Path | None) -> Layout:
+def build(output: Path, size_mib: int, image_tag: str, init_bin: Path | None, state_dir: Path | None = None) -> Layout:
     mkfs = find_tool("mkfs.ext4", MKFS_FALLBACK)
     if mkfs is None:
         raise BuildError("mkfs.ext4 not found; install e2fsprogs (brew install e2fsprogs)")
@@ -314,7 +314,7 @@ def build(output: Path, size_mib: int, image_tag: str, init_bin: Path | None) ->
         images["KIRI_BOOT"] = boot_img
 
         state_img = tmp / "state.img"
-        make_ext4(mkfs, state_img, sizes["KIRI_STATE"].size_bytes, "kiri-state", None)
+        make_ext4(mkfs, state_img, sizes["KIRI_STATE"].size_bytes, "kiri-state", state_dir)
         images["KIRI_STATE"] = state_img
 
         write_image(output, layout, images)
@@ -501,6 +501,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--size-mib", type=int, default=2048, help="total disk size in MiB (default: 2048)")
     parser.add_argument("--image-tag", default=DEFAULT_IMAGE_TAG, help="OCI image reference recorded for slot A")
     parser.add_argument("--init-bin", type=Path, default=None, help="kiri-initd binary to place at /sbin/kiri-initd in ROOT_A")
+    parser.add_argument("--state-dir", type=Path, default=None, help="optional directory tree to pre-seed into KIRI_STATE")
     parser.add_argument(
         "--verify",
         action="store_true",
@@ -516,7 +517,9 @@ def main(argv: list[str] | None = None) -> int:
             raise BuildError("--size-mib must be at least 1")
         if args.init_bin is not None and not args.init_bin.is_file():
             raise BuildError(f"--init-bin {args.init_bin} is not a file")
-        layout = build(args.output, args.size_mib, args.image_tag, args.init_bin)
+        if args.state_dir is not None and not args.state_dir.is_dir():
+            raise BuildError(f"--state-dir {args.state_dir} is not a directory")
+        layout = build(args.output, args.size_mib, args.image_tag, args.init_bin, args.state_dir)
         print(f"wrote {args.output} ({args.size_mib} MiB, GPT with {len(layout.partitions)} partitions)")
         if args.verify:
             for line in verify_image(args.output, find_tool("debugfs", DEBUGFS_FALLBACK)):

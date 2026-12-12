@@ -59,11 +59,34 @@ mod imp {
         Some((ip, prefix))
     }
 
-    /// Turns on IPv4 forwarding so container bridges and NAT can route. Best effort: a kernel without
-    /// the sysctl only loses routing, so the failure is logged and boot continues.
-    fn enable_ipv4_forwarding() {
+    /// Turns on IPv4 forwarding and high-density container/Kubernetes kernel sysctls. Best effort:
+    /// optional sysctls that a kernel config omits are skipped quietly so boot always continues.
+    fn tune_kernel_for_containers() {
         if let Err(e) = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n") {
             eprintln!("pid1: enable ip_forward failed: {e}");
+        }
+        for (path, val) in [
+            ("/proc/sys/fs/inotify/max_user_instances", "8192\n"),
+            ("/proc/sys/fs/inotify/max_user_watches", "524288\n"),
+            ("/proc/sys/fs/file-max", "2097152\n"),
+            ("/proc/sys/net/core/somaxconn", "32768\n"),
+            ("/proc/sys/net/netfilter/nf_conntrack_max", "262144\n"),
+            ("/proc/sys/net/ipv4/neigh/default/gc_thresh1", "1024\n"),
+            ("/proc/sys/net/ipv4/neigh/default/gc_thresh2", "4096\n"),
+            ("/proc/sys/net/ipv4/neigh/default/gc_thresh3", "8192\n"),
+        ] {
+            let _ = fs::write(path, val);
+        }
+        // Raise PID 1 open-file limit so supervised CRI/k3s daemons handle 100+ pods per node cleanly.
+        for limit in [1_048_576u64, 262_144u64, 65_536u64] {
+            let rl = libc::rlimit {
+                rlim_cur: limit as libc::rlim_t,
+                rlim_max: limit as libc::rlim_t,
+            };
+            // SAFETY: valid rlimit struct passed to setrlimit(RLIMIT_NOFILE).
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) } == 0 {
+                break;
+            }
         }
     }
 
@@ -294,7 +317,7 @@ mod imp {
         mount_fs("cgroup2", "/sys/fs/cgroup", "cgroup2", 0);
         crate::cgroup::enable_subtree_controllers(std::path::Path::new("/sys/fs/cgroup"));
         mount_fs("devpts", "/dev/pts", "devpts", 0);
-        enable_ipv4_forwarding();
+        tune_kernel_for_containers();
 
         // Load early hardware drivers (NVMe, ext4, e1000e, r8169, virtio) when bundled in initramfs.
         let mod_dir = Path::new(MODULES_DIR);
