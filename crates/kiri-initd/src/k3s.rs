@@ -643,28 +643,25 @@ fn ensure_k3s_iptables_symlinks_if_unpacked(data_dir: &Path, kiri_bin_dir: &Path
         return;
     }
 
-    let Ok(entries) = fs::read_dir(data_dir.join("data")) else {
+    // Only inspect `data/current`, which k3s creates atomically AFTER extracting and verifying
+    // `data/<hash>-tmp`. Never touch `-tmp` directories mid-extraction.
+    let current = data_dir.join("data").join("current");
+    let Ok(data_ver_dir) = fs::canonicalize(&current) else {
         return;
     };
-    let mut found: Option<(PathBuf, PathBuf)> = None;
-    'outer: for entry in entries.flatten() {
-        let base = entry.path();
-        if !base.is_dir() {
-            continue;
-        }
-        for sub in ["bin/aux", "bin"] {
-            let dir = base.join(sub);
-            for name in ["xtables-legacy-multi", "xtables-nft-multi"] {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    found = Some((base.clone(), candidate));
-                    break 'outer;
-                }
+    let mut found: Option<PathBuf> = None;
+    'outer: for sub in ["bin/aux", "bin"] {
+        let dir = data_ver_dir.join(sub);
+        for name in ["xtables-legacy-multi", "xtables-nft-multi"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                found = Some(candidate);
+                break 'outer;
             }
         }
     }
 
-    let Some((data_ver_dir, xtables_bin)) = found else {
+    let Some(xtables_bin) = found else {
         return;
     };
 
