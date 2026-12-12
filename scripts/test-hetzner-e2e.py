@@ -764,7 +764,7 @@ def main(argv: list[str] | None = None) -> int:
         cluster_kubeconfig.chmod(0o600)
         return cluster_kubeconfig
 
-    def kubectl_ha(kargs: list[str], *, check: bool = True, timeout: int = 25) -> subprocess.CompletedProcess[str]:
+    def kubectl_ha(kargs: list[str], *, check: bool = True, timeout: int = 45) -> subprocess.CompletedProcess[str]:
         """Run kubectl against any reachable HA control-plane endpoint (resilient across rolling reboots)."""
         raw_res = fleet_ctl(
             "cluster",
@@ -782,28 +782,35 @@ def main(argv: list[str] | None = None) -> int:
         if not base_yaml:
             raise E2EError("cluster kubeconfig is not available yet")
 
+        attempts = 3 if check else 1
         last_res: subprocess.CompletedProcess[str] | None = None
-        for cp_name in HA_NODE_NAMES:
-            ip = node_ips.get(cp_name)
-            if not ip:
-                continue
-            kc_tmp = work_dir / f"kc-{cp_name}.yaml"
-            kc_tmp.write_text(rewrite_kubeconfig_server(base_yaml, f"https://{ip}:6443"))
-            kc_tmp.chmod(0o600)
-            res = run_local(
-                ["kubectl", "--kubeconfig", str(kc_tmp), "--request-timeout=8s", *kargs],
-                check=False,
-                timeout=timeout,
-                secrets=all_secrets,
-            )
-            last_res = res
-            if res.returncode == 0:
-                cluster_kubeconfig.write_text(kc_tmp.read_text())
-                cluster_kubeconfig.chmod(0o600)
-                return res
+        last_errors: list[str] = []
+        for attempt in range(attempts):
+            last_errors = []
+            for cp_name in HA_NODE_NAMES:
+                ip = node_ips.get(cp_name)
+                if not ip:
+                    continue
+                kc_tmp = work_dir / f"kc-{cp_name}.yaml"
+                kc_tmp.write_text(rewrite_kubeconfig_server(base_yaml, f"https://{ip}:6443"))
+                kc_tmp.chmod(0o600)
+                res = run_local(
+                    ["kubectl", "--kubeconfig", str(kc_tmp), "--request-timeout=25s", *kargs],
+                    check=False,
+                    timeout=timeout,
+                    secrets=all_secrets,
+                )
+                last_res = res
+                if res.returncode == 0:
+                    cluster_kubeconfig.write_text(kc_tmp.read_text())
+                    cluster_kubeconfig.chmod(0o600)
+                    return res
+                err_msg = (res.stderr or res.stdout).strip().splitlines()
+                last_errors.append(f"{cp_name}({ip}): {' | '.join(err_msg[-3:])}")
+            if attempt + 1 < attempts:
+                time.sleep(5.0)
         if check and last_res is not None:
-            detail = (last_res.stderr or last_res.stdout).strip()
-            raise E2EError(f"kubectl {' '.join(kargs[:4])} failed across all 3 HA nodes: {detail}")
+            raise E2EError(f"kubectl {' '.join(kargs[:4])} failed across all 3 HA nodes: {'; '.join(last_errors)}")
         if last_res is None:
             raise E2EError("no HA control-plane IPs recorded")
         return last_res
@@ -914,6 +921,7 @@ def main(argv: list[str] | None = None) -> int:
         # ------------------------------------------------------------------
         def stage_1_fleet_controller() -> str:
             nonlocal ctrl_ip, fleet_url, ca_fp, ca_cert_pem, admin_token, ha_join_token, cri_join_token
+            nonlocal bundle_020_sha256, bundle_021_sha256
 
             ctrl_ip = create_test_server(
                 hcloud_token,
@@ -929,25 +937,69 @@ def main(argv: list[str] | None = None) -> int:
             ssh_run(
                 ctrl_ip,
                 ssh_identity,
-                "mkdir -p /opt/kiri/releases/0.2.0/x86_64 /opt/kiri/releases/0.2.1/x86_64 /var/lib/kiri-fleet",
+                "mkdir -p /opt/kiri/bin /opt/kiri/cache /opt/kiri/releases/0.2.0/x86_64 /opt/kiri/releases/0.2.1/x86_64 /var/lib/kiri-fleet",
             )
-            log("    uploading kiri-fleetd, kirictl, and OS release bundles (0.2.0 & 0.2.1)...")
-            scp_upload(
-                ctrl_ip,
-                ssh_identity,
-                [linux_fleetd, linux_kirictl],
-                "/usr/local/bin/",
-                timeout=180,
+            # Upload a single compressed archive of static musl binaries (~13 MiB) and assemble
+            # the 0.2.0 & 0.2.1 bundles directly inside Hetzner fsn1 at datacenter speed instead
+            # of pushing 220 MiB over residential uplink.
+            initd_bin = REPO_ROOT / "target" / "x86_64-unknown-linux-musl" / "release" / "kiri-initd"
+            kiri_repo = REPO_ROOT.parent / "kiri"
+            kiri_bin = next(
+                (p for p in (kiri_repo / "target/x86_64-unknown-linux-musl/fast/kiri", kiri_repo / "target/x86_64-unknown-linux-musl/release/kiri") if p.is_file()),
+                None,
             )
-            for ver in ("0.2.0", "0.2.1"):
-                rel_src = artifacts_dir / "releases" / ver / "x86_64"
+            kiri_init_bin = next(
+                (p for p in (kiri_repo / "target/x86_64-unknown-linux-musl/fast/kiri-init", kiri_repo / "target/x86_64-unknown-linux-musl/release/kiri-init") if p.is_file()),
+                None,
+            )
+            if initd_bin.is_file() and kiri_bin is not None and kiri_init_bin is not None:
+                import tarfile as _tf
+                payload_tgz = work_dir / "kiri-bins.tar.gz"
+                with _tf.open(payload_tgz, "w:gz") as tf:
+                    tf.add(linux_fleetd, arcname="kiri-fleetd")
+                    tf.add(linux_kirictl, arcname="kirictl")
+                    tf.add(initd_bin, arcname="kiri-initd")
+                    tf.add(kiri_bin, arcname="kiri")
+                    tf.add(kiri_init_bin, arcname="kiri-init")
+                    tf.add(REPO_ROOT / "scripts" / "build-hetzner-image.py", arcname="build-hetzner-image.py")
+                sz_mib = payload_tgz.stat().st_size / (1024 * 1024)
+                log(f"    uploading compressed musl binary kit ({sz_mib:.1f} MiB) & building 0.2.0/0.2.1 bundles in Hetzner fsn1...")
+                scp_upload(ctrl_ip, ssh_identity, [payload_tgz], "/tmp/kiri-bins.tar.gz", timeout=300)
+                ssh_run(
+                    ctrl_ip,
+                    ssh_identity,
+                    "set -euo pipefail\n"
+                    "tar -xzf /tmp/kiri-bins.tar.gz -C /opt/kiri/bin\n"
+                    "mv /opt/kiri/bin/kiri-fleetd /usr/local/bin/kiri-fleetd\n"
+                    "mv /opt/kiri/bin/kirictl /usr/local/bin/kirictl\n"
+                    "mv /opt/kiri/bin/build-hetzner-image.py /opt/kiri/build-hetzner-image.py\n"
+                    "chmod 0755 /usr/local/bin/kiri-fleetd /usr/local/bin/kirictl /opt/kiri/bin/* /opt/kiri/build-hetzner-image.py\n"
+                    "python3 /opt/kiri/build-hetzner-image.py --skip-raw-image --bin-dir /opt/kiri/bin --cache-dir /opt/kiri/cache --out /opt/kiri\n"
+                    "rm -f /tmp/kiri-bins.tar.gz\n",
+                    timeout=300,
+                )
+                m020_raw = ssh_run(ctrl_ip, ssh_identity, "cat /opt/kiri/releases/0.2.0/x86_64/manifest.json").stdout
+                m021_raw = ssh_run(ctrl_ip, ssh_identity, "cat /opt/kiri/releases/0.2.1/x86_64/manifest.json").stdout
+                bundle_020_sha256 = json.loads(m020_raw)["sha256"]
+                bundle_021_sha256 = json.loads(m021_raw)["sha256"]
+            else:
+                log("    uploading kiri-fleetd, kirictl, and OS release bundles (0.2.0 & 0.2.1)...")
                 scp_upload(
                     ctrl_ip,
                     ssh_identity,
-                    [rel_src / "bundle.tar.gz", rel_src / "manifest.json"],
-                    f"/opt/kiri/releases/{ver}/x86_64/",
-                    timeout=360,
+                    [linux_fleetd, linux_kirictl],
+                    "/usr/local/bin/",
+                    timeout=180,
                 )
+                for ver in ("0.2.0", "0.2.1"):
+                    rel_src = artifacts_dir / "releases" / ver / "x86_64"
+                    scp_upload(
+                        ctrl_ip,
+                        ssh_identity,
+                        [rel_src / "bundle.tar.gz", rel_src / "manifest.json"],
+                        f"/opt/kiri/releases/{ver}/x86_64/",
+                        timeout=360,
+                    )
 
             service_setup = f"""set -euo pipefail
 chmod 0755 /usr/local/bin/kiri-fleetd /usr/local/bin/kirictl
@@ -1317,8 +1369,13 @@ done
                         break
                 time.sleep(4.0)
             else:
-                snap = kubectl_ha(["get", "nodes", "-o", "wide"], check=False).stdout
-                raise E2EError(f"timed out waiting for 3/3 Ready HA etcd nodes on kiri:// runtime:\n{snap}")
+                snap_res = kubectl_ha(["get", "nodes", "-o", "wide"], check=False)
+                snap = (snap_res.stdout or "") + ("\n" + snap_res.stderr if snap_res.stderr else "")
+                mach_snap = fleet_ctl("machines", check=False).stdout
+                raise E2EError(
+                    f"timed out waiting for 3/3 Ready HA etcd nodes on kiri:// runtime:\n"
+                    f"{snap.strip()}\nmachines:\n{mach_snap.strip()[:1200]}"
+                )
 
             metrics.runtime_version = sorted(runtimes)[0]
 
@@ -1371,7 +1428,7 @@ done
             )
             manifest_file = work_dir / "mesh-smoke.yaml"
             manifest_file.write_text(ns_manifest)
-            kubectl_ha(["apply", "-f", str(manifest_file)])
+            kubectl_ha(["apply", "--validate=false", "-f", str(manifest_file)])
 
             pod_ip = ""
             p_deadline = time.time() + 120.0
@@ -1401,7 +1458,7 @@ done
             )
             cli_file = work_dir / "mesh-cli.yaml"
             cli_file.write_text(client_manifest)
-            kubectl_ha(["apply", "-f", str(cli_file)])
+            kubectl_ha(["apply", "--validate=false", "-f", str(cli_file)])
 
             cli_ok = False
             c_deadline = time.time() + 90.0

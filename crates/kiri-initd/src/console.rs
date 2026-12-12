@@ -119,9 +119,33 @@ pub fn render_hud_with_fleet(status: &NodeStatus, primary_ip: Option<Ipv4Addr>, 
     out
 }
 
-/// Reads the first non-loopback IPv4 address from `/proc/net/fib_trie` (pure Rust, zero ioctls).
+/// Returns true for local overlay, container bridge, or link-local subnets that should never
+/// be selected as a node's primary underlay / WireGuard endpoint IPv4 address.
 #[cfg(any(target_os = "linux", test))]
-pub fn parse_primary_ipv4_from_fib_trie(fib_trie: &str) -> Option<Ipv4Addr> {
+fn is_overlay_or_virtual_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // 100.64.0.0/10 (Kiri Fleet WireGuard 100.88.0.0/16 & CGNAT overlay)
+    (o[0] == 100 && (64..=127).contains(&o[1]))
+        // 10.42.0.0/15 (k3s Flannel cni0 / flannel.1 pod & service CIDRs)
+        || (o[0] == 10 && (o[1] == 42 || o[1] == 43))
+        // 10.88.0.0/16 (standalone Kiri CRI bridge kiri0) and 10.100.0.0/16 (legacy mesh)
+        || (o[0] == 10 && (o[1] == 88 || o[1] == 100))
+        // 172.17.0.0/16 (Docker bridge) and 169.254.0.0/16 (link-local)
+        || (o[0] == 172 && o[1] == 17)
+        || (o[0] == 169 && o[1] == 254)
+}
+
+/// Returns true for RFC 1918 private LAN addresses.
+#[cfg(any(target_os = "linux", test))]
+fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+}
+
+/// Reads all unique non-loopback local IPv4 addresses from `/proc/net/fib_trie`.
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_all_local_ipv4s_from_fib_trie(fib_trie: &str) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
     let mut prev_ip: Option<Ipv4Addr> = None;
     for line in fib_trie.lines() {
         let trimmed = line.trim();
@@ -134,14 +158,45 @@ pub fn parse_primary_ipv4_from_fib_trie(fib_trie: &str) -> Option<Ipv4Addr> {
             && let Some(ip) = prev_ip
             && !ip.is_loopback()
             && !ip.is_unspecified()
+            && !out.contains(&ip)
         {
-            return Some(ip);
+            out.push(ip);
         }
     }
-    None
+    out
 }
 
-/// Detects the first non-loopback local IPv4 address on Linux.
+/// Selects the node's primary underlay IPv4 address from `/proc/net/fib_trie`, skipping overlay
+/// and container bridge subnets (`wg0`, `cni0`, `flannel.1`, `kiri0`) so heartbeats and WireGuard
+/// endpoints never get poisoned by virtual interface IPs.
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_primary_ipv4_from_fib_trie(fib_trie: &str) -> Option<Ipv4Addr> {
+    let all = parse_all_local_ipv4s_from_fib_trie(fib_trie);
+    // 1. Prefer globally routable public IPv4 (cloud/bare-metal underlay).
+    if let Some(&ip) = all
+        .iter()
+        .find(|&&ip| !is_overlay_or_virtual_ipv4(ip) && !is_rfc1918_ipv4(ip))
+    {
+        return Some(ip);
+    }
+    // 2. Otherwise prefer non-overlay RFC 1918 LAN IPv4 (homelab / QEMU / VPC).
+    if let Some(&ip) = all.iter().find(|&&ip| !is_overlay_or_virtual_ipv4(ip)) {
+        return Some(ip);
+    }
+    // 3. Final fallback if only virtual/overlay addresses exist.
+    all.into_iter().next()
+}
+
+/// Detects all non-loopback local IPv4 addresses on Linux.
+#[cfg(target_os = "linux")]
+pub fn detect_all_local_ipv4s() -> Vec<Ipv4Addr> {
+    std::fs::read_to_string("/proc/net/fib_trie")
+        .ok()
+        .map(|s| parse_all_local_ipv4s_from_fib_trie(&s))
+        .unwrap_or_default()
+}
+
+/// Detects the primary underlay IPv4 address on Linux (never `wg0`, `cni0`, `flannel.1`, or `kiri0`).
 #[cfg(target_os = "linux")]
 pub fn detect_primary_ipv4() -> Option<Ipv4Addr> {
     std::fs::read_to_string("/proc/net/fib_trie")
@@ -220,5 +275,42 @@ Main:
         /32 host LOCAL
 ";
         assert_eq!(parse_primary_ipv4_from_fib_trie(sample), Some(Ipv4Addr::new(10, 0, 2, 15)));
+    }
+
+    #[test]
+    fn primary_ipv4_skips_flannel_and_wireguard_overlays_for_cloud_public_ip() {
+        // fib_trie is numerically ordered, so 10.42.0.1 (cni0) and 100.88.0.12 (wg0)
+        // appear BEFORE a Hetzner public IP like 188.245.84.59.
+        let sample = "\
+Main:
+  +-- 10.42.0.0/24 2 0 2
+     |-- 10.42.0.1
+        /32 host LOCAL
+  +-- 10.88.0.0/16 2 0 2
+     |-- 10.88.0.1
+        /32 host LOCAL
+  +-- 100.88.0.0/16 2 0 2
+     |-- 100.88.0.12
+        /32 host LOCAL
+  +-- 127.0.0.0/8 2 0 2
+     |-- 127.0.0.1
+        /32 host LOCAL
+  +-- 188.245.84.59/32 2 0 2
+     |-- 188.245.84.59
+        /32 host LOCAL
+";
+        assert_eq!(
+            parse_primary_ipv4_from_fib_trie(sample),
+            Some(Ipv4Addr::new(188, 245, 84, 59))
+        );
+        assert_eq!(
+            parse_all_local_ipv4s_from_fib_trie(sample),
+            vec![
+                Ipv4Addr::new(10, 42, 0, 1),
+                Ipv4Addr::new(10, 88, 0, 1),
+                Ipv4Addr::new(100, 88, 0, 12),
+                Ipv4Addr::new(188, 245, 84, 59),
+            ]
+        );
     }
 }

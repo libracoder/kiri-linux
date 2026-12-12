@@ -652,7 +652,16 @@ def verify_elf_x86_64(path: Path, label: str) -> None:
         raise BuildError(f"{label} at {path} is not x86_64 (e_machine=0x{e_machine:x})")
 
 
-def resolve_local_binaries(do_build: bool) -> tuple[Path, Path, Path]:
+def resolve_local_binaries(do_build: bool, bin_dir: Path | None = None) -> tuple[Path, Path, Path]:
+    if bin_dir is not None:
+        initd_path = bin_dir / "kiri-initd"
+        kiri_bin = bin_dir / "kiri"
+        kiri_init_bin = bin_dir / "kiri-init"
+        verify_elf_x86_64(initd_path, "kiri-initd")
+        verify_elf_x86_64(kiri_bin, "kiri")
+        verify_elf_x86_64(kiri_init_bin, "kiri-init")
+        return initd_path, kiri_bin, kiri_init_bin
+
     initd_path = REPO_ROOT / "target" / MUSL_TARGET / "release" / "kiri-initd"
     if do_build or not initd_path.is_file():
         if not do_build:
@@ -2006,6 +2015,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="only build 0.2.0 and 0.2.1 release bundles, skip raw GPT disk image",
     )
+    parser.add_argument(
+        "--bin-dir",
+        type=Path,
+        default=None,
+        help="directory containing prebuilt x86_64 kiri-initd, kiri, and kiri-init binaries",
+    )
     return parser.parse_args(argv)
 
 
@@ -2022,7 +2037,7 @@ def main(argv: list[str] | None = None) -> int:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
         t0 = time.time()
-        initd_path, kiri_path, kiri_init_path = resolve_local_binaries(args.build)
+        initd_path, kiri_path, kiri_init_path = resolve_local_binaries(args.build, args.bin_dir)
         log(
             f"reusing musl binaries: kiri-initd ({initd_path.stat().st_size:,} B), "
             f"kiri ({kiri_path.stat().st_size:,} B), kiri-init ({kiri_init_path.stat().st_size:,} B)"

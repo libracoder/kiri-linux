@@ -1042,10 +1042,10 @@ impl K3sManager {
             &self.hostname,
             cri_endpoint.as_deref(),
         );
-        if self.role == "server"
-            && let Some(lan_ip) = crate::console::detect_primary_ipv4()
-        {
-            append_extra_tls_san(&mut args, &lan_ip.to_string());
+        if self.role == "server" {
+            for ip in crate::console::detect_all_local_ipv4s() {
+                append_extra_tls_san(&mut args, &ip.to_string());
+            }
         }
         // Wire zero-shell iptables* symlinks immediately if k3s already unpacked data/<hash>/bin/aux.
         ensure_k3s_iptables_symlinks_if_unpacked(&data_dir, &self.store_root.join("bin"));
