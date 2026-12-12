@@ -181,6 +181,12 @@ mod imp {
         let _ = fs::create_dir_all("/etc");
         let _ = fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\nnameserver 1.1.1.1\n");
 
+        // Install embedded Mozilla root CA bundle so Go/containerd/k3s/TLS workloads verify
+        // Docker Hub, ghcr.io, and registry.k8s.io certificates cleanly on zero-distro Kiri Linux.
+        if let Err(e) = super::install_ca_bundle(Path::new("/etc/ssl")) {
+            eprintln!("pid1: CA bundle install warning: {e}");
+        }
+
         // Background zombie reaper
         std::thread::spawn(|| loop {
             let mut status: libc::c_int = 0;
@@ -334,3 +340,51 @@ mod imp {
 }
 
 pub use imp::{apply_network_and_hostname, bootstrap_early, sync_clock_sntp};
+
+#[cfg(any(target_os = "linux", test))]
+const CA_BUNDLE_GZ: &[u8] = include_bytes!("../assets/ca-certificates.crt.gz");
+
+/// Unpacks the embedded Mozilla root CA bundle to `<ssl_dir>/certs/ca-certificates.crt`
+/// and `<ssl_dir>/cert.pem` if not already present.
+#[cfg(any(target_os = "linux", test))]
+pub fn install_ca_bundle(ssl_dir: &std::path::Path) -> Result<usize, String> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let certs_dir = ssl_dir.join("certs");
+    let crt_path = certs_dir.join("ca-certificates.crt");
+    let pem_path = ssl_dir.join("cert.pem");
+    if crt_path.is_file() && pem_path.is_file() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(&certs_dir).map_err(|e| format!("create {}: {e}", certs_dir.display()))?;
+    let mut decoder = GzDecoder::new(CA_BUNDLE_GZ);
+    let mut pem = Vec::with_capacity(280 * 1024);
+    decoder
+        .read_to_end(&mut pem)
+        .map_err(|e| format!("decompress CA bundle: {e}"))?;
+    std::fs::write(&crt_path, &pem).map_err(|e| format!("write {}: {e}", crt_path.display()))?;
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(&pem_path);
+        let _ = std::os::unix::fs::symlink(&crt_path, &pem_path);
+    }
+    Ok(pem.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_ca_bundle_unpacks_valid_pem_roots() {
+        let dir = std::env::temp_dir().join(format!("kiri-ca-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n = install_ca_bundle(&dir).expect("install CA bundle");
+        assert!(n > 100_000, "expected full root CA bundle, got {n} bytes");
+        let raw = std::fs::read_to_string(dir.join("certs/ca-certificates.crt")).unwrap();
+        assert!(raw.contains("-----BEGIN CERTIFICATE-----"));
+        assert!(dir.join("cert.pem").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
