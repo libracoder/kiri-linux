@@ -31,7 +31,7 @@ use std::net::TcpListener;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn now_epoch_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -39,7 +39,7 @@ fn now_epoch_secs() -> u64 {
 
 #[derive(Debug, Clone)]
 pub struct BreakGlassSession {
-    pub expires_epoch_secs: u64,
+    pub expires_at: Instant,
     pub reason: String,
 }
 
@@ -50,6 +50,7 @@ pub struct NodeEngine {
     pub revision: u64,
     pub active_slot: Slot,
     pub boot_state: BootState,
+    trial_deadline: Option<Instant>,
     pub store_root: PathBuf,
     pub state_dir: Option<PathBuf>,
     pub state_disk_mounted: bool,
@@ -75,6 +76,7 @@ impl NodeEngine {
             revision: 1,
             active_slot: Slot::A,
             boot_state: BootState::Committed,
+            trial_deadline: None,
             store_root,
             state_dir: None,
             state_disk_mounted: false,
@@ -103,12 +105,12 @@ impl NodeEngine {
             self.config.node.image = ab.active_image().to_string();
         }
         if ab.is_trial() {
-            self.boot_state = BootState::Trial {
-                staged_image: ab.active_image().to_string(),
-                deadline_epoch_secs: now_epoch_secs().saturating_add(self.config.node.rollback_timeout_secs),
-            };
+            let staged = ab.active_image().to_string();
+            let timeout = self.config.node.rollback_timeout_secs;
+            self.arm_trial(staged, timeout);
         } else {
             self.boot_state = BootState::Committed;
+            self.trial_deadline = None;
         }
         if rolled_back {
             self.append_audit(&format!("AB_BOOT_ROLLBACK slot={:?} image={:?}", self.active_slot, self.config.node.image));
@@ -205,25 +207,51 @@ impl NodeEngine {
         }
     }
 
-    /// Checks whether a trial boot or network transaction has exceeded its watchdog deadline and rolls back.
+    fn arm_trial(&mut self, staged_image: String, timeout_secs: u64) {
+        self.boot_state = BootState::Trial {
+            staged_image,
+            deadline_epoch_secs: now_epoch_secs().saturating_add(timeout_secs),
+        };
+        self.trial_deadline = Some(Instant::now() + Duration::from_secs(timeout_secs));
+    }
+
+    fn execute_watchdog_rollback(&mut self) {
+        if let Some(ab) = self.ab.as_mut() {
+            if let Ok((slot, img)) = ab.rollback() {
+                self.active_slot = slot;
+                if !img.is_empty() {
+                    self.config.node.image = img;
+                }
+            }
+        } else {
+            self.active_slot = self.active_slot.other();
+        }
+        if let Some(prev) = self.previous_config.take() {
+            self.config = prev;
+        }
+        self.boot_state = BootState::Committed;
+        self.trial_deadline = None;
+        self.append_audit(&format!("WATCHDOG_ROLLBACK slot={:?} image={:?}", self.active_slot, self.config.node.image));
+    }
+
+    /// Monotonic trial watchdog check immune to SNTP/NTP wall-clock jumps (`CLOCK_REALTIME`).
+    pub fn check_watchdog_monotonic(&mut self) -> bool {
+        if matches!(self.boot_state, BootState::Trial { .. })
+            && let Some(deadline) = self.trial_deadline
+            && Instant::now() >= deadline
+        {
+            self.execute_watchdog_rollback();
+            return true;
+        }
+        false
+    }
+
+    /// Checks whether a trial boot or network transaction has exceeded its wall-clock watchdog deadline.
     pub fn check_watchdog(&mut self, now_secs: u64) -> bool {
         if let BootState::Trial { deadline_epoch_secs, .. } = self.boot_state
             && now_secs >= deadline_epoch_secs
         {
-            if let Some(ab) = self.ab.as_mut() {
-                if let Ok((slot, img)) = ab.rollback() {
-                    self.active_slot = slot;
-                    if !img.is_empty() {
-                        self.config.node.image = img;
-                    }
-                }
-            } else {
-                self.active_slot = self.active_slot.other();
-            }
-            if let Some(prev) = self.previous_config.take() {
-                self.config = prev;
-            }
-            self.boot_state = BootState::Committed;
+            self.execute_watchdog_rollback();
             return true;
         }
         false
@@ -234,7 +262,7 @@ impl NodeEngine {
     }
 
     pub fn handle_as(&mut self, role: ClientRole, client_cn: &str, req: Request) -> Response {
-        self.check_watchdog(now_epoch_secs());
+        self.check_watchdog_monotonic();
 
         if !role.permits(&req) {
             let op = rbac::op_name(&req);
@@ -270,10 +298,7 @@ impl NodeEngine {
                                 self.active_slot = self.active_slot.other();
                             }
                         }
-                        self.boot_state = BootState::Trial {
-                            staged_image: desired.node.image.clone(),
-                            deadline_epoch_secs: now_epoch_secs().saturating_add(timeout),
-                        };
+                        self.arm_trial(desired.node.image.clone(), timeout);
                     }
                     self.config = desired;
                     self.revision += 1;
@@ -295,6 +320,7 @@ impl NodeEngine {
                     }
                 }
                 self.boot_state = BootState::Committed;
+                self.trial_deadline = None;
                 self.previous_config = None;
                 self.append_audit(&format!("CONFIRM_TX cn={client_cn:?} slot={:?}", self.active_slot));
                 Response::Confirmed { active_slot: self.active_slot }
@@ -313,10 +339,8 @@ impl NodeEngine {
                     self.active_slot.other()
                 };
                 self.previous_config = Some(self.config.clone());
-                self.boot_state = BootState::Trial {
-                    staged_image: oci_ref.clone(),
-                    deadline_epoch_secs: now_epoch_secs().saturating_add(self.config.node.rollback_timeout_secs),
-                };
+                let timeout = self.config.node.rollback_timeout_secs;
+                self.arm_trial(oci_ref.clone(), timeout);
                 Response::UpgradeStaged { target_slot, oci_ref }
             }
             Request::OpenBreakGlass { ttl_secs, reason } => {
@@ -336,7 +360,7 @@ impl NodeEngine {
                 self.break_glass_sessions.insert(
                     session_id.clone(),
                     BreakGlassSession {
-                        expires_epoch_secs: now.saturating_add(capped),
+                        expires_at: Instant::now() + Duration::from_secs(capped),
                         reason: reason.clone(),
                     },
                 );
@@ -347,13 +371,12 @@ impl NodeEngine {
                 }
             }
             Request::ExecBreakGlass { session_id, command } => {
-                let now = now_epoch_secs();
                 let Some(sess) = self.break_glass_sessions.get(&session_id).cloned() else {
                     return Response::Error {
                         message: format!("unknown break-glass session '{session_id}'"),
                     };
                 };
-                if now >= sess.expires_epoch_secs {
+                if Instant::now() >= sess.expires_at {
                     self.break_glass_sessions.remove(&session_id);
                     self.append_audit(&format!("EXPIRED session={session_id}"));
                     return Response::Error {
@@ -435,6 +458,7 @@ impl NodeEngine {
                     self.config = prev;
                 }
                 self.boot_state = BootState::Committed;
+                self.trial_deadline = None;
                 self.persist_config();
                 self.append_audit(&format!("ROLLBACK cn={client_cn:?} slot={:?}", self.active_slot));
                 Response::RolledBack {
@@ -655,7 +679,7 @@ fn main() {
                 let status = {
                     let mut guard = sup.lock().unwrap();
                     let exec = guard.execute_workloads;
-                    guard.check_watchdog(now_epoch_secs());
+                    guard.check_watchdog_monotonic();
                     guard.containers.supervise(exec);
                     guard.k3s.supervise(exec);
                     guard.status()
@@ -746,6 +770,27 @@ image = "nginx:alpine"
         assert_eq!(engine.active_slot, Slot::A);
         assert_eq!(engine.config.node.image, "ghcr.io/kiri/linux:0.1.0");
         assert_eq!(engine.boot_state, BootState::Committed);
+    }
+
+    #[test]
+    fn watchdog_ignores_wall_clock_sntp_jump() {
+        let mut engine = NodeEngine::new(sample_cfg());
+        let mut upgraded = sample_cfg();
+        upgraded.node.image = "Kiri Linux 0.2.1-trial".into();
+
+        let _ = engine.handle(Request::ApplyConfig {
+            desired: upgraded,
+            dry_run: false,
+        });
+        assert_eq!(engine.active_slot, Slot::B);
+        // Simulate a wall-clock deadline computed at epoch 0 before SNTP jumped the clock forward.
+        engine.boot_state = BootState::Trial {
+            staged_image: "Kiri Linux 0.2.1-trial".into(),
+            deadline_epoch_secs: 90,
+        };
+        assert!(!engine.check_watchdog_monotonic());
+        assert_eq!(engine.active_slot, Slot::B);
+        assert!(matches!(engine.boot_state, BootState::Trial { .. }));
     }
 
     #[test]

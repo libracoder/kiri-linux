@@ -14,7 +14,7 @@ checksums. Filesystems come from mkfs.ext4. Partitions start and end on 1 MiB bo
 
 Usage:
     python3 scripts/build-ab-disk.py [--output dist/ab-disk.img] [--size-mib 2048]
-                                     [--image-tag ghcr.io/kiri/linux:0.1.0]
+                                     [--image-tag "Kiri Linux 0.2.0"]
                                      [--init-bin path/to/kiri-initd] [--verify]
 
 --verify re-reads the written image and checks the MBR, both GPT headers and both entry
@@ -56,7 +56,7 @@ LINUX_DATA_TYPE = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4")  # "Linux fi
 EXT4_MAGIC = 0xEF53
 EXT4_LABEL_OFFSET = 120  # within the superblock, which starts at byte 1024
 EXT4_MAGIC_OFFSET = 56
-DEFAULT_IMAGE_TAG = "ghcr.io/kiri/linux:0.1.0"
+DEFAULT_IMAGE_TAG = "Kiri Linux 0.2.0"
 MKFS_FALLBACK = "/opt/homebrew/opt/e2fsprogs/sbin/mkfs.ext4"
 DEBUGFS_FALLBACK = "/opt/homebrew/opt/e2fsprogs/sbin/debugfs"
 REPO_ROOT = Path(__file__).resolve().parent.parent

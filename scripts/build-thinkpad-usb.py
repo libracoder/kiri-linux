@@ -25,7 +25,7 @@ cached in dist/x86_64-cache/.
 Usage:
     python3 scripts/build-thinkpad-usb.py [--output dist/kiri-thinkpad-x86_64.img] [--size-mib 2048]
         [--kernel PATH [--modules-dir PATH]] [--efi-loader PATH] [--init-bin PATH]
-        [--node-config examples/thinkpad-node.toml] [--image-tag ghcr.io/kiri/linux:0.1.0]
+        [--node-config examples/thinkpad-node.toml] [--image-tag "Kiri Linux 0.2.0"]
         [--pki-dir PATH] [--cache-dir dist/x86_64-cache] [--verify]
 
 --verify re-reads the written image and checks: the protective MBR, both GPT headers and entry
@@ -80,7 +80,7 @@ LINUX_DATA_TYPE = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
 EXT4_MAGIC = 0xEF53
 EXT4_LABEL_OFFSET = 120
 EXT4_MAGIC_OFFSET = 56
-DEFAULT_IMAGE_TAG = "ghcr.io/kiri/linux:0.1.0"
+DEFAULT_IMAGE_TAG = "Kiri Linux 0.2.0"
 MKFS_FALLBACK = "/opt/homebrew/opt/e2fsprogs/sbin/mkfs.ext4"
 DEBUGFS_FALLBACK = "/opt/homebrew/opt/e2fsprogs/sbin/debugfs"
 
@@ -1388,7 +1388,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build a bootable Kiri USB/QEMU image for x86_64 UEFI ThinkPads.")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="image path (default: dist/kiri-thinkpad-x86_64.img)")
     parser.add_argument("--size-mib", type=int, default=2048, help="total disk size in MiB (default: 2048)")
-    parser.add_argument("--image-tag", default=DEFAULT_IMAGE_TAG, help="OCI image reference recorded for slot A")
+    parser.add_argument("--image-tag", default=DEFAULT_IMAGE_TAG, help="OS image identifier recorded for slot A")
     parser.add_argument("--kernel", type=Path, default=None, help="x86_64 vmlinuz to use instead of Alpine linux-lts")
     parser.add_argument("--modules-dir", type=Path, default=None, help="with --kernel: directory of matching .ko/.ko.gz files")
     parser.add_argument("--efi-loader", type=Path, default=None, help="Limine BOOTX64.EFI (default: download and cache)")

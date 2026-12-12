@@ -36,6 +36,14 @@ fn send(target: &Target, req: &Request) -> Result<Response, String> {
     }
 }
 
+fn emit_response(resp: &Response) -> Result<(), String> {
+    println!("{}", serde_json::to_string_pretty(resp).unwrap());
+    match resp {
+        Response::Error { message } => Err(message.clone()),
+        _ => Ok(()),
+    }
+}
+
 fn load_config(path: &str) -> Result<NodeConfig, String> {
     let raw = fs::read_to_string(Path::new(path)).map_err(|e| format!("failed to read {path}: {e}"))?;
     NodeConfig::parse_toml(&raw).map_err(|e| e.to_string())
@@ -184,8 +192,7 @@ fn run() -> Result<(), String> {
                     node_key_pem,
                 },
             )?;
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-            Ok(())
+            emit_response(&resp)
         }
         ["config", "validate", path] => {
             let cfg = load_config(path)?;
@@ -220,34 +227,28 @@ fn run() -> Result<(), String> {
         }
         ["status"] => {
             let resp = send(&target, &Request::GetStatus)?;
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-            Ok(())
+            emit_response(&resp)
         }
         ["apply", path] => {
             let desired = load_config(path)?;
             let resp = send(&target, &Request::ApplyConfig { desired, dry_run })?;
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-            Ok(())
+            emit_response(&resp)
         }
         ["confirm"] => {
             let resp = send(&target, &Request::ConfirmTransaction)?;
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-            Ok(())
+            emit_response(&resp)
         }
         ["stage-upgrade", oci_ref] => {
             let resp = send(&target, &Request::StageUpgrade { oci_ref: (*oci_ref).to_string() })?;
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-            Ok(())
+            emit_response(&resp)
         }
         ["rollback"] => {
             let resp = send(&target, &Request::Rollback)?;
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-            Ok(())
+            emit_response(&resp)
         }
         ["reboot"] => {
             let resp = send(&target, &Request::Reboot)?;
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-            Ok(())
+            emit_response(&resp)
         }
         ["kubeconfig"] => {
             let resp = send(&target, &Request::GetKubeconfig)?;
@@ -256,10 +257,7 @@ fn run() -> Result<(), String> {
                     print!("{kubeconfig}");
                     Ok(())
                 }
-                other => {
-                    println!("{}", serde_json::to_string_pretty(&other).unwrap());
-                    Ok(())
-                }
+                other => emit_response(&other),
             }
         }
         ["logs", name] => {
@@ -271,16 +269,12 @@ fn run() -> Result<(), String> {
                     }
                     Ok(())
                 }
-                other => {
-                    println!("{}", serde_json::to_string_pretty(&other).unwrap());
-                    Ok(())
-                }
+                other => emit_response(&other),
             }
         }
         ["break-glass"] => {
             let resp = send(&target, &Request::OpenBreakGlass { ttl_secs, reason })?;
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-            Ok(())
+            emit_response(&resp)
         }
         ["exec"] => {
             if session_id.is_empty() || exec_cmd.is_empty() {
@@ -300,10 +294,7 @@ fn run() -> Result<(), String> {
                     }
                     Ok(())
                 }
-                other => {
-                    println!("{}", serde_json::to_string_pretty(&other).unwrap());
-                    Ok(())
-                }
+                other => emit_response(&other),
             }
         }
         ["audit"] => {
@@ -315,15 +306,30 @@ fn run() -> Result<(), String> {
                     }
                     Ok(())
                 }
-                other => {
-                    println!("{}", serde_json::to_string_pretty(&other).unwrap());
-                    Ok(())
-                }
+                other => emit_response(&other),
             }
         }
         _ => {
             print_usage();
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_response_returns_err_on_server_error() {
+        let res = emit_response(&Response::Error {
+            message: "permission denied".into(),
+        });
+        assert_eq!(res.unwrap_err(), "permission denied");
+    }
+
+    #[test]
+    fn emit_response_returns_ok_on_success() {
+        assert!(emit_response(&Response::CertsRotated).is_ok());
     }
 }
