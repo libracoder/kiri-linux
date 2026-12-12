@@ -64,12 +64,14 @@ CRITEST_EXPECTED_SKIPS = (
 )
 
 QUICK_CONFORMANCE_FOCUS = (
-    r"\[Conformance\].*("
+    r"("
     r"Simple pod should contain last line of the log|"
     r"Pods should be submitted and removed|"
     r"DNS should provide DNS for the cluster|"
-    r"ConfigMap should be consumable from pods in volume"
-    r")"
+    r"ConfigMap should be consumable from pods in volume|"
+    r"Secrets should be consumable from pods in volume|"
+    r"Services should serve a basic endpoint from pods"
+    r").*\[Conformance\]"
 )
 
 PAIRING_ALPHABET = set("23456789ABCDEFGHJKLMNPQRSTUVWXYZ")
@@ -1568,6 +1570,7 @@ done
                             c.get("type") == "Ready" and c.get("status") == "True"
                             for c in it.get("status", {}).get("conditions", [])
                         )
+                        and not it.get("spec", {}).get("unschedulable", False)
                         and it.get("status", {}).get("nodeInfo", {}).get("osImage") == "Kiri Linux 0.2.1"
                         for it in items
                     )

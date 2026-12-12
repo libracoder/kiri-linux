@@ -830,10 +830,10 @@ pub fn spawn_agent(
                     }
 
                     // A node drained for an upgrade goes back into scheduling once it is no longer
-                    // on trial (confirmed, or rolled back). Retried every 30 s until k3s answers.
+                    // on trial (confirmed, or rolled back). Retried every 10 s until k3s answers.
                     if drained_marker.exists()
                         && !matches!(engine.lock().unwrap().boot_state, kiri_node_proto::BootState::Trial { .. })
-                        && last_uncordon_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                        && last_uncordon_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
                     {
                         last_uncordon_try = Some(Instant::now());
                         let host = engine.lock().unwrap().config.node.hostname.clone();
@@ -1129,11 +1129,15 @@ fn drain_node(store_root: &Path, host: &str) -> bool {
     }
 }
 
-/// Best-effort `uncordon`. Returns `true` once the node is schedulable again (or there is no
-/// Kubernetes on this node to uncordon).
+/// Best-effort `uncordon`. Returns `true` only once `kubectl uncordon` actually succeeds.
+/// Returning `false` on `None` ensures a node that was drained before an A/B reboot keeps
+/// retrying until `k3s` finishes writing its kubeconfig after boot.
 fn uncordon_node(store_root: &Path, host: &str) -> bool {
     match kubectl(store_root, &["uncordon", host]) {
-        None => true,
+        None => {
+            eprintln!("fleet: uncordon {host} waiting for k3s kubeconfig");
+            false
+        }
         Some(Ok(out)) => {
             eprintln!("fleet: {out}");
             true
