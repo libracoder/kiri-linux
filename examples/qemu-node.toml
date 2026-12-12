@@ -2,7 +2,7 @@ schema = "kiri.node/v1"
 
 [node]
 hostname = "kiri-qemu-01"
-image = "ghcr.io/kiri/linux:0.1.0"
+image = "Kiri Linux 0.2.0"
 rollback_timeout_secs = 90
 
 [network.interfaces.eth0]

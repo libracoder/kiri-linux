@@ -222,6 +222,7 @@ Every non-trivial bug we encountered came from testing against real Linux kernel
 | 6 | Wayland compositors logged `Failed to allocate shm file for keymap` and ignored keyboard input. | `pid1.rs` mounted `/dev`, `/run`, and `/tmp`, but never mounted a `tmpfs` at `/dev/shm` (`01777`), causing POSIX `shm_open(3)` to fail. | Mounted `tmpfs` at `/dev/shm` and set explicit `01777` permissions on `/dev/shm` and `/tmp` in `pid1::bootstrap_early()`. |
 | 7 | `systemd-udevd` exited silently when started inside `/sysroot` chroot, leaving `/run/udev/data` empty. | `systemd` 256+ compares `/` inode against `/proc/1/root` and skips execution inside chroot unless overridden. | Passed `SYSTEMD_IGNORE_CHROOT=1` to `udevd`/`udevadm` (immediately populating `168`-`184` udev entries). |
 | 8 | Bare-metal GPU/Wi-Fi drivers (`i915`, `iwlwifi`) could miss firmware blobs if loaded from early initramfs. | Kernel firmware loading checks `/lib/firmware` synchronously during module init, before `ROOT_A` is mounted. | Documented and implemented the two-stage module split: early storage/USB/Ethernet in `/lib/modules`, firmware-backed drivers loaded after `/lib/firmware` is bound. |
+| 9 | Live 3-boot A/B rollback chaos test rolled back Slot B to Slot A `0.5s` after boot instead of waiting `90s`. | PID 1 computed the trial watchdog deadline from wall-clock `SystemTime::now()` at epoch `0`; half a second later SNTP jumped `CLOCK_REALTIME` to `2026`, making the watchdog believe 56 years had elapsed. | Switched both the trial watchdog (`trial_deadline`) and break-glass session TTLs (`expires_at`) in `kiri-initd` to monotonic `std::time::Instant` (`CLOCK_MONOTONIC`) and added regression test `watchdog_ignores_wall_clock_sntp_jump`. |
 
 ---
 
@@ -254,7 +255,7 @@ Developing a bare-metal Linux OS from an Apple Silicon Mac required a discipline
 
 ## 8. Current Baseline & Core OS Roadmap
 
-On `main` (`ec18110`), Kiri Linux Core is clean, tested (`193/193` tests, `0` warnings), and boots both ARM64 VMs and bare-metal x86_64 UEFI hardware. The next five core OS pillars build directly on this foundation:
+On `main`, Kiri Linux Core is clean, verified (`196/196` Rust unit tests, `0` warnings, and `8/8` automated live-kernel conformance and chaos suites in [test-conformance.py](../scripts/test-conformance.py)), and boots both ARM64 VMs and bare-metal x86_64 UEFI hardware. The next five core OS pillars build directly on this foundation:
 
 1. **Multi-view interactive `/dev/tty0` Console Dashboard (Talos-style TUI):** Upgrade [console.rs](../crates/kiri-initd/src/console.rs) with keyboard-navigable views (`F1` System Overview with live CPU/RAM/NIC/eBPF meters, `F2` Live Logs & Audit Stream, `F3` Network/DHCP/Static IP Configuration, `F4` Disk & A/B Slot Inspector) directly from Rust PID 1.
 2. **Cryptographic `erofs` + `dm-verity` rootfs & real OTA A/B upgrades:** Replace plain ext4 slot images with read-only `erofs` + `dm-verity` Merkle trees, and wire `StageUpgrade` to pull, verify, and stream signed OS slot images into the standby partition with automatic rollback.
