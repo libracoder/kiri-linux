@@ -100,7 +100,7 @@
     <section class="sec alt" id="hardening">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Defense in depth</b> Built into PID 1</p>
+          <p class="eyebrow"><b>Hardening</b></p>
           <h2 class="d2">What is removed, and what replaces it.</h2>
         </div>
 
@@ -132,7 +132,7 @@
     <section class="sec" id="ab">
       <div class="wrap two">
         <div>
-          <p class="eyebrow"><b>Atomic A/B upgrades</b> Real OS image switching</p>
+          <p class="eyebrow"><b>A/B upgrades</b></p>
           <h2 class="d2">Canary rollouts with automatic GRUB fallback and k8s draining.</h2>
           <p class="lead" style="margin-top:12px">Upgrading Kiri Linux replaces the inactive OS slot on <code>KIRI_BOOT</code> instead of mutating running packages. Each node downloads the bundle to staging, verifies SHA-256 before unpacking, switches GRUB, attempts Kubernetes drain, and reboots into the new kernel and initramfs.</p>
           <div class="tbl-wrap" style="margin-top:20px">
@@ -175,7 +175,7 @@ Kiri Linux 0.2.0   x86_64   111497583  5a1861803556e29f
     <section class="sec alt" id="breakglass">
       <div class="wrap two">
         <div>
-          <p class="eyebrow"><b>Audited break-glass</b> When debugging is unavoidable</p>
+          <p class="eyebrow"><b>Break-glass</b></p>
           <h2 class="d2">Expiring, reason-logged debug sessions. Disableable in production.</h2>
           <p class="lead" style="margin-top:12px">When an incident requires direct diagnostics, Kiri Linux lets a <code>break-glass</code> or <code>admin</code> certificate open an audited, expiring debug session with a mandatory <code>--reason</code>. Commands run inside an ephemeral BusyBox rootfs; session <code>--ttl</code> bounds session authorization and does not terminate an already-running command.</p>
           <p class="body" style="margin-top:12px">To disable break-glass completely on production nodes, set <code>break_glass_enabled = false</code> under <code>[debug]</code> in your <code>kiri.node/v1</code> config.</p>
@@ -204,7 +204,7 @@ break_glass_enabled = false</pre>
     <section class="sec" id="roadmap">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Honest status</b> Beta today, hardware root of trust in v1.0</p>
+          <p class="eyebrow"><b>Status</b></p>
           <h2 class="d2">What ships in v0.2.0-beta.2 vs the v1.0 security roadmap.</h2>
         </div>
 

@@ -100,7 +100,7 @@
     <section class="sec alt" id="model">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Mental model</b> Node -> Cluster -> Fleet</p>
+          <p class="eyebrow"><b>Hierarchy</b></p>
           <h2 class="d2">A clear hierarchy from one laptop to multi-region servers.</h2>
         </div>
 
@@ -127,7 +127,7 @@
     <section class="sec" id="enrollment">
       <div class="wrap two">
         <div>
-          <p class="eyebrow"><b>Zero-PKI enrollment</b> Pairing codes &amp; WireGuard mesh</p>
+          <p class="eyebrow"><b>Enrollment</b></p>
           <h2 class="d2">Boot generic hardware. Approve once. Mesh automatically.</h2>
           <p class="lead" style="margin-top:12px">Every Kiri Machine boots the exact same image with three kernel parameters (<code>kiri.fleet</code>, <code>kiri.ca_fp</code>, <code>kiri.join</code>). No per-node certificates baked into ISOs, and no SSH keys to distribute.</p>
           <div class="cells c2" style="margin-top:20px">
@@ -173,7 +173,7 @@
     <section class="sec alt" id="rbac">
       <div class="wrap two">
         <div>
-          <p class="eyebrow"><b>Team &amp; Agent RBAC</b> Scoped API keys</p>
+          <p class="eyebrow"><b>RBAC</b></p>
           <h2 class="d2">Least-privilege access for engineers and automation.</h2>
           <p class="lead" style="margin-top:12px">Give CI pipelines, SRE agents, or teammates scoped <code>kfu_</code> keys instead of sharing root credentials. Fleet stores SHA-256 hashes of Team API keys (while the bootstrap <code>admin.token</code> and CLI <code>~/.kiri/config.toml</code> require protected storage), and every Fleet mutation records the caller identity in the audit log.</p>
           <div class="tbl-wrap" style="margin-top:20px">
@@ -213,7 +213,7 @@
     <section class="sec" id="cli">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Flat CLI</b> kirictl command reference</p>
+          <p class="eyebrow"><b>CLI reference</b></p>
           <h2 class="d2">One consistent command surface for local, direct mTLS, and Fleet.</h2>
           <p class="lead">No duplicated <code>fleet</code> prefix. <code>kirictl</code> routes automatically based on your active context (<code>-c &lt;cluster&gt;</code>, <code>--addr</code> + <code>--pki-dir</code>, or your Fleet login).</p>
         </div>

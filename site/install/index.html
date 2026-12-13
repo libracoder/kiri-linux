@@ -100,7 +100,7 @@
     <section class="sec alt" id="picker">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Installer</b> Verified POSIX sh &amp; Homebrew</p>
+          <p class="eyebrow"><b>Installer</b></p>
           <h2 class="d2">Choose your target environment.</h2>
           <p class="lead"><code>install.sh</code> verifies downloaded release artifacts against <code>SHA256SUMS</code> before installation. It falls back to GitHub Releases when the CDN checksum list is unavailable.</p>
         </div>
@@ -132,7 +132,7 @@
     <section class="sec" id="artifacts">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Release v0.2.0-beta.2</b> Published artifacts</p>
+          <p class="eyebrow"><b>Artifacts</b></p>
           <h2 class="d2">Exact images, binaries, and sizes.</h2>
           <p class="lead">Linux binaries are static musl builds alongside native macOS binaries. Release archives and disk images are listed in <code>SHA256SUMS</code> on GitHub Releases.</p>
         </div>
@@ -199,7 +199,7 @@
     <section class="sec alt" id="cmdline">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Kernel boot flags</b> Config-driven first boot</p>
+          <p class="eyebrow"><b>Boot flags</b></p>
           <h2 class="d2">Control first boot directly from the kernel command line.</h2>
           <p class="lead"><code>install.sh disk /dev/sda</code> injects Fleet parameters into GRUB automatically. The published <code>v0.2.0-beta.2</code> disk images support Fleet enrollment; direct workload boot flags (<code>kiri.k8s</code>, <code>kiri.docker</code>, <code>kiri.runtime</code>) require an OS image rebuilt from current <code>main</code>.</p>
         </div>
@@ -230,7 +230,7 @@
     <section class="sec" id="hud">
       <div class="wrap two">
         <div>
-          <p class="eyebrow"><b>First boot</b> Zero-SSH console</p>
+          <p class="eyebrow"><b>Console HUD</b></p>
           <h2 class="d2">What appears on screen when a server boots.</h2>
           <p class="lead" style="margin-top:12px">Instead of a <code>login:</code> prompt, the VGA console (<code>/dev/tty0</code>) displays a live Console HUD while serial output (<code>ttyS0</code>) prints boot logs. Pending nodes show their deterministic <code>XXX-XXX</code> pairing code; approved nodes show their WireGuard mesh IP and peer count.</p>
           <div class="acts" style="margin-top:22px">

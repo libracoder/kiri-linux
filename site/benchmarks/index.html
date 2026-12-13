@@ -100,7 +100,7 @@
     <section class="sec alt" id="hetzner">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Historical beta.1 Hetzner E2E</b> 4 Kiri Linux nodes + 1 Linux Fleet host</p>
+          <p class="eyebrow"><b>Hetzner E2E</b></p>
           <h2 class="d2">Full production lifecycle verified end to end.</h2>
           <p class="lead">Provisioned 1 Linux Fleet controller, 3 HA control planes (<code>cx33</code>), and 1 standalone CRI node (<code>cx23</code>) via Rescue Mode disk flashing, verified each lifecycle stage on <code>v0.2.0-beta.1</code>, and tore down cleanly. (Note: the harness script has not yet been updated to the flat <code>beta.2</code> CLI.)</p>
         </div>
@@ -160,7 +160,7 @@
     <section class="sec" id="scale">
       <div class="wrap two">
         <div>
-          <p class="eyebrow"><b>10-Node Scale Test</b> 800 real containers on Kiri CRI</p>
+          <p class="eyebrow"><b>Scale test</b></p>
           <h2 class="d2">10 nodes, 45 WireGuard tunnels, 800 pods in 79.6 seconds.</h2>
           <p class="lead" style="margin-top:12px">Executed via <code>scripts/benchmark-10node-800.py</code> on 10 QEMU ARM64 Kiri Linux VMs (1 control plane + 9 workers) wired into a 45-tunnel full-mesh WireGuard network, scheduling 800 real <code>busybox:1.36</code> pods (80 pods/node) on <code>kiri://0.0.0</code>. Phases are measured separately: <code>3.6s</code> for enrollment, <code>17.2s</code> for cluster readiness, and <code>79.6s</code> from deployment start to 800/800 Running.</p>
           <div class="stats" style="margin-top:22px; grid-template-columns: repeat(2, minmax(0, 1fr))">
@@ -193,7 +193,7 @@ T+79.6s  : <span class="g">800 / 800 Running (0 failed)</span></pre>
     <section class="sec alt" id="footprint">
       <div class="wrap two">
         <div>
-          <p class="eyebrow"><b>Footprint</b> v0.2.0-beta.2 release artifacts</p>
+          <p class="eyebrow"><b>Footprint</b></p>
           <h2 class="d2">Small static Rust binaries and compact OS images.</h2>
           <p class="lead" style="margin-top:12px">Exact published sizes from GitHub Release <code>v0.2.0-beta.2</code>. Even the complete A/B OS upgrade bundle including Linux kernel, initramfs, Kiri CRI, CNI plugins, and <code>k3s</code> is <code>106.3 MiB</code>.</p>
           <div class="bars" style="margin-top:20px">
@@ -207,7 +207,7 @@ T+79.6s  : <span class="g">800 / 800 Running (0 failed)</span></pre>
         </div>
 
         <div>
-          <p class="eyebrow"><b>Automated verification</b> 309 Linux CI tests</p>
+          <p class="eyebrow"><b>Test suite</b></p>
           <h2 class="d2">Zero warnings across all 5 workspace crates.</h2>
           <p class="lead" style="margin-top:12px"><code>309</code> tests passed on Linux <code>amd64</code> CI (<code>307</code> on macOS due to Linux-only platform-gated tests) and <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code> passed cleanly.</p>
           <div class="tbl-wrap" style="margin-top:20px">
