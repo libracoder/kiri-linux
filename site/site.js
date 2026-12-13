@@ -25,6 +25,50 @@
     });
   }
 
+  // Top nav dropdowns (Platform, Install)
+  var dropdowns = Array.prototype.slice.call(document.querySelectorAll(".nav-dd"));
+  function closeDropdowns(except) {
+    dropdowns.forEach(function (dd) {
+      if (dd === except) return;
+      dd.classList.remove("open");
+      var btn = dd.querySelector(".nav-dd-btn");
+      if (btn) btn.setAttribute("aria-expanded", "false");
+    });
+  }
+  dropdowns.forEach(function (dd) {
+    var btn = dd.querySelector(".nav-dd-btn");
+    if (!btn) return;
+    btn.addEventListener("click", function (e) {
+      e.stopPropagation();
+      var opening = !dd.classList.contains("open");
+      closeDropdowns(dd);
+      dd.classList.toggle("open", opening);
+      btn.setAttribute("aria-expanded", opening ? "true" : "false");
+    });
+  });
+  document.addEventListener("click", function () { closeDropdowns(null); });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") closeDropdowns(null);
+  });
+
+  // Sticky subnav active section highlight
+  var subLinks = Array.prototype.slice.call(document.querySelectorAll(".subnav a[href^='#']"));
+  if (subLinks.length && "IntersectionObserver" in window) {
+    var sections = subLinks
+      .map(function (a) { return document.querySelector(a.getAttribute("href")); })
+      .filter(Boolean);
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        var id = "#" + entry.target.id;
+        subLinks.forEach(function (a) {
+          a.classList.toggle("active", a.getAttribute("href") === id);
+        });
+      });
+    }, { rootMargin: "-25% 0px -65% 0px" });
+    sections.forEach(function (s) { io.observe(s); });
+  }
+
   // Extract only prompted `$ ` shell commands (and their `\` continuation lines), never output or comments.
   function extractPromptCommands(text) {
     var lines = text.split("\n");

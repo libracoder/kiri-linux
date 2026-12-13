@@ -171,6 +171,63 @@ img, svg { display: block; }
 .menu .sep { width: 1px; height: 16px; background: var(--line); margin: 0 6px; }
 .menu a.ext { color: var(--muted); }
 .menu a.ext:hover { color: var(--ink); }
+.nav-dd { position: relative; display: flex; align-items: center; }
+.nav-dd-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 8px 10px; border: 0; background: none; color: var(--text-2);
+  font: inherit; cursor: pointer; white-space: nowrap;
+}
+.nav-dd-btn:hover, .nav-dd.open .nav-dd-btn, .nav-dd-btn[aria-current="page"] { color: var(--ink); }
+.nav-dd-btn[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--ember); }
+.nav-dd-btn .chev { width: 10px; height: 6px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; transition: transform .12s; }
+.nav-dd.open .nav-dd-btn .chev { transform: rotate(180deg); }
+.nav-dd-menu {
+  display: none; position: absolute; left: 0; top: calc(100% + 6px); z-index: 60;
+  min-width: 300px; border: 1px solid var(--line-strong); background: var(--surface);
+  box-shadow: 0 12px 32px rgb(0 0 0 / .28); padding: 6px;
+}
+.nav-dd.open .nav-dd-menu { display: flex; flex-direction: column; gap: 2px; }
+.nav-dd-menu a {
+  display: flex; align-items: flex-start; gap: 11px; padding: 10px 11px;
+  border: 1px solid transparent; white-space: normal;
+}
+.nav-dd-menu a:hover { background: var(--surface-2); border-color: var(--line); }
+.nav-dd-ic {
+  width: 28px; height: 28px; flex: none; display: grid; place-items: center;
+  border: 1px solid var(--line); background: var(--bg); color: var(--ember-text); margin-top: 1px;
+}
+.nav-dd-ic svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
+.nav-dd-menu b { display: block; font: 600 13.5px/1.25 var(--f-text); color: var(--ink); }
+.nav-dd-menu small { display: block; margin-top: 2px; font: 400 12px/1.35 var(--f-text); color: var(--muted); }
+
+/* Sticky in-page section nav */
+.subnav {
+  position: sticky; top: 57px; z-index: 40;
+  background: var(--bg-alt); border-bottom: 1px solid var(--line);
+}
+.subnav-in {
+  display: flex; align-items: center; gap: 6px; overflow-x: auto;
+  height: 40px; scrollbar-width: none;
+}
+.subnav-in::-webkit-scrollbar { display: none; }
+.subnav-k {
+  font: 500 10px/1 var(--f-mono); letter-spacing: .1em; text-transform: uppercase;
+  color: var(--muted); padding-right: 10px; border-right: 1px solid var(--line); margin-right: 4px; flex: none;
+}
+.subnav a {
+  display: inline-flex; align-items: center; height: 40px; padding: 0 10px; flex: none;
+  font: 500 12.5px/1 var(--f-text); color: var(--muted); white-space: nowrap;
+}
+.subnav a:hover { color: var(--ink); }
+.subnav a.active { color: var(--ink); box-shadow: inset 0 -2px 0 var(--ember); }
+
+.cell-ic {
+  width: 30px; height: 30px; display: grid; place-items: center;
+  border: 1px solid var(--line); background: var(--bg); color: var(--ember-text); margin-bottom: 2px;
+}
+.cell-ic svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
+.tag-ok { font: 500 11.5px/1 var(--f-mono); color: var(--moss); }
+.tag-dim { font: 500 11.5px/1 var(--f-mono); color: var(--muted); }
 .nav-r { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .icon-btn { display: inline-grid; place-items: center; width: 32px; height: 32px; border: 1px solid transparent; background: none; color: var(--text-2); cursor: pointer; padding: 0; }
 .icon-btn:hover { color: var(--ink); border-color: var(--line); }
@@ -192,6 +249,10 @@ img, svg { display: block; }
   .menu a { padding: 11px 0; border-bottom: 1px solid var(--line); }
   .menu a[aria-current="page"] { box-shadow: none; color: var(--ember-text); }
   .menu .sep { display: none; }
+  .nav-dd { flex-direction: column; align-items: stretch; }
+  .nav-dd-btn { width: 100%; justify-content: space-between; padding: 11px 0; border-bottom: 1px solid var(--line); }
+  .nav-dd-menu { position: static; box-shadow: none; border: 0; border-bottom: 1px solid var(--line); background: var(--bg-alt); padding: 4px 0 8px 10px; min-width: 0; }
+  .nav-dd-menu a { border-bottom: 0; padding: 8px 6px; }
   .nav.open .menu { display: flex; }
   .menu-btn { display: inline-grid; }
 }

@@ -3,18 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kiri Linux: Immutable, API-first Linux for AI agents, containers, and Kubernetes</title>
-  <meta name="description" content="Image-based Linux with a RAM-backed root, persistent state, zero SSH login, scoped mTLS APIs, Kiri CRI + Kubernetes or standalone Docker API, WireGuard mesh, and A/B rollback safeguards.">
+  <title>Kiri Linux: The API-first OS for AI agents, containers, and Kubernetes</title>
+  <meta name="description" content="Zero SSH. Image-based Linux with a RAM-backed root, scoped mTLS APIs, Kiri CRI or 3-node HA Kubernetes, WireGuard mesh, and A/B rollback safeguards.">
   <link rel="canonical" href="https://os.runkiri.com/">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <meta property="og:title" content="Kiri Linux: Immutable, API-first Linux for AI agents, containers, and Kubernetes">
-  <meta property="og:description" content="Image-based Linux with zero SSH login, scoped mTLS APIs, Kiri CRI + HA Kubernetes or standalone Docker API, WireGuard mesh, and A/B rollback safeguards.">
+  <meta property="og:title" content="Kiri Linux: The API-first OS for AI agents, containers, and Kubernetes">
+  <meta property="og:description" content="Zero SSH. Image-based Linux with scoped mTLS APIs, Kiri CRI or HA Kubernetes, WireGuard mesh, and A/B rollback safeguards.">
   <meta property="og:url" content="https://os.runkiri.com/">
   <meta property="og:type" content="website">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/site.css?v=1">
+  <link rel="stylesheet" href="/site.css?v=2">
   <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
 </head>
 <body>
@@ -27,16 +27,54 @@
         <span>Kiri Linux</span>
         <span class="ver">v0.2.0-beta.2</span>
       </a>
+
       <nav class="menu" aria-label="Main">
-        <a href="/install/">Install</a>
-        <a href="/kubernetes/">Kubernetes</a>
-        <a href="/fleet/">Fleet</a>
-        <a href="/security/">Security</a>
+        <div class="nav-dd">
+          <button class="nav-dd-btn" type="button" aria-expanded="false">Platform<svg class="chev" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4"/></svg></button>
+          <div class="nav-dd-menu">
+            <a href="/kubernetes/">
+              <span class="nav-dd-ic"><svg viewBox="0 0 24 24"><path d="M12 2l8.5 5v10L12 22l-8.5-5V7L12 2z"/><circle cx="12" cy="12" r="3"/></svg></span>
+              <span><b>Kubernetes &amp; CRI</b><small>3-node HA etcd, Kiri CRI, standalone Docker API</small></span>
+            </a>
+            <a href="/fleet/">
+              <span class="nav-dd-ic"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="8.5" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h4M6.5 10v2l5.5 2M17.5 10v2L12 14"/></svg></span>
+              <span><b>Kiri Fleet</b><small>Self-hosted controller, WireGuard mesh, RBAC</small></span>
+            </a>
+            <a href="/security/">
+              <span class="nav-dd-ic"><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z"/><path d="M9 12l2 2 4-4"/></svg></span>
+              <span><b>Security &amp; A/B</b><small>Zero SSH, 4-role mTLS, GRUB fallback</small></span>
+            </a>
+            <a href="/#architecture">
+              <span class="nav-dd-ic"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M3 10h18M9 10v10"/></svg></span>
+              <span><b>Node Architecture</b><small>Rust PID 1, KIRI_BOOT, and KIRI_STATE</small></span>
+            </a>
+          </div>
+        </div>
+
+        <div class="nav-dd">
+          <button class="nav-dd-btn" type="button" aria-expanded="false">Install<svg class="chev" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4"/></svg></button>
+          <div class="nav-dd-menu">
+            <a href="/install/#picker">
+              <span class="nav-dd-ic"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M2 20h20M8 20l1-4M16 20l-1-4"/></svg></span>
+              <span><b>Setup Picker</b><small>Local zero-QEMU, Fleet, Cloud Rescue, KVM</small></span>
+            </a>
+            <a href="/install/#artifacts">
+              <span class="nav-dd-ic"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg></span>
+              <span><b>Release Artifacts</b><small>v0.2.0-beta.2 tarballs, images, SHA256SUMS</small></span>
+            </a>
+            <a href="/install/#cmdline">
+              <span class="nav-dd-ic"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M7 9l3 3-3 3M13 15h4"/></svg></span>
+              <span><b>Boot Flags &amp; HUD</b><small>Kernel parameters and /dev/tty0 console</small></span>
+            </a>
+          </div>
+        </div>
+
         <a href="/benchmarks/">Benchmarks</a>
         <span class="sep" aria-hidden="true"></span>
         <a class="ext" href="https://docs.runkiri.com/kiri-linux/">Docs</a>
         <a class="ext" href="https://runkiri.com/">Kiri Runtime</a>
       </nav>
+
       <div class="nav-r">
         <button class="icon-btn theme-toggle" id="theme-toggle" type="button" aria-label="Switch light or dark theme">
           <svg class="ic sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
@@ -54,21 +92,33 @@
     </div>
   </header>
 
+  <nav class="subnav" aria-label="On this page">
+    <div class="wrap subnav-in">
+      <span class="subnav-k">On this page</span>
+      <a class="active" href="#overview">Overview</a>
+      <a href="#install">Install</a>
+      <a href="#pillars">Why Kiri</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#compare">Compare</a>
+      <a href="#explore">Explore</a>
+    </div>
+  </nav>
+
   <main id="main">
     <!-- HERO -->
-    <section class="hero">
+    <section class="hero" id="overview">
       <div class="wrap">
         <div class="hero-in">
           <div>
             <a class="newtag" href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.2"><b>v0.2.0-beta.2</b>108/108 critest executed · Zero-QEMU local clusters</a>
-            <h1 class="d1">The image-based, API-first OS for AI agents, containers, and Kubernetes.</h1>
-            <p class="lead">Traditional Linux was built for humans typing into SSH. Kiri Linux is an image-based Linux with a RAM-backed root, persistent state, no SSH login or package manager, scoped mTLS/RBAC APIs, standalone Docker/CRI or 3-node HA Kubernetes, automatic WireGuard mesh, and A/B rollback safeguards.</p>
+            <h1 class="d1">The API-first OS for AI agents, containers, and Kubernetes.</h1>
+            <p class="lead">Zero SSH. Image-based Linux with scoped mTLS APIs, Kiri CRI or HA Kubernetes, WireGuard mesh, and A/B rollback.</p>
             <div class="acts">
               <a class="btn btn-p btn-lg" href="#install">Install Kiri Linux</a>
-              <a class="btn btn-lg" href="https://docs.runkiri.com/kiri-linux/quick-start/">Read Quick Start</a>
-              <a class="btn btn-lg" href="/benchmarks/">View Benchmarks</a>
+              <a class="btn btn-lg" href="https://docs.runkiri.com/kiri-linux/quick-start/">Quick Start</a>
+              <a class="btn btn-lg" href="/benchmarks/">Benchmarks</a>
             </div>
-            <p class="note" style="margin-top:16px">Apache-2.0 open source (Public Beta). Runs on bare metal, Hetzner/cloud VMs, Proxmox/KVM, and macOS/Linux laptops with zero QEMU.</p>
+            <p class="note" style="margin-top:14px">Apache-2.0 · Public Beta · Bare metal, cloud VMs, Proxmox/KVM, macOS &amp; Linux.</p>
           </div>
 
           <figure class="term">
@@ -77,8 +127,6 @@
               <button class="cp-sm" type="button" data-copy-target="hero-cmd" data-copy-text="kirictl cluster create demo --nodes 2 --runtime kiri">Copy create</button>
             </div>
             <pre id="hero-cmd"><span class="p">$</span> kirictl cluster create demo --nodes 2 --runtime kiri
-<span class="c">Detected container engine: orbstack (aarch64, cgroup v2)</span>
-<span class="c">Creating Kiri Linux cluster 'demo' (1 control plane, 1 worker, zero QEMU)...</span>
 <span class="g">Cluster 'demo' is Ready (2/2 nodes, orbstack aarch64).</span>
 
 <span class="p">$</span> kubectl --kubeconfig ~/.kiri/clusters/demo/kubeconfig get nodes -o wide
@@ -87,26 +135,25 @@ kiri-demo-cp-1   <span class="g">Ready</span>    control-plane,master   v1.31.4+
 kiri-demo-wk-1   <span class="g">Ready</span>    &lt;none&gt;                 v1.31.4+k3s1   Kiri Linux 0.2.0-beta.2   <span class="g">kiri://0.0.0</span>
 
 <span class="p">$</span> kirictl status -c demo
-<span class="c">{"kind":"status","hostname":"kiri-demo-cp-1","image":"Kiri Linux 0.2.0-beta.2","active_slot":"A","ssh_enabled":false,...}</span></pre>
+<span class="c">{"kind":"status","hostname":"kiri-demo-cp-1","active_slot":"A","ssh_enabled":false,...}</span></pre>
           </figure>
         </div>
 
         <div class="stats" aria-label="Measured Kiri Linux facts">
-          <div><b>108 / 108</b><span>Executed critest v1.37.0 specs passed on standalone Kiri Linux (34/142 skipped)</span></div>
-          <div><b>106.3 MiB</b><span>Complete A/B OS upgrade bundle (kernel + initramfs + Kiri CRI + k3s)</span></div>
-          <div><b>~5 sec</b><span>Reported local 2-node cluster creation on macOS with cached image (zero QEMU)</span></div>
-          <div><b>0 SSH</b><span>No sshd, no login shell, no apt/dnf; mTLS :7443 + audited break-glass</span></div>
+          <div><b>108 / 108</b><span>critest v1.37.0 executed (34/142 skipped)</span></div>
+          <div><b>106.3 MiB</b><span>Full A/B OS upgrade bundle</span></div>
+          <div><b>~5 sec</b><span>Cached local 2-node cluster (zero QEMU)</span></div>
+          <div><b>0 SSH</b><span>No sshd, login shell, or pkg manager</span></div>
         </div>
       </div>
     </section>
 
-    <!-- INTERACTIVE INSTALLER (OPTION B) -->
+    <!-- INTERACTIVE INSTALLER -->
     <section class="sec alt" id="install">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Install</b> Pick your setup</p>
-          <h2 class="d2">One installer for every environment.</h2>
-          <p class="lead">Try a multi-node cluster on your laptop without QEMU, or deploy Kiri Fleet across cloud and bare-metal servers. <code>install.sh</code> verifies downloaded release artifacts against <code>SHA256SUMS</code> before installation.</p>
+          <p class="eyebrow"><b>Install</b> Verified POSIX sh &amp; Homebrew</p>
+          <h2 class="d2">One installer. Every setup.</h2>
         </div>
 
         <div class="kl-inst-grid">
@@ -117,24 +164,24 @@ kiri-demo-wk-1   <span class="g">Ready</span>    &lt;none&gt;                 v1
                 <div class="kl-dock-title">
                   <span class="kl-dock-ic" id="kl-dock-ic"></span>
                   <span id="kl-dock-title">Local Cluster</span>
-                  <small id="kl-dock-badge">5s · Zero QEMU</small>
+                  <small id="kl-dock-badge">Zero QEMU</small>
                 </div>
-                <button class="kl-it-cp" type="button" id="kl-copy">Copy commands</button>
+                <button class="kl-it-cp" type="button" id="kl-copy">Copy create command</button>
               </div>
               <div class="kl-it-note" id="kl-note"></div>
               <pre id="kl-pre"></pre>
               <div class="kl-it-foot">
-                <span id="kl-foot-left">v0.2.0-beta.2 · SHA-256 verified · POSIX sh</span>
-                <span><a href="/install.sh">View install.sh</a> · <a href="/install/">Full install guide</a> · <a href="https://docs.runkiri.com/kiri-linux/quick-start/">Quick start</a></span>
+                <span id="kl-foot-left">v0.2.0-beta.2 · SHA256SUMS verified · POSIX sh</span>
+                <span><a href="/install.sh">install.sh</a> · <a href="/install/">All images</a> · <a href="https://docs.runkiri.com/kiri-linux/quick-start/">Quick start</a></span>
               </div>
             </div>
           </div>
 
           <div class="kl-flow" aria-label="Deployment flow">
-            <div><span>Step 1</span><b>Start locally or launch Fleet</b><small>Run <code>kirictl cluster create</code> on macOS/Linux, or install <code>kiri-fleetd</code> on a Linux host with <code>systemd</code>.</small></div>
-            <div><span>Step 2</span><b>Boot with Fleet or PKI</b><small>Flash servers from Rescue Mode with <code>install.sh disk /dev/sda --fleet ... --ca-fp ... --join ...</code>, or pre-seed direct mTLS PKI.</small></div>
-            <div><span>Step 3</span><b>Verify and approve code</b><small>Compare each console <code>XXX-XXX</code> code with <code>kirictl node ls</code>, then approve matching IDs with <code>kirictl node approve "$NODE_ID"</code>.</small></div>
-            <div><span>Step 4</span><b>Deploy and upgrade safely</b><small>Bring up 3-node HA Kubernetes or standalone Docker/CRI hosts, and roll out A/B OS upgrades with rollback safeguards.</small></div>
+            <div><span>01</span><b>Start local or Fleet</b><small><code>kirictl cluster create</code> or <code>kiri-fleetd</code>.</small></div>
+            <div><span>02</span><b>Flash zero-PKI disk</b><small><code>install.sh disk /dev/sda</code> with Fleet args.</small></div>
+            <div><span>03</span><b>Approve pairing code</b><small>Match <code>XXX-XXX</code>, run <code>kirictl node approve</code>.</small></div>
+            <div><span>04</span><b>Run &amp; upgrade A/B</b><small>HA k8s or Docker API with GRUB fallback.</small></div>
           </div>
         </div>
       </div>
@@ -144,31 +191,30 @@ kiri-demo-wk-1   <span class="g">Ready</span>    &lt;none&gt;                 v1
     <section class="sec" id="pillars">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Agent-first architecture</b> Built for the AI economy</p>
-          <h2 class="d2">Narrower blast radius for autonomous ops. Fast hosts for workloads.</h2>
-          <p class="lead">Giving an autonomous agent SSH + <code>sudo</code> + <code>apt</code> drifts servers and widens blast radius. Forcing Kubernetes onto every sandbox or inference node adds unnecessary overhead. Kiri Linux narrows both with one image-based OS.</p>
+          <p class="eyebrow"><b>Why Kiri Linux</b> Built for the AI economy</p>
+          <h2 class="d2">Narrow blast radius for agents. Fast hosts for workloads.</h2>
         </div>
 
         <div class="cells c4">
           <div>
-            <span class="k">01 · Image-based</span>
-            <h3>RAM-backed root, A/B rollback</h3>
-            <p>Every server boots an identical zero-PKI image from Slot A or Slot B into a RAM-backed root with persistent <code>KIRI_STATE</code>, plus GRUB fallback and boot-watchdog rollback safeguards.</p>
+            <span class="cell-ic"><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z"/><path d="M9 12l2 2 4-4"/></svg></span>
+            <h3>Zero SSH, mTLS :7443</h3>
+            <p>4-role client certs, Team RBAC keys, local <code>diff</code>, and audited break-glass.</p>
           </div>
           <div>
-            <span class="k">02 · Scoped APIs</span>
-            <h3>Zero SSH, mTLS &amp; RBAC</h3>
-            <p>No <code>sshd</code>, no login prompt, and no package manager. Humans and automation talk to typed mTLS (<code>:7443</code>) and Fleet HTTPS (<code>:8443</code>) APIs with local <code>diff</code>, direct <code>--dry-run</code>, and audit logs.</p>
+            <span class="cell-ic"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 17h16M8 3l-4 4 4 4M16 13l4 4-4 4"/></svg></span>
+            <h3>A/B slots + rollback</h3>
+            <p>RAM-backed image boot, SHA-256 bundles, GRUB fallback, and boot watchdog.</p>
           </div>
           <div>
-            <span class="k">03 · Declarative runtime</span>
-            <h3>Standalone Docker or HA k8s</h3>
-            <p>Configure the container runtime and Kubernetes role declaratively in <code>kiri.node/v1</code>: standalone Kiri CRI + Docker Engine API with zero kubelet, or 3-node HA embedded-etcd Kubernetes.</p>
+            <span class="cell-ic"><svg viewBox="0 0 24 24"><path d="M12 2l8.5 5v10L12 22l-8.5-5V7L12 2z"/><circle cx="12" cy="12" r="3"/></svg></span>
+            <h3>k8s or Docker API</h3>
+            <p>3-node HA embedded etcd, or standalone Kiri CRI + Docker with zero kubelet.</p>
           </div>
           <div>
-            <span class="k">04 · Sovereign mesh</span>
-            <h3>WireGuard across any host</h3>
-            <p>Auto-mesh reachable bare-metal servers, Hetzner cloud VMs, and GPU hosts over encrypted kernel WireGuard (<code>wg0</code>) with a built-in self-hosted Fleet controller.</p>
+            <span class="cell-ic"><svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M8.7 10.7l6.6-3.4M8.7 13.3l6.6 3.4"/></svg></span>
+            <h3>WireGuard fleet mesh</h3>
+            <p>Built-in <code>kiri-fleetd</code> reconciles encrypted <code>wg0</code> peers every 2 seconds.</p>
           </div>
         </div>
       </div>
@@ -178,14 +224,13 @@ kiri-demo-wk-1   <span class="g">Ready</span>    &lt;none&gt;                 v1
     <section class="sec alt" id="architecture">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Inside a node</b> Rust PID 1 on booted servers</p>
+          <p class="eyebrow"><b>Architecture</b> Rust PID 1 on booted servers</p>
           <h2 class="d2">No systemd sprawl. Explicit on-disk state.</h2>
-          <p class="lead">On booted servers, <code>kiri-initd</code> runs as PID 1, mounts <code>KIRI_BOOT</code> and <code>KIRI_STATE</code>, configures networking and WireGuard <code>wg0</code>, supervises Kiri CRI and <code>k3s</code>, and serves mTLS on <code>:7443</code>. Local development nodes run privileged containers with <code>k3s</code> as PID 1 and <code>kiri-initd</code> serving mTLS alongside it.</p>
+          <p class="lead"><code>kiri-initd</code> runs as PID 1 on booted servers; local dev nodes run privileged containers with <code>k3s</code> as PID 1 and <code>kiri-initd</code> alongside it.</p>
         </div>
 
         <div class="diagram">
           <svg viewBox="0 0 920 290" role="img" aria-label="Kiri Linux node and fleet architecture diagram">
-            <!-- Top: Operator + Fleet -->
             <rect x="20" y="16" width="240" height="72" class="d-box"/>
             <text x="36" y="42" class="d-title">Operator (kirictl + Web UI)</text>
             <text x="36" y="62" class="d-sub">flat CLI · mTLS :7443 · HTTPS :8443</text>
@@ -203,7 +248,6 @@ kiri-demo-wk-1   <span class="g">Ready</span>    &lt;none&gt;                 v1
             <path d="M470 88V122" class="d-line"/>
             <path d="M140 88V122H470" class="d-line"/>
 
-            <!-- Middle: Node -->
             <rect x="20" y="122" width="880" height="152" class="d-box"/>
             <text x="36" y="146" class="d-title">Kiri Linux Server Node (Bare metal · Cloud VM · Proxmox/KVM)</text>
             <text x="612" y="146" class="d-sub">Zero SSH · RAM-backed root</text>
@@ -234,9 +278,8 @@ kiri-demo-wk-1   <span class="g">Ready</span>    &lt;none&gt;                 v1
     <section class="sec" id="compare">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Comparison</b> Honest trade-offs</p>
+          <p class="eyebrow"><b>Comparison</b> At a glance</p>
           <h2 class="d2">How Kiri Linux compares.</h2>
-          <p class="lead">Built for teams that want Talos-grade immutability without giving up standalone Docker hosts, runtime choice, or a built-in open-source fleet controller.</p>
         </div>
 
         <div class="tbl-wrap">
@@ -244,47 +287,47 @@ kiri-demo-wk-1   <span class="g">Ready</span>    &lt;none&gt;                 v1
             <thead>
               <tr>
                 <th>Capability</th>
-                <th>Ubuntu / Debian Server</th>
+                <th>Ubuntu Server</th>
                 <th>Talos Linux</th>
                 <th>Kiri Linux</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><strong>SSH &amp; shell</strong></td>
-                <td>OpenSSH + full shell + apt</td>
-                <td>None (API only)</td>
-                <td>No SSH login or pkg manager (mTLS API + optional audited BusyBox <code>kirictl exec --reason</code>)</td>
+                <td><strong>Access</strong></td>
+                <td><span class="tag-dim">SSH + apt</span></td>
+                <td>API only</td>
+                <td><span class="tag-ok">mTLS :7443 · no SSH</span></td>
               </tr>
               <tr>
                 <td><strong>Workloads</strong></td>
-                <td>Anything (manual setup)</td>
+                <td>Manual setup</td>
                 <td>Kubernetes only</td>
-                <td>HA Kubernetes <strong>or</strong> standalone Docker Engine / CRI</td>
+                <td><span class="tag-ok">HA k8s or Docker API</span></td>
               </tr>
               <tr>
-                <td><strong>Container runtime</strong></td>
-                <td>Manual install</td>
+                <td><strong>CRI runtime</strong></td>
+                <td>Manual setup</td>
                 <td><code>containerd</code></td>
-                <td>Declarative <code>kiri</code> (108/108 critest executed), <code>containerd</code>, or custom CRI per node</td>
+                <td><span class="tag-ok">kiri · containerd · custom</span></td>
               </tr>
               <tr>
-                <td><strong>OS upgrades</strong></td>
-                <td>Mutable <code>apt upgrade</code></td>
-                <td>Atomic A/B image + rollback</td>
-                <td>SHA-256 verified A/B bundle + GRUB fallback + k8s drain attempt</td>
+                <td><strong>Upgrades</strong></td>
+                <td>Mutable <code>apt</code></td>
+                <td>A/B + rollback</td>
+                <td><span class="tag-ok">A/B + GRUB fallback + drain</span></td>
               </tr>
               <tr>
-                <td><strong>Fleet control plane</strong></td>
-                <td>Ansible / Salt / DIY</td>
-                <td>Sidero Omni (separate product)</td>
-                <td>Built-in self-hosted <code>kiri-fleetd</code> + Web UI + Team RBAC</td>
+                <td><strong>Fleet control</strong></td>
+                <td>Ansible / DIY</td>
+                <td>Omni (separate)</td>
+                <td><span class="tag-ok">Built-in kiri-fleetd + RBAC</span></td>
               </tr>
               <tr>
-                <td><strong>Local laptop dev</strong></td>
-                <td>Vagrant / Multipass VM</td>
-                <td><code>talosctl cluster create</code></td>
-                <td><code>kirictl cluster create</code> (zero QEMU, privileged container nodes on macOS/Linux)</td>
+                <td><strong>Local dev</strong></td>
+                <td>Vagrant / VM</td>
+                <td><code>talosctl cluster</code></td>
+                <td><span class="tag-ok">Zero QEMU (~5s cached)</span></td>
               </tr>
             </tbody>
           </table>
@@ -296,45 +339,45 @@ kiri-demo-wk-1   <span class="g">Ready</span>    &lt;none&gt;                 v1
     <section class="sec alt" id="explore">
       <div class="wrap">
         <div class="head">
-          <p class="eyebrow"><b>Deep dive</b> Every part of the OS</p>
-          <h2 class="d2">Explore Kiri Linux in detail.</h2>
+          <p class="eyebrow"><b>Explore</b> Deep dives</p>
+          <h2 class="d2">Jump into any subsystem.</h2>
         </div>
 
         <div class="cells">
           <a class="cell-link" href="/install/">
-            <span class="k">Install &amp; Boot</span>
-            <h3>Every boot path and artifact</h3>
-            <p>Zero-QEMU local clusters, Rescue Mode disk flash, Proxmox/KVM raw GPT, kernel flags, and VGA first-boot HUD.</p>
-            <span class="more">Install guide</span>
+            <span class="k">01 · Install</span>
+            <h3>Images, flags &amp; HUD</h3>
+            <p>Artifacts, kernel parameters, and <code>/dev/tty0</code> boot HUD.</p>
+            <span class="more">Install</span>
           </a>
           <a class="cell-link" href="/kubernetes/">
-            <span class="k">Kubernetes &amp; CRI</span>
-            <h3>3-node HA etcd and Kiri CRI</h3>
-            <p>How Kiri Linux boots staggered HA embedded etcd over WireGuard, configures runtimes declaratively, and runs standalone Docker API hosts.</p>
+            <span class="k">02 · Workloads</span>
+            <h3>HA Kubernetes &amp; CRI</h3>
+            <p>Embedded etcd, runtime selector, and standalone Docker mode.</p>
             <span class="more">Kubernetes</span>
           </a>
           <a class="cell-link" href="/fleet/">
-            <span class="k">Kiri Fleet</span>
-            <h3>Control plane, mesh, and flat CLI</h3>
-            <p>Node -> Cluster -> Fleet hierarchy, pairing codes, WireGuard peer reconciliation, Team RBAC, and the flat <code>kirictl</code> reference.</p>
-            <span class="more">Kiri Fleet</span>
+            <span class="k">03 · Control Plane</span>
+            <h3>Kiri Fleet &amp; flat CLI</h3>
+            <p>Pairing codes, WireGuard mesh, Team RBAC, and <code>kirictl</code>.</p>
+            <span class="more">Fleet</span>
           </a>
           <a class="cell-link" href="/security/">
-            <span class="k">Security &amp; A/B</span>
-            <h3>Zero SSH, mTLS, and A/B rollback</h3>
-            <p>4-role mTLS certs, CA-fingerprint pinning, SHA-256 A/B bundle streaming, GRUB fallback watchdog, and audited break-glass execution.</p>
-            <span class="more">Security &amp; upgrades</span>
+            <span class="k">04 · Hardening</span>
+            <h3>Security &amp; A/B slots</h3>
+            <p>4-role mTLS, CA pinning, canary rollback, and roadmap.</p>
+            <span class="more">Security</span>
           </a>
           <a class="cell-link" href="/benchmarks/">
-            <span class="k">Conformance</span>
-            <h3>Hetzner E2E, critest, and scale</h3>
-            <p>Historical beta.1 Hetzner lifecycle run, 108/108 executed <code>critest v1.37.0</code>, 14 focused <code>hydrophone</code> specs, 10-node 800-pod run, and 309 Linux CI tests.</p>
+            <span class="k">05 · Evidence</span>
+            <h3>Benchmarks &amp; critest</h3>
+            <p>Hetzner E2E, 108/108 critest, 800-pod run, 309 CI tests.</p>
             <span class="more">Benchmarks</span>
           </a>
           <a class="cell-link" href="https://docs.runkiri.com/kiri-linux/">
-            <span class="k">Documentation</span>
-            <h3>Full reference on docs.runkiri.com</h3>
-            <p>Step-by-step guides, <code>kiri.node/v1</code> schema reference, full <code>kirictl</code> flag tables, and searchable docs across Kiri Linux and Kiri Runtime.</p>
+            <span class="k">06 · Reference</span>
+            <h3>Full Documentation</h3>
+            <p>Schema reference, tutorials, and guides on docs.runkiri.com.</p>
             <span class="more">Open docs</span>
           </a>
         </div>
@@ -350,7 +393,7 @@ kiri-demo-wk-1   <span class="g">Ready</span>    &lt;none&gt;                 v1
             <svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg>
             <span>Kiri Linux</span>
           </a>
-          <p>An immutable, API-driven Linux operating system for containers, Kubernetes, and fleets. Written in Rust, Apache-2.0.</p>
+          <p>API-first Linux for AI agents, containers, and Kubernetes. Apache-2.0.</p>
         </div>
         <nav aria-labelledby="f1">
           <h2 id="f1">Kiri Linux</h2>
@@ -385,6 +428,6 @@ kiri-demo-wk-1   <span class="g">Ready</span>    &lt;none&gt;                 v1
     </div>
   </footer>
 
-  <script src="/site.js?v=1" defer></script>
+  <script src="/site.js?v=2" defer></script>
 </body>
 </html>
