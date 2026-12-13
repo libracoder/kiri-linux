@@ -21,7 +21,7 @@
       <a class="brand" href="/" aria-label="Kiri Linux home">
         <svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg>
         <span>Kiri Linux</span>
-        <span class="ver">v0.2.0-beta.2</span>
+        <span class="ver">v0.2.0-beta.3</span>
       </a>
 
       <nav class="menu" aria-label="Main">
@@ -66,7 +66,7 @@
         <div>
           <p class="eyebrow"><b>Local</b></p>
           <h2 class="d2">Multi-node Kiri Linux on macOS and Linux without QEMU.</h2>
-          <p class="lead" style="margin-top:12px"><code>kirictl cluster create</code> auto-detects Kiri Runtime, Docker, OrbStack, or Podman and runs privileged multi-arch container nodes (<code>ghcr.io/libracoder/kiri-linux:v0.2.0-beta.2</code>) with isolated cgroup v2 nesting, <code>k3s</code> as PID 1, Kiri CRI, and <code>kiri-initd</code> mTLS on <code>:7443</code> (~5 seconds in reported local macOS runs with a cached image; startup varies by host and image cache).</p>
+          <p class="lead" style="margin-top:12px"><code>kirictl cluster create</code> auto-detects Kiri Runtime, Docker, OrbStack, or Podman and runs privileged multi-arch container nodes (<code>ghcr.io/libracoder/kiri-linux:v0.2.0-beta.3</code>) with isolated cgroup v2 nesting, <code>k3s</code> as PID 1, Kiri CRI, and <code>kiri-initd</code> mTLS on <code>:7443</code> (~5 seconds in reported local macOS runs with a cached image; startup varies by host and image cache).</p>
           <p class="body" style="margin-top:12px">Pass <code>--runtime kiri</code> to guarantee Kiri CRI (<code>auto</code> can fall back to <code>containerd</code>), add <code>--ha</code> for a 3-node embedded-etcd control plane locally, or run <code>kirictl cluster join</code> to add workers.</p>
         </div>
 
@@ -115,10 +115,10 @@
         <figure class="term">
           <div class="term-h">
             <div class="dots"><i></i><i></i><i></i><span>Create 3-node HA cluster via Kiri Fleet</span></div>
-            <button class="cp-sm" type="button" data-copy-target="k8s-ha" data-copy-text="kirictl cluster create prod --provisioner fleet --runtime kiri">Copy command</button>
+            <button class="cp-sm" type="button" data-copy-target="k8s-ha" data-copy-text="kirictl cluster create prod --fleet --runtime kiri">Copy command</button>
           </div>
           <pre id="k8s-ha"><span class="c"># Auto-assign approved Free nodes after `kirictl login` (3+ nodes -> 3 HA CPs + workers)</span>
-<span class="p">$</span> kirictl cluster create prod --provisioner fleet --runtime kiri
+<span class="p">$</span> kirictl cluster create prod --fleet --runtime kiri
 
 <span class="c"># Or specify exact control-plane and worker machine IDs from `kirictl node ls`</span>
 <span class="p">$</span> kirictl cluster create prod \
@@ -209,7 +209,7 @@ enabled = false          <span class="c"># zero kubelet, zero etcd, standalone C
     </div>
   </footer>
 
-  <script src="/art.js?v=4" defer></script>
-  <script src="/site.js?v=4" defer></script>
+  <script src="/art.js?v=5" defer></script>
+  <script src="/site.js?v=5" defer></script>
 </body>
 </html>

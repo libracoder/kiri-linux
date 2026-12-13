@@ -21,7 +21,7 @@
       <a class="brand" href="/" aria-label="Kiri Linux home">
         <svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg>
         <span>Kiri Linux</span>
-        <span class="ver">v0.2.0-beta.2</span>
+        <span class="ver">v0.2.0-beta.3</span>
       </a>
 
       <nav class="menu" aria-label="Main">
@@ -125,7 +125,7 @@
 <span class="p">$</span> kirictl node approve "$CP1" "$CP2" "$CP3"
 
 <span class="c"># 4. Create a 3-node HA Kubernetes cluster on Kiri CRI</span>
-<span class="p">$</span> kirictl cluster create prod --provisioner fleet --runtime kiri
+<span class="p">$</span> kirictl cluster create prod --fleet --runtime kiri
 
 <span class="c"># 5. List staged releases; after staging a newer target bundle, roll out (max_unavailable = 1)</span>
 <span class="p">$</span> kirictl release ls
@@ -206,7 +206,7 @@
               <tr>
                 <td><strong>Declarative</strong></td>
                 <td><code>validate</code> · <code>diff</code> · <code>apply [--dry-run]</code> · <code>status</code> · <code>logs</code></td>
-                <td>Validate configuration, compare two TOML files locally, apply desired state (<code>--dry-run</code> on direct nodes only, not Fleet <code>-n</code>), and retrieve recent workload logs</td>
+                <td>Validate configuration, compare two TOML files locally, preview changes with <code>--dry-run</code> (direct or Fleet <code>-n</code>), apply desired state, and retrieve recent workload logs</td>
               </tr>
               <tr>
                 <td><strong>Lifecycle</strong></td>
@@ -240,7 +240,7 @@
     </div>
   </footer>
 
-  <script src="/art.js?v=4" defer></script>
-  <script src="/site.js?v=4" defer></script>
+  <script src="/art.js?v=5" defer></script>
+  <script src="/site.js?v=5" defer></script>
 </body>
 </html>

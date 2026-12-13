@@ -82,7 +82,7 @@
       badge: "Zero QEMU",
       short: "macOS & Linux via Kiri Runtime or Docker",
       note: "<strong>Try Kiri Linux + Kubernetes on macOS or Linux (zero QEMU):</strong> auto-detects Kiri Runtime, Docker, OrbStack, or Podman and runs privileged container nodes with <code>k3s</code> as PID 1, Kiri CRI, and <code>kiri-initd</code> mTLS on <code>:7443</code> (~5s with a cached image).",
-      foot: "Multi-arch ghcr.io/libracoder/kiri-linux:v0.2.0-beta.2 (arm64 + amd64) · macOS & Linux",
+      foot: "Multi-arch ghcr.io/libracoder/kiri-linux:v0.2.0-beta.3 (arm64 + amd64) · macOS & Linux",
       copyLabel: "Copy create command",
       copy: "kirictl cluster create demo --nodes 2 --runtime kiri",
       code: "<span class=\"c\"># 1. Install kirictl (macOS Homebrew, or curl -fsSL https://os.runkiri.com/install.sh | sh)</span>\n<span class=\"p\">$</span> brew install libracoder/kiri/kirictl\n\n<span class=\"c\"># 2. Boot a 2-node Kiri Linux + Kubernetes cluster on Kiri CRI</span>\n<span class=\"p\">$</span> kirictl cluster create demo --nodes 2 --runtime kiri\n\n<span class=\"c\"># 3. Inspect over mTLS (scale later with `kirictl cluster join demo`, delete with `destroy`)</span>\n<span class=\"p\">$</span> kirictl status -c demo"
@@ -117,35 +117,35 @@
       title: "Cloud / Rescue",
       badge: "Hetzner · Rescue",
       short: "Flash /dev/sda in Rescue Mode and enroll in Fleet",
-      note: "<strong>Recommended server install (Hetzner or Linux Rescue Mode):</strong> boot with Fleet enrollment parameters (or provision direct mTLS credentials with <code>--pki-dir</code> + <code>--config</code>). Note: <code>kirictl node join-cmd</code> in beta.2 prints the legacy <code>runkiri.com/kiri-linux/install.sh</code> URL, which redirects here.",
+      note: "<strong>Recommended server install (Hetzner or Linux Rescue Mode):</strong> boot with Fleet enrollment parameters (or provision direct mTLS credentials with <code>--pki-dir</code> + <code>--config</code>). Generate the exact line from your controller with <code>kirictl node join-cmd</code>.",
       foot: "Wipes target disk (/dev/sda, /dev/vda, /dev/nvme0n1) and reboots · pass --no-reboot to stay",
       copyLabel: "Copy disk flash template",
       copy: "curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/sda --fleet https://<CONTROLLER>:8443 --ca-fp <SHA256> --join kjt_...",
-      code: "<span class=\"c\"># 1. On the target server in Rescue Mode: flash /dev/sda and enroll in Kiri Fleet</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/sda \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_...\n\n<span class=\"c\"># 2. From your laptop: compare console pairing code with `kirictl node ls`, then approve</span>\n<span class=\"p\">$</span> kirictl node ls\n<span class=\"p\">$</span> kirictl node approve \"$NODE_ID\"\n\n<span class=\"c\"># 3. Create a Fleet cluster on approved nodes and fetch kubeconfig</span>\n<span class=\"p\">$</span> kirictl cluster create prod --provisioner fleet --runtime kiri\n<span class=\"p\">$</span> kirictl kubeconfig prod -o ./kubeconfig"
+      code: "<span class=\"c\"># 1. On the target server in Rescue Mode: flash /dev/sda and enroll in Kiri Fleet</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/sda \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_...\n\n<span class=\"c\"># 2. From your laptop: compare console pairing code with `kirictl node ls`, then approve</span>\n<span class=\"p\">$</span> kirictl node ls\n<span class=\"p\">$</span> kirictl node approve \"$NODE_ID\"\n\n<span class=\"c\"># 3. Create a Fleet cluster on approved nodes and fetch kubeconfig</span>\n<span class=\"p\">$</span> kirictl cluster create prod --fleet --runtime kiri\n<span class=\"p\">$</span> kirictl kubeconfig prod -o ./kubeconfig"
     },
     {
       id: "baremetal",
       group: "Deploy to servers",
-      title: "Bare Metal (Rescue / ISO)",
-      badge: "Raw GPT · ISO",
-      short: "Flash internal NVMe/SATA from Linux Rescue or USB",
-      note: "<strong>Physical servers (IPMI, iDRAC, iLO, or live Linux USB):</strong> do not use the <code>v0.2.0-beta.2</code> ISO disk-install menu (the shipped beta.2 ISO initramfs lacks <code>mkfs.vfat</code>/<code>mkfs.ext4</code>). Instead, boot any live Linux/Rescue image and flash the verified raw GPT image via <code>install.sh disk /dev/nvme0n1</code> with Fleet parameters.",
-      foot: "Published v0.2.0-beta.2 disk images support Fleet enrollment · zero private keys inside image",
-      copyLabel: "Copy download command",
-      copy: "curl -fsSL https://os.runkiri.com/install.sh | sh -s -- cloud --version v0.2.0-beta.2",
-      code: "<span class=\"c\"># Recommended: from any live Linux USB or IPMI Rescue shell, flash internal NVMe/SATA</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/nvme0n1 \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_...\n\n<span class=\"c\"># Or download the verified v0.2.0-beta.2 raw GPT image directly (276.0 MiB .raw.gz)</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh -s -- cloud --version v0.2.0-beta.2\n<span class=\"p\">$</span> gunzip kiri-linux-v0.2.0-beta.2-x86_64-cloud.raw.gz\n<span class=\"c\"># Linux dd example (macOS uses bs=4m without conv=fsync)</span>\n<span class=\"p\">$</span> sudo dd if=kiri-linux-v0.2.0-beta.2-x86_64-cloud.raw of=/dev/sdX bs=4M status=progress conv=fsync"
+      title: "Bare Metal (USB / IPMI)",
+      badge: "104.5 MiB ISO",
+      short: "Hybrid BIOS + UEFI ISO with NVMe/SATA disk installer",
+      note: "<strong>Physical servers (USB, IPMI, iDRAC, iLO):</strong> write the <code>104.5 MiB</code> hybrid BIOS+UEFI ISO to USB, boot the server, and append Fleet enrollment flags (<code>kiri.fleet</code>, <code>kiri.ca_fp</code>, <code>kiri.join</code>) or use Rescue Mode with <code>install.sh disk /dev/nvme0n1</code>.",
+      foot: "Hybrid BIOS + UEFI x86_64 ISO (104.5 MiB) · mkfs.vfat + mkfs.ext4 bundled · zero private keys",
+      copyLabel: "Copy ISO download",
+      copy: "curl -fsSL https://os.runkiri.com/install.sh | sh -s -- iso --version v0.2.0-beta.3",
+      code: "<span class=\"c\"># 1. Download and SHA-256 verify the v0.2.0-beta.3 hybrid BIOS+UEFI ISO (104.5 MiB)</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh -s -- iso --version v0.2.0-beta.3\n\n<span class=\"c\"># 2. Write to USB on Linux (on macOS use bs=4m without conv=fsync)</span>\n<span class=\"p\">$</span> sudo dd if=kiri-linux-v0.2.0-beta.3-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync\n\n<span class=\"c\"># 3. Or from any live Linux / Rescue shell, flash NVMe directly with Fleet enrollment</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/nvme0n1 \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_..."
     },
     {
       id: "vm",
       group: "Deploy to servers",
       title: "Proxmox / KVM",
-      badge: "Raw GPT",
-      short: "SeaBIOS & OVMF UEFI raw GPT image with VirtIO",
-      note: "<strong>Hypervisors &amp; homelabs:</strong> download the pre-partitioned <code>v0.2.0-beta.2</code> raw GPT disk image, import it to your VM, and supply Fleet enrollment kernel args (<code>kiri.fleet</code>, <code>kiri.ca_fp</code>, <code>kiri.join</code>) in GRUB or provision direct mTLS credentials before first boot.",
+      badge: "ISO · Raw GPT",
+      short: "SeaBIOS & OVMF UEFI images with VirtIO drivers",
+      note: "<strong>Hypervisors &amp; homelabs:</strong> download the pre-partitioned <code>v0.2.0-beta.3</code> raw GPT image (<code>242.2 MiB</code>) or attach the hybrid ISO, and supply Fleet enrollment kernel args (or pre-seeded mTLS credentials) on first boot.",
       foot: "Works with SeaBIOS and OVMF UEFI · VirtIO SCSI, block, and net modules built in",
       copyLabel: "Copy cloud image command",
-      copy: "curl -fsSL https://os.runkiri.com/install.sh | sh -s -- cloud --version v0.2.0-beta.2",
-      code: "<span class=\"c\"># Download and SHA-256 verify the v0.2.0-beta.2 raw GPT image (276.0 MiB)</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh -s -- cloud --version v0.2.0-beta.2\n<span class=\"p\">$</span> gunzip kiri-linux-v0.2.0-beta.2-x86_64-cloud.raw.gz\n\n<span class=\"c\"># Or flash directly inside a Linux VM running Rescue Mode with Fleet enrollment args</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/vda \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_..."
+      copy: "curl -fsSL https://os.runkiri.com/install.sh | sh -s -- cloud --version v0.2.0-beta.3",
+      code: "<span class=\"c\"># Download and SHA-256 verify the v0.2.0-beta.3 raw GPT image (242.2 MiB)</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh -s -- cloud --version v0.2.0-beta.3\n<span class=\"p\">$</span> gunzip kiri-linux-v0.2.0-beta.3-x86_64-cloud.raw.gz\n\n<span class=\"c\"># Or flash directly inside a Linux VM running Rescue Mode with Fleet enrollment args</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/vda \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_..."
     }
   ];
 
