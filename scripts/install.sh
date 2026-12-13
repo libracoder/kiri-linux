@@ -20,7 +20,7 @@ set -eu
 
 REPO="${KIRI_LINUX_REPO:-libracoder/kiri-linux}"
 CDN_BASE="${KIRI_LINUX_CDN:-https://download.runkiri.com/kiri-linux}"
-FALLBACK_VERSION="v0.2.0-beta.2"
+FALLBACK_VERSION="v0.2.0-beta.3"
 VERSION="${KIRI_LINUX_VERSION:-}"
 BIN_DIR="${KIRI_BIN_DIR:-}"
 OUT_DIR="${KIRI_OUT_DIR:-.}"
@@ -75,7 +75,7 @@ Modes:
   bundle        Download and stage the A/B release bundle under <releases-dir>/<ver>/x86_64/
 
 Common options:
-  --version <tag>       Pin release tag (default: latest release, fallback v0.2.0-beta.2)
+  --version <tag>       Pin release tag (default: latest release, fallback v0.2.0-beta.3)
   --bin-dir <dir>       Install binaries to this directory (default: /usr/local/bin or ~/.local/bin)
   --out-dir <dir>       Output directory for iso/cloud downloads (default: current directory)
   -h, --help            Show this help message

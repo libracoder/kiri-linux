@@ -879,6 +879,7 @@ def ensure_alpine_userspace(cache: Path, index: dict[str, ApkRecord]) -> AlpineU
         "e2fsprogs",
         "e2fsprogs-libs",
         "libblkid",
+        "libeconf",
         "libuuid",
         "libcom_err",
     )
@@ -1151,6 +1152,12 @@ def find_elf_strip() -> str | None:
         if cand == "strip" and sys.platform == "darwin":
             continue
         return path
+    for extra in (
+        Path("/opt/homebrew/opt/llvm/bin/llvm-strip"),
+        *sorted(Path("/opt/homebrew/Cellar").glob("llvm*/*/bin/llvm-strip"), reverse=True),
+    ):
+        if extra.is_file():
+            return str(extra)
     return None
 
 
@@ -1274,7 +1281,7 @@ def build_version_initramfs_gz(
 
     k3s_san = sanitize_k3s_version(k3s_version)
     add_file("init", exec_mode, render_init_wrapper(k3s_san))
-    add_file("sbin/kiri-initd", exec_mode, initd_bytes)
+    add_file("sbin/kiri-initd", exec_mode, maybe_strip_elf(initd_bytes, unneeded_only=False))
 
     # Kiri Linux OS identity & zero-PKI node config (verify zero PKI keys/certs exist).
     add_file("etc/kiri/os-version", file_mode, f"Kiri Linux {version}\n".encode("utf-8"))
@@ -1282,9 +1289,9 @@ def build_version_initramfs_gz(
     add_file("etc/kiri/node.toml", file_mode, render_node_toml(version))
     add_file("etc/cni/net.d/10-kiri-bridge.conflist", file_mode, STANDALONE_CNI_CONFLIST.encode("utf-8"))
 
-    # Core Kiri CRI + k3s binaries.
-    add_file("usr/local/bin/kiri", exec_mode, kiri_bytes)
-    add_file("usr/local/bin/kiri-init", exec_mode, kiri_init_bytes)
+    # Core Kiri CRI + k3s binaries (strip debug symbols from Kiri Rust binaries; keep k3s untouched).
+    add_file("usr/local/bin/kiri", exec_mode, maybe_strip_elf(kiri_bytes, unneeded_only=False))
+    add_file("usr/local/bin/kiri-init", exec_mode, maybe_strip_elf(kiri_init_bytes, unneeded_only=False))
     add_file("usr/local/bin/k3s", exec_mode, k3s_bytes)
     add_symlink(f"usr/local/bin/k3s-{k3s_san}", "k3s")
     add_symlink("usr/local/bin/kubectl", "k3s")
