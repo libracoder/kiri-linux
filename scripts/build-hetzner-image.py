@@ -1142,6 +1142,61 @@ def sanitize_k3s_version(version: str) -> str:
     return "".join(c if (c.isalnum() or c in ".-") else "_" for c in version)
 
 
+def find_elf_strip() -> str | None:
+    """Returns an ELF-capable strip binary (never macOS Mach-O BSD strip)."""
+    for cand in ("llvm-strip", "x86_64-linux-gnu-strip", "x86_64-alpine-linux-musl-strip", "strip"):
+        path = shutil.which(cand)
+        if not path:
+            continue
+        if cand == "strip" and sys.platform == "darwin":
+            continue
+        return path
+    return None
+
+
+def maybe_strip_elf(data: bytes, *, unneeded_only: bool = False) -> bytes:
+    """Strips debug/symbol sections from ELF x86_64 binaries or .ko modules when an ELF strip tool is installed."""
+    if not data.startswith(b"\x7fELF"):
+        return data
+    strip_bin = find_elf_strip()
+    if not strip_bin:
+        return data
+    flag = "--strip-unneeded" if unneeded_only else "--strip-all"
+    with tempfile.NamedTemporaryFile(prefix="kiri-strip-", delete=False) as tf:
+        tmp_path = Path(tf.name)
+        tf.write(data)
+    try:
+        res = subprocess.run([strip_bin, flag, str(tmp_path)], capture_output=True)
+        if res.returncode == 0:
+            stripped = tmp_path.read_bytes()
+            if stripped.startswith(b"\x7fELF") and len(stripped) <= len(data):
+                return stripped
+        return data
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def compress_initramfs(raw_cpio: bytes, method: str) -> bytes:
+    """Compresses initramfs CPIO using kernel-safe zstd -19 (default), xz crc32, or gzip -9.
+    Linux init/initramfs.c detects compression from magic bytes regardless of the initramfs.cpio.gz filename."""
+    if method == "zstd":
+        zstd = shutil.which("zstd")
+        if zstd:
+            res = subprocess.run([zstd, "-19", "-T0", "-c"], input=raw_cpio, capture_output=True, check=True)
+            return res.stdout
+        log("zstd not found in PATH; falling back to gzip -9 for initramfs")
+    elif method == "xz":
+        xz = shutil.which("xz")
+        if xz:
+            res = subprocess.run(
+                [xz, "-6", "-T0", "--check=crc32", "-c"], input=raw_cpio, capture_output=True, check=True
+            )
+            return res.stdout
+        log("xz not found in PATH; falling back to gzip -9 for initramfs")
+    comp = zlib.compressobj(level=9, wbits=16 + zlib.MAX_WBITS)
+    return comp.compress(raw_cpio) + comp.flush()
+
+
 def build_version_initramfs_gz(
     version: str,
     *,
@@ -1153,6 +1208,7 @@ def build_version_initramfs_gz(
     cni_plugins: dict[str, bytes],
     userspace: AlpineUserspace,
     kernel: KernelBundle,
+    initramfs_compress: str = "zstd",
 ) -> bytes:
     dir_mode = 0o040755
     file_mode = 0o100644
@@ -1235,9 +1291,9 @@ def build_version_initramfs_gz(
     add_symlink("usr/local/bin/crictl", "k3s")
     add_symlink("usr/bin/k3s", "/usr/local/bin/k3s")
 
-    # CNI plugins in /opt/cni/bin.
+    # CNI plugins in /opt/cni/bin (strip debug symbols when ELF strip is available; keep all plugins).
     for name, data in sorted(cni_plugins.items()):
-        add_file(f"opt/cni/bin/{name}", exec_mode, data)
+        add_file(f"opt/cni/bin/{name}", exec_mode, maybe_strip_elf(data, unneeded_only=False))
 
     # BusyBox static + applets + curl static.
     add_file("bin/busybox", exec_mode, userspace.busybox)
@@ -1279,11 +1335,11 @@ def build_version_initramfs_gz(
         add_symlink(f"sbin/{tool}", xtables_target)
         add_symlink(f"usr/sbin/{tool}", xtables_target)
 
-    # Kernel modules & dependency-ordered load.order.
+    # Kernel modules & dependency-ordered load.order (strip unneeded symbols safely for insmod).
     load_order = "".join(f"{fname}\n" for fname, _ in kernel.modules).encode("utf-8")
     add_file("lib/modules/load.order", file_mode, load_order)
     for fname, data in kernel.modules:
-        add_file(f"lib/modules/{fname}", file_mode, data)
+        add_file(f"lib/modules/{fname}", file_mode, maybe_strip_elf(data, unneeded_only=True))
 
     # Sanity check: zero pre-baked Kiri PKI files in fleet image (allow public Mozilla root CAs).
     allowed_public_roots = {"etc/ssl/certs/ca-certificates.crt", "etc/ssl/cert.pem"}
@@ -1307,8 +1363,7 @@ def build_version_initramfs_gz(
             ordered.append(entry)
 
     raw_cpio = cpio_newc(ordered)
-    comp = zlib.compressobj(level=6, wbits=16 + zlib.MAX_WBITS)
-    return comp.compress(raw_cpio) + comp.flush()
+    return compress_initramfs(raw_cpio, initramfs_compress)
 
 
 # ---------------------------------------------------------------- Release Bundles
@@ -2060,6 +2115,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="directory containing prebuilt x86_64 kiri-initd, kiri, and kiri-init binaries",
     )
+    parser.add_argument(
+        "--initramfs-compress",
+        choices=("zstd", "xz", "gzip"),
+        default="zstd",
+        help="initramfs compression (default: zstd -19 for <100 MiB bundle and faster boot)",
+    )
     return parser.parse_args(argv)
 
 
@@ -2109,6 +2170,7 @@ def main(argv: list[str] | None = None) -> int:
                 cni_plugins=cni_plugins,
                 userspace=userspace,
                 kernel=kernel,
+                initramfs_compress=args.initramfs_compress,
             )
             rel = package_release_bundle(out_dir, ver, kernel.vmlinuz, initramfs_gz)
             releases[ver] = rel
