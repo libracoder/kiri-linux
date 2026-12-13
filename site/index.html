@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kiri Linux: API-first Linux for containers, Kubernetes, and fleets</title>
-  <meta name="description" content="Zero SSH. Image-based Linux with scoped mTLS APIs, Kiri CRI or HA Kubernetes, WireGuard mesh, A/B rollback, and first-class support for AI agents.">
+  <title>Kiri Linux | Linux OS for Containers, Kubernetes &amp; Fleets</title>
+  <meta name="description" content="Run standalone containers, HA Kubernetes, and AI workloads on bare metal or cloud VMs. Manage fleets with mTLS APIs, WireGuard, and A/B upgrades. No SSH.">
   <link rel="canonical" href="https://os.runkiri.com/">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <meta property="og:title" content="Kiri Linux: API-first Linux for containers, Kubernetes, and fleets">
-  <meta property="og:description" content="Zero SSH. Image-based Linux with scoped mTLS APIs, Kiri CRI or HA Kubernetes, WireGuard mesh, A/B rollback, and first-class support for AI agents.">
+  <meta property="og:title" content="Kiri Linux | Linux OS for Containers, Kubernetes &amp; Fleets">
+  <meta property="og:description" content="Run standalone containers, HA Kubernetes, and AI workloads on bare metal or cloud VMs. Manage fleets with mTLS APIs, WireGuard, and A/B upgrades. No SSH.">
   <meta property="og:url" content="https://os.runkiri.com/">
   <meta property="og:type" content="website">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -62,8 +62,8 @@
       <div class="wrap">
         <div class="hero-copy">
           <a class="newtag" href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.2"><b>v0.2.0-beta.2</b>108/108 critest executed · Zero-QEMU local clusters</a>
-          <h1 class="d1">API-first Linux for containers, Kubernetes, and fleets.</h1>
-          <p class="lead">Zero SSH. Scoped mTLS APIs, Kiri CRI or HA Kubernetes, WireGuard mesh, A/B rollback, and first-class support for AI agents and workloads.</p>
+          <h1 class="d1">Linux for containers, Kubernetes, and fleets.</h1>
+          <p class="lead">Run standalone containers or HA Kubernetes. Manage every server through an API, without SSH.</p>
           <div class="acts">
             <a class="btn btn-p btn-lg" href="/install/">Install Kiri Linux</a>
             <a class="btn btn-lg" href="https://docs.runkiri.com/kiri-linux/quick-start/">Quick Start</a>
@@ -73,10 +73,10 @@
         </div>
 
         <div class="stats" aria-label="Measured Kiri Linux facts">
-          <div><b>108 / 108</b><span>critest v1.37.0 executed (34/142 skipped)</span></div>
-          <div><b>106.3 MiB</b><span>Full A/B OS upgrade bundle</span></div>
-          <div><b>~5 sec</b><span>Cached local 2-node cluster (zero QEMU)</span></div>
-          <div><b>0 SSH</b><span>No sshd, login shell, or pkg manager</span></div>
+          <div><b>108 / 108</b><span>Executed critest specs passed (34/142 skipped, beta.1 run)</span></div>
+          <div><b>106.3 MiB</b><span>Complete A/B OS upgrade bundle</span></div>
+          <div><b>~5 sec</b><span>Cached local two-node cluster (zero QEMU)</span></div>
+          <div><b>0 SSH</b><span>Server management over mTLS</span></div>
         </div>
       </div>
     </section>
@@ -123,30 +123,34 @@
     <section class="sec" id="pillars">
       <div class="wrap">
         <div class="head">
-          <h2 class="d2">Built for production fleets. Ready for AI agents and workloads.</h2>
+          <h2 class="d2">Run the workload. Choose the orchestration.</h2>
         </div>
 
         <div class="cells c4">
           <div>
-            <span class="cell-ic"><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z"/><path d="M9 12l2 2 4-4"/></svg></span>
-            <h3>Zero SSH, mTLS :7443</h3>
-            <p>4-role client certs, Team RBAC keys, local <code>diff</code>, and audited break-glass.</p>
-          </div>
-          <div>
-            <span class="cell-ic"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 17h16M8 3l-4 4 4 4M16 13l4 4-4 4"/></svg></span>
-            <h3>A/B slots + rollback</h3>
-            <p>RAM-backed image boot, SHA-256 bundles, GRUB fallback, and boot watchdog.</p>
+            <span class="cell-ic"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M7 9l3 3-3 3M13 15h4"/></svg></span>
+            <h3>Containers without Kubernetes</h3>
+            <p>Standalone Kiri CRI and Docker API. No kubelet required.</p>
           </div>
           <div>
             <span class="cell-ic"><svg viewBox="0 0 24 24"><path d="M12 2l8.5 5v10L12 22l-8.5-5V7L12 2z"/><circle cx="12" cy="12" r="3"/></svg></span>
-            <h3>k8s or Docker API</h3>
-            <p>3-node HA embedded etcd, or standalone Kiri CRI + Docker with zero kubelet.</p>
+            <h3>Highly available Kubernetes</h3>
+            <p>Deploy three control-plane nodes with embedded etcd and WireGuard networking.</p>
           </div>
           <div>
             <span class="cell-ic"><svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M8.7 10.7l6.6-3.4M8.7 13.3l6.6 3.4"/></svg></span>
-            <h3>WireGuard fleet mesh</h3>
-            <p>Built-in <code>kiri-fleetd</code> reconciles encrypted <code>wg0</code> peers every 2 seconds.</p>
+            <h3>Built-in fleet management</h3>
+            <p>Enroll servers, assign roles, and roll out A/B upgrades with Kiri Fleet.</p>
           </div>
+          <div>
+            <span class="cell-ic"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 17h16M8 3l-4 4 4 4M16 13l4 4-4 4"/></svg></span>
+            <h3>AI workload hosts</h3>
+            <p>Run containerized inference services on bare metal or cloud VMs.</p>
+          </div>
+        </div>
+
+        <div class="callout" style="margin-top:24px">
+          <strong>Built for AI infrastructure:</strong> Start with one standalone container host (no Kubernetes overhead), link bare-metal and cloud servers over WireGuard, and roll out OS upgrades with A/B slots, GRUB fallback, and a boot watchdog. Optional NVIDIA, AMD, and Intel GPU extensions via CDI are on the roadmap (not included in the current beta).
         </div>
       </div>
     </section>
@@ -321,7 +325,7 @@
             <svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg>
             <span>Kiri Linux</span>
           </a>
-          <p>API-first Linux for containers, Kubernetes, and fleets. Apache-2.0.</p>
+          <p>Linux for containers and Kubernetes. Fleet management included. Apache-2.0.</p>
         </div>
         <nav aria-labelledby="f1">
           <h2 id="f1">Kiri Linux</h2>
