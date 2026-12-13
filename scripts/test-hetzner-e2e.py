@@ -10,13 +10,12 @@ Engine API check, and official Kubernetes conformance via `hydrophone`.
 
 STRICT SAFETY GUARANTEES:
   1. Never prints, logs, echoes, or hardcodes any Hetzner API token or Fleet bearer token.
-     Loads Hetzner API token exclusively from macOS Keychain (`Hetzner Kiri Cloud` / `api-token`)
-     and passes it only via `env={"HCLOUD_TOKEN": ...}` to `hcloud` subprocesses.
-  2. Never touches, modifies, reboots, or deletes any existing server (`siem-1`, `gw-1`,
-     `kiri-cp-*`, `kiri-edge-*`, `kiri-stage-*`). Every server created here uses prefix
-     `kiri-linux-test-` AND `--label kiri-linux-test=true`. Cleanup queries only
-     `hcloud server list -l kiri-linux-test=true -o noheader -o columns=name` and double-checks
-     `name.startswith("kiri-linux-test-")` before deleting.
+     Reads `HCLOUD_TOKEN` from the environment (or optionally from macOS Keychain when
+     `HCLOUD_KEYCHAIN_SERVICE` is set) and passes it only via `env={"HCLOUD_TOKEN": ...}`.
+  2. Never touches, modifies, reboots, or deletes any existing server in the Hetzner project.
+     Every server created here uses prefix `kiri-linux-test-` AND `--label kiri-linux-test=true`.
+     Cleanup queries only `hcloud server list -l kiri-linux-test=true -o noheader -o columns=name`
+     and double-checks `name.startswith("kiri-linux-test-")` before deleting.
 """
 
 from __future__ import annotations
@@ -40,7 +39,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 MUSL_TARGET = "x86_64-unknown-linux-musl"
 TEST_SERVER_PREFIX = "kiri-linux-test-"
 TEST_SERVER_LABEL = "kiri-linux-test=true"
-PROTECTED_PREFIXES = ("siem-", "gw-", "kiri-cp-", "kiri-edge-", "kiri-stage-")
 
 CONTROLLER_NAME = "kiri-linux-test-fleet"
 HA_NODE_NAMES = (
@@ -124,34 +122,27 @@ def assert_safe_test_server_name(name: str) -> None:
             f"SAFETY ABORT: refusing to operate on server {stripped!r} "
             f"(must start with {TEST_SERVER_PREFIX!r})"
         )
-    if stripped.startswith(PROTECTED_PREFIXES) or stripped in ("siem-1", "gw-1"):
-        raise E2EError(f"SAFETY ABORT: server {stripped!r} matches protected production prefix")
 
 
-def load_hetzner_token_from_keychain() -> str:
-    res = subprocess.run(
-        [
-            "security",
-            "find-generic-password",
-            "-s",
-            "Hetzner Kiri Cloud",
-            "-a",
-            "api-token",
-            "-w",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode != 0:
-        raise E2EError(
-            "could not read Hetzner API token from macOS Keychain "
-            "(service='Hetzner Kiri Cloud', account='api-token')"
+def load_hetzner_token() -> str:
+    env_tok = os.environ.get("HCLOUD_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    kc_service = os.environ.get("HCLOUD_KEYCHAIN_SERVICE", "").strip()
+    if kc_service:
+        kc_account = os.environ.get("HCLOUD_KEYCHAIN_ACCOUNT", "api-token").strip()
+        res = subprocess.run(
+            ["security", "find-generic-password", "-s", kc_service, "-a", kc_account, "-w"],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-    token = res.stdout.strip()
-    if not token:
-        raise E2EError("Hetzner API token entry in macOS Keychain is empty")
-    return token
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    raise E2EError("set HCLOUD_TOKEN (or HCLOUD_KEYCHAIN_SERVICE on macOS) to run Hetzner Cloud E2E tests")
+
+
+load_hetzner_token_from_keychain = load_hetzner_token
 
 
 def hcloud(
@@ -600,14 +591,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--ssh-key-name",
-        default="kiri-cloud-admin",
-        help="Hetzner Cloud SSH key name (default: kiri-cloud-admin)",
+        default=os.environ.get("HCLOUD_SSH_KEY_NAME", "kiri-linux-e2e"),
+        help="Hetzner Cloud SSH key name (default: $HCLOUD_SSH_KEY_NAME or kiri-linux-e2e)",
     )
     parser.add_argument(
         "--ssh-identity",
         type=Path,
-        default=Path.home() / ".ssh" / "libracoder",
-        help="local SSH private key path (default: ~/.ssh/libracoder)",
+        default=Path(os.environ.get("HCLOUD_SSH_IDENTITY", str(Path.home() / ".ssh" / "id_ed25519"))),
+        help="local SSH private key path (default: $HCLOUD_SSH_IDENTITY or ~/.ssh/id_ed25519)",
     )
     parser.add_argument(
         "--artifacts-dir",

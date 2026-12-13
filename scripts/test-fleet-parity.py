@@ -35,7 +35,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 KERNEL_ARM64 = Path(
-    os.environ.get("KIRI_KERNEL", "/Users/libracoder/www/personal/kiri/kiri/guest/out/Image")
+    os.environ.get("KIRI_KERNEL", str(REPO_ROOT.parent / "kiri" / "guest" / "out" / "Image"))
 )
 
 FLEET_LISTEN_ADDR = "127.0.0.1:28443"

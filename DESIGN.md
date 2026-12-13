@@ -75,9 +75,9 @@ flowchart TD
 
 | Component | Existing Crate / Repo | Role in Kiri Linux |
 |---|---|---|
-| **PID 1 & Reconciler** | [kiri-init](/Users/libracoder/www/personal/kiri/kiri/crates/kiri-init/src/main.rs) | Becomes the node's `machined` equivalent: mounts A/B `erofs`, serves `kiri-proto` over vsock or mTLS, supervises services, containers, VMs, and optional K8s. |
-| **Control Protocol** | [kiri-proto](/Users/libracoder/www/personal/kiri/kiri/crates/kiri-proto/src/lib.rs) | Decoupled from local vsock via a transport trait (`Vsock`, `TlsTcp`, `WireGuard`). Adds typed `ApplyConfig`, `DiffConfig`, `UpgradeSlot`, `BreakGlassSession`, and telemetry streams. |
-| **Native VM Layer** | [kiri-vmm](/Users/libracoder/www/personal/kiri/kiri/crates/kiri-vmm/src/lib.rs) | Adds `kvm.rs` alongside [apple.rs](/Users/libracoder/www/personal/kiri/kiri/crates/kiri-vmm/src/apple.rs) (Cloud Hypervisor or `kvm-ioctls` + virtio) so a Kiri Linux node runs KVM VMs natively without KubeVirt. |
+| **PID 1 & Reconciler** | `kiri-initd` (`crates/kiri-initd`) | Rust PID 1 daemon: mounts A/B slots, serves `kiri-node-proto` over mTLS, supervises containers, Kiri CRI, and optional Kubernetes. |
+| **Control Protocol** | `kiri-node-proto` (`crates/kiri-node-proto`) | Transport-agnostic framed control protocol (`Unix` / `mTLS`) with typed `ApplyConfig`, `DiffConfig`, `StageUpgrade`, `BreakGlass`, and Fleet sync. |
+| **Native VM Layer** | `kiri-vmm` (roadmap) | Future KVM VM layer so a Kiri Linux node can run KVM VMs natively alongside containers without KubeVirt. |
 | **Mesh & DNS** | `kiri-network` | Provides outbound WireGuard mesh (`wg0`) for NAT-behind edge/homelab nodes plus `.kiri.local` internal DNS across containers and VMs. |
 | **Desktop UI** | `deck` (Kiri Deck) | Native GPUI client speaking mTLS directly to `kiri-init` for local/homelab nodes, or proxied through Kiri Cloud for teams. |
 | **OCI Distribution** | `kiri-registry` / GHCR | Distributes signed kernel, initramfs, read-only `erofs` rootfs, and system extensions as standard OCI artifacts. |
