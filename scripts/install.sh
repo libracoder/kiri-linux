@@ -1,23 +1,25 @@
 #!/bin/sh
 # Kiri Linux one-line installer (POSIX sh, macOS and Linux).
 #
-# Install kirictl (default):
-#   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh
+# 1. Install kirictl CLI on your laptop (default):
+#    curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh
 #
-# Install kirictl + kiri-fleetd:
-#   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- fleet
+# 2. Install & start a Fleet Controller on a Linux server (systemd):
+#    curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- controller
 #
-# Install and start kiri-fleetd as a systemd service on Linux:
-#   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- fleet --start --public-url https://<IP>:8443
+# 3. Flash a cloud or Rescue Mode server disk and enroll it automatically:
+#    curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- install-disk \
+#      --disk /dev/sda --fleet https://<IP>:8443 --ca-fp <SHA256> --join <kjt_...> --reboot
 #
-# Download SHA-256 verified OS images:
-#   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- iso
-#   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- cloud
-#   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- bundle
+# 4. Download SHA-256 verified bare-metal ISO, cloud image, or A/B bundle:
+#    curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- iso
+#    curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- cloud
+#    curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- bundle
 
 set -eu
 
 REPO="${KIRI_LINUX_REPO:-libracoder/kiri-linux}"
+CDN_BASE="${KIRI_LINUX_CDN:-https://download.runkiri.com/kiri-linux}"
 FALLBACK_VERSION="v0.2.0-beta.1"
 VERSION="${KIRI_LINUX_VERSION:-}"
 BIN_DIR="${KIRI_BIN_DIR:-}"
@@ -32,6 +34,15 @@ RELEASES_DIR="${KIRI_RELEASES_DIR:-/var/lib/kiri-fleet/releases}"
 FLEET_NAME="${KIRI_FLEET_NAME:-Kiri Fleet}"
 EXTRA_SANS=""
 
+# install-disk options
+TARGET_DISK=""
+FLEET_URL=""
+CA_FP=""
+JOIN_TOKEN=""
+NODE_LABELS=""
+REBOOT_AFTER=0
+FORCE_DISK=0
+
 say() { printf '%s\n' "$*"; }
 fail() { printf 'kiri-linux install: %s\n' "$*" >&2; exit 1; }
 
@@ -42,33 +53,51 @@ Usage:
   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- [MODE] [OPTIONS]
 
 Modes:
-  kirictl   Install kirictl CLI (default)
-  fleet     Install kiri-fleetd and kirictl (add --start on Linux for systemd)
-  all       Install both kirictl and kiri-fleetd binaries
-  iso       Download and verify the bootable hybrid BIOS/UEFI x86_64 ISO
-  cloud     Download and verify the Hetzner/KVM cloud GPT disk image (.raw.gz)
-  bundle    Download and stage the A/B release bundle under <releases-dir>/<ver>/x86_64/
+  kirictl       Install kirictl CLI (default, macOS and Linux)
+  controller    Install kiri-fleetd + kirictl, stage the A/B bundle, start systemd service,
+                and print ready-to-paste CLI and machine join commands
+  fleet         Install kiri-fleetd + kirictl binaries (add --start on Linux for systemd)
+  all           Install both kirictl and kiri-fleetd binaries
+  install-disk  Flash a whole disk in Rescue Mode or live Linux and inject fleet join args
+  iso           Download and SHA-256 verify the bootable hybrid BIOS/UEFI x86_64 ISO
+  cloud         Download and SHA-256 verify the Hetzner/KVM GPT cloud disk image (.raw.gz)
+  bundle        Download and stage the A/B release bundle under <releases-dir>/<ver>/x86_64/
 
-Options:
+Common options:
   --version <tag>       Pin release tag (default: latest release, fallback v0.2.0-beta.1)
   --bin-dir <dir>       Install binaries to this directory (default: /usr/local/bin or ~/.local/bin)
   --out-dir <dir>       Output directory for iso/cloud downloads (default: current directory)
-  --start               Linux systemd: create, enable and start kiri-fleetd.service (fleet mode)
-  --stage-bundle        Also stage the A/B release bundle in --releases-dir (fleet mode)
-  --public-url <url>    Public controller URL for kiri-fleetd (implies --san host extraction)
-  --listen <addr>       TLS listen address for kiri-fleetd (default: 0.0.0.0:8443)
-  --san <ip-or-dns>     Extra TLS SAN for kiri-fleetd (repeatable)
-  --data-dir <dir>      kiri-fleetd data directory (default: /var/lib/kiri-fleet)
-  --releases-dir <dir>  kiri-fleetd releases directory (default: /var/lib/kiri-fleet/releases)
-  --fleet-name <name>   Fleet display name (default: Kiri Fleet)
   -h, --help            Show this help message
+
+Controller / fleet options:
+  --start               Linux systemd: create, enable and start kiri-fleetd.service
+  --stage-bundle        Also stage the A/B release bundle in --releases-dir
+  --public-url <url>    Public controller URL (auto-detected from host IP if omitted in controller mode)
+  --listen <addr>       TLS listen address (default: 0.0.0.0:8443)
+  --san <ip-or-dns>     Extra TLS SAN (repeatable)
+  --data-dir <dir>      Data directory (default: /var/lib/kiri-fleet)
+  --releases-dir <dir>  Releases directory (default: /var/lib/kiri-fleet/releases)
+  --fleet-name <name>   Fleet display name (default: Kiri Fleet)
+
+install-disk options:
+  --disk <dev>          Whole disk to wipe and flash (e.g. /dev/sda, /dev/vda, /dev/nvme0n1)
+  --fleet <url>         Fleet controller URL (https://...)
+  --ca-fp <sha256>      64-hex SHA-256 fingerprint of the Fleet root CA
+  --join <token>        Join token minted by kirictl fleet token create (kjt_...)
+  --labels <k=v,...>    Optional machine labels (e.g. role=cp,site=eu)
+  --reboot              Reboot automatically after flashing and writing grub.cfg
+  --force               Allow flashing even if partitions on --disk appear mounted
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    kirictl|fleet|all|iso|cloud|bundle)
+    kirictl|controller|fleet|all|install-disk|iso|cloud|bundle)
       MODE="$1"
+      if [ "$MODE" = "controller" ]; then
+        START_SERVICE=1
+        STAGE_BUNDLE=1
+      fi
       shift
       ;;
     --version)
@@ -128,6 +157,39 @@ while [ $# -gt 0 ]; do
       FLEET_NAME="$2"
       shift 2
       ;;
+    --disk)
+      [ $# -ge 2 ] || fail "--disk requires a value"
+      TARGET_DISK="$2"
+      shift 2
+      ;;
+    --fleet)
+      [ $# -ge 2 ] || fail "--fleet requires a value"
+      FLEET_URL="$2"
+      shift 2
+      ;;
+    --ca-fp)
+      [ $# -ge 2 ] || fail "--ca-fp requires a value"
+      CA_FP="$2"
+      shift 2
+      ;;
+    --join)
+      [ $# -ge 2 ] || fail "--join requires a value"
+      JOIN_TOKEN="$2"
+      shift 2
+      ;;
+    --labels)
+      [ $# -ge 2 ] || fail "--labels requires a value"
+      NODE_LABELS="$2"
+      shift 2
+      ;;
+    --reboot)
+      REBOOT_AFTER=1
+      shift
+      ;;
+    --force)
+      FORCE_DISK=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -177,8 +239,19 @@ resolve_version() {
     esac
     return
   fi
-  # Prefer GitHub API latest release (includes prereleases via /releases?per_page=1).
-  tag="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
+  # Prefer first-party download.runkiri.com feed when available.
+  cdn_tag="$(curl -fsSL --max-time 5 "${CDN_BASE}/latest.json" 2>/dev/null \
+    | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    | head -n 1 || true)"
+  if [ -n "$cdn_tag" ]; then
+    case "$cdn_tag" in
+      v*) printf '%s' "$cdn_tag" ;;
+      *)  printf 'v%s' "$cdn_tag" ;;
+    esac
+    return
+  fi
+  # Fall back to GitHub Releases API (includes prereleases via /releases?per_page=1).
+  tag="$(curl -fsSL --max-time 8 "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
     | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
     | head -n 1 || true)"
   if [ -n "$tag" ]; then
@@ -186,6 +259,19 @@ resolve_version() {
   else
     printf '%s' "$FALLBACK_VERSION"
   fi
+}
+
+resolve_base_url() {
+  tag="$1"
+  # Prefer download.runkiri.com/kiri-linux/<tag> if SHA256SUMS is live there.
+  if curl -fsSL --max-time 5 "${CDN_BASE}/${tag}/SHA256SUMS" -o "$TMP/SHA256SUMS" 2>/dev/null; then
+    printf '%s' "${CDN_BASE}/${tag}"
+    return
+  fi
+  gh_base="https://github.com/${REPO}/releases/download/${tag}"
+  curl -fsSL "${gh_base}/SHA256SUMS" -o "$TMP/SHA256SUMS" \
+    || fail "could not download SHA256SUMS from ${CDN_BASE}/${tag} or ${gh_base}"
+  printf '%s' "$gh_base"
 }
 
 sha256_file() {
@@ -233,6 +319,17 @@ run_root() {
   fi
 }
 
+detect_host_ip() {
+  ip=""
+  if command -v ip >/dev/null 2>&1; then
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+  fi
+  if [ -z "$ip" ] && command -v hostname >/dev/null 2>&1; then
+    ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  printf '%s' "$ip"
+}
+
 install_binary() {
   name="$1"
   asset="${name}-${TAG}-${OS}-${ARCH}.tar.gz"
@@ -268,13 +365,12 @@ download_asset() {
 
 stage_release_bundle() {
   dest_dir="$1"
-  # Strip leading 'v' and any prerelease suffix for slot version folder (v0.2.0-beta.1 -> 0.2.0)
   ver_clean="$(printf '%s' "$TAG" | sed 's/^v//; s/-.*$//')"
   slot_dir="${dest_dir}/${ver_clean}/x86_64"
   bundle_asset="kiri-linux-${TAG}-x86_64-bundle.tar.gz"
   manifest_asset="kiri-linux-${TAG}-x86_64-manifest.json"
 
-  say "Downloading ${bundle_asset} and ${manifest_asset}..."
+  say "Staging A/B release bundle (${ver_clean}/x86_64)..."
   curl -fL --progress-bar "${BASE_URL}/${bundle_asset}" -o "$TMP/bundle.tar.gz" || fail "download failed: ${bundle_asset}"
   verify_checksum "$TMP/SHA256SUMS" "$bundle_asset" "$TMP/bundle.tar.gz"
   curl -fsSL "${BASE_URL}/${manifest_asset}" -o "$TMP/manifest.json" || fail "download failed: ${manifest_asset}"
@@ -293,10 +389,19 @@ stage_release_bundle() {
 }
 
 setup_systemd_fleetd() {
-  [ "$OS" = "linux" ] || fail "--start requires Linux with systemd (on macOS, run kiri-fleetd directly)"
+  [ "$OS" = "linux" ] || fail "controller / --start requires Linux with systemd (on macOS, run kiri-fleetd directly)"
   [ -d /run/systemd/system ] || fail "systemd not detected; run kiri-fleetd directly instead"
 
   run_root mkdir -p "$DATA_DIR" "$RELEASES_DIR"
+
+  if [ -z "$PUBLIC_URL" ]; then
+    detected_ip="$(detect_host_ip)"
+    listen_port="$(printf '%s' "$LISTEN_ADDR" | awk -F: '{print $NF}')"
+    [ -n "$listen_port" ] || listen_port="8443"
+    if [ -n "$detected_ip" ]; then
+      PUBLIC_URL="https://${detected_ip}:${listen_port}"
+    fi
+  fi
 
   exec_args="--listen ${LISTEN_ADDR} --data-dir ${DATA_DIR} --releases-dir ${RELEASES_DIR} --fleet-name \"${FLEET_NAME}\""
   if [ -n "$PUBLIC_URL" ]; then
@@ -331,29 +436,139 @@ EOF
   run_root systemctl daemon-reload
   run_root systemctl enable --now kiri-fleetd.service
 
+  # Wait briefly for first-boot PKI and admin.token generation
+  waited=0
+  while [ "$waited" -lt 10 ]; do
+    if run_root test -f "${DATA_DIR}/admin.token" && run_root test -f "${DATA_DIR}/ca.crt"; then
+      break
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+
+  display_url="${PUBLIC_URL:-https://${LISTEN_ADDR}}"
   say ""
-  say "kiri-fleetd is running (systemctl status kiri-fleetd)."
-  if [ -n "$PUBLIC_URL" ]; then
-    say "Fleet Console: ${PUBLIC_URL}/"
-  else
-    say "Fleet Console: https://${LISTEN_ADDR}/"
+  say "Kiri Fleet controller is running (systemctl status kiri-fleetd)."
+  say "Fleet Console: ${display_url}/"
+
+  if run_root test -f "${DATA_DIR}/admin.token" && run_root test -f "${DATA_DIR}/ca.crt"; then
+    admin_tok="$(run_root cat "${DATA_DIR}/admin.token" | tr -d '[:space:]')"
+    ca_fp=""
+    if command -v openssl >/dev/null 2>&1; then
+      ca_fp="$(run_root openssl x509 -in "${DATA_DIR}/ca.crt" -noout -fingerprint -sha256 2>/dev/null \
+        | sed 's/^.*=//; s/://g' | tr '[:upper:]' '[:lower:]' || true)"
+    fi
+    if [ -n "$ca_fp" ] && [ -n "$admin_tok" ]; then
+      say ""
+      say "1. Connect your laptop CLI (kirictl):"
+      say "   kirictl fleet context set --fleet ${display_url} --ca-fp ${ca_fp} --admin-token ${admin_tok}"
+      say ""
+      say "2. Mint a join token for your servers:"
+      say "   kirictl fleet token create --label prod --max-uses 3 --ttl 3600"
+      say ""
+      say "3. Flash a cloud / Rescue Mode server and enroll it in one command:"
+      say "   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- install-disk --disk /dev/sda --fleet ${display_url} --ca-fp ${ca_fp} --join <kjt_...> --reboot"
+      return
+    fi
   fi
-  say "View generated CA fingerprint and join details:"
+
+  say "View CA fingerprint and join details:"
   say "  journalctl -u kiri-fleetd -n 30 --no-pager"
-  say "Admin token file:"
-  say "  ${DATA_DIR}/admin.token"
+  say "Admin token file: ${DATA_DIR}/admin.token"
+}
+
+run_install_disk() {
+  [ "$OS" = "linux" ] || fail "install-disk must run on a Linux host (such as Rescue Mode or a live USB)"
+  [ "$(id -u)" = "0" ] || fail "install-disk requires root (re-run with sudo)"
+  [ -n "$TARGET_DISK" ] || fail "install-disk requires --disk <dev> (e.g. --disk /dev/sda or --disk /dev/nvme0n1)"
+  [ -b "$TARGET_DISK" ] || fail "not a block device: ${TARGET_DISK}"
+
+  case "$TARGET_DISK" in
+    /dev/sd[a-z]|/dev/vd[a-z]|/dev/xvd[a-z]|/dev/nvme[0-9]n[0-9]|/dev/nvme[0-9]n[0-9][0-9]) ;;
+    *) fail "refusing non-whole-disk path '${TARGET_DISK}' (expected /dev/sdX, /dev/vdX, /dev/xvdX, or /dev/nvmeXnY)" ;;
+  esac
+
+  if [ "$FORCE_DISK" != "1" ]; then
+    if grep -q "^${TARGET_DISK}" /proc/mounts 2>/dev/null; then
+      fail "${TARGET_DISK} has mounted partitions; unmount them first or pass --force"
+    fi
+  fi
+
+  need_cmd dd
+  need_cmd gunzip
+  need_cmd mount
+  need_cmd umount
+
+  asset="kiri-linux-${TAG}-x86_64-cloud.raw.gz"
+  say "Downloading ${asset}..."
+  curl -fL --progress-bar "${BASE_URL}/${asset}" -o "$TMP/${asset}" || fail "download failed: ${asset}"
+  verify_checksum "$TMP/SHA256SUMS" "$asset" "$TMP/${asset}"
+
+  say "Flashing ${TARGET_DISK} (wiping existing partitions)..."
+  gunzip -c "$TMP/${asset}" | dd of="$TARGET_DISK" bs=4M conv=fsync status=progress
+  sync
+
+  if command -v partprobe >/dev/null 2>&1; then
+    partprobe "$TARGET_DISK" || true
+  elif command -v blockdev >/dev/null 2>&1; then
+    blockdev --rereadpt "$TARGET_DISK" || true
+  fi
+  sleep 2
+
+  case "$TARGET_DISK" in
+    /dev/nvme*) boot_part="${TARGET_DISK}p2" ;;
+    *)          boot_part="${TARGET_DISK}2" ;;
+  esac
+  [ -b "$boot_part" ] || fail "expected KIRI_BOOT partition ${boot_part} did not appear after flashing"
+
+  extra_args=""
+  if [ -n "$FLEET_URL" ]; then
+    [ -n "$CA_FP" ] || fail "--fleet also requires --ca-fp <64-hex-sha256>"
+    [ -n "$JOIN_TOKEN" ] || fail "--fleet also requires --join <kjt_...>"
+    extra_args="kiri.fleet=${FLEET_URL} kiri.ca_fp=${CA_FP} kiri.join=${JOIN_TOKEN}"
+  fi
+  if [ -n "$NODE_LABELS" ]; then
+    extra_args="${extra_args:+${extra_args} }kiri.labels=${NODE_LABELS}"
+  fi
+
+  if [ -n "$extra_args" ]; then
+    mkdir -p "$TMP/boot"
+    mount "$boot_part" "$TMP/boot"
+    patched=0
+    for cfg in "$TMP/boot/EFI/BOOT/grub.cfg" "$TMP/boot/boot/grub/grub.cfg"; do
+      if [ -f "$cfg" ]; then
+        awk -v extra="$extra_args" '
+          /^[[:space:]]*linux[[:space:]]/ { print $0 " " extra; next }
+          { print }
+        ' "$cfg" >"${cfg}.new"
+        mv "${cfg}.new" "$cfg"
+        patched=$((patched + 1))
+      fi
+    done
+    sync
+    umount "$TMP/boot"
+    [ "$patched" -gt 0 ] || fail "no grub.cfg found on ${boot_part} to inject fleet parameters"
+    say "Injected Kiri Fleet enrollment parameters into ${patched} GRUB config(s)."
+  fi
+
+  say "Kiri Linux ${TAG} installed to ${TARGET_DISK}."
+  if [ "$REBOOT_AFTER" = "1" ]; then
+    say "Rebooting into Kiri Linux now..."
+    reboot
+  else
+    say "Run 'reboot' to boot into Kiri Linux."
+  fi
 }
 
 OS="$(detect_os)"
 ARCH="$(detect_arch "$OS")"
 TAG="$(resolve_version)"
-BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 say "Kiri Linux ${TAG} (${OS}/${ARCH})"
-curl -fsSL "${BASE_URL}/SHA256SUMS" -o "$TMP/SHA256SUMS" || fail "could not download ${BASE_URL}/SHA256SUMS"
+BASE_URL="$(resolve_base_url "$TAG")"
 
 case "$MODE" in
   kirictl)
@@ -371,7 +586,7 @@ case "$MODE" in
     say "Try: kiri-fleetd --help  |  kirictl --help"
     say "Docs: https://docs.runkiri.com/kiri-linux/quick-start/"
     ;;
-  fleet)
+  controller|fleet)
     TARGET_BIN_DIR="$(choose_bin_dir)"
     install_binary kirictl
     install_binary kiri-fleetd
@@ -385,8 +600,11 @@ case "$MODE" in
       say "Start the controller:"
       say "  kiri-fleetd --listen 0.0.0.0:8443 --public-url https://<CONTROLLER_IP>:8443 --san <CONTROLLER_IP> --data-dir /var/lib/kiri-fleet"
       say "Or install and start as a systemd service on Linux:"
-      say "  curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- fleet --start --public-url https://<CONTROLLER_IP>:8443"
+      say "  curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- controller"
     fi
+    ;;
+  install-disk)
+    run_install_disk
     ;;
   iso)
     asset="kiri-linux-${TAG}-x86_64.iso"
@@ -396,7 +614,8 @@ case "$MODE" in
   cloud)
     asset="kiri-linux-${TAG}-x86_64-cloud.raw.gz"
     download_asset "$asset" "${OUT_DIR}/${asset}"
-    say "Flash in Rescue Mode: gunzip -c ${OUT_DIR}/${asset} | dd of=/dev/sda bs=4M status=progress conv=fsync"
+    say "Flash a disk with fleet enrollment in one command:"
+    say "  curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- install-disk --disk /dev/sda --fleet https://<IP>:8443 --ca-fp <SHA256> --join <kjt_...> --reboot"
     ;;
   bundle)
     stage_release_bundle "$RELEASES_DIR"
