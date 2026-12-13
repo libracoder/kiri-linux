@@ -423,7 +423,7 @@
     o += rc(dx - 22, dy - 6, 96, 64, mix(INK, 6), 0.34, { rx: 3 }) + ln(dx - 22, dy + 8, dx + 74, dy + 8, 0.24);
     for (i = 0; i < 3; i++) o += ci(dx - 14 + i * 6, dy + 1, 1.6, 0.4);
     for (i = 0; i < 3; i++) o += rc(dx - 14, dy + 16 + i * 11, 80, 7, i === 0 ? mix(ACC, 30) : "none", i === 0 ? 0.5 : 0.24, { rx: 1, acc: i === 0 });
-    o += tx(dx + 26, dy + 76, "KIRI DECK", 0.4, { size: 7.5, anchor: "middle" });
+    o += tx(dx + 26, dy + 76, "KIRI FLEET", 0.4, { size: 7.5, anchor: "middle" });
     // the lock on the wire
     var lx = ax + 34, ly = ay - 44;
     o += rc(lx - 8, ly, 16, 12, mix(INK, 10), 0.5, { rx: 1.5 }) + pa("M" + (lx - 5) + " " + ly + " V" + (ly - 4) + " a5 5 0 0 1 10 0 V" + ly, 0.5);
@@ -443,14 +443,6 @@
     // the kernel under everything
     var ky2 = ny + nh - 36;
     o += rc(wx, ky2, nw - 32, 20, mix(INK, 10), 0.3, { rx: 1 }) + tx(nx + nw / 2, ky2 + 13.5, "LINUX KERNEL", 0.42, { size: 8, anchor: "middle" });
-    // the penguin at the node's foot. Its beak and feet are the yellow.
-    var p = "";
-    p += ov(-24, 84, 25, 9, 0.9, { acc: true, fill: mix(ACC, 62) }) + ov(24, 84, 25, 9, 0.9, { acc: true, fill: mix(ACC, 62) });
-    p += pa("M-44 -6 C-76 16 -76 54 -56 64 C-50 40 -46 22 -40 10 Z", 0.34, { fill: mix(INK, 14) }) + pa("M44 -6 C76 16 76 54 56 64 C50 40 46 22 40 10 Z", 0.34, { fill: mix(INK, 14) });
-    p += ov(0, 22, 54, 66, 0.36, { fill: mix(INK, 13) }) + ov(0, 34, 37, 50, 0.24, { fill: mix(INK, 2) }) + ov(0, -50, 36, 40, 0.36, { fill: mix(INK, 13) });
-    p += ov(-12, -58, 8.5, 11.5, 0.3, { fill: mix(INK, 2) }) + ov(12, -58, 8.5, 11.5, 0.3, { fill: mix(INK, 2) }) + ci(-9.5, -56, 2.8, 0.6, { fill: INK }) + ci(9.5, -56, 2.8, 0.6, { fill: INK });
-    p += pa("M-15 -41 Q0 -52 15 -41 Q0 -26 -15 -41 Z", 0.9, { acc: true, fill: mix(ACC, 68) }) + ln(-12, -40.5, 12, -40.5, 0.3, { col: "#1A1400" });
-    o += '<g transform="translate(1124 478) scale(0.62)">' + p + "</g>";
     return '<g transform="translate(-196 -42) scale(1.15)">' + o + "</g>";
   }
 
