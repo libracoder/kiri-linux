@@ -253,7 +253,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kiri-fleetd"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "kiri-node-config",
  "kiri-node-proto",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-initd"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "flate2",
  "kiri-node-config",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-node-config"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "serde",
  "thiserror",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-node-ctl"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "kiri-node-config",
  "kiri-node-proto",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-node-proto"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "kiri-node-config",
  "rcgen",

@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+# Multi-arch Kiri Linux OCI node image for `kirictl cluster create` (zero QEMU).
+# Bundles:
+#   - /usr/local/bin/kiri-initd  (Kiri Linux mTLS :7443 API + declarative node daemon)
+#   - /usr/local/bin/kiri        (Kiri Container Runtime / CNCF CRI v1 daemon)
+#   - /usr/local/bin/kiri-init   (Kiri OCI container init shim)
+#   - /bin/k3s + /bin/kubectl    (upstream Kubernetes v1.31.4+k3s1 + CNI plugins)
+ARG K3S_VERSION=v1.31.4-k3s1
+FROM rancher/k3s:${K3S_VERSION}
+
+ARG TARGETARCH
+ARG KIRI_LINUX_VERSION=0.2.0-beta.2
+
+LABEL org.opencontainers.image.source="https://github.com/libracoder/kiri-linux" \
+      org.opencontainers.image.title="Kiri Linux Node" \
+      org.opencontainers.image.description="Immutable, zero-SSH Kiri Linux container node for kirictl cluster create (kiri-initd + Kiri CRI + Kubernetes)" \
+      org.opencontainers.image.version="${KIRI_LINUX_VERSION}"
+
+COPY bin/${TARGETARCH}/kiri-initd /usr/local/bin/kiri-initd
+COPY bin/${TARGETARCH}/kiri /usr/local/bin/kiri
+COPY bin/${TARGETARCH}/kiri-init /usr/local/bin/kiri-init
+COPY entrypoint.sh /usr/local/bin/kiri-node-entrypoint
+
+RUN chmod 0755 /usr/local/bin/kiri-initd /usr/local/bin/kiri /usr/local/bin/kiri-init /usr/local/bin/kiri-node-entrypoint \
+ && mkdir -p /etc/kiri /var/lib/kiri /var/log /run/kiri /etc/rancher/k3s \
+ && printf 'NAME="Kiri Linux"\nVERSION="%s"\nID=kiri\nPRETTY_NAME="Kiri Linux %s"\n' "${KIRI_LINUX_VERSION}" "${KIRI_LINUX_VERSION}" >/etc/os-release \
+ && printf 'Kiri Linux %s\n' "${KIRI_LINUX_VERSION}" >/etc/kiri/os-version
+
+VOLUME ["/var/lib/kiri", "/var/lib/rancher/k3s"]
+EXPOSE 6443 7443
+ENTRYPOINT ["/usr/local/bin/kiri-node-entrypoint"]
+CMD ["server"]

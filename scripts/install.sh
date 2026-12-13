@@ -20,7 +20,7 @@ set -eu
 
 REPO="${KIRI_LINUX_REPO:-libracoder/kiri-linux}"
 CDN_BASE="${KIRI_LINUX_CDN:-https://download.runkiri.com/kiri-linux}"
-FALLBACK_VERSION="v0.2.0-beta.1"
+FALLBACK_VERSION="v0.2.0-beta.2"
 VERSION="${KIRI_LINUX_VERSION:-}"
 BIN_DIR="${KIRI_BIN_DIR:-}"
 OUT_DIR="${KIRI_OUT_DIR:-.}"

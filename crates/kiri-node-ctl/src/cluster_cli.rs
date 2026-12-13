@@ -21,8 +21,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DEFAULT_K3S_IMAGE: &str = "rancher/k3s:v1.31.4-k3s1";
-const KIRI_LINUX_RELEASE: &str = "v0.2.0-beta.1";
+const DEFAULT_NODE_IMAGE: &str = "ghcr.io/libracoder/kiri-linux:v0.2.0-beta.2";
+const KIRI_LINUX_RELEASE: &str = "v0.2.0-beta.2";
 const CDN_BASE: &str = "https://download.runkiri.com/kiri-linux";
 const GH_BASE: &str = "https://github.com/libracoder/kiri-linux/releases/download";
 const LABEL_KEY: &str = "kiri.linux.cluster";
@@ -30,8 +30,8 @@ const LABEL_KEY: &str = "kiri.linux.cluster";
 pub fn cluster_usage() -> &'static str {
     "Local & Fleet cluster commands (auto-detects Kiri Runtime / Docker on Mac/Linux/Windows, zero QEMU):
   kirictl cluster create [name] [--nodes <n>] [--controlplanes <n>] [--workers <n>] [--ha]
-                                [--provisioner auto|container|fleet] [--engine docker|kiri]
-                                [--image <oci-image>] [--out|-o <kubeconfig>] [--no-wait]
+                                [--runtime auto|kiri|containerd] [--provisioner auto|container|fleet]
+                                [--engine docker|kiri] [--image <oci-image>] [--out|-o <kubeconfig>] [--no-wait]
   kirictl cluster list          List local container clusters (and Fleet clusters when configured)
   kirictl cluster join [name] [--role worker|cp] [machine-id...]
                                 Add a new node to an existing local or Fleet cluster
@@ -48,6 +48,8 @@ struct LocalClusterMeta {
     engine_name: String,
     arch: String,
     image: String,
+    #[serde(default = "default_runtime_auto")]
+    runtime: String,
     network: String,
     api_port: u16,
     mtls_port: u16,
@@ -55,6 +57,14 @@ struct LocalClusterMeta {
     ha: bool,
     controlplanes: Vec<String>,
     workers: Vec<String>,
+}
+
+fn default_runtime_auto() -> String {
+    "auto".to_string()
+}
+
+fn is_kiri_node_image(image: &str) -> bool {
+    image.contains("kiri-linux")
 }
 
 #[derive(Debug, Clone)]
@@ -413,6 +423,7 @@ fn spawn_node_container(
     cluster_name: &str,
     network: &str,
     image: &str,
+    runtime: &str,
     container_name: &str,
     role: &str,
     cluster_init: bool,
@@ -444,6 +455,8 @@ fn spawn_node_container(
         format!("{LABEL_KEY}={cluster_name}"),
         "--label".into(),
         format!("kiri.linux.role={role}"),
+        "-e".into(),
+        format!("KIRI_RUNTIME={runtime}"),
         "-v".into(),
         format!("{}:/etc/kiri/node.toml:ro", node_toml.display()),
         "-v".into(),
@@ -463,47 +476,67 @@ fn spawn_node_container(
         args.push(format!("127.0.0.1:{p}:7443"));
     }
 
-    let k3s_cmd = if role == "server" {
+    let k3s_args: Vec<String> = if role == "server" {
+        let mut a = vec!["server".to_string()];
         if cluster_init {
-            format!(
-                "/bin/k3s server --cluster-init --token {token} --tls-san 127.0.0.1 --tls-san localhost --tls-san {container_name} --disable=traefik --write-kubeconfig-mode 644"
-            )
-        } else if container_name == primary_cp_name {
-            format!(
-                "/bin/k3s server --token {token} --tls-san 127.0.0.1 --tls-san localhost --tls-san {container_name} --disable=traefik --write-kubeconfig-mode 644"
-            )
-        } else {
-            format!(
-                "/bin/k3s server --server https://{primary_cp_name}:6443 --token {token} --tls-san 127.0.0.1 --tls-san localhost --tls-san {container_name} --disable=traefik --write-kubeconfig-mode 644"
-            )
+            a.push("--cluster-init".into());
+        } else if container_name != primary_cp_name {
+            a.push("--server".into());
+            a.push(format!("https://{primary_cp_name}:6443"));
         }
+        a.extend([
+            "--token".into(),
+            token.into(),
+            "--tls-san".into(),
+            "127.0.0.1".into(),
+            "--tls-san".into(),
+            "localhost".into(),
+            "--tls-san".into(),
+            container_name.into(),
+            "--disable=traefik".into(),
+            "--write-kubeconfig-mode".into(),
+            "644".into(),
+        ]);
+        a
     } else {
-        format!("/bin/k3s agent --server https://{primary_cp_name}:6443 --token {token}")
+        vec![
+            "agent".into(),
+            "--server".into(),
+            format!("https://{primary_cp_name}:6443"),
+            "--token".into(),
+            token.into(),
+        ]
     };
 
-    let os_release_init = "printf 'NAME=\"Kiri Linux\"\\nVERSION=\"0.2.0\"\\nID=kiri\\nPRETTY_NAME=\"Kiri Linux 0.2.0\"\\n' >/etc/os-release && \
-         mkdir -p /etc/kiri /tmp/kiri/k3s /etc/rancher/k3s && \
-         printf 'Kiri Linux 0.2.0\\n' >/etc/kiri/os-version && \
-         ln -sf /etc/rancher/k3s/k3s.yaml /tmp/kiri/k3s/k3s.yaml";
-
-    if let Some(bin) = initd_bin {
-        args.push("-v".into());
-        args.push(format!("{}:/usr/local/bin/kiri-initd:ro", bin.display()));
-        args.push("--entrypoint".into());
-        args.push("/bin/sh".into());
+    if is_kiri_node_image(image) {
+        // Official Kiri Linux OCI node image bundles kiri-initd + Kiri CRI + k3s + entrypoint.
         args.push(image.into());
-        args.push("-c".into());
-        args.push(format!(
-            "{os_release_init} && \
-             /usr/local/bin/kiri-initd --config /etc/kiri/node.toml --listen 0.0.0.0:7443 --pki-dir /etc/kiri/pki >/tmp/kiri-initd.log 2>&1 & \
-             exec {k3s_cmd}"
-        ));
+        args.extend(k3s_args);
     } else {
-        args.push("--entrypoint".into());
-        args.push("/bin/sh".into());
-        args.push(image.into());
-        args.push("-c".into());
-        args.push(format!("{os_release_init} && exec {k3s_cmd}"));
+        let k3s_cmd = format!("/bin/k3s {}", k3s_args.join(" "));
+        let os_release_init = "printf 'NAME=\"Kiri Linux\"\\nVERSION=\"0.2.0\"\\nID=kiri\\nPRETTY_NAME=\"Kiri Linux 0.2.0\"\\n' >/etc/os-release && \
+             mkdir -p /etc/kiri /tmp/kiri/k3s /etc/rancher/k3s && \
+             printf 'Kiri Linux 0.2.0\\n' >/etc/kiri/os-version && \
+             ln -sf /etc/rancher/k3s/k3s.yaml /tmp/kiri/k3s/k3s.yaml";
+        if let Some(bin) = initd_bin {
+            args.push("-v".into());
+            args.push(format!("{}:/usr/local/bin/kiri-initd:ro", bin.display()));
+            args.push("--entrypoint".into());
+            args.push("/bin/sh".into());
+            args.push(image.into());
+            args.push("-c".into());
+            args.push(format!(
+                "{os_release_init} && \
+                 /usr/local/bin/kiri-initd --config /etc/kiri/node.toml --listen 0.0.0.0:7443 --pki-dir /etc/kiri/pki >/tmp/kiri-initd.log 2>&1 & \
+                 exec {k3s_cmd}"
+            ));
+        } else {
+            args.push("--entrypoint".into());
+            args.push("/bin/sh".into());
+            args.push(image.into());
+            args.push("-c".into());
+            args.push(format!("{os_release_init} && exec {k3s_cmd}"));
+        }
     }
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -608,7 +641,8 @@ fn run_create(args: &[String]) -> Result<(), String> {
     let mut name: Option<String> = None;
     let mut provisioner = "auto".to_string();
     let mut engine_pref: Option<String> = None;
-    let mut image = DEFAULT_K3S_IMAGE.to_string();
+    let mut image = DEFAULT_NODE_IMAGE.to_string();
+    let mut runtime = "auto".to_string();
     let mut nodes: Option<usize> = None;
     let mut cp_count: Option<usize> = None;
     let mut worker_count: Option<usize> = None;
@@ -658,6 +692,10 @@ fn run_create(args: &[String]) -> Result<(), String> {
                 image = args[i + 1].clone();
                 i += 2;
             }
+            "--runtime" if i + 1 < args.len() => {
+                runtime = args[i + 1].clone();
+                i += 2;
+            }
             "--nodes" | "-n" if i + 1 < args.len() => {
                 nodes = Some(args[i + 1].parse().map_err(|_| format!("invalid --nodes '{}'", args[i + 1]))?);
                 i += 2;
@@ -705,6 +743,9 @@ fn run_create(args: &[String]) -> Result<(), String> {
     }
     if !matches!(provisioner.as_str(), "auto" | "container") {
         return Err(format!("invalid --provisioner '{provisioner}' (expected auto, container, or fleet)"));
+    }
+    if !matches!(runtime.as_str(), "auto" | "kiri" | "containerd") {
+        return Err(format!("invalid --runtime '{runtime}' (expected auto, kiri, or containerd)"));
     }
 
     let name = name.unwrap_or_else(|| "kiri".to_string());
@@ -763,10 +804,18 @@ fn run_create(args: &[String]) -> Result<(), String> {
     );
     write_private_file(&dir.join("kiri-config.toml"), &kiri_cfg)?;
 
-    let initd_bin = ensure_linux_initd_binary(&engine.arch);
-    if initd_bin.is_some() {
-        println!("Using Kiri Linux PID/API daemon (kiri-initd {KIRI_LINUX_RELEASE} linux/{})", normalize_linux_arch(&engine.arch));
-    }
+    let initd_bin = if is_kiri_node_image(&image) {
+        None
+    } else {
+        let b = ensure_linux_initd_binary(&engine.arch);
+        if b.is_some() {
+            println!(
+                "Using Kiri Linux PID/API daemon (kiri-initd {KIRI_LINUX_RELEASE} linux/{})",
+                normalize_linux_arch(&engine.arch)
+            );
+        }
+        b
+    };
 
     // Create dedicated cluster bridge network
     let _ = engine.run_ok(&["network", "create", "--label", &format!("{LABEL_KEY}={name}"), &network]);
@@ -783,6 +832,7 @@ fn run_create(args: &[String]) -> Result<(), String> {
         &name,
         &network,
         &image,
+        &runtime,
         &primary_cp,
         "server",
         ha_enabled,
@@ -820,6 +870,7 @@ fn run_create(args: &[String]) -> Result<(), String> {
             &name,
             &network,
             &image,
+            &runtime,
             &cname,
             "server",
             false,
@@ -853,6 +904,7 @@ fn run_create(args: &[String]) -> Result<(), String> {
             &name,
             &network,
             &image,
+            &runtime,
             &wname,
             "agent",
             false,
@@ -873,6 +925,7 @@ fn run_create(args: &[String]) -> Result<(), String> {
         engine_name: engine.display_name.clone(),
         arch: engine.arch.clone(),
         image,
+        runtime,
         network,
         api_port,
         mtls_port,
@@ -1009,7 +1062,11 @@ fn run_join(args: &[String]) -> Result<(), String> {
         .first()
         .cloned()
         .ok_or("cluster has no primary control plane")?;
-    let initd_bin = ensure_linux_initd_binary(&engine.arch);
+    let initd_bin = if is_kiri_node_image(&meta.image) {
+        None
+    } else {
+        ensure_linux_initd_binary(&engine.arch)
+    };
 
     let (node_name, k8s_role) = if is_cp {
         let next_idx = meta.controlplanes.len() + 1;
@@ -1035,6 +1092,7 @@ fn run_join(args: &[String]) -> Result<(), String> {
         &resolved_name,
         &meta.network,
         &meta.image,
+        &meta.runtime,
         &node_name,
         k8s_role,
         false,
@@ -1142,7 +1200,7 @@ fn run_destroy(args: &[String]) -> Result<(), String> {
         &format!("label={LABEL_KEY}={name}"),
     ]) {
         for cid in ids.split_whitespace() {
-            let _ = engine.run_ok(&["rm", "-f", cid]);
+            let _ = engine.run_ok(&["rm", "-fv", cid]);
             removed_any = true;
         }
     }
