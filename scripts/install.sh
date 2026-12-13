@@ -2,19 +2,19 @@
 # Kiri Linux one-line installer (POSIX sh, macOS and Linux).
 #
 # 1. Install kirictl CLI on your laptop (default):
-#    curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh
+#    curl -fsSL https://os.runkiri.com/install.sh | sh
 #
 # 2. Install & start a Fleet Controller on a Linux server (systemd):
-#    curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- controller
+#    curl -fsSL https://os.runkiri.com/install.sh | sh -s -- controller
 #
 # 3. Flash a cloud or Rescue Mode server disk and enroll it automatically:
-#    curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- install-disk \
+#    curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- install-disk \
 #      --disk /dev/sda --fleet https://<IP>:8443 --ca-fp <SHA256> --join <kjt_...> --reboot
 #
 # 4. Download SHA-256 verified bare-metal ISO, cloud image, or A/B bundle:
-#    curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- iso
-#    curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- cloud
-#    curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- bundle
+#    curl -fsSL https://os.runkiri.com/install.sh | sh -s -- iso
+#    curl -fsSL https://os.runkiri.com/install.sh | sh -s -- cloud
+#    curl -fsSL https://os.runkiri.com/install.sh | sh -s -- bundle
 
 set -eu
 
@@ -59,8 +59,8 @@ fail() { printf 'kiri-linux install: %s\n' "$*" >&2; exit 1; }
 usage() {
   cat <<'EOF'
 Usage:
-  curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh
-  curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- [MODE] [OPTIONS]
+  curl -fsSL https://os.runkiri.com/install.sh | sh
+  curl -fsSL https://os.runkiri.com/install.sh | sh -s -- [MODE] [OPTIONS]
 
 Modes:
   kirictl       Install kirictl CLI (default, macOS and Linux)
@@ -75,7 +75,7 @@ Modes:
   bundle        Download and stage the A/B release bundle under <releases-dir>/<ver>/x86_64/
 
 Common options:
-  --version <tag>       Pin release tag (default: latest release, fallback v0.2.0-beta.1)
+  --version <tag>       Pin release tag (default: latest release, fallback v0.2.0-beta.2)
   --bin-dir <dir>       Install binaries to this directory (default: /usr/local/bin or ~/.local/bin)
   --out-dir <dir>       Output directory for iso/cloud downloads (default: current directory)
   -h, --help            Show this help message
@@ -618,9 +618,10 @@ run_install_disk() {
     mount "$state_part" "$TMP/state"
     if [ -n "$CONFIG_FILE" ]; then
       [ -f "$CONFIG_FILE" ] || { umount "$TMP/state" || true; fail "config file not found: ${CONFIG_FILE}"; }
-      cp "$CONFIG_FILE" "$TMP/state/node.toml"
-      chmod 0600 "$TMP/state/node.toml"
-      say "Wrote declarative Kiri Config (${CONFIG_FILE}) to KIRI_STATE (/var/lib/kiri/node.toml)."
+      mkdir -p "$TMP/state/state"
+      cp "$CONFIG_FILE" "$TMP/state/state/node.toml"
+      chmod 0600 "$TMP/state/state/node.toml"
+      say "Wrote declarative Kiri Config (${CONFIG_FILE}) to KIRI_STATE (/var/lib/kiri/state/node.toml)."
     fi
     if [ -n "$PKI_DIR" ]; then
       for f in ca.crt node.crt node.key; do

@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Security &amp; Atomic A/B Upgrades · Kiri Linux</title>
+  <meta name="description" content="Zero SSH login, RAM-backed image root, 4-role mTLS :7443, CA-fingerprint pinning, SHA-256 verified A/B OS streaming with GRUB fallback watchdog, and audited break-glass execution.">
+  <link rel="canonical" href="https://os.runkiri.com/security/">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="/site.css?v=1">
+  <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="nav" id="top">
+    <div class="wrap nav-in">
+      <a class="brand" href="/">
+        <svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg>
+        <span>Kiri Linux</span>
+        <span class="ver">v0.2.0-beta.2</span>
+      </a>
+      <nav class="menu" aria-label="Main">
+        <a href="/install/">Install</a>
+        <a href="/kubernetes/">Kubernetes</a>
+        <a href="/fleet/">Fleet</a>
+        <a href="/security/" aria-current="page">Security</a>
+        <a href="/benchmarks/">Benchmarks</a>
+        <span class="sep" aria-hidden="true"></span>
+        <a class="ext" href="https://docs.runkiri.com/kiri-linux/">Docs</a>
+        <a class="ext" href="https://runkiri.com/">Kiri Runtime</a>
+      </nav>
+      <div class="nav-r">
+        <button class="icon-btn theme-toggle" id="theme-toggle" type="button" aria-label="Switch light or dark theme">
+          <svg class="ic sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+          <svg class="ic moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
+        </button>
+        <a class="gh" href="https://github.com/libracoder/kiri-linux" aria-label="Kiri Linux on GitHub">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.43-2.7 5.41-5.27 5.69.42.36.79 1.07.79 2.16 0 1.56-.01 2.82-.01 3.2 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+          <span>GitHub</span>
+        </a>
+        <a class="btn btn-p" href="/install/">Install</a>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-expanded="false">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="phero">
+      <div class="wrap">
+        <p class="crumb"><a href="/">Kiri Linux</a><span>/</span>Security &amp; A/B Upgrades</p>
+        <h1 class="d1">Minimal attack surface. A/B upgrades with rollback safeguards.</h1>
+        <p class="lead">Kiri Linux removes the legacy Linux remote-login management plane (SSH, PAM, interactive login prompts, package managers) and replaces it with image-based RAM-backed boots, mutually authenticated TLS, declarative config validation, and SHA-256 verified A/B OS slots.</p>
+      </div>
+    </section>
+
+    <section class="sec alt" id="hardening">
+      <div class="wrap">
+        <div class="head">
+          <p class="eyebrow"><b>Defense in depth</b> Built into PID 1</p>
+          <h2 class="d2">What is removed, and what replaces it.</h2>
+        </div>
+
+        <div class="cells c4">
+          <div>
+            <span class="k">01 · Zero SSH</span>
+            <h3>No sshd, no pkg manager</h3>
+            <p>There is no SSH daemon, no interactive login prompt, and no <code>apt</code>/<code>dnf</code>/<code>apk</code>. Booted servers run from a RAM-backed root (optional read-only slot at <code>/run/kiri/root-slot</code>) with persistent state isolated on <code>KIRI_STATE</code>.</p>
+          </div>
+          <div>
+            <span class="k">02 · 4-Role mTLS</span>
+            <h3>Per-client certificates</h3>
+            <p><code>kiri-initd</code> serves port <code>7443</code> over mutual TLS with 4 distinct certificate roles: <code>viewer</code>, <code>operator</code>, <code>break-glass</code>, and <code>admin</code>.</p>
+          </div>
+          <div>
+            <span class="k">03 · CA Pinning</span>
+            <h3>64-hex SHA-256 trust root</h3>
+            <p>Nodes (<code>kiri.ca_fp</code>) pin the exact Fleet CA fingerprint on boot; <code>kirictl login --ca-fp</code> saves the pin locally and enforces it on every subsequent Fleet request.</p>
+          </div>
+          <div>
+            <span class="k">04 · Local Diffs</span>
+            <h3>Schema-checked changes</h3>
+            <p><code>kirictl diff current.toml desired.toml</code> compares files locally while omitting secret values. <code>apply --dry-run</code> previews direct node changes only (do not use <code>--dry-run</code> with Fleet <code>-n</code>).</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec" id="ab">
+      <div class="wrap two">
+        <div>
+          <p class="eyebrow"><b>Atomic A/B upgrades</b> Real OS image switching</p>
+          <h2 class="d2">Canary rollouts with automatic GRUB fallback and k8s draining.</h2>
+          <p class="lead" style="margin-top:12px">Upgrading Kiri Linux replaces the inactive OS slot on <code>KIRI_BOOT</code> instead of mutating running packages. Each node downloads the bundle to staging, verifies SHA-256 before unpacking, switches GRUB, attempts Kubernetes drain, and reboots into the new kernel and initramfs.</p>
+          <div class="tbl-wrap" style="margin-top:20px">
+            <table>
+              <thead><tr><th>Stage</th><th>Safety invariant in <code>kiri-initd</code></th></tr></thead>
+              <tbody>
+                <tr><td><strong>1. Download &amp; verify</strong></td><td>Downloads <code>bundle.tar.gz</code> to staging and verifies the full 64-char SHA-256 before unpacking. Rejects path traversal, symlinks, and device nodes; requires non-empty kernel + <code>initramfs.cpio.gz</code>.</td></tr>
+                <tr><td><strong>2. Slot swap &amp; GRUB</strong></td><td>Unpacks to <code>slot-&lt;x&gt;.new</code>, swaps via <code>.old</code>, persists trial metadata in <code>boot.json</code> first, then writes <code>EFI/BOOT/grub.cfg</code> and <code>boot/grub/grub.cfg</code> with <code>set fallback="1"</code>.</td></tr>
+                <tr><td><strong>3. Canary drain</strong></td><td>Kiri Fleet advances one rollout node at a time (<code>max_unavailable = 1</code>). Before rebooting a Kubernetes node, <code>kiri-initd</code> attempts to cordon and drain pods (preserving HA etcd quorum).</td></tr>
+                <tr><td><strong>4. Watchdog &amp; recovery</strong></td><td>On boot, <code>kiri-initd</code> checks <code>kiri.slot=</code> and <code>/etc/kiri/os-version</code>. Boot-detected rollbacks restore GRUB to the committed slot and write <code>fleet/failed-upgrade</code>; confirmed nodes retry uncordon until k3s responds.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <figure class="term">
+          <div class="term-h">
+            <div class="dots"><i></i><i></i><i></i><span>Canary A/B rollout &amp; direct slot controls</span></div>
+            <button class="cp-sm" type="button" data-copy-target="sec-ab" data-copy-text="kirictl release ls">Copy release ls</button>
+          </div>
+          <pre id="sec-ab"><span class="c"># List staged releases on kiri-fleetd (beta.2 ships Kiri Linux 0.2.0)</span>
+<span class="p">$</span> kirictl release ls
+IMAGE              ARCH     SIZE       SHA256
+Kiri Linux 0.2.0   x86_64   111497583  5a1861803556e29f
+
+<span class="c"># After staging a different target bundle, roll out one node at a time</span>
+<span class="p">$</span> kirictl upgrade "$TARGET_IMAGE" -c prod
+
+<span class="c"># Emergency alternatives for an active rollout (choose abort OR retry, not both)</span>
+<span class="p">$</span> kirictl upgrade abort prod
+<span class="p">$</span> kirictl upgrade retry prod "$NODE_ID"
+
+<span class="c"># Direct node slot operations (export direct mTLS PKI first)</span>
+<span class="p">$</span> kirictl node export "$NODE_ID" --out ./node-pki
+<span class="p">$</span> kirictl upgrade confirm --addr "$NODE_ADDR:7443" --pki-dir ./node-pki</pre>
+        </figure>
+      </div>
+    </section>
+
+    <section class="sec alt" id="breakglass">
+      <div class="wrap two">
+        <div>
+          <p class="eyebrow"><b>Audited break-glass</b> When debugging is unavoidable</p>
+          <h2 class="d2">Expiring, reason-logged debug sessions. Disableable in production.</h2>
+          <p class="lead" style="margin-top:12px">When an incident requires direct diagnostics, Kiri Linux lets a <code>break-glass</code> or <code>admin</code> certificate open an audited, expiring debug session with a mandatory <code>--reason</code>. Commands run inside an ephemeral BusyBox rootfs; session <code>--ttl</code> bounds session authorization and does not terminate an already-running command.</p>
+          <p class="body" style="margin-top:12px">To disable break-glass completely on production nodes, set <code>break_glass_enabled = false</code> under <code>[debug]</code> in your <code>kiri.node/v1</code> config.</p>
+        </div>
+
+        <figure class="term">
+          <div class="term-h">
+            <div class="dots"><i></i><i></i><i></i><span>Audited exec &amp; production lockdown</span></div>
+            <button class="cp-sm" type="button" data-copy-target="sec-bg" data-copy-text="kirictl exec --addr &quot;$NODE_ADDR:7443&quot; --pki-dir ./node-pki --reason &quot;INC-412 inspect kernel&quot; --ttl 300 -- uname -a">Copy exec</button>
+          </div>
+          <pre id="sec-bg"><span class="c"># Open an audited BusyBox debug command on a node (direct mTLS PKI from `node export`)</span>
+<span class="p">$</span> kirictl exec --addr "$NODE_ADDR:7443" --pki-dir ./node-pki \
+    --reason "INC-412 inspect kernel" \
+    --ttl 300 -- uname -a
+
+<span class="c"># Inspect the node break-glass audit log</span>
+<span class="p">$</span> kirictl audit --addr "$NODE_ADDR:7443" --pki-dir ./node-pki --tail 25
+
+<span class="c"># Or disable break-glass completely in node.toml:</span>
+[debug]
+break_glass_enabled = false</pre>
+        </figure>
+      </div>
+    </section>
+
+    <section class="sec" id="roadmap">
+      <div class="wrap">
+        <div class="head">
+          <p class="eyebrow"><b>Honest status</b> Beta today, hardware root of trust in v1.0</p>
+          <h2 class="d2">What ships in v0.2.0-beta.2 vs the v1.0 security roadmap.</h2>
+        </div>
+
+        <div class="callout">
+          <strong>Current Beta boundary:</strong> In <code>v0.2.0-beta.2</code>, <code>KIRI_STATE</code> is unencrypted ext4, and the kernel flags <code>kiri.encrypt_state</code> and <code>kiri.verity_root</code> currently log TPM 2.0 / <code>dm-crypt</code> / <code>dm-verity</code> readiness status without enforcing disk encryption or verified-boot locking yet.
+        </div>
+
+        <div class="tbl-wrap" style="margin-top:20px">
+          <table>
+            <thead><tr><th>Control</th><th>Status</th><th>Detail</th></tr></thead>
+            <tbody>
+              <tr><td>Zero SSH login, RAM-backed image root, mTLS <code>:7443</code>, CA pinning, Team RBAC</td><td><span class="badge-pass">Shipped</span></td><td>Active in <code>v0.2.0-beta.2</code> and covered by 309 Linux CI tests + historical beta.1 Hetzner E2E</td></tr>
+              <tr><td>SHA-256 verified A/B bundle streaming + GRUB fallback + k8s drain</td><td><span class="badge-pass">Shipped</span></td><td>Verified live across a 3-node HA Hetzner cluster (<code>0.2.0 -> 0.2.1</code>)</td></tr>
+              <tr><td>LUKS2 + TPM 2.0 sealing for <code>KIRI_STATE</code>, UEFI Secure Boot UKI, <code>dm-verity</code></td><td><span class="badge-beta">v1.0 Roadmap</span></td><td>Kernel modules bundled and readiness probes wired; listed in the README v1.0 production roadmap</td></tr>
+              <tr><td>Offline Ed25519 release signing, OIDC/SSO, SQLite/Postgres Fleet store, WireGuard NAT relay</td><td><span class="badge-beta">v1.0 Roadmap</span></td><td>Listed in the README v1.0 production roadmap</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <div class="wrap">
+      <div class="foot-in">
+        <div>
+          <a class="brand" href="/"><svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg><span>Kiri Linux</span></a>
+          <p>Immutable, API-first Linux for AI agents, containers, and Kubernetes.</p>
+        </div>
+        <nav aria-labelledby="f1"><h2 id="f1">Kiri Linux</h2><ul><li><a href="/install/">Install &amp; images</a></li><li><a href="/kubernetes/">Kubernetes &amp; CRI</a></li><li><a href="/fleet/">Kiri Fleet</a></li><li><a href="/security/">Security &amp; A/B</a></li><li><a href="/benchmarks/">Benchmarks</a></li></ul></nav>
+        <nav aria-labelledby="f2"><h2 id="f2">Resources</h2><ul><li><a href="https://docs.runkiri.com/kiri-linux/">Documentation</a></li><li><a href="/install.sh">install.sh</a></li><li><a href="https://github.com/libracoder/kiri-linux/releases">Releases</a></li><li><a href="https://github.com/libracoder/kiri-linux">GitHub</a></li></ul></nav>
+        <nav aria-labelledby="f3"><h2 id="f3">Kiri Ecosystem</h2><ul><li><a href="https://runkiri.com/">Kiri Container Runtime</a></li><li><a href="https://docs.runkiri.com/">All Kiri Docs</a></li><li><a href="https://blog.runkiri.com/">Blog</a></li><li><a href="https://developer.runkiri.com/">Developers</a></li></ul></nav>
+      </div>
+      <p class="foot-b">© 2026 Kiri contributors. Apache-2.0 license.</p>
+    </div>
+  </footer>
+
+  <script src="/site.js?v=1" defer></script>
+</body>
+</html>

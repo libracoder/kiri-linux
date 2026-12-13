@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Install &amp; Images · Kiri Linux</title>
+  <meta name="description" content="Install Kiri Linux anywhere: zero-QEMU local clusters on Mac/Linux, Hetzner/cloud Rescue Mode disk flash, 118 MiB hybrid BIOS+UEFI ISO, Proxmox/KVM raw GPT, and kernel boot flags.">
+  <link rel="canonical" href="https://os.runkiri.com/install/">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="/site.css?v=1">
+  <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="nav" id="top">
+    <div class="wrap nav-in">
+      <a class="brand" href="/">
+        <svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg>
+        <span>Kiri Linux</span>
+        <span class="ver">v0.2.0-beta.2</span>
+      </a>
+      <nav class="menu" aria-label="Main">
+        <a href="/install/" aria-current="page">Install</a>
+        <a href="/kubernetes/">Kubernetes</a>
+        <a href="/fleet/">Fleet</a>
+        <a href="/security/">Security</a>
+        <a href="/benchmarks/">Benchmarks</a>
+        <span class="sep" aria-hidden="true"></span>
+        <a class="ext" href="https://docs.runkiri.com/kiri-linux/">Docs</a>
+        <a class="ext" href="https://runkiri.com/">Kiri Runtime</a>
+      </nav>
+      <div class="nav-r">
+        <button class="icon-btn theme-toggle" id="theme-toggle" type="button" aria-label="Switch light or dark theme">
+          <svg class="ic sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+          <svg class="ic moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
+        </button>
+        <a class="gh" href="https://github.com/libracoder/kiri-linux" aria-label="Kiri Linux on GitHub">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.43-2.7 5.41-5.27 5.69.42.36.79 1.07.79 2.16 0 1.56-.01 2.82-.01 3.2 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+          <span>GitHub</span>
+        </a>
+        <a class="btn btn-p" href="#picker">Pick setup</a>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-expanded="false">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="phero">
+      <div class="wrap">
+        <p class="crumb"><a href="/">Kiri Linux</a><span>/</span>Install &amp; Images</p>
+        <h1 class="d1">One zero-PKI image for every machine.</h1>
+        <p class="lead">Every Kiri Linux server boots from the exact same image with zero baked-in keys or secrets. Boot with Fleet enrollment parameters so Kiri Fleet issues certificates and mesh config automatically, or provision direct mTLS credentials onto <code>KIRI_STATE</code> before boot.</p>
+      </div>
+    </section>
+
+    <section class="sec alt" id="picker">
+      <div class="wrap">
+        <div class="head">
+          <p class="eyebrow"><b>Installer</b> Verified POSIX sh &amp; Homebrew</p>
+          <h2 class="d2">Choose your target environment.</h2>
+          <p class="lead"><code>install.sh</code> verifies downloaded release artifacts against <code>SHA256SUMS</code> before installation. It falls back to GitHub Releases when the CDN checksum list is unavailable.</p>
+        </div>
+
+        <div class="kl-inst-grid">
+          <div class="kl-split" id="kl-installer">
+            <div class="kl-rail" id="kl-rail" role="tablist" aria-label="Kiri Linux install targets"></div>
+            <div class="kl-pane">
+              <div class="kl-it-head">
+                <div class="kl-dock-title">
+                  <span class="kl-dock-ic" id="kl-dock-ic"></span>
+                  <span id="kl-dock-title">Local Cluster</span>
+                  <small id="kl-dock-badge">5s · Zero QEMU</small>
+                </div>
+                <button class="kl-it-cp" type="button" id="kl-copy">Copy commands</button>
+              </div>
+              <div class="kl-it-note" id="kl-note"></div>
+              <pre id="kl-pre"></pre>
+              <div class="kl-it-foot">
+                <span id="kl-foot-left">v0.2.0-beta.2 · SHA-256 verified · POSIX sh</span>
+                <span><a href="/install.sh">View install.sh</a> · <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.2">GitHub Release</a></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec" id="artifacts">
+      <div class="wrap">
+        <div class="head">
+          <p class="eyebrow"><b>Release v0.2.0-beta.2</b> Published artifacts</p>
+          <h2 class="d2">Exact images, binaries, and sizes.</h2>
+          <p class="lead">Linux binaries are static musl builds alongside native macOS binaries. Release archives and disk images are listed in <code>SHA256SUMS</code> on GitHub Releases.</p>
+        </div>
+
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Artifact</th>
+                <th>Size</th>
+                <th>Platform</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>ghcr.io/libracoder/kiri-linux:v0.2.0-beta.2</code></td>
+                <td>Multi-arch OCI</td>
+                <td><code>linux/arm64</code>, <code>linux/amd64</code></td>
+                <td>Zero-QEMU local cluster nodes (<code>kiri-initd</code> + Kiri CRI + <code>k3s</code>)</td>
+              </tr>
+              <tr>
+                <td><code>kirictl-v0.2.0-beta.2-*.tar.gz</code></td>
+                <td>1.3 - 1.5 MiB</td>
+                <td>macOS &amp; Linux (arm64, amd64)</td>
+                <td>Unified flat CLI for local clusters, direct mTLS nodes, and Kiri Fleet</td>
+              </tr>
+              <tr>
+                <td><code>kiri-fleetd-v0.2.0-beta.2-*.tar.gz</code></td>
+                <td>1.2 - 1.3 MiB</td>
+                <td>macOS &amp; Linux (arm64, amd64)</td>
+                <td>Fleet control-plane daemon with embedded Web Console (~2.8 MiB uncompressed Linux amd64 binary)</td>
+              </tr>
+              <tr>
+                <td><code>kiri-initd-v0.2.0-beta.2-linux-*.tar.gz</code></td>
+                <td>1.9 - 2.1 MiB</td>
+                <td>Linux musl (arm64, amd64)</td>
+                <td>Static Rust PID 1 node daemon</td>
+              </tr>
+              <tr>
+                <td><code>kiri-linux-v0.2.0-beta.2-x86_64-bundle.tar.gz</code></td>
+                <td>106.3 MiB</td>
+                <td><code>x86_64</code></td>
+                <td>A/B OS upgrade payload (<code>vmlinuz</code> + <code>initramfs.cpio.gz</code> + <code>os-version</code>, with a separate <code>manifest.json</code>)</td>
+              </tr>
+              <tr>
+                <td><code>kiri-linux-v0.2.0-beta.2-x86_64.iso</code></td>
+                <td>118.0 MiB</td>
+                <td><code>x86_64</code> (BIOS + UEFI)</td>
+                <td>Hybrid BIOS+UEFI ISO (do not use beta.2 ISO disk-install menu; use the raw GPT image from Linux Rescue Mode)</td>
+              </tr>
+              <tr>
+                <td><code>kiri-linux-v0.2.0-beta.2-x86_64-cloud.raw.gz</code></td>
+                <td>276.0 MiB</td>
+                <td><code>x86_64</code> GPT</td>
+                <td>Pre-partitioned GPT image (<code>BIOS_BOOT</code>, FAT32 <code>KIRI_BOOT</code> A/B, ext4 <code>KIRI_STATE</code>)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec alt" id="cmdline">
+      <div class="wrap">
+        <div class="head">
+          <p class="eyebrow"><b>Kernel boot flags</b> Config-driven first boot</p>
+          <h2 class="d2">Control first boot directly from the kernel command line.</h2>
+          <p class="lead"><code>install.sh disk /dev/sda</code> injects Fleet parameters into GRUB automatically. The published <code>v0.2.0-beta.2</code> disk images support Fleet enrollment; direct workload boot flags (<code>kiri.k8s</code>, <code>kiri.docker</code>, <code>kiri.runtime</code>) require an OS image rebuilt from current <code>main</code>.</p>
+        </div>
+
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Kernel parameter</th>
+                <th>Behavior on first boot</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>kiri.fleet=https://host:8443</code></td><td>Enroll machine into a Kiri Fleet controller over CA-pinned TLS</td></tr>
+              <tr><td><code>kiri.ca_fp=&lt;64-hex-sha256&gt;</code></td><td>Pin the exact Fleet root CA SHA-256 fingerprint (no TOFU)</td></tr>
+              <tr><td><code>kiri.join=kjt_...</code></td><td>Scoped join token minted by <code>kirictl token create</code> or <code>kirictl node join-cmd</code></td></tr>
+              <tr><td><code>kiri.labels=env=prod,rack=1</code></td><td>Attach comma-separated labels to the machine during enrollment</td></tr>
+              <tr><td><code>kiri.install=/dev/nvme0n1</code></td><td>Partition target whole disk (GPT: 2 GiB FAT32 <code>KIRI_BOOT</code> + ext4 <code>KIRI_STATE</code>) when <code>mkfs.vfat</code>/<code>mkfs.ext4</code> are bundled (rebuilt image required; not in beta.2 ISO)</td></tr>
+              <tr><td><code>kiri.install_reboot=1</code></td><td>Automatically reboot after <code>kiri.install=</code> completes</td></tr>
+              <tr><td><code>kiri.k8s=1</code> (with <code>kiri.k8s_ha=1</code>)</td><td>Rebuilt image from <code>main</code> + pre-seeded PKI: boot directly into single-node or HA embedded-etcd Kubernetes (<code>kiri.k8s_ha=1</code> must accompany <code>kiri.k8s=1</code>)</td></tr>
+              <tr><td><code>kiri.docker=1</code> / <code>kiri.runtime=kiri</code></td><td>Rebuilt image from <code>main</code> + pre-seeded PKI: enable standalone Kiri CRI + Docker Engine socket (<code>/run/kiri/docker.sock</code>)</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec" id="hud">
+      <div class="wrap two">
+        <div>
+          <p class="eyebrow"><b>First boot</b> Zero-SSH console</p>
+          <h2 class="d2">What appears on screen when a server boots.</h2>
+          <p class="lead" style="margin-top:12px">Instead of a <code>login:</code> prompt, the VGA console (<code>/dev/tty0</code>) displays a live Console HUD while serial output (<code>ttyS0</code>) prints boot logs. Pending nodes show their deterministic <code>XXX-XXX</code> pairing code; approved nodes show their WireGuard mesh IP and peer count.</p>
+          <div class="acts" style="margin-top:22px">
+            <a class="btn btn-p" href="/fleet/">Next: Kiri Fleet &amp; pairing</a>
+            <a class="btn" href="/kubernetes/">Next: Kubernetes &amp; CRI</a>
+          </div>
+        </div>
+
+        <figure class="term">
+          <div class="term-h"><div class="dots"><i></i><i></i><i></i><span>/dev/tty0 · Live Console HUD (illustrative)</span></div></div>
+          <pre>+-------------------------------------------------------------------+
+|  KIRI LINUX 0.2.0           SLOT A (committed)   SSH: DISABLED    |
++-------------------------------------------------------------------+
+|  MACHINE   km-1e928e1ea5af               ARCH   x86_64            |
+|  LAN IP    46.224.205.81                 API    :7443 (mTLS)      |
++-------------------------------------------------------------------+
+|  FLEET     PENDING APPROVAL              PAIRING CODE:  FAJ-A5K   |
+|            Compare with: kirictl node ls                          |
+|            Approve with: <span class="g">kirictl node approve km-1e928e1ea5af</span>    |
++-------------------------------------------------------------------+
+|  (After approval: shows WireGuard mesh IP 100.88.0.x &amp; peer count)|
++-------------------------------------------------------------------+</pre>
+        </figure>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <div class="wrap">
+      <div class="foot-in">
+        <div>
+          <a class="brand" href="/"><svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg><span>Kiri Linux</span></a>
+          <p>Immutable Linux for containers, Kubernetes, and fleets.</p>
+        </div>
+        <nav aria-labelledby="f1"><h2 id="f1">Kiri Linux</h2><ul><li><a href="/install/">Install &amp; images</a></li><li><a href="/kubernetes/">Kubernetes &amp; CRI</a></li><li><a href="/fleet/">Kiri Fleet</a></li><li><a href="/security/">Security &amp; A/B</a></li><li><a href="/benchmarks/">Benchmarks</a></li></ul></nav>
+        <nav aria-labelledby="f2"><h2 id="f2">Resources</h2><ul><li><a href="https://docs.runkiri.com/kiri-linux/">Documentation</a></li><li><a href="/install.sh">install.sh</a></li><li><a href="https://github.com/libracoder/kiri-linux/releases">Releases</a></li><li><a href="https://github.com/libracoder/kiri-linux">GitHub</a></li></ul></nav>
+        <nav aria-labelledby="f3"><h2 id="f3">Kiri Ecosystem</h2><ul><li><a href="https://runkiri.com/">Kiri Container Runtime</a></li><li><a href="https://docs.runkiri.com/">All Kiri Docs</a></li><li><a href="https://blog.runkiri.com/">Blog</a></li><li><a href="https://developer.runkiri.com/">Developers</a></li></ul></nav>
+      </div>
+      <p class="foot-b">© 2026 Kiri contributors. Apache-2.0 license.</p>
+    </div>
+  </footer>
+
+  <script src="/site.js?v=1" defer></script>
+</body>
+</html>
