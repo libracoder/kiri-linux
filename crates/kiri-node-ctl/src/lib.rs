@@ -3,6 +3,7 @@
 //! `--pki-dir`), plus `kirictl fleet ...` for managing a whole fleet through `kiri-fleetd`.
 
 mod fleet_cli;
+mod k8s_cli;
 
 use kiri_node_config::{DiffOp, NodeConfig};
 use kiri_node_proto::{ClientRole, Request, Response, read_frame, tls, write_frame};
@@ -11,7 +12,7 @@ use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-enum Target {
+pub(crate) enum Target {
     Unix(String),
     Mtls {
         addr: String,
@@ -20,7 +21,7 @@ enum Target {
     },
 }
 
-fn send(target: &Target, req: &Request) -> Result<Response, String> {
+pub(crate) fn send(target: &Target, req: &Request) -> Result<Response, String> {
     match target {
         Target::Unix(socket) => {
             let mut stream = UnixStream::connect(socket).map_err(|e| format!("failed to connect to {socket}: {e}"))?;
@@ -78,7 +79,10 @@ Machine commands:
   ~/.kiri/config.toml; a kiri-config.toml from `kirictl fleet config export` works too).
   --socket always selects the local socket.
 
+{}
+
 {}",
+        k8s_cli::k8s_usage(),
         fleet_cli::fleet_usage()
     );
 }
@@ -102,6 +106,9 @@ fn run() -> Result<(), String> {
     }
     if args[0] == "fleet" {
         return fleet_cli::run(&args[1..]);
+    }
+    if args[0] == "k8s" {
+        return k8s_cli::run(&args[1..]);
     }
 
     let defaults = fleet_cli::load_default_settings()?;

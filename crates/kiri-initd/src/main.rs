@@ -331,11 +331,15 @@ impl NodeEngine {
         match req {
             Request::GetStatus => Response::Status(self.status()),
             Request::GetConfig => Response::Config(self.config.redacted()),
-            Request::DiffConfig { desired } => match desired.validate() {
-                Ok(()) => Response::Diff(self.config.diff(&desired)),
-                Err(e) => Response::Error { message: e.to_string() },
-            },
-            Request::ApplyConfig { desired, dry_run } => {
+            Request::DiffConfig { mut desired } => {
+                preserve_redacted_secrets(&self.config, &mut desired);
+                match desired.validate() {
+                    Ok(()) => Response::Diff(self.config.diff(&desired)),
+                    Err(e) => Response::Error { message: e.to_string() },
+                }
+            }
+            Request::ApplyConfig { mut desired, dry_run } => {
+                preserve_redacted_secrets(&self.config, &mut desired);
                 if let Err(e) = desired.validate() {
                     return Response::Error { message: e.to_string() };
                 }
@@ -615,7 +619,7 @@ fn main() {
     }
 
     let persisted_cfg = state_dir.as_ref().map(|d| d.join("node.toml")).filter(|p| p.exists());
-    let cfg = persisted_cfg
+    let mut cfg = persisted_cfg
         .as_ref()
         .and_then(|p| match fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|raw| NodeConfig::parse_toml(&raw).map_err(|e| e.to_string())) {
             Ok(c) => Some(c),
@@ -634,6 +638,12 @@ fn main() {
                 std::process::exit(1);
             })
         });
+    if persisted_cfg.is_none()
+        && let Ok(cmdline) = fs::read_to_string("/proc/cmdline")
+    {
+        let params = fleet::parse_cmdline_params(&cmdline);
+        apply_cmdline_workload_overrides(&mut cfg, &params);
+    }
     pid1::apply_network_and_hostname(&cfg);
 
     let fleet_boot = fleet::detect_bootstrap(&cfg);
@@ -829,6 +839,80 @@ fn main() {
     }
 }
 
+/// Keeps existing live secrets when a client starts from `GetConfig` (which redacts secrets)
+/// and sends an updated config back via `ApplyConfig` or `DiffConfig`.
+fn preserve_redacted_secrets(current: &NodeConfig, desired: &mut NodeConfig) {
+    if desired.network.wireguard.private_key.as_deref() == Some(kiri_node_config::REDACTED) {
+        desired.network.wireguard.private_key = current.network.wireguard.private_key.clone();
+    }
+    if desired.fleet.join_token.as_deref() == Some(kiri_node_config::REDACTED) {
+        desired.fleet.join_token = current.fleet.join_token.clone();
+    }
+    if desired.workloads.kubernetes.token.as_deref() == Some(kiri_node_config::REDACTED) {
+        desired.workloads.kubernetes.token = current.workloads.kubernetes.token.clone();
+    }
+}
+
+fn truthy_param(params: &std::collections::BTreeMap<String, String>, key: &str) -> bool {
+    params.get(key).is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Applies first-boot workload overrides from `/proc/cmdline` (`kiri.k8s=1`, `kiri.runtime=...`,
+/// `kiri.docker=1`, `kiri.k8s_ha=1`, `kiri.k8s_role=...`, `kiri.k8s_version=...`,
+/// `kiri.k8s_server=...`, `kiri.k8s_token=...`).
+fn apply_cmdline_workload_overrides(cfg: &mut NodeConfig, params: &std::collections::BTreeMap<String, String>) {
+    if let Some(rt) = params.get("kiri.runtime").filter(|v| !v.is_empty())
+        && matches!(rt.as_str(), "auto" | "kiri" | "containerd" | "custom")
+    {
+        cfg.workloads.runtime.engine = Some(rt.clone());
+    }
+    if let Some(ep) = params.get("kiri.cri_endpoint").filter(|v| !v.is_empty()) {
+        cfg.workloads.runtime.cri_endpoint = Some(ep.clone());
+    }
+    if truthy_param(params, "kiri.docker") {
+        cfg.workloads.runtime.docker_api = true;
+        if cfg.workloads.runtime.engine.is_none() {
+            cfg.workloads.runtime.engine = Some("kiri".to_string());
+        }
+    }
+    if truthy_param(params, "kiri.k8s") {
+        cfg.workloads.kubernetes.enabled = true;
+        let role = params
+            .get("kiri.k8s_role")
+            .filter(|v| matches!(v.as_str(), "server" | "agent"))
+            .cloned()
+            .unwrap_or_else(|| "server".to_string());
+        cfg.workloads.kubernetes.role = Some(role.clone());
+        let version = params
+            .get("kiri.k8s_version")
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .unwrap_or_else(|| "v1.31.4+k3s1".to_string());
+        cfg.workloads.kubernetes.version = Some(version);
+        if let Some(srv) = params.get("kiri.k8s_server").filter(|v| !v.is_empty()) {
+            cfg.workloads.kubernetes.server_url = Some(srv.clone());
+        }
+        if let Some(tok) = params.get("kiri.k8s_token").filter(|v| !v.is_empty()) {
+            cfg.workloads.kubernetes.token = Some(tok.clone());
+        }
+        if (truthy_param(params, "kiri.k8s_ha") || truthy_param(params, "kiri.k8s_cluster_init"))
+            && role == "server"
+            && cfg.workloads.kubernetes.server_url.is_none()
+        {
+            cfg.workloads.kubernetes.cluster_init = true;
+        }
+        if cfg.workloads.runtime.engine.is_none() {
+            cfg.workloads.runtime.engine = Some("kiri".to_string());
+        }
+        eprintln!(
+            "pid1: boot cmdline enabled Kubernetes (role={}, version={}, runtime={})",
+            role,
+            cfg.workloads.kubernetes.version.as_deref().unwrap_or("default"),
+            cfg.workloads.runtime.engine.as_deref().unwrap_or("auto")
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,5 +1070,52 @@ image = "nginx:alpine"
         // Removing the file falls back to the configured image.
         let _ = fs::remove_file(&ver_path);
         assert_eq!(engine.active_image(), "Kiri Linux 0.2.0");
+    }
+
+    #[test]
+    fn apply_config_preserves_redacted_secrets_from_get_config() {
+        let mut cfg = sample_cfg();
+        cfg.network.wireguard.private_key = Some("wg-secret-123".into());
+        cfg.fleet.join_token = Some("kjt_secret_456".into());
+        cfg.workloads.kubernetes.token = Some("k3s-secret-789".into());
+        let mut engine = NodeEngine::new(cfg);
+
+        let mut desired = match engine.handle(Request::GetConfig) {
+            Response::Config(c) => c,
+            other => panic!("expected Config, got {other:?}"),
+        };
+        assert_eq!(desired.network.wireguard.private_key.as_deref(), Some(kiri_node_config::REDACTED));
+        desired.workloads.kubernetes.enabled = true;
+        desired.workloads.kubernetes.role = Some("server".into());
+        desired.workloads.runtime.engine = Some("kiri".into());
+
+        let resp = engine.handle(Request::ApplyConfig { desired, dry_run: false });
+        assert!(matches!(resp, Response::Applied { .. }));
+        assert!(engine.config.workloads.kubernetes.enabled);
+        assert_eq!(engine.config.network.wireguard.private_key.as_deref(), Some("wg-secret-123"));
+        assert_eq!(engine.config.fleet.join_token.as_deref(), Some("kjt_secret_456"));
+        assert_eq!(engine.config.workloads.kubernetes.token.as_deref(), Some("k3s-secret-789"));
+    }
+
+    #[test]
+    fn cmdline_k8s_and_docker_overrides_configure_first_boot() {
+        let mut cfg = sample_cfg();
+        let params = fleet::parse_cmdline_params(
+            "console=ttyS0 kiri.k8s=1 kiri.k8s_ha=1 kiri.k8s_version=v1.31.4+k3s1",
+        );
+        apply_cmdline_workload_overrides(&mut cfg, &params);
+        assert!(cfg.workloads.kubernetes.enabled);
+        assert_eq!(cfg.workloads.kubernetes.role.as_deref(), Some("server"));
+        assert!(cfg.workloads.kubernetes.cluster_init);
+        assert_eq!(cfg.workloads.runtime.engine.as_deref(), Some("kiri"));
+        assert!(cfg.validate().is_ok());
+
+        let mut cfg_docker = sample_cfg();
+        let params_docker = fleet::parse_cmdline_params("kiri.docker=1");
+        apply_cmdline_workload_overrides(&mut cfg_docker, &params_docker);
+        assert!(!cfg_docker.workloads.kubernetes.enabled);
+        assert!(cfg_docker.workloads.runtime.docker_api);
+        assert_eq!(cfg_docker.workloads.runtime.engine.as_deref(), Some("kiri"));
+        assert!(cfg_docker.validate().is_ok());
     }
 }

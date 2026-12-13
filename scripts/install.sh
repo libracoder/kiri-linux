@@ -40,6 +40,14 @@ FLEET_URL=""
 CA_FP=""
 JOIN_TOKEN=""
 NODE_LABELS=""
+CONFIG_FILE=""
+ENABLE_K8S=0
+ENABLE_K8S_HA=0
+ENABLE_DOCKER=0
+RUNTIME_ENGINE=""
+K8S_VERSION=""
+K8S_SERVER=""
+K8S_TOKEN=""
 REBOOT_AFTER=0
 FORCE_DISK=0
 
@@ -81,11 +89,19 @@ Controller / fleet options:
 
 install-disk options:
   --disk <dev>          Whole disk to wipe and flash (e.g. /dev/sda, /dev/vda, /dev/nvme0n1)
+  --config <file.toml>  Write a declarative Kiri Config (kiri.node/v1) onto KIRI_STATE before first boot
+  --k8s                 Boot directly into Kubernetes on Kiri CRI (no controller required)
+  --k8s-ha              Initialize embedded etcd HA control plane (implies --k8s)
+  --k8s-version <ver>   Kubernetes k3s version (default: v1.31.4+k3s1)
+  --k8s-server <url>    Join an existing Kubernetes control plane (https://<ip>:6443)
+  --k8s-token <secret>  Cluster join secret when using --k8s-server
+  --docker              Boot directly into standalone Kiri CRI + Docker Engine API
+  --runtime <engine>    Container runtime: kiri (default), containerd, or auto
   --fleet <url>         Fleet controller URL (https://...)
   --ca-fp <sha256>      64-hex SHA-256 fingerprint of the Fleet root CA
   --join <token>        Join token minted by kirictl fleet token create (kjt_...)
   --labels <k=v,...>    Optional machine labels (e.g. role=cp,site=eu)
-  --reboot              Reboot automatically after flashing and writing grub.cfg
+  --reboot              Reboot automatically after flashing and writing config
   --force               Allow flashing even if partitions on --disk appear mounted
 EOF
 }
@@ -180,6 +196,44 @@ while [ $# -gt 0 ]; do
     --labels)
       [ $# -ge 2 ] || fail "--labels requires a value"
       NODE_LABELS="$2"
+      shift 2
+      ;;
+    --config)
+      [ $# -ge 2 ] || fail "--config requires a file path"
+      CONFIG_FILE="$2"
+      shift 2
+      ;;
+    --k8s)
+      ENABLE_K8S=1
+      shift
+      ;;
+    --k8s-ha)
+      ENABLE_K8S=1
+      ENABLE_K8S_HA=1
+      shift
+      ;;
+    --k8s-version)
+      [ $# -ge 2 ] || fail "--k8s-version requires a value"
+      K8S_VERSION="$2"
+      shift 2
+      ;;
+    --k8s-server)
+      [ $# -ge 2 ] || fail "--k8s-server requires a value"
+      K8S_SERVER="$2"
+      shift 2
+      ;;
+    --k8s-token)
+      [ $# -ge 2 ] || fail "--k8s-token requires a value"
+      K8S_TOKEN="$2"
+      shift 2
+      ;;
+    --docker)
+      ENABLE_DOCKER=1
+      shift
+      ;;
+    --runtime)
+      [ $# -ge 2 ] || fail "--runtime requires a value (kiri|containerd|auto)"
+      RUNTIME_ENGINE="$2"
       shift 2
       ;;
     --reboot)
@@ -516,10 +570,28 @@ run_install_disk() {
   sleep 2
 
   case "$TARGET_DISK" in
-    /dev/nvme*) boot_part="${TARGET_DISK}p2" ;;
-    *)          boot_part="${TARGET_DISK}2" ;;
+    /dev/nvme*)
+      boot_part="${TARGET_DISK}p2"
+      state_part="${TARGET_DISK}p3"
+      ;;
+    *)
+      boot_part="${TARGET_DISK}2"
+      state_part="${TARGET_DISK}3"
+      ;;
   esac
   [ -b "$boot_part" ] || fail "expected KIRI_BOOT partition ${boot_part} did not appear after flashing"
+
+  if [ -n "$CONFIG_FILE" ]; then
+    [ -f "$CONFIG_FILE" ] || fail "config file not found: ${CONFIG_FILE}"
+    [ -b "$state_part" ] || fail "expected KIRI_STATE partition ${state_part} did not appear after flashing"
+    mkdir -p "$TMP/state"
+    mount "$state_part" "$TMP/state"
+    cp "$CONFIG_FILE" "$TMP/state/node.toml"
+    chmod 0600 "$TMP/state/node.toml"
+    sync
+    umount "$TMP/state"
+    say "Wrote declarative Kiri Config (${CONFIG_FILE}) to KIRI_STATE (/var/lib/kiri/node.toml)."
+  fi
 
   extra_args=""
   if [ -n "$FLEET_URL" ]; then
@@ -529,6 +601,27 @@ run_install_disk() {
   fi
   if [ -n "$NODE_LABELS" ]; then
     extra_args="${extra_args:+${extra_args} }kiri.labels=${NODE_LABELS}"
+  fi
+  if [ "$ENABLE_K8S" = "1" ]; then
+    extra_args="${extra_args:+${extra_args} }kiri.k8s=1"
+  fi
+  if [ "$ENABLE_K8S_HA" = "1" ]; then
+    extra_args="${extra_args:+${extra_args} }kiri.k8s_ha=1"
+  fi
+  if [ -n "$K8S_VERSION" ]; then
+    extra_args="${extra_args:+${extra_args} }kiri.k8s_version=${K8S_VERSION}"
+  fi
+  if [ -n "$K8S_SERVER" ]; then
+    extra_args="${extra_args:+${extra_args} }kiri.k8s_server=${K8S_SERVER}"
+  fi
+  if [ -n "$K8S_TOKEN" ]; then
+    extra_args="${extra_args:+${extra_args} }kiri.k8s_token=${K8S_TOKEN}"
+  fi
+  if [ "$ENABLE_DOCKER" = "1" ]; then
+    extra_args="${extra_args:+${extra_args} }kiri.docker=1"
+  fi
+  if [ -n "$RUNTIME_ENGINE" ]; then
+    extra_args="${extra_args:+${extra_args} }kiri.runtime=${RUNTIME_ENGINE}"
   fi
 
   if [ -n "$extra_args" ]; then
@@ -547,8 +640,8 @@ run_install_disk() {
     done
     sync
     umount "$TMP/boot"
-    [ "$patched" -gt 0 ] || fail "no grub.cfg found on ${boot_part} to inject fleet parameters"
-    say "Injected Kiri Fleet enrollment parameters into ${patched} GRUB config(s)."
+    [ "$patched" -gt 0 ] || fail "no grub.cfg found on ${boot_part} to inject boot parameters"
+    say "Injected boot parameters into ${patched} GRUB config(s): ${extra_args}"
   fi
 
   say "Kiri Linux ${TAG} installed to ${TARGET_DISK}."
