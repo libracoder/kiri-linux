@@ -104,7 +104,7 @@ install-disk options:
   --runtime <engine>    Container runtime: kiri (default), containerd, or auto
   --fleet <url>         Fleet controller URL (https://...)
   --ca-fp <sha256>      64-hex SHA-256 fingerprint of the Fleet root CA
-  --join <token>        Join token minted by kirictl fleet token create (kjt_...)
+  --join <token>        Join token minted by kirictl token create (kjt_...)
   --labels <k=v,...>    Optional machine labels (e.g. role=cp,site=eu)
   --reboot / --no-reboot Reboot after flashing (`disk <dev>` defaults to reboot)
   --force               Allow flashing even if partitions on --disk appear mounted
@@ -546,10 +546,10 @@ EOF
     if [ -n "$ca_fp" ] && [ -n "$admin_tok" ]; then
       say ""
       say "1. Connect your laptop CLI (kirictl):"
-      say "   kirictl fleet context set --fleet ${display_url} --ca-fp ${ca_fp} --admin-token ${admin_tok}"
+      say "   kirictl login ${display_url} --ca-fp ${ca_fp} --token ${admin_tok}"
       say ""
-      say "2. Mint a join token for your servers:"
-      say "   kirictl fleet token create --label prod --max-uses 3 --ttl 3600"
+      say "2. Generate a 1-line server flash command (or mint a join token):"
+      say "   kirictl node join-cmd"
       say ""
       say "3. Flash a cloud / Rescue Mode server and enroll it in one command:"
       say "   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- install-disk --disk /dev/sda --fleet ${display_url} --ca-fp ${ca_fp} --join <kjt_...> --reboot"

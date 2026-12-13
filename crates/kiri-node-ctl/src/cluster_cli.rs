@@ -28,17 +28,17 @@ const GH_BASE: &str = "https://github.com/libracoder/kiri-linux/releases/downloa
 const LABEL_KEY: &str = "kiri.linux.cluster";
 
 pub fn cluster_usage() -> &'static str {
-    "Local & Fleet cluster commands (auto-detects Kiri Runtime / Docker on Mac/Linux/Windows, zero QEMU):
+    "Cluster commands (auto-detects Kiri Runtime / Docker locally, or targets Kiri Fleet when logged in):
   kirictl cluster create [name] [--nodes <n>] [--controlplanes <n>] [--workers <n>] [--ha]
-                                [--runtime auto|kiri|containerd] [--provisioner auto|container|fleet]
-                                [--engine docker|kiri] [--image <oci-image>] [--out|-o <kubeconfig>] [--no-wait]
-  kirictl cluster list          List local container clusters (and Fleet clusters when configured)
-  kirictl cluster join [name] [--role worker|cp] [machine-id...]
-                                Add a new node to an existing local or Fleet cluster
-  kirictl cluster kubeconfig [name] [--out|-o <path>]
-                                Fetch kubeconfig for a local or Fleet cluster
+                                [--runtime auto|kiri|containerd] [--fleet | --cp <ids>]
+                                [--engine docker|kiri|podman] [--image <oci-image>] [-o <kubeconfig>] [--no-wait]
+  kirictl cluster ls            List local and Fleet clusters
+  kirictl cluster join [name] [node...] [--role worker|cp]
+                                Add node(s) to an existing local or Fleet cluster
+  kirictl cluster leave [name] <node...>
+                                Remove node(s) from a cluster
   kirictl cluster destroy [name]
-                                Destroy a local cluster (only removes containers labeled for that cluster)"
+                                Destroy a local cluster or delete a Fleet cluster"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,6 +360,45 @@ fn rewrite_kubeconfig_port(yaml: &str, api_port: u16) -> String {
     out
 }
 
+pub fn has_local_cluster(name: &str) -> bool {
+    load_local_meta(name).is_some()
+}
+
+pub fn sole_local_cluster() -> Option<String> {
+    let locals = list_local_clusters();
+    if locals.len() == 1 {
+        Some(locals[0].name.clone())
+    } else {
+        None
+    }
+}
+
+pub fn print_local_nodes(cluster_filter: Option<&str>) -> Result<(), String> {
+    let locals: Vec<LocalClusterMeta> = list_local_clusters()
+        .into_iter()
+        .filter(|c| cluster_filter.is_none_or(|f| c.name == f))
+        .collect();
+    if locals.is_empty() {
+        println!("No local nodes. Start a cluster with: kirictl cluster create");
+        return Ok(());
+    }
+    println!("{:<24} {:<14} {:<14} {:<12} API", "NODE", "CLUSTER", "ROLE", "ENGINE");
+    for c in &locals {
+        for (idx, n) in c.controlplanes.iter().enumerate() {
+            let api = if idx == 0 {
+                format!("127.0.0.1:{}", c.mtls_port)
+            } else {
+                "-".to_string()
+            };
+            println!("{:<24} {:<14} {:<14} {:<12} {api}", n, c.name, "control-plane", c.engine_name);
+        }
+        for n in &c.workers {
+            println!("{:<24} {:<14} {:<14} {:<12} -", n, c.name, "worker", c.engine_name);
+        }
+    }
+    Ok(())
+}
+
 fn load_local_meta(name: &str) -> Option<LocalClusterMeta> {
     let path = clusters_root().ok()?.join(name).join("cluster.json");
     let raw = fs::read_to_string(path).ok()?;
@@ -608,33 +647,63 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "create" | "up" => run_create(&args[1..]),
         "list" | "ls" => run_list(&args[1..]),
         "join" | "add" => run_join(&args[1..]),
+        "leave" | "remove" => run_leave(&args[1..]),
         "kubeconfig" | "kc" => run_kubeconfig(&args[1..]),
         "destroy" | "delete" | "rm" | "down" => run_destroy(&args[1..]),
         other => Err(format!(
-            "unknown `kirictl cluster` subcommand '{other}' (expected create|list|join|kubeconfig|destroy)"
+            "unknown `kirictl cluster` subcommand '{other}' (expected create|ls|join|leave|destroy)"
         )),
     }
 }
 
-/// Entry point for `kirictl up`: auto-detects Fleet vs local container environment!
-pub fn run_smart_up(args: &[String]) -> Result<(), String> {
-    if args.first().is_some_and(|a| matches!(a.as_str(), "-h" | "--help")) {
-        println!("{}", cluster_usage());
+fn run_leave(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        return Err("usage: kirictl cluster leave [cluster] <node...>".into());
+    }
+    // Check if targeting a local cluster first.
+    let locals = list_local_clusters();
+    let (local_cluster, target_nodes): (Option<String>, &[String]) = if load_local_meta(&args[0]).is_some() {
+        (Some(args[0].clone()), &args[1..])
+    } else if locals.len() == 1
+        && (locals[0].workers.iter().any(|w| w == &args[0])
+            || locals[0].controlplanes.iter().any(|c| c == &args[0]))
+    {
+        (Some(locals[0].name.clone()), args)
+    } else {
+        (None, args)
+    };
+
+    if let Some(cname) = local_cluster {
+        if target_nodes.is_empty() {
+            return Err(format!("usage: kirictl cluster leave {cname} <node-name...>"));
+        }
+        let mut meta = load_local_meta(&cname).ok_or_else(|| format!("local cluster '{cname}' not found"))?;
+        let engine = detect_container_engine(Some(&meta.engine_cli))
+            .or_else(|_| detect_container_engine(None))?;
+        let primary_cp = meta.controlplanes.first().cloned().unwrap_or_default();
+        for node in target_nodes {
+            if node == &primary_cp {
+                return Err(format!(
+                    "cannot remove primary control plane '{node}' (run `kirictl cluster destroy {cname}` instead)"
+                ));
+            }
+            let _ = engine.run_ok(&["exec", &primary_cp, "kubectl", "delete", "node", node, "--ignore-not-found"]);
+            let _ = engine.run_ok(&["rm", "-fv", node]);
+            meta.workers.retain(|w| w != node);
+            meta.controlplanes.retain(|c| c != node);
+            println!("Removed node {node} from local cluster '{cname}'.");
+        }
+        let dir = clusters_root()?.join(&cname);
+        write_private_file(
+            &dir.join("cluster.json"),
+            &serde_json::to_string_pretty(&meta).unwrap_or_default(),
+        )?;
         return Ok(());
     }
-    let force_local = args.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "--local" | "--nodes" | "--controlplanes" | "--cp-count" | "--engine" | "--image"
-        )
-    }) || args.windows(2).any(|w| w[0] == "--provisioner" && w[1] == "container");
 
-    if !force_local && fleet_is_configured(args) {
-        let mut f = vec!["cluster".to_string(), "create".to_string()];
-        f.extend_from_slice(args);
-        return fleet_cli::run(&f);
-    }
-    run_create(args)
+    let mut f = vec!["cluster".to_string(), "remove".to_string()];
+    f.extend_from_slice(args);
+    fleet_cli::run(&f)
 }
 
 fn run_create(args: &[String]) -> Result<(), String> {
@@ -964,7 +1033,7 @@ fn run_create(args: &[String]) -> Result<(), String> {
     println!();
     println!("Try:");
     println!("  kubectl --kubeconfig {} get nodes -o wide", shown_kc.display());
-    println!("  kirictl k8s status -c {name}");
+    println!("  kirictl status -c {name}");
     println!("  kirictl cluster join {name}");
     println!("  kirictl cluster destroy {name}");
     Ok(())
@@ -1185,6 +1254,9 @@ fn run_destroy(args: &[String]) -> Result<(), String> {
 
     let meta = load_local_meta(&name);
     let dir = clusters_root()?.join(&name);
+    if meta.is_none() && !dir.exists() && fleet_is_configured(args) {
+        return fleet_cli::run(&["cluster".into(), "delete".into(), name]);
+    }
     let engine = match &meta {
         Some(m) => detect_container_engine(Some(&m.engine_cli))
             .or_else(|_| detect_container_engine(None))?,

@@ -26,7 +26,7 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 // Settings: config file, env vars, flags
 // -------------------------------------------------------------------------------------------------
 
-/// Defaults for both fleet commands and direct machine commands.
+/// Defaults for both Fleet controller and direct machine commands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KiriSettings {
     pub fleet_url: Option<String>,
@@ -35,6 +35,7 @@ pub struct KiriSettings {
     pub addr: Option<String>,
     pub pki_dir: Option<PathBuf>,
     pub role: Option<String>,
+    pub active_cluster: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -51,6 +52,8 @@ struct SettingsFile<'a> {
     pki_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_cluster: Option<&'a str>,
 }
 
 /// Where the settings file lives: `KIRI_CONFIG`, else `$HOME/.kiri/config.toml`.
@@ -82,6 +85,7 @@ pub fn parse_settings(raw: &str, base_dir: Option<&Path>) -> Result<KiriSettings
         addr: toml_str(&table, "addr"),
         pki_dir: toml_str(&table, "pki_dir").map(PathBuf::from),
         role: toml_str(&table, "role"),
+        active_cluster: toml_str(&table, "active_cluster"),
     };
     if let Some(target) = toml_sub(&table, "target") {
         s.addr = s.addr.or_else(|| toml_str(target, "addr"));
@@ -113,6 +117,7 @@ pub fn render_settings(s: &KiriSettings) -> String {
         addr: s.addr.as_deref(),
         pki_dir: s.pki_dir.as_ref().map(|p| p.display().to_string()),
         role: s.role.as_deref(),
+        active_cluster: s.active_cluster.as_deref(),
     };
     toml::to_string(&file).unwrap_or_default()
 }
@@ -160,17 +165,162 @@ pub fn apply_env(s: &mut KiriSettings, env: &dyn Fn(&str) -> Option<String>) {
     }
 }
 
-/// Overrides settings with `--fleet`, `--ca-fp` and `--admin-token`.
+/// Overrides settings with `--fleet`/`--url`, `--ca-fp`, and `--admin-token`/`--token`.
 fn apply_flags(s: &mut KiriSettings, args: &FleetArgs) {
-    if let Some(v) = args.value("--fleet") {
+    if let Some(v) = args.value("--fleet").or_else(|| args.value("--url")) {
         s.fleet_url = Some(v.to_string());
     }
     if let Some(v) = args.value("--ca-fp") {
         s.ca_fp = Some(v.to_string());
     }
-    if let Some(v) = args.value("--admin-token") {
+    if let Some(v) = args.value("--admin-token").or_else(|| args.value("--token")) {
         s.admin_token = Some(v.to_string());
     }
+}
+
+pub fn is_fleet_logged_in() -> bool {
+    let env = |k: &str| std::env::var(k).ok();
+    let mut s = match config_path(&env) {
+        Some(p) => load_settings_file(&p).unwrap_or_default(),
+        None => KiriSettings::default(),
+    };
+    apply_env(&mut s, &env);
+    s.fleet_url.is_some() && s.ca_fp.is_some() && s.admin_token.is_some()
+}
+
+/// `kirictl login [https://host:8443] --ca-fp <sha256> --token <key> [--out <path>]`
+pub fn run_login(args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
+        println!("Usage: kirictl login [https://host:8443] --ca-fp <sha256> --token <key> [--out <path>]");
+        return Ok(());
+    }
+    let a = FleetArgs::parse(args)?;
+    let env = |k: &str| std::env::var(k).ok();
+    let path = match a.value("--out").or_else(|| a.value("-o")) {
+        Some(p) => PathBuf::from(p),
+        None => config_path(&env).ok_or("cannot find a settings path: set HOME or KIRI_CONFIG, or pass --out")?,
+    };
+    let mut s = load_settings_file(&path)?;
+    let fleet = a
+        .value("--url")
+        .or_else(|| a.value("--fleet"))
+        .or_else(|| a.pos.first().map(String::as_str))
+        .ok_or("usage: kirictl login <https://host:8443> --ca-fp <sha256> --token <key>")?;
+    parse_fleet_url(fleet)?;
+    let ca_fp = a
+        .value("--ca-fp")
+        .ok_or("login needs --ca-fp <sha256>")?;
+    let token = a
+        .value("--token")
+        .or_else(|| a.value("--admin-token"))
+        .ok_or("login needs --token <key>")?;
+    s.fleet_url = Some(fleet.to_string());
+    s.ca_fp = Some(validate_ca_fp(ca_fp)?);
+    s.admin_token = Some(token.trim().to_string());
+    save_settings_file(&path, &s)?;
+    println!("Logged in to {fleet} (saved to {}, mode 0600)", path.display());
+    Ok(())
+}
+
+/// `kirictl logout`
+pub fn run_logout() -> Result<(), String> {
+    let env = |k: &str| std::env::var(k).ok();
+    let Some(path) = config_path(&env) else {
+        println!("Not logged in.");
+        return Ok(());
+    };
+    let mut s = load_settings_file(&path)?;
+    let was = s.fleet_url.take().is_some() || s.admin_token.take().is_some();
+    s.ca_fp = None;
+    save_settings_file(&path, &s)?;
+    if was {
+        println!("Logged out (cleared Fleet credentials from {}).", path.display());
+    } else {
+        println!("Not logged in.");
+    }
+    Ok(())
+}
+
+/// `kirictl whoami [--json]`
+pub fn run_whoami(args: &[String]) -> Result<(), String> {
+    let a = FleetArgs::parse(args)?;
+    let json = a.flag("--json");
+    let env = |k: &str| std::env::var(k).ok();
+    let path = config_path(&env);
+    let mut s = match &path {
+        Some(p) => load_settings_file(p)?,
+        None => KiriSettings::default(),
+    };
+    apply_env(&mut s, &env);
+    apply_flags(&mut s, &a);
+
+    if s.fleet_url.is_some()
+        && s.ca_fp.is_some()
+        && s.admin_token.is_some()
+        && let Ok(client) = FleetClient::from_settings(&s)
+        && let Ok(r) = client.get("whoami")
+    {
+        if json {
+            return print_json_body(&r);
+        }
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&r.body) {
+            println!("fleet:   {}", s.fleet_url.as_deref().unwrap_or("-"));
+            println!("user:    {}", v.get("name").and_then(|x| x.as_str()).unwrap_or("-"));
+            println!("role:    {}", v.get("role").and_then(|x| x.as_str()).unwrap_or("-"));
+            println!("cluster: {}", s.active_cluster.as_deref().unwrap_or("(none)"));
+            return Ok(());
+        }
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "fleet_url": s.fleet_url,
+                "active_cluster": s.active_cluster,
+                "addr": s.addr,
+                "config_file": path.as_ref().map(|p| p.display().to_string()),
+            }))
+            .unwrap_or_default()
+        );
+        return Ok(());
+    }
+    println!("fleet:   {}", s.fleet_url.as_deref().unwrap_or("(local / not logged in)"));
+    println!("cluster: {}", s.active_cluster.as_deref().unwrap_or("(none)"));
+    if let Some(addr) = &s.addr {
+        println!("node:    {addr}");
+    }
+    Ok(())
+}
+
+/// `kirictl use [<cluster> | --none]`
+pub fn run_use(args: &[String]) -> Result<(), String> {
+    let env = |k: &str| std::env::var(k).ok();
+    let path = config_path(&env).ok_or("cannot find a settings path: set HOME or KIRI_CONFIG")?;
+    let mut s = load_settings_file(&path)?;
+
+    if args.is_empty() {
+        match &s.active_cluster {
+            Some(c) => println!("{c}"),
+            None => println!("(no active cluster; run `kirictl use <cluster>`)"),
+        }
+        return Ok(());
+    }
+    if matches!(args[0].as_str(), "--none" | "--clear" | "-") {
+        s.active_cluster = None;
+        save_settings_file(&path, &s)?;
+        println!("Cleared active cluster.");
+        return Ok(());
+    }
+    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        println!("Usage: kirictl use [<cluster> | --none]");
+        return Ok(());
+    }
+    let name = args[0].trim();
+    s.active_cluster = Some(name.to_string());
+    save_settings_file(&path, &s)?;
+    println!("Active cluster set to '{name}'.");
+    Ok(())
 }
 
 fn validate_ca_fp(fp: &str) -> Result<String, String> {
@@ -682,6 +832,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--email",
     "--role",
     "--disk",
+    "--url",
+    "--token",
     "-o",
 ];
 const BOOL_FLAGS: &[&str] = &["--json", "--auto-approve", "--no-k8s", "--ha", "--all"];
@@ -1430,6 +1582,7 @@ mod tests {
             addr: Some("10.0.0.5:7443".into()),
             pki_dir: Some(PathBuf::from("/etc/kiri/pki")),
             role: Some("operator".into()),
+            active_cluster: Some("prod".into()),
         };
         save_settings_file(&p, &s).unwrap();
         assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
