@@ -672,6 +672,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--ttl",
     "--max-uses",
     "--control-plane",
+    "--cp",
     "--workers",
     "--k3s-version",
     "--rollback-timeout",
@@ -680,8 +681,10 @@ const VALUE_FLAGS: &[&str] = &[
     "--name",
     "--email",
     "--role",
+    "--disk",
+    "-o",
 ];
-const BOOL_FLAGS: &[&str] = &["--json", "--auto-approve", "--no-k8s"];
+const BOOL_FLAGS: &[&str] = &["--json", "--auto-approve", "--no-k8s", "--ha", "--all"];
 
 #[derive(Debug, Default)]
 struct FleetArgs {
@@ -767,19 +770,22 @@ pub fn fleet_usage() -> &'static str {
   kirictl fleet token list [--json]
   kirictl fleet token revoke <id>
   kirictl fleet machines [--json]
-  kirictl fleet approve|reject|revoke <machine-id> [--json]
+  kirictl fleet approve|reject|revoke [machine-id...] [--all] [--json]
+  kirictl fleet join-cmd [--label <text>] [--disk /dev/sda] [--ttl <secs>] [--max-uses <n>] [--auto-approve]
   kirictl fleet config apply <machine-id> <file.toml> [--json]
   kirictl fleet config export <machine-id> --out <dir> [--json]
-  kirictl fleet cluster create <name> --control-plane <id1[,id2]> [--workers <id3[,id4]>]
-                               [--runtime <auto|kiri|containerd>] [--k3s-version <ver>] [--no-k8s]
+  kirictl fleet cluster create [name] [--cp <id1[,id2]>] [--workers <id3[,id4]>]
+                               [--runtime <auto|kiri|containerd>] [--k3s-version <ver>] [--ha] [--no-k8s]
                                [--rollback-timeout <secs>] [--json]
-                               (3 or more control planes form an HA etcd cluster)
+                               (omitting --cp auto-assigns all Free machines: 1-2 -> 1 CP + workers, 3+ -> 3 HA CPs + workers)
+  kirictl fleet cluster join [name] [machine-id...] [--role worker|cp] [--json]
+  kirictl fleet cluster remove [name] <machine-id...> [--json]
   kirictl fleet cluster list [--json]
   kirictl fleet cluster delete <name>
   kirictl fleet cluster upgrade <name> <target-image> [--json]
   kirictl fleet cluster rollout-abort <name> [--json]
   kirictl fleet cluster rollout-retry <name> <machine-id> [--json]
-  kirictl fleet cluster kubeconfig <name> [--out <path>]
+  kirictl fleet cluster kubeconfig [name] [--out|-o <path>]
   kirictl fleet users list [--json]
   kirictl fleet users create --name <name> [--email <email>] [--role admin|operator|viewer] [--json]
   kirictl fleet users revoke <id> [--json]
@@ -892,16 +898,98 @@ pub fn run(args: &[String]) -> Result<(), String> {
             print!("{}", machines_table(&r.json::<Vec<KiriMachine>>()?));
             Ok(())
         }
-        [verb @ ("approve" | "reject" | "revoke"), id] => {
-            let r = client.post_empty(&format!("machines/{}/{verb}", encode_segment(id)))?;
+        ["approve"] => {
+            let ms: Vec<KiriMachine> = client.get("machines")?.json()?;
+            let pending: Vec<String> = ms
+                .into_iter()
+                .filter(|m| m.state == kiri_node_proto::fleet::MachineState::Pending)
+                .map(|m| m.id)
+                .collect();
+            if pending.is_empty() {
+                println!("No pending machines.");
+                return Ok(());
+            }
+            let mut approved = Vec::new();
+            for id in pending {
+                let r = client.post_empty(&format!("machines/{}/approve", encode_segment(&id)))?;
+                let m: KiriMachine = r.json()?;
+                if !json {
+                    println!("{}", machine_line("Approved", &m));
+                }
+                approved.push(m);
+            }
             if json {
-                return print_json_body(&r);
+                println!("{}", serde_json::to_string_pretty(&approved).unwrap_or_default());
             }
-            match *verb {
-                "reject" => println!("Rejected machine {id}"),
-                "approve" => println!("{}", machine_line("Approved", &r.json::<KiriMachine>()?)),
-                _ => println!("{}", machine_line("Revoked", &r.json::<KiriMachine>()?)),
+            Ok(())
+        }
+        [verb @ ("approve" | "reject" | "revoke"), ids @ ..] if !ids.is_empty() => {
+            let mut results = Vec::new();
+            for raw in ids {
+                for id in parse_id_list(raw) {
+                    let r = client.post_empty(&format!("machines/{}/{verb}", encode_segment(&id)))?;
+                    if *verb == "reject" {
+                        if !json {
+                            println!("Rejected machine {id}");
+                        }
+                        if json && ids.len() == 1 {
+                            return print_json_body(&r);
+                        }
+                        continue;
+                    }
+                    let m: KiriMachine = r.json()?;
+                    if !json {
+                        let label = if *verb == "approve" { "Approved" } else { "Revoked" };
+                        println!("{}", machine_line(label, &m));
+                    }
+                    results.push(m);
+                }
             }
+            if json && !results.is_empty() {
+                if results.len() == 1 {
+                    println!("{}", serde_json::to_string_pretty(&results[0]).unwrap_or_default());
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&results).unwrap_or_default());
+                }
+            }
+            Ok(())
+        }
+        ["join-cmd"] => {
+            let ov: FleetOverview = client.get("overview")?.json()?;
+            let mut body = serde_json::json!({
+                "label": a.value("--label").unwrap_or("join"),
+                "ttl_secs": a.num::<u64>("--ttl")?.unwrap_or(3600),
+                "max_uses": a.num::<u32>("--max-uses")?.unwrap_or(5),
+                "auto_approve": a.flag("--auto-approve"),
+            });
+            if let Some(raw) = a.value("--labels") {
+                body["labels"] = serde_json::to_value(parse_labels(raw)?).unwrap_or_default();
+            }
+            let created: CreateTokenResponse = client.post("tokens", &body)?.json()?;
+            let disk = a.value("--disk").unwrap_or("/dev/sda");
+            let labels_flag = a
+                .value("--labels")
+                .map(|l| format!(" --labels {l}"))
+                .unwrap_or_default();
+            let cmd = format!(
+                "curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- disk {disk} --fleet {} --ca-fp {} --join {}{labels_flag}",
+                ov.controller_url, ov.ca_fingerprint, created.token
+            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "command": cmd,
+                        "token": created.token,
+                        "fleet_url": ov.controller_url,
+                        "ca_fp": ov.ca_fingerprint,
+                        "disk": disk,
+                    }))
+                    .unwrap_or_default()
+                );
+                return Ok(());
+            }
+            println!("{cmd}");
             Ok(())
         }
         ["config", "apply", id, file] => {
@@ -935,14 +1023,40 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("  KIRI_CONFIG={} kirictl status", dir.join("kiri-config.toml").display());
             Ok(())
         }
-        ["cluster", "create", name] => {
-            let cp = parse_id_list(a.value("--control-plane").ok_or("cluster create needs --control-plane <id1[,id2]>")?);
-            if cp.is_empty() {
-                return Err("--control-plane needs at least one machine id".into());
-            }
+        ["cluster", "create"] | ["cluster", "create", _] => {
+            let name = pos.get(2).copied().unwrap_or("default");
+            let explicit_cp = a.value("--control-plane").or_else(|| a.value("--cp"));
+            let (cp, auto_workers, auto_ha) = if let Some(raw) = explicit_cp {
+                let ids = parse_id_list(raw);
+                if ids.is_empty() {
+                    return Err("--cp / --control-plane needs at least one machine id".into());
+                }
+                (ids, Vec::new(), a.flag("--ha"))
+            } else {
+                let mut free: Vec<String> = client
+                    .get("machines")?
+                    .json::<Vec<KiriMachine>>()?
+                    .into_iter()
+                    .filter(|m| m.state == kiri_node_proto::fleet::MachineState::Free && m.cluster.is_none())
+                    .map(|m| m.id)
+                    .collect();
+                free.sort();
+                if free.is_empty() {
+                    return Err("no free machines available (boot servers and run `kirictl approve` first)".into());
+                }
+                let cp_count = if free.len() >= 3 { 3 } else { 1 };
+                let workers = free.split_off(cp_count);
+                // Enable embedded etcd on auto-created clusters so you can grow to 3-node HA later.
+                (free, workers, true)
+            };
+
             let mut body = serde_json::json!({ "name": name, "control_plane": cp });
-            if let Some(w) = a.value("--workers") {
-                body["workers"] = serde_json::to_value(parse_id_list(w)).unwrap_or_default();
+            let workers = match a.value("--workers") {
+                Some(w) => parse_id_list(w),
+                None => auto_workers,
+            };
+            if !workers.is_empty() {
+                body["workers"] = serde_json::to_value(workers).unwrap_or_default();
             }
             if let Some(v) = a.value("--k3s-version") {
                 body["k3s_version"] = v.into();
@@ -950,13 +1064,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
             if a.flag("--no-k8s") {
                 body["k3s_enabled"] = false.into();
             }
-            if let Some(rt) = a.value("--runtime") {
-                let rt = rt.trim().to_ascii_lowercase();
-                if !matches!(rt.as_str(), "auto" | "kiri" | "containerd") {
-                    return Err(format!("invalid --runtime '{rt}' (use auto, kiri or containerd)"));
-                }
-                body["runtime_engine"] = rt.into();
+            if auto_ha || a.flag("--ha") {
+                body["ha_enabled"] = true.into();
             }
+            let rt = a.value("--runtime").unwrap_or("kiri").trim().to_ascii_lowercase();
+            if !matches!(rt.as_str(), "auto" | "kiri" | "containerd") {
+                return Err(format!("invalid --runtime '{rt}' (use auto, kiri or containerd)"));
+            }
+            body["runtime_engine"] = rt.into();
             if let Some(t) = a.num::<u64>("--rollback-timeout")? {
                 body["rollback_timeout_secs"] = t.into();
             }
@@ -966,6 +1081,102 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             let c: KiriCluster = r.json()?;
             println!("Created cluster {}", c.name);
+            print!("{}", clusters_table(std::slice::from_ref(&c)));
+            Ok(())
+        }
+        ["cluster", "join", rest @ ..] => {
+            let clusters: Vec<KiriCluster> = client.get("clusters")?.json()?;
+            let (cluster_name, raw_ids): (String, Vec<&str>) = match rest.first().copied() {
+                Some(first) if clusters.iter().any(|c| c.name == first) => {
+                    (first.to_string(), rest[1..].to_vec())
+                }
+                _ if clusters.len() == 1 => (clusters[0].name.clone(), rest.to_vec()),
+                _ if clusters.is_empty() => {
+                    return Err("no clusters exist yet (run `kirictl up` first)".into());
+                }
+                _ => {
+                    let names: Vec<&str> = clusters.iter().map(|c| c.name.as_str()).collect();
+                    return Err(format!(
+                        "multiple clusters exist ({}); specify which one: kirictl join <cluster> [machine-id...]",
+                        names.join(", ")
+                    ));
+                }
+            };
+
+            let raw_role = a.value("--role").unwrap_or("worker").trim().to_ascii_lowercase();
+            let role = match raw_role.as_str() {
+                "worker" | "wk" | "agent" => "worker",
+                "control-plane" | "cp" | "server" => "control-plane",
+                other => return Err(format!("invalid --role '{other}' (use worker or cp/control-plane)")),
+            };
+
+            let machine_ids: Vec<String> = if raw_ids.is_empty() {
+                let mut free: Vec<String> = client
+                    .get("machines")?
+                    .json::<Vec<KiriMachine>>()?
+                    .into_iter()
+                    .filter(|m| m.state == kiri_node_proto::fleet::MachineState::Free && m.cluster.is_none())
+                    .map(|m| m.id)
+                    .collect();
+                free.sort();
+                if free.is_empty() {
+                    return Err("no free machines to join (boot a server and run `kirictl approve` first)".into());
+                }
+                free
+            } else {
+                raw_ids.iter().flat_map(|s| parse_id_list(s)).collect()
+            };
+
+            let mut last: Option<KiriCluster> = None;
+            for mid in &machine_ids {
+                let r = client.post(
+                    &format!("clusters/{}/join", encode_segment(&cluster_name)),
+                    &serde_json::json!({ "machine_id": mid, "role": role }),
+                )?;
+                last = Some(r.json()?);
+            }
+            let c = last.ok_or("no machines joined")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&c).unwrap_or_default());
+                return Ok(());
+            }
+            println!("Joined {} into cluster {} as {role}", machine_ids.join(", "), c.name);
+            print!("{}", clusters_table(std::slice::from_ref(&c)));
+            Ok(())
+        }
+        ["cluster", "remove", rest @ ..] if !rest.is_empty() => {
+            let clusters: Vec<KiriCluster> = client.get("clusters")?.json()?;
+            let (cluster_name, raw_ids): (String, Vec<&str>) = match rest.first().copied() {
+                Some(first) if clusters.iter().any(|c| c.name == first) => {
+                    (first.to_string(), rest[1..].to_vec())
+                }
+                _ if clusters.len() == 1 => (clusters[0].name.clone(), rest.to_vec()),
+                _ => {
+                    return Err("usage: kirictl leave <cluster> <machine-id...>".into());
+                }
+            };
+            if raw_ids.is_empty() {
+                return Err("usage: kirictl leave [cluster] <machine-id...>".into());
+            }
+            let mut last: Option<KiriCluster> = None;
+            let mut removed = Vec::new();
+            for raw in raw_ids {
+                for mid in parse_id_list(raw) {
+                    let r = client.delete(&format!(
+                        "clusters/{}/machines/{}",
+                        encode_segment(&cluster_name),
+                        encode_segment(&mid)
+                    ))?;
+                    last = Some(r.json()?);
+                    removed.push(mid);
+                }
+            }
+            let c = last.ok_or("no machines removed")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&c).unwrap_or_default());
+                return Ok(());
+            }
+            println!("Removed {} from cluster {}", removed.join(", "), c.name);
             print!("{}", clusters_table(std::slice::from_ref(&c)));
             Ok(())
         }
@@ -1009,9 +1220,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{}", cluster_line(&format!("Retrying {mid} in"), &r.json::<KiriCluster>()?));
             Ok(())
         }
-        ["cluster", "kubeconfig", name] => {
-            let r = client.get(&format!("clusters/{}/kubeconfig", encode_segment(name)))?;
-            match a.value("--out") {
+        ["cluster", "kubeconfig"] | ["cluster", "kubeconfig", _] => {
+            let name = match pos.get(2).copied() {
+                Some(n) => n.to_string(),
+                None => {
+                    let clusters: Vec<KiriCluster> = client.get("clusters")?.json()?;
+                    match clusters.as_slice() {
+                        [only] => only.name.clone(),
+                        [] => return Err("no clusters found (run `kirictl up` first)".into()),
+                        many => {
+                            let names: Vec<&str> = many.iter().map(|c| c.name.as_str()).collect();
+                            return Err(format!(
+                                "multiple clusters exist ({}); specify one: kirictl kubeconfig <cluster>",
+                                names.join(", ")
+                            ));
+                        }
+                    }
+                }
+            };
+            let r = client.get(&format!("clusters/{}/kubeconfig", encode_segment(&name)))?;
+            match a.value("--out").or_else(|| a.value("-o")) {
                 Some(out) => {
                     write_private(Path::new(out), &r.body)?;
                     eprintln!("Wrote kubeconfig for {name} to {out}");

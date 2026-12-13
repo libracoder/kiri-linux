@@ -3,7 +3,8 @@
 
 use crate::{Target, fleet_cli, send};
 use kiri_node_config::NodeConfig;
-use kiri_node_proto::{ClientRole, Request, Response};
+use kiri_node_proto::fleet::sha256_hex;
+use kiri_node_proto::{ClientRole, Request, Response, tls};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,17 +16,191 @@ pub const DEFAULT_K3S_VERSION: &str = "v1.31.4+k3s1";
 const DEFAULT_WAIT_SECS: u64 = 120;
 
 pub fn k8s_usage() -> &'static str {
-    "Kubernetes commands (bootstrap Kubernetes directly on Kiri Linux):
+    "Quick commands (short UX, zero breaking changes to existing commands):
+  kirictl init <name> --ip <node1-ip> [--runtime kiri|containerd] [--out-dir <dir>]
+                      Generate direct cluster kit (mTLS PKI + configs + 1-line Node 1 & join commands, no Fleet server needed)
+  kirictl ls [--json]                                         List Fleet machines
+  kirictl approve <id...> | --all                             Approve pending machine(s)
+  kirictl up <cluster> --cp <ids> [--workers <ids>] [--ha]    Create a cluster (add -o kubeconfig to wait & save)
+  kirictl join <cluster> <id...> [--role worker|cp]           Add machine(s) to a running cluster
+  kirictl leave <cluster> <id...>                             Remove machine(s) from a running cluster
+  kirictl join-cmd [--disk /dev/sda] [--auto-approve]         Mint a join token and print a 1-line server flash command
+  kirictl kubeconfig [cluster] [-c <init-name>] [-o <path>]   Fetch kubeconfig (Fleet cluster, init kit, or direct node)
+
+Kubernetes commands (bootstrap Kubernetes directly on Kiri Linux):
   kirictl k8s start [--runtime kiri|containerd|auto|custom] [--cri-endpoint <unix://...>]
                     [--version <v1.31.4+k3s1>] [--ha] [--agent] [--server <https://...>]
                     [--token <secret>] [--node-ip <ip>] [--flannel-iface <iface>]
                     [--kubeconfig <path>] [--no-wait] [--timeout <secs>] [--dry-run]
-                    [--addr ... --pki-dir ... | --socket ...]
-  kirictl k8s start --cluster <name> --control-plane <id1[,id2,id3]> [--workers <ids>]
+                    [-c <init-name> | --addr ... --pki-dir ... | --socket ...]
+  kirictl k8s start --cluster <name> --cp <id1[,id2,id3]> [--workers <ids>] [--ha]
                     [--runtime kiri|containerd|auto] [--version <ver>] [--kubeconfig <path>]
-  kirictl k8s status [--addr ... --pki-dir ... | --socket ...]
-  kirictl k8s kubeconfig [--out <path>] [--addr ... --pki-dir ... | --socket ...]
-  kirictl k8s stop [--dry-run] [--addr ... --pki-dir ... | --socket ...]"
+  kirictl k8s status [-c <init-name> | --addr ... --pki-dir ... | --socket ...]
+  kirictl k8s kubeconfig [-c <init-name>] [--out|-o <path>] [--addr ... --pki-dir ... | --socket ...]
+  kirictl k8s stop [--dry-run] [-c <init-name> | --addr ... --pki-dir ... | --socket ...]"
+}
+
+/// Resolves `~/.kiri/clusters/<name>` for `kirictl init` cluster kits.
+pub fn init_cluster_dir(name: &str) -> Result<PathBuf, String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set; pass --out-dir <path>".to_string())?;
+    Ok(PathBuf::from(home).join(".kiri").join("clusters").join(name))
+}
+
+/// Generates a zero-Fleet direct multi-node Kubernetes kit (`kirictl init <name> --ip <node1-ip>`):
+/// mTLS PKI, `kiri-config.toml`, `node-cp.toml`, `node-worker.toml`, `node-cp-join.toml`, and
+/// exact copy-paste Node 1 + worker/HA-CP join commands.
+pub fn run_init(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        eprintln!(
+            "Usage: kirictl init <name> --ip <node1-ip> [--runtime kiri|containerd] [--version <v1.31.4+k3s1>] [--out-dir <dir>]\n\
+             Generates mTLS PKI, declarative Kiri Configs, and 1-line commands to boot Node 1 (HA etcd + Kiri CRI)\n\
+             and join Node 2..N as workers or extra control planes without running a separate Fleet controller."
+        );
+        return Ok(());
+    }
+
+    let mut name: Option<String> = None;
+    let mut ip: Option<String> = None;
+    let mut runtime = "kiri".to_string();
+    let mut version = DEFAULT_K3S_VERSION.to_string();
+    let mut out_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ip" if i + 1 < args.len() => {
+                ip = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--runtime" if i + 1 < args.len() => {
+                runtime = args[i + 1].clone();
+                i += 2;
+            }
+            "--version" | "--k3s-version" if i + 1 < args.len() => {
+                version = args[i + 1].clone();
+                i += 2;
+            }
+            "--out-dir" | "--dir" | "-o" if i + 1 < args.len() => {
+                out_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other if !other.starts_with('-') && name.is_none() => {
+                name = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                return Err(format!("unknown argument '{other}' (usage: kirictl init <name> --ip <node1-ip>)"));
+            }
+        }
+    }
+
+    let name = name.unwrap_or_else(|| "kiri".to_string());
+    let ip = ip.ok_or("`kirictl init` requires --ip <node1-ip> (the IP address of your first server)")?;
+    if !matches!(runtime.as_str(), "kiri" | "containerd" | "auto") {
+        return Err(format!("invalid --runtime '{runtime}' (expected kiri, containerd, or auto)"));
+    }
+
+    let dir = match out_dir {
+        Some(d) => d,
+        None => init_cluster_dir(&name)?,
+    };
+    let pki_dir = dir.join("pki");
+    fs::create_dir_all(&pki_dir).map_err(|e| format!("create {}: {e}", pki_dir.display()))?;
+
+    let sans = vec![ip.clone(), "127.0.0.1".to_string(), format!("{name}-cp-1")];
+    let bundle = tls::PkiBundle::generate(&format!("{name}-cp-1"), &sans).map_err(|e| e.to_string())?;
+    bundle.write_to_dir(&pki_dir).map_err(|e| e.to_string())?;
+
+    // Derive a high-entropy cluster join token from the freshly generated CSPRNG CA private key.
+    let k3s_token = format!("k3t_{}", &sha256_hex(bundle.ca_key_pem.as_bytes())[..32]);
+
+    let kiri_config = format!(
+        "# Direct mTLS client config for cluster '{name}' (Node 1: {ip}:7443)\n\
+         addr = \"{ip}:7443\"\n\
+         pki_dir = \"{}\"\n\
+         role = \"admin\"\n",
+        pki_dir.display()
+    );
+    write_secret_file(&dir.join("kiri-config.toml"), &kiri_config)?;
+
+    let cp1_toml = format!(
+        "schema = \"kiri.node/v1\"\n\n\
+         [node]\n\
+         hostname = \"{name}-cp-1\"\n\
+         image = \"Kiri Linux 0.2.0\"\n\n\
+         [network.interfaces.eth0]\n\
+         dhcp = true\n\n\
+         [workloads.runtime]\n\
+         engine = \"{runtime}\"\n\n\
+         [workloads.kubernetes]\n\
+         enabled = true\n\
+         role = \"server\"\n\
+         version = \"{version}\"\n\
+         cluster_init = true\n\
+         token = \"{k3s_token}\"\n"
+    );
+    NodeConfig::parse_toml(&cp1_toml).map_err(|e| format!("generated node-cp.toml invalid: {e}"))?;
+    write_secret_file(&dir.join("node-cp.toml"), &cp1_toml)?;
+
+    let worker_toml = format!(
+        "schema = \"kiri.node/v1\"\n\n\
+         [node]\n\
+         hostname = \"{name}-wk\"\n\
+         image = \"Kiri Linux 0.2.0\"\n\n\
+         [network.interfaces.eth0]\n\
+         dhcp = true\n\n\
+         [workloads.runtime]\n\
+         engine = \"{runtime}\"\n\n\
+         [workloads.kubernetes]\n\
+         enabled = true\n\
+         role = \"agent\"\n\
+         version = \"{version}\"\n\
+         server_url = \"https://{ip}:6443\"\n\
+         token = \"{k3s_token}\"\n"
+    );
+    NodeConfig::parse_toml(&worker_toml).map_err(|e| format!("generated node-worker.toml invalid: {e}"))?;
+    write_secret_file(&dir.join("node-worker.toml"), &worker_toml)?;
+
+    let cp_join_toml = format!(
+        "schema = \"kiri.node/v1\"\n\n\
+         [node]\n\
+         hostname = \"{name}-cp\"\n\
+         image = \"Kiri Linux 0.2.0\"\n\n\
+         [network.interfaces.eth0]\n\
+         dhcp = true\n\n\
+         [workloads.runtime]\n\
+         engine = \"{runtime}\"\n\n\
+         [workloads.kubernetes]\n\
+         enabled = true\n\
+         role = \"server\"\n\
+         version = \"{version}\"\n\
+         server_url = \"https://{ip}:6443\"\n\
+         token = \"{k3s_token}\"\n"
+    );
+    NodeConfig::parse_toml(&cp_join_toml).map_err(|e| format!("generated node-cp-join.toml invalid: {e}"))?;
+    write_secret_file(&dir.join("node-cp-join.toml"), &cp_join_toml)?;
+
+    println!("Initialized direct Kubernetes cluster kit '{name}' in {}", dir.display());
+    println!("  mTLS PKI:        {}", pki_dir.display());
+    println!("  Client config:   {}", dir.join("kiri-config.toml").display());
+    println!("  Cluster secret:  {k3s_token}");
+    println!();
+    println!("1. Boot Node 1 (control plane with HA etcd + {runtime} CRI):");
+    println!("   # Copy node-cp.toml and pki/{{ca.crt,node.crt,node.key}} to Node 1, then run:");
+    println!("   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- disk /dev/sda \\");
+    println!("     --config ./node-cp.toml --pki-dir ./pki");
+    println!();
+    println!("2. Join Node 2, Node 3, ... as workers (1 command per server):");
+    println!("   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- disk /dev/sda \\");
+    println!("     --k8s --k8s-role agent --k8s-server https://{ip}:6443 --k8s-token {k3s_token}");
+    println!();
+    println!("   Or join extra HA control planes (add --k8s-role server):");
+    println!("   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- disk /dev/sda \\");
+    println!("     --k8s --k8s-role server --k8s-server https://{ip}:6443 --k8s-token {k3s_token}");
+    println!();
+    println!("3. Fetch kubeconfig from your laptop as soon as Node 1 boots:");
+    println!("   kirictl kubeconfig -c {name} -o ./{name}.kubeconfig");
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,11 +364,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut opts = K8sStartOpts::default();
 
     let mut i = 1;
+    let mut init_kit: Option<String> = None;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 eprintln!("{}", k8s_usage());
                 return Ok(());
+            }
+            "-c" | "--context" if i + 1 < args.len() => {
+                init_kit = Some(args[i + 1].clone());
+                i += 2;
             }
             "--socket" if i + 1 < args.len() => {
                 socket = args[i + 1].clone();
@@ -274,7 +454,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 opts.cluster = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--control-plane" if i + 1 < args.len() => {
+            "--control-plane" | "--cp" if i + 1 < args.len() => {
                 opts.control_plane = Some(args[i + 1].clone());
                 i += 2;
             }
@@ -314,6 +494,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             fleet_args.push("--workers".to_string());
             fleet_args.push(w);
         }
+        if opts.ha {
+            fleet_args.push("--ha".to_string());
+        }
         fleet_args.extend(opts.fleet_passthrough.clone());
         fleet_cli::run(&fleet_args)?;
         if let Some(out) = opts.kubeconfig_out
@@ -343,6 +526,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
         }
         return Ok(());
+    }
+
+    if let Some(kit_name) = init_kit {
+        let cfg_path = init_cluster_dir(&kit_name)?.join("kiri-config.toml");
+        let raw = fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("failed to read cluster kit '{}' ({}): {e}", kit_name, cfg_path.display()))?;
+        let kit_settings = fleet_cli::parse_settings(&raw, cfg_path.parent())?;
+        if addr.is_none() {
+            addr = kit_settings.addr;
+        }
+        if let Some(p) = kit_settings.pki_dir {
+            pki_dir = p;
+        }
+        if role.is_none()
+            && let Some(r) = kit_settings.role
+        {
+            role = ClientRole::parse(&r);
+        }
     }
 
     if addr.is_none() && !socket_given {
@@ -549,5 +750,39 @@ image = "Kiri Linux 0.2.0"
         assert_eq!(host_from_addr("100.88.0.2:7443"), Some("100.88.0.2"));
         assert_eq!(host_from_addr("[2001:db8::1]:7443"), Some("2001:db8::1"));
         assert_eq!(host_from_addr("node.example.com:7443"), Some("node.example.com"));
+    }
+
+    #[test]
+    fn run_init_generates_pki_client_config_and_valid_node_configs() {
+        let dir = std::env::temp_dir().join(format!("kiri-init-kit-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        run_init(&[
+            "prod".into(),
+            "--ip".into(),
+            "203.0.113.10".into(),
+            "--runtime".into(),
+            "kiri".into(),
+            "--out-dir".into(),
+            dir.display().to_string(),
+        ])
+        .unwrap();
+
+        assert!(dir.join("pki/ca.crt").is_file());
+        assert!(dir.join("pki/node.crt").is_file());
+        assert!(dir.join("pki/node.key").is_file());
+        assert!(dir.join("pki/client.crt").is_file());
+        assert!(dir.join("pki/client.key").is_file());
+
+        let cp = NodeConfig::parse_toml(&fs::read_to_string(dir.join("node-cp.toml")).unwrap()).unwrap();
+        assert!(cp.workloads.kubernetes.enabled);
+        assert!(cp.workloads.kubernetes.cluster_init);
+        assert_eq!(cp.workloads.runtime.engine.as_deref(), Some("kiri"));
+
+        let wk = NodeConfig::parse_toml(&fs::read_to_string(dir.join("node-worker.toml")).unwrap()).unwrap();
+        assert_eq!(wk.workloads.kubernetes.role.as_deref(), Some("agent"));
+        assert_eq!(wk.workloads.kubernetes.server_url.as_deref(), Some("https://203.0.113.10:6443"));
+        assert_eq!(wk.workloads.kubernetes.token, cp.workloads.kubernetes.token);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

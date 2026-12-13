@@ -5,10 +5,10 @@ use kiri_node_config::{InterfaceConfig, KubernetesWorkload, NodeConfig, NodeMeta
 use kiri_node_proto::fleet::{
     AuditEvent, ClusterRole, ClusterRollout, CreateClusterRequest, CreateTokenRequest,
     CreateTokenResponse, CreateUserRequest, CreateUserResponse, ExportKiriConfigResponse,
-    FleetOverview, JoinTokenSummary, KiriCluster, KiriMachine, MachineEvent, MachineJoinRequest,
-    MachineJoinResponse, MachineState, MachineSyncRequest, MachineSyncResponse, MeshPeer,
-    ReleaseArtifact, RolloutNodeProgress, RolloutNodeStatus, RolloutStatus, TeamUserSummary,
-    UpgradeClusterRequest, pairing_code, sha256_hex,
+    FleetOverview, JoinClusterRequest, JoinTokenSummary, KiriCluster, KiriMachine, MachineEvent,
+    MachineJoinRequest, MachineJoinResponse, MachineState, MachineSyncRequest, MachineSyncResponse,
+    MeshPeer, ReleaseArtifact, RolloutNodeProgress, RolloutNodeStatus, RolloutStatus,
+    TeamUserSummary, UpgradeClusterRequest, pairing_code, sha256_hex,
 };
 use kiri_node_proto::{ClientRole, tls};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -1951,7 +1951,7 @@ impl FleetStore {
                 let cp_ip = primary_cp_ip
                     .as_deref()
                     .ok_or_else(|| (400, "missing primary control-plane mesh IP".into()))?;
-                let ha = req.control_plane.len() > 1;
+                let ha = req.ha_enabled || req.control_plane.len() > 1;
                 let (server_url, cluster_init) = match role {
                     // First control plane: bootstraps embedded etcd when HA, SQLite otherwise.
                     ClusterRole::ControlPlane if idx == 0 => (None, ha),
@@ -2088,6 +2088,297 @@ impl FleetStore {
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
 
         Ok(cluster)
+    }
+
+    /// Joins an existing `free` machine into a running cluster as a worker or control plane.
+    pub fn join_cluster(
+        &self,
+        cluster_name: &str,
+        req: JoinClusterRequest,
+        actor: &str,
+    ) -> Result<KiriCluster, (u16, String)> {
+        let machine_id = req.machine_id.trim();
+        if machine_id.is_empty() {
+            return Err((400, "machine_id is required".into()));
+        }
+
+        let now = now_epoch_secs();
+        let mut data = self.lock_state();
+
+        let (
+            primary_cp_id,
+            k3s_enabled,
+            k3s_version,
+            k3s_token,
+            runtime_engine,
+            containers_enabled,
+            desired_image,
+            rollback_timeout_secs,
+            existing_cp_len,
+        ) = {
+            let Some(sc) = data.clusters.get(cluster_name) else {
+                return Err((404, format!("cluster '{cluster_name}' not found")));
+            };
+            if sc.cluster.control_plane.iter().any(|id| id == machine_id)
+                || sc.cluster.workers.iter().any(|id| id == machine_id)
+            {
+                return Err((409, format!("machine '{machine_id}' is already in cluster '{cluster_name}'")));
+            }
+            let primary_cp = sc
+                .cluster
+                .control_plane
+                .first()
+                .cloned()
+                .ok_or_else(|| (409, format!("cluster '{cluster_name}' has no primary control plane")))?;
+            (
+                primary_cp,
+                sc.cluster.k3s_enabled,
+                sc.cluster.k3s_version.clone(),
+                sc.k3s_token.clone(),
+                sc.cluster.runtime_engine.clone(),
+                sc.cluster.containers_enabled,
+                sc.cluster.desired_image.clone(),
+                sc.cluster.rollback_timeout_secs,
+                sc.cluster.control_plane.len(),
+            )
+        };
+
+        let (primary_cp_ip, primary_ha_ready) = {
+            let cp = data
+                .machines
+                .get(&primary_cp_id)
+                .ok_or_else(|| (500, format!("primary control plane '{primary_cp_id}' missing")))?;
+            let ha_init = cp
+                .desired_config
+                .as_ref()
+                .map(|c| c.workloads.kubernetes.cluster_init)
+                .unwrap_or(false);
+            (cp.machine.mesh_ip.clone(), existing_cp_len > 1 || ha_init)
+        };
+
+        if req.role == ClusterRole::ControlPlane && k3s_enabled && !primary_ha_ready {
+            return Err((
+                409,
+                format!(
+                    "cluster '{cluster_name}' was created with a single SQLite control plane; create it with --ha (or 3 control planes) to add control planes, or join '{machine_id}' as a worker"
+                ),
+            ));
+        }
+
+        let cfg = {
+            let Some(stored) = data.machines.get(machine_id) else {
+                return Err((404, format!("machine '{machine_id}' not found")));
+            };
+            if stored.machine.state != MachineState::Free {
+                return Err((
+                    409,
+                    format!(
+                        "machine '{}' is in state {:?}; approve it so it is Free before joining a cluster",
+                        stored.machine.hostname, stored.machine.state
+                    ),
+                ));
+            }
+            if stored.machine.cluster.is_some() {
+                return Err((
+                    409,
+                    format!(
+                        "machine '{}' already belongs to cluster '{}'",
+                        stored.machine.hostname,
+                        stored.machine.cluster.as_deref().unwrap_or("")
+                    ),
+                ));
+            }
+
+            let m = &stored.machine;
+            let mut network = stored
+                .desired_config
+                .as_ref()
+                .map(|c| c.network.clone())
+                .unwrap_or_default();
+            if network.interfaces.is_empty() {
+                network.interfaces.insert(
+                    "eth0".to_string(),
+                    InterfaceConfig {
+                        dhcp: true,
+                        addresses: Vec::new(),
+                        gateway: None,
+                    },
+                );
+            }
+            let mut workloads = stored
+                .desired_config
+                .as_ref()
+                .map(|c| c.workloads.clone())
+                .unwrap_or_default();
+            if k3s_enabled {
+                workloads.kubernetes = KubernetesWorkload {
+                    enabled: true,
+                    role: Some(match req.role {
+                        ClusterRole::ControlPlane => "server".to_string(),
+                        ClusterRole::Worker => "agent".to_string(),
+                    }),
+                    version: Some(k3s_version),
+                    server_url: Some(format!("https://{primary_cp_ip}:6443")),
+                    token: Some(k3s_token),
+                    node_ip: Some(m.mesh_ip.clone()),
+                    flannel_iface: Some("wg0".to_string()),
+                    cluster_init: false,
+                };
+            } else {
+                workloads.kubernetes = KubernetesWorkload::default();
+            }
+            workloads.runtime.engine = runtime_engine.clone();
+            workloads.runtime.docker_api =
+                !k3s_enabled && (containers_enabled || runtime_engine.as_deref() == Some("kiri"));
+
+            let mut fleet_cfg = stored
+                .desired_config
+                .as_ref()
+                .map(|c| c.fleet.clone())
+                .unwrap_or_default();
+            fleet_cfg.controller = Some(self.controller_url.clone());
+            fleet_cfg.ca_fingerprint = Some(self.ca_fingerprint.clone());
+            fleet_cfg.labels = m.labels.clone();
+            fleet_cfg.mesh_port = if m.wg_listen_port == 0 {
+                51820
+            } else {
+                m.wg_listen_port
+            };
+
+            let effective_hostname = if m.hostname.trim().is_empty() {
+                m.id.clone()
+            } else {
+                m.hostname.trim().to_string()
+            };
+
+            let cfg = NodeConfig {
+                schema: SCHEMA_V1.to_string(),
+                node: NodeMeta {
+                    hostname: effective_hostname,
+                    image: if m.os_image.trim().is_empty() {
+                        desired_image
+                    } else {
+                        m.os_image.clone()
+                    },
+                    rollback_timeout_secs,
+                },
+                fleet: fleet_cfg,
+                network,
+                workloads,
+                debug: stored
+                    .desired_config
+                    .as_ref()
+                    .map(|c| c.debug.clone())
+                    .unwrap_or_default(),
+            };
+            cfg.validate()
+                .map_err(|e| (500, format!("compiled NodeConfig invalid for {}: {e}", m.hostname)))?;
+            cfg
+        };
+
+        let stored = data.machines.get_mut(machine_id).expect("validated machine");
+        stored.machine.cluster = Some(cluster_name.to_string());
+        stored.machine.role = Some(req.role);
+        stored.machine.state = MachineState::Running;
+        stored.machine.desired_fleet_rev =
+            stored.machine.desired_fleet_rev.max(stored.machine.applied_fleet_rev) + 1;
+        let rev = stored.machine.desired_fleet_rev;
+        stored.desired_config = Some(cfg);
+        push_machine_event(
+            &mut stored.machine.recent_events,
+            MachineEvent {
+                epoch_secs: now,
+                summary: format!("Joined cluster {cluster_name}"),
+                detail: format!("Role {}, desired config rev {rev}", req.role.as_str()),
+            },
+        );
+
+        let updated_cluster = {
+            let sc = data.clusters.get_mut(cluster_name).expect("cluster existed");
+            match req.role {
+                ClusterRole::ControlPlane => sc.cluster.control_plane.push(machine_id.to_string()),
+                ClusterRole::Worker => sc.cluster.workers.push(machine_id.to_string()),
+            }
+            sc.cluster.clone()
+        };
+
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "CLUSTER_JOIN",
+            cluster_name,
+            format!("Joined machine {machine_id} into cluster {cluster_name} as {}", req.role.as_str()),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+
+        Ok(updated_cluster)
+    }
+
+    /// Removes a worker (or non-sole control plane) machine from a running cluster and returns it to `Free`.
+    pub fn remove_from_cluster(
+        &self,
+        cluster_name: &str,
+        machine_id: &str,
+        actor: &str,
+    ) -> Result<KiriCluster, (u16, String)> {
+        let now = now_epoch_secs();
+        let mut data = self.lock_state();
+
+        let updated_cluster = {
+            let Some(sc) = data.clusters.get_mut(cluster_name) else {
+                return Err((404, format!("cluster '{cluster_name}' not found")));
+            };
+            let is_cp = sc.cluster.control_plane.iter().any(|id| id == machine_id);
+            let is_wk = sc.cluster.workers.iter().any(|id| id == machine_id);
+            if !is_cp && !is_wk {
+                return Err((404, format!("machine '{machine_id}' is not in cluster '{cluster_name}'")));
+            }
+            if is_cp && sc.cluster.control_plane.len() <= 1 {
+                return Err((
+                    409,
+                    format!(
+                        "cannot remove the last control plane '{machine_id}' from cluster '{cluster_name}' (delete the cluster instead)"
+                    ),
+                ));
+            }
+            sc.cluster.control_plane.retain(|id| id != machine_id);
+            sc.cluster.workers.retain(|id| id != machine_id);
+            sc.cluster.clone()
+        };
+
+        if let Some(stored) = data.machines.get_mut(machine_id)
+            && stored.machine.state != MachineState::Revoked
+        {
+            stored.machine.cluster = None;
+            stored.machine.role = None;
+            stored.machine.state = MachineState::Free;
+            stored.machine.desired_fleet_rev =
+                stored.machine.desired_fleet_rev.max(stored.machine.applied_fleet_rev) + 1;
+            if let Some(cfg) = &mut stored.desired_config {
+                cfg.workloads.kubernetes = KubernetesWorkload::default();
+            }
+            push_machine_event(
+                &mut stored.machine.recent_events,
+                MachineEvent {
+                    epoch_secs: now,
+                    summary: format!("Removed from cluster {cluster_name}"),
+                    detail: "Machine is now Free".into(),
+                },
+            );
+        }
+
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "CLUSTER_REMOVE",
+            cluster_name,
+            format!("Removed machine {machine_id} from cluster {cluster_name}"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+
+        Ok(updated_cluster)
     }
 
     pub fn delete_cluster(&self, name: &str, actor: &str) -> Result<(), (u16, String)> {
@@ -2776,6 +3067,7 @@ mod tests {
             k3s_version: "v1.31.4+k3s1".into(),
             rollback_timeout_secs: 90,
             runtime_engine: engine.map(str::to_string),
+            ha_enabled: false,
         }
     }
 
@@ -3111,6 +3403,7 @@ mod tests {
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
                 runtime_engine: None,
+            ha_enabled: false,
             }, "test-admin")
             .unwrap();
         startup
@@ -3124,6 +3417,7 @@ mod tests {
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
                 runtime_engine: None,
+            ha_enabled: false,
             }, "test-admin")
             .unwrap();
 
@@ -3203,6 +3497,7 @@ mod tests {
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
                 runtime_engine: None,
+            ha_enabled: false,
             }, "test-admin")
             .unwrap();
 
@@ -3277,6 +3572,7 @@ mod tests {
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
                 runtime_engine: None,
+            ha_enabled: false,
             }, "test-admin")
             .unwrap();
 
@@ -3372,6 +3668,7 @@ mod tests {
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
                 runtime_engine: None,
+            ha_enabled: false,
             }, "test-admin")
             .unwrap();
 
@@ -3679,6 +3976,7 @@ dhcp = true
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
                 runtime_engine: None,
+            ha_enabled: false,
             }, "test-admin")
             .unwrap();
 
@@ -3713,6 +4011,136 @@ dhcp = true
         let cfg_c = sc.desired_config.expect("desired config for km-c");
         assert_eq!(cfg_c.node.hostname, "km-c");
         assert!(cfg_c.validate().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_and_remove_cluster_members_with_ha_and_sqlite_guards() {
+        let (dir, startup) = test_store("join-remove");
+        let tok = startup
+            .store
+            .create_token(
+                CreateTokenRequest {
+                    label: "t".into(),
+                    ttl_secs: 3600,
+                    max_uses: 10,
+                    auto_approve: true,
+                    labels: BTreeMap::new(),
+                },
+                "admin",
+            )
+            .unwrap();
+
+        let j1 = startup
+            .store
+            .join_machine(sample_join("km-1", "cp-1", "key1", &tok.token, "192.168.77.10:51820"), None)
+            .unwrap();
+        let j2 = startup
+            .store
+            .join_machine(sample_join("km-2", "wk-1", "key2", &tok.token, "192.168.77.11:51820"), None)
+            .unwrap();
+        let j3 = startup
+            .store
+            .join_machine(sample_join("km-3", "cp-2", "key3", &tok.token, "192.168.77.12:51820"), None)
+            .unwrap();
+
+        // Single-CP cluster with ha_enabled = true allows joining workers AND extra control planes later.
+        startup
+            .store
+            .create_cluster(
+                CreateClusterRequest {
+                    name: "ha-grow".into(),
+                    control_plane: vec!["km-1".into()],
+                    workers: vec![],
+                    containers_enabled: true,
+                    k3s_enabled: true,
+                    k3s_version: "v1.31.4+k3s1".into(),
+                    rollback_timeout_secs: 90,
+                    runtime_engine: Some("kiri".into()),
+                    ha_enabled: true,
+                },
+                "admin",
+            )
+            .unwrap();
+
+        // Join worker km-2
+        let c = startup
+            .store
+            .join_cluster(
+                "ha-grow",
+                JoinClusterRequest {
+                    machine_id: "km-2".into(),
+                    role: ClusterRole::Worker,
+                },
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(c.workers, vec!["km-2"]);
+
+        // Join second control plane km-3 (allowed because ha_enabled = true initialized etcd)
+        let c2 = startup
+            .store
+            .join_cluster(
+                "ha-grow",
+                JoinClusterRequest {
+                    machine_id: "km-3".into(),
+                    role: ClusterRole::ControlPlane,
+                },
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(c2.control_plane, vec!["km-1", "km-3"]);
+
+        // Sync km-2 and confirm it gets k3s agent pointing at km-1's mesh IP and peers with km-1 + km-3
+        let s2 = startup
+            .store
+            .sync_machine(sample_sync("km-2", &j2.machine_token, "wk-1", "Kiri Linux 0.2.0", Slot::A, 0, false), None)
+            .unwrap();
+        let cfg2 = s2.desired_config.expect("desired config for joined worker");
+        assert_eq!(cfg2.workloads.kubernetes.role.as_deref(), Some("agent"));
+        assert_eq!(cfg2.workloads.kubernetes.server_url.as_deref(), Some(format!("https://{}:6443", j1.mesh_ip).as_str()));
+        assert_eq!(s2.peers.len(), 2);
+
+        // Remove worker km-2 -> becomes Free again
+        let c3 = startup.store.remove_from_cluster("ha-grow", "km-2", "admin").unwrap();
+        assert!(c3.workers.is_empty());
+
+        // Single-CP SQLite cluster rejects joining a 2nd control plane (409)
+        let j4 = startup
+            .store
+            .join_machine(sample_join("km-4", "sq-cp", "key4", &tok.token, "192.168.77.13:51820"), None)
+            .unwrap();
+        let _ = (j3, j4);
+        startup
+            .store
+            .create_cluster(
+                CreateClusterRequest {
+                    name: "sqlite-one".into(),
+                    control_plane: vec!["km-4".into()],
+                    workers: vec![],
+                    containers_enabled: true,
+                    k3s_enabled: true,
+                    k3s_version: "v1.31.4+k3s1".into(),
+                    rollback_timeout_secs: 90,
+                    runtime_engine: Some("kiri".into()),
+                    ha_enabled: false,
+                },
+                "admin",
+            )
+            .unwrap();
+        let (code, msg) = startup
+            .store
+            .join_cluster(
+                "sqlite-one",
+                JoinClusterRequest {
+                    machine_id: "km-2".into(),
+                    role: ClusterRole::ControlPlane,
+                },
+                "admin",
+            )
+            .unwrap_err();
+        assert_eq!(code, 409);
+        assert!(msg.contains("SQLite"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

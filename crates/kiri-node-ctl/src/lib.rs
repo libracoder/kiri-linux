@@ -110,6 +110,69 @@ fn run() -> Result<(), String> {
     if args[0] == "k8s" {
         return k8s_cli::run(&args[1..]);
     }
+    if args[0] == "init" {
+        return k8s_cli::run_init(&args[1..]);
+    }
+    if args[0] == "ls" {
+        let mut f = vec!["machines".to_string()];
+        f.extend_from_slice(&args[1..]);
+        return fleet_cli::run(&f);
+    }
+    if args[0] == "approve" {
+        let mut f = vec!["approve".to_string()];
+        f.extend_from_slice(&args[1..]);
+        return fleet_cli::run(&f);
+    }
+    if args[0] == "join-cmd" {
+        let mut f = vec!["join-cmd".to_string()];
+        f.extend_from_slice(&args[1..]);
+        return fleet_cli::run(&f);
+    }
+    if args[0] == "up" {
+        // Short happy path: `kirictl up [cluster]` auto-assigns all Free machines!
+        // All explicit options (`--cp`, `--workers`, `--ha`, `--runtime`, `--no-k8s`, `-o`) still work when needed.
+        let rest = &args[1..];
+        if rest.first().is_some_and(|a| matches!(a.as_str(), "-h" | "--help")) {
+            eprintln!("Usage: kirictl up [cluster] [--cp <id1[,id2,id3]>] [--workers <ids>] [--ha] [--runtime kiri|containerd|auto] [--no-k8s] [-o <kubeconfig>]");
+            return Ok(());
+        }
+        let mut f = vec!["cluster".to_string(), "create".to_string()];
+        f.extend_from_slice(rest);
+        return fleet_cli::run(&f);
+    }
+    if args[0] == "join" {
+        let mut f = vec!["cluster".to_string(), "join".to_string()];
+        f.extend_from_slice(&args[1..]);
+        return fleet_cli::run(&f);
+    }
+    if args[0] == "leave" {
+        let mut f = vec!["cluster".to_string(), "remove".to_string()];
+        f.extend_from_slice(&args[1..]);
+        return fleet_cli::run(&f);
+    }
+    if args[0] == "kubeconfig" {
+        // `kirictl kubeconfig [cluster] [-o file]` -> Fleet cluster kubeconfig (auto-picks sole cluster if Fleet configured)
+        // `kirictl kubeconfig -c <init-name> [-o file]` -> direct init-kit kubeconfig
+        // `kirictl kubeconfig [--addr ... --pki-dir ... | --socket ...]` -> direct node kubeconfig (unchanged!)
+        let rest = &args[1..];
+        if rest.iter().any(|a| a == "-c" || a == "--context") {
+            let mut k = vec!["kubeconfig".to_string()];
+            k.extend_from_slice(rest);
+            return k8s_cli::run(&k);
+        }
+        let direct_flags = rest.iter().any(|a| matches!(a.as_str(), "--addr" | "--pki-dir" | "--dir" | "--socket" | "--role"));
+        if !direct_flags {
+            let has_pos = rest.first().is_some_and(|a| !a.starts_with('-'));
+            let has_fleet = fleet_cli::load_default_settings().ok().and_then(|s| s.fleet_url).is_some()
+                || std::env::var("KIRI_FLEET").ok().is_some_and(|v| !v.is_empty())
+                || rest.iter().any(|a| a == "--fleet");
+            if has_pos || has_fleet {
+                let mut f = vec!["cluster".to_string(), "kubeconfig".to_string()];
+                f.extend_from_slice(rest);
+                return fleet_cli::run(&f);
+            }
+        }
+    }
 
     let defaults = fleet_cli::load_default_settings()?;
     let mut socket = "/tmp/kiri-node.sock".to_string();

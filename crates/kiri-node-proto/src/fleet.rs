@@ -360,6 +360,21 @@ pub struct CreateClusterRequest {
     pub rollback_timeout_secs: u64,
     #[serde(default)]
     pub runtime_engine: Option<String>,
+    /// Force embedded etcd (`--cluster-init`) even on a 1-node control plane so extra
+    /// control planes can join later via `POST /api/v1/clusters/:name/join`.
+    #[serde(default)]
+    pub ha_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinClusterRequest {
+    pub machine_id: String,
+    #[serde(default = "default_worker_role")]
+    pub role: ClusterRole,
+}
+
+fn default_worker_role() -> ClusterRole {
+    ClusterRole::Worker
 }
 
 /// Team RBAC user token summary (plaintext token is shown only once on creation).

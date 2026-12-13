@@ -34,17 +34,19 @@ RELEASES_DIR="${KIRI_RELEASES_DIR:-/var/lib/kiri-fleet/releases}"
 FLEET_NAME="${KIRI_FLEET_NAME:-Kiri Fleet}"
 EXTRA_SANS=""
 
-# install-disk options
+# install-disk / disk options
 TARGET_DISK=""
 FLEET_URL=""
 CA_FP=""
 JOIN_TOKEN=""
 NODE_LABELS=""
 CONFIG_FILE=""
+PKI_DIR=""
 ENABLE_K8S=0
 ENABLE_K8S_HA=0
 ENABLE_DOCKER=0
 RUNTIME_ENGINE=""
+K8S_ROLE=""
 K8S_VERSION=""
 K8S_SERVER=""
 K8S_TOKEN=""
@@ -66,7 +68,8 @@ Modes:
                 and print ready-to-paste CLI and machine join commands
   fleet         Install kiri-fleetd + kirictl binaries (add --start on Linux for systemd)
   all           Install both kirictl and kiri-fleetd binaries
-  install-disk  Flash a whole disk in Rescue Mode or live Linux and inject fleet join args
+  disk <dev>    Short alias for `install-disk --disk <dev> --reboot` (pass --no-reboot to stay)
+  install-disk  Flash a whole disk in Rescue Mode or live Linux and inject config or join args
   iso           Download and SHA-256 verify the bootable hybrid BIOS/UEFI x86_64 ISO
   cloud         Download and SHA-256 verify the Hetzner/KVM GPT cloud disk image (.raw.gz)
   bundle        Download and stage the A/B release bundle under <releases-dir>/<ver>/x86_64/
@@ -90,7 +93,9 @@ Controller / fleet options:
 install-disk options:
   --disk <dev>          Whole disk to wipe and flash (e.g. /dev/sda, /dev/vda, /dev/nvme0n1)
   --config <file.toml>  Write a declarative Kiri Config (kiri.node/v1) onto KIRI_STATE before first boot
+  --pki-dir <dir>       Seed KIRI_STATE/pki/{ca.crt,node.crt,node.key} for direct mTLS without Fleet
   --k8s                 Boot directly into Kubernetes on Kiri CRI (no controller required)
+  --k8s-role <role>     Kubernetes role: server or agent (defaults to agent when --k8s-server is set)
   --k8s-ha              Initialize embedded etcd HA control plane (implies --k8s)
   --k8s-version <ver>   Kubernetes k3s version (default: v1.31.4+k3s1)
   --k8s-server <url>    Join an existing Kubernetes control plane (https://<ip>:6443)
@@ -101,13 +106,23 @@ install-disk options:
   --ca-fp <sha256>      64-hex SHA-256 fingerprint of the Fleet root CA
   --join <token>        Join token minted by kirictl fleet token create (kjt_...)
   --labels <k=v,...>    Optional machine labels (e.g. role=cp,site=eu)
-  --reboot              Reboot automatically after flashing and writing config
+  --reboot / --no-reboot Reboot after flashing (`disk <dev>` defaults to reboot)
   --force               Allow flashing even if partitions on --disk appear mounted
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    disk)
+      MODE="install-disk"
+      REBOOT_AFTER=1
+      if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then
+        TARGET_DISK="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
     kirictl|controller|fleet|all|install-disk|iso|cloud|bundle)
       MODE="$1"
       if [ "$MODE" = "controller" ]; then
@@ -203,9 +218,20 @@ while [ $# -gt 0 ]; do
       CONFIG_FILE="$2"
       shift 2
       ;;
+    --pki-dir)
+      [ $# -ge 2 ] || fail "--pki-dir requires a directory path"
+      PKI_DIR="$2"
+      shift 2
+      ;;
     --k8s)
       ENABLE_K8S=1
       shift
+      ;;
+    --k8s-role)
+      [ $# -ge 2 ] || fail "--k8s-role requires server or agent"
+      K8S_ROLE="$2"
+      ENABLE_K8S=1
+      shift 2
       ;;
     --k8s-ha)
       ENABLE_K8S=1
@@ -220,6 +246,7 @@ while [ $# -gt 0 ]; do
     --k8s-server)
       [ $# -ge 2 ] || fail "--k8s-server requires a value"
       K8S_SERVER="$2"
+      ENABLE_K8S=1
       shift 2
       ;;
     --k8s-token)
@@ -238,6 +265,10 @@ while [ $# -gt 0 ]; do
       ;;
     --reboot)
       REBOOT_AFTER=1
+      shift
+      ;;
+    --no-reboot)
+      REBOOT_AFTER=0
       shift
       ;;
     --force)
@@ -581,16 +612,31 @@ run_install_disk() {
   esac
   [ -b "$boot_part" ] || fail "expected KIRI_BOOT partition ${boot_part} did not appear after flashing"
 
-  if [ -n "$CONFIG_FILE" ]; then
-    [ -f "$CONFIG_FILE" ] || fail "config file not found: ${CONFIG_FILE}"
+  if [ -n "$CONFIG_FILE" ] || [ -n "$PKI_DIR" ]; then
     [ -b "$state_part" ] || fail "expected KIRI_STATE partition ${state_part} did not appear after flashing"
     mkdir -p "$TMP/state"
     mount "$state_part" "$TMP/state"
-    cp "$CONFIG_FILE" "$TMP/state/node.toml"
-    chmod 0600 "$TMP/state/node.toml"
+    if [ -n "$CONFIG_FILE" ]; then
+      [ -f "$CONFIG_FILE" ] || { umount "$TMP/state" || true; fail "config file not found: ${CONFIG_FILE}"; }
+      cp "$CONFIG_FILE" "$TMP/state/node.toml"
+      chmod 0600 "$TMP/state/node.toml"
+      say "Wrote declarative Kiri Config (${CONFIG_FILE}) to KIRI_STATE (/var/lib/kiri/node.toml)."
+    fi
+    if [ -n "$PKI_DIR" ]; then
+      for f in ca.crt node.crt node.key; do
+        [ -f "${PKI_DIR}/${f}" ] || { umount "$TMP/state" || true; fail "missing ${PKI_DIR}/${f}"; }
+      done
+      mkdir -p "$TMP/state/pki"
+      chmod 0700 "$TMP/state/pki"
+      cp "${PKI_DIR}/ca.crt" "$TMP/state/pki/ca.crt"
+      cp "${PKI_DIR}/node.crt" "$TMP/state/pki/node.crt"
+      cp "${PKI_DIR}/node.key" "$TMP/state/pki/node.key"
+      chmod 0644 "$TMP/state/pki/ca.crt" "$TMP/state/pki/node.crt"
+      chmod 0600 "$TMP/state/pki/node.key"
+      say "Seeded direct mTLS PKI into KIRI_STATE (/var/lib/kiri/pki)."
+    fi
     sync
     umount "$TMP/state"
-    say "Wrote declarative Kiri Config (${CONFIG_FILE}) to KIRI_STATE (/var/lib/kiri/node.toml)."
   fi
 
   extra_args=""
@@ -604,6 +650,18 @@ run_install_disk() {
   fi
   if [ "$ENABLE_K8S" = "1" ]; then
     extra_args="${extra_args:+${extra_args} }kiri.k8s=1"
+  fi
+  effective_k8s_role="$K8S_ROLE"
+  if [ -z "$effective_k8s_role" ] && [ -n "$K8S_SERVER" ]; then
+    effective_k8s_role="agent"
+  fi
+  if [ -n "$effective_k8s_role" ]; then
+    case "$effective_k8s_role" in
+      server|cp|control-plane) effective_k8s_role="server" ;;
+      agent|worker)            effective_k8s_role="agent" ;;
+      *) fail "invalid --k8s-role '${effective_k8s_role}' (expected server or agent)" ;;
+    esac
+    extra_args="${extra_args:+${extra_args} }kiri.k8s_role=${effective_k8s_role}"
   fi
   if [ "$ENABLE_K8S_HA" = "1" ]; then
     extra_args="${extra_args:+${extra_args} }kiri.k8s_ha=1"

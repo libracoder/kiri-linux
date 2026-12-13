@@ -3,8 +3,8 @@
 
 use crate::state::{FleetStore, Principal, TeamRole, is_safe_path_component};
 use kiri_node_proto::fleet::{
-    CreateClusterRequest, CreateTokenRequest, CreateUserRequest, MachineJoinRequest,
-    MachineSyncRequest, PushMachineConfigRequest, UpgradeClusterRequest,
+    CreateClusterRequest, CreateTokenRequest, CreateUserRequest, JoinClusterRequest,
+    MachineJoinRequest, MachineSyncRequest, PushMachineConfigRequest, UpgradeClusterRequest,
 };
 use rustls::{ServerConnection, StreamOwned};
 use serde::Serialize;
@@ -592,6 +592,24 @@ fn dispatch_admin(
             Ok(()) => HttpResponse::json(200, &serde_json::json!({ "deleted": name })),
             Err((s, m)) => HttpResponse::error(s, m),
         },
+        ("POST", ["clusters", name, "join"]) => {
+            let body: JoinClusterRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::error(400, format!("invalid join payload: {e}"));
+                }
+            };
+            match store.join_cluster(name, body, actor) {
+                Ok(resp) => HttpResponse::json(200, &resp),
+                Err((s, m)) => HttpResponse::error(s, m),
+            }
+        }
+        ("DELETE", ["clusters", name, "machines", machine_id]) => {
+            match store.remove_from_cluster(name, machine_id, actor) {
+                Ok(resp) => HttpResponse::json(200, &resp),
+                Err((s, m)) => HttpResponse::error(s, m),
+            }
+        }
         ("POST", ["clusters", name, "upgrade"]) => {
             let body: UpgradeClusterRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
@@ -1078,6 +1096,7 @@ mod tests {
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
                 runtime_engine: None,
+            ha_enabled: false,
             }),
         )
         .unwrap();
@@ -1525,6 +1544,7 @@ dhcp = true
                 k3s_version: "v1.31.4+k3s1".into(),
                 rollback_timeout_secs: 90,
                 runtime_engine: None,
+            ha_enabled: false,
             }),
         )
         .unwrap();
