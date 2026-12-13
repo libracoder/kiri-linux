@@ -413,6 +413,9 @@ fn run() -> Result<(), String> {
             mid.clone(),
             (*path).to_string(),
         ];
+        if dry_run {
+            f.push("--dry-run".to_string());
+        }
         if json_flag {
             f.push("--json".to_string());
         }

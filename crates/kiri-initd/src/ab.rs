@@ -1154,6 +1154,10 @@ mod installer {
                 busy.join(", ")
             ));
         }
+        // Check filesystem formatters BEFORE touching the target disk so we never wipe a disk
+        // when the image is missing mkfs.vfat or mkfs.ext4.
+        platform::require_tool("mkfs.vfat")?;
+        platform::require_tool("mkfs.ext4")?;
         eprintln!("ab: install: [1/6] writing GPT to {}", opts.target);
         let mut dev = fs::OpenOptions::new().read(true).write(true).open(&opts.target).map_err(|e| format!("open {}: {e}", opts.target))?;
         let disk_bytes = dev.seek(std::io::SeekFrom::End(0)).map_err(|e| format!("size {}: {e}", opts.target))?;
@@ -1251,12 +1255,20 @@ mod platform {
         Err(format!("{dev} did not appear after re-reading the partition table"))
     }
 
+    const TOOL_DIRS: &[&str] = &["/sbin", "/usr/sbin", "/bin", "/usr/bin", "/usr/local/sbin", "/usr/local/bin", "/var/lib/kiri/bin"];
+
+    /// Verifies a helper such as `mkfs.vfat` exists before any destructive disk operation.
+    pub fn require_tool(tool: &str) -> Result<std::path::PathBuf, String> {
+        TOOL_DIRS
+            .iter()
+            .map(|d| Path::new(d).join(tool))
+            .find(|p| p.is_file())
+            .ok_or_else(|| format!("{tool} is not on this image (looked in {})", TOOL_DIRS.join(", ")))
+    }
+
     /// Runs a helper such as `mkfs.vfat` from the usual system directories.
     pub fn run_tool(tool: &str, args: &[&str]) -> Result<(), String> {
-        let dirs = ["/sbin", "/usr/sbin", "/bin", "/usr/bin", "/usr/local/sbin", "/usr/local/bin", "/var/lib/kiri/bin"];
-        let Some(path) = dirs.iter().map(|d| Path::new(d).join(tool)).find(|p| p.is_file()) else {
-            return Err(format!("{tool} is not on this image (looked in {})", dirs.join(", ")));
-        };
+        let path = require_tool(tool)?;
         let out = std::process::Command::new(&path).args(args).output().map_err(|e| format!("run {}: {e}", path.display()))?;
         if !out.status.success() {
             return Err(format!("{tool} {} failed ({}): {}", args.join(" "), out.status, String::from_utf8_lossy(&out.stderr).trim()));
@@ -1365,6 +1377,10 @@ mod platform {
 
     pub fn wait_for_node(_dev: &str) -> Result<(), String> {
         Err("device nodes are only available on Linux".into())
+    }
+
+    pub fn require_tool(tool: &str) -> Result<std::path::PathBuf, String> {
+        Err(format!("{tool} can only run on Linux"))
     }
 
     pub fn run_tool(tool: &str, _args: &[&str]) -> Result<(), String> {

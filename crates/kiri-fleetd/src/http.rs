@@ -553,6 +553,27 @@ fn dispatch_admin(
             Ok(resp) => HttpResponse::json(200, &resp),
             Err((s, m)) => HttpResponse::error(s, m),
         },
+        ("POST", ["machines", id, "config", "diff"]) => {
+            let body: PushMachineConfigRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::error(400, format!("invalid config payload: {e}"));
+                }
+            };
+            match store.diff_machine_config(id, &body.config_toml) {
+                Ok((hostname, rev, diff)) => HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "machine_id": id,
+                        "hostname": hostname,
+                        "current_fleet_rev": rev,
+                        "dry_run": true,
+                        "diff": diff,
+                    }),
+                ),
+                Err((s, m)) => HttpResponse::error(s, m),
+            }
+        }
         ("POST", ["machines", id, "config"]) => {
             let body: PushMachineConfigRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,

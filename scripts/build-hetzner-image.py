@@ -875,6 +875,12 @@ def ensure_alpine_userspace(cache: Path, index: dict[str, ApkRecord]) -> AlpineU
         "iptables-legacy",
         "iptables",
         "util-linux-misc",
+        "dosfstools",
+        "e2fsprogs",
+        "e2fsprogs-libs",
+        "libblkid",
+        "libuuid",
+        "libcom_err",
     )
     extra_map: dict[str, tuple[int, bytes, str]] = {}
     for pkg in ipt_pkgs:
@@ -886,6 +892,18 @@ def ensure_alpine_userspace(cache: Path, index: dict[str, ApkRecord]) -> AlpineU
                 apk,
                 lambda n, info: info.isfile()
                 and n in ("usr/bin/ipcmk", "usr/bin/ipcrm", "usr/bin/ipcs", "usr/bin/nsenter"),
+            )
+        elif pkg == "dosfstools":
+            members = extract_from_apk(
+                apk,
+                lambda n, info: (info.isfile() or info.issym())
+                and n in ("sbin/mkfs.fat", "sbin/mkfs.vfat", "usr/sbin/mkfs.fat", "usr/sbin/mkfs.vfat"),
+            )
+        elif pkg == "e2fsprogs":
+            members = extract_from_apk(
+                apk,
+                lambda n, info: (info.isfile() or info.issym())
+                and n in ("sbin/mke2fs", "sbin/mkfs.ext4", "usr/sbin/mke2fs", "usr/sbin/mkfs.ext4"),
             )
         else:
             members = extract_from_apk(

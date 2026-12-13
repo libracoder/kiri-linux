@@ -187,15 +187,15 @@ pub fn run_init(args: &[String]) -> Result<(), String> {
     println!();
     println!("1. Boot Node 1 (control plane with HA etcd + {runtime} CRI):");
     println!("   # Copy node-cp.toml and pki/{{ca.crt,node.crt,node.key}} to Node 1, then run:");
-    println!("   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- disk /dev/sda \\");
+    println!("   curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/sda \\");
     println!("     --config ./node-cp.toml --pki-dir ./pki");
     println!();
     println!("2. Join Node 2, Node 3, ... as workers (1 command per server):");
-    println!("   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- disk /dev/sda \\");
+    println!("   curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/sda \\");
     println!("     --k8s --k8s-role agent --k8s-server https://{ip}:6443 --k8s-token {k3s_token}");
     println!();
     println!("   Or join extra HA control planes (add --k8s-role server):");
-    println!("   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- disk /dev/sda \\");
+    println!("   curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/sda \\");
     println!("     --k8s --k8s-role server --k8s-server https://{ip}:6443 --k8s-token {k3s_token}");
     println!();
     println!("3. Fetch kubeconfig from your laptop as soon as Node 1 boots:");

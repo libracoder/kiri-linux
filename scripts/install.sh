@@ -552,7 +552,7 @@ EOF
       say "   kirictl node join-cmd"
       say ""
       say "3. Flash a cloud / Rescue Mode server and enroll it in one command:"
-      say "   curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- install-disk --disk /dev/sda --fleet ${display_url} --ca-fp ${ca_fp} --join <kjt_...> --reboot"
+      say "   curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- install-disk --disk /dev/sda --fleet ${display_url} --ca-fp ${ca_fp} --join <kjt_...> --reboot"
       return
     fi
   fi
@@ -752,7 +752,7 @@ case "$MODE" in
       say "Start the controller:"
       say "  kiri-fleetd --listen 0.0.0.0:8443 --public-url https://<CONTROLLER_IP>:8443 --san <CONTROLLER_IP> --data-dir /var/lib/kiri-fleet"
       say "Or install and start as a systemd service on Linux:"
-      say "  curl -fsSL https://runkiri.com/kiri-linux/install.sh | sh -s -- controller"
+      say "  curl -fsSL https://os.runkiri.com/install.sh | sh -s -- controller"
     fi
     ;;
   install-disk)
@@ -767,7 +767,7 @@ case "$MODE" in
     asset="kiri-linux-${TAG}-x86_64-cloud.raw.gz"
     download_asset "$asset" "${OUT_DIR}/${asset}"
     say "Flash a disk with fleet enrollment in one command:"
-    say "  curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- install-disk --disk /dev/sda --fleet https://<IP>:8443 --ca-fp <SHA256> --join <kjt_...> --reboot"
+    say "  curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- install-disk --disk /dev/sda --fleet https://<IP>:8443 --ca-fp <SHA256> --join <kjt_...> --reboot"
     ;;
   bundle)
     stage_release_bundle "$RELEASES_DIR"

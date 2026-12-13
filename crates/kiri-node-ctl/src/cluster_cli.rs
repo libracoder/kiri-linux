@@ -637,6 +637,40 @@ fn has_fleet_cluster_flags(args: &[String]) -> bool {
     args.iter().any(|a| matches!(a.as_str(), "--cp" | "--control-plane" | "--fleet"))
 }
 
+/// Builds the forwarded `fleet_cli` args when `cluster create` targets Kiri Fleet.
+/// Strips `--provisioner fleet` and bare boolean `--fleet`, while preserving `--fleet <url>`.
+fn fleet_create_forward_args(args: &[String]) -> Option<Vec<String>> {
+    let wants_fleet = has_fleet_cluster_flags(args)
+        || args.windows(2).any(|w| w[0] == "--provisioner" && w[1] == "fleet");
+    if !wants_fleet {
+        return None;
+    }
+    let mut f = vec!["cluster".to_string(), "create".to_string()];
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--provisioner" && i + 1 < args.len() {
+            i += 2;
+            continue;
+        }
+        if args[i] == "--fleet" {
+            let next_is_url = args
+                .get(i + 1)
+                .is_some_and(|v| !v.starts_with('-') && (v.starts_with("https://") || v.starts_with("http://")));
+            if next_is_url {
+                f.push(args[i].clone());
+                f.push(args[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        f.push(args[i].clone());
+        i += 1;
+    }
+    Some(f)
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         println!("{}", cluster_usage());
@@ -722,20 +756,8 @@ fn run_create(args: &[String]) -> Result<(), String> {
 
     // If user explicitly passed Fleet node IDs (`--cp` / `--control-plane`) or `--provisioner fleet`,
     // forward cleanly to `kirictl fleet cluster create`.
-    if has_fleet_cluster_flags(args)
-        || args.windows(2).any(|w| w[0] == "--provisioner" && w[1] == "fleet")
-    {
-        let mut f = vec!["cluster".to_string(), "create".to_string()];
-        let mut i = 0;
-        while i < args.len() {
-            if args[i] == "--provisioner" && i + 1 < args.len() {
-                i += 2;
-                continue;
-            }
-            f.push(args[i].clone());
-            i += 1;
-        }
-        return fleet_cli::run(&f);
+    if let Some(forwarded) = fleet_create_forward_args(args) {
+        return fleet_cli::run(&forwarded);
     }
 
     let mut i = 0;
@@ -1310,5 +1332,43 @@ mod tests {
         assert_eq!(normalize_linux_arch("aarch64"), "arm64");
         assert_eq!(normalize_linux_arch("arm64"), "arm64");
         assert_eq!(normalize_linux_arch("x86_64"), "amd64");
+    }
+
+    #[test]
+    fn fleet_create_forward_strips_bare_fleet_and_keeps_url_fleet() {
+        let bare: Vec<String> = ["prod", "--fleet", "--runtime", "kiri"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(
+            fleet_create_forward_args(&bare),
+            Some(vec![
+                "cluster".into(),
+                "create".into(),
+                "prod".into(),
+                "--runtime".into(),
+                "kiri".into(),
+            ])
+        );
+
+        let with_url: Vec<String> = ["prod", "--fleet", "https://10.0.0.5:8443", "--runtime", "kiri"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(
+            fleet_create_forward_args(&with_url),
+            Some(vec![
+                "cluster".into(),
+                "create".into(),
+                "prod".into(),
+                "--fleet".into(),
+                "https://10.0.0.5:8443".into(),
+                "--runtime".into(),
+                "kiri".into(),
+            ])
+        );
+
+        let local: Vec<String> = ["demo", "--nodes", "2"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(fleet_create_forward_args(&local), None);
     }
 }

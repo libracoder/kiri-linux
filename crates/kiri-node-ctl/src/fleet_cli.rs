@@ -1124,7 +1124,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .map(|l| format!(" --labels {l}"))
                 .unwrap_or_default();
             let cmd = format!(
-                "curl -fsSL https://runkiri.com/kiri-linux/install.sh | sudo sh -s -- disk {disk} --fleet {} --ca-fp {} --join {}{labels_flag}",
+                "curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk {disk} --fleet {} --ca-fp {} --join {}{labels_flag}",
                 ov.controller_url, ov.ca_fingerprint, created.token
             );
             if json {
@@ -1147,6 +1147,34 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ["config", "apply", id, file] => {
             let raw = fs::read_to_string(file).map_err(|e| format!("failed to read {file}: {e}"))?;
             NodeConfig::parse_toml(&raw).map_err(|e| format!("{file}: {e}"))?;
+            if a.flag("--dry-run") {
+                let r = client.post(
+                    &format!("machines/{}/config/diff", encode_segment(id)),
+                    &serde_json::json!({ "config_toml": raw }),
+                )?;
+                if json {
+                    return print_json_body(&r);
+                }
+                let v: serde_json::Value = r.json()?;
+                let hostname = v["hostname"].as_str().unwrap_or(id);
+                let items = v["diff"]["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let reboot = v["diff"]["reboot_required"].as_bool().unwrap_or(false);
+                println!("Dry-run config diff for {id} ({hostname}, no changes pushed):");
+                if items.is_empty() {
+                    println!("  (no changes)");
+                } else {
+                    for item in items {
+                        let op = item["op"].as_str().unwrap_or("change");
+                        let path = item["path"].as_str().unwrap_or("");
+                        let detail = item["detail"].as_str().unwrap_or("");
+                        println!("  [{op}] {path}: {detail}");
+                    }
+                    if reboot {
+                        println!("  note: reboot required");
+                    }
+                }
+                return Ok(());
+            }
             let r = client.post(&format!("machines/{}/config", encode_segment(id)), &serde_json::json!({ "config_toml": raw }))?;
             if json {
                 return print_json_body(&r);

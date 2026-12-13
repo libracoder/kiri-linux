@@ -1,7 +1,7 @@
 //! Persistent atomic Fleet State Manager (`FleetStore`) backed by `<data-dir>/fleet-state.json`
 //! and an fsynced append-only `<data-dir>/audit.log`.
 
-use kiri_node_config::{InterfaceConfig, KubernetesWorkload, NodeConfig, NodeMeta, SCHEMA_V1};
+use kiri_node_config::{ConfigDiff, InterfaceConfig, KubernetesWorkload, NodeConfig, NodeMeta, SCHEMA_V1};
 use kiri_node_proto::fleet::{
     AuditEvent, ClusterRole, ClusterRollout, CreateClusterRequest, CreateTokenRequest,
     CreateTokenResponse, CreateUserRequest, CreateUserResponse, ExportKiriConfigResponse,
@@ -1674,6 +1674,36 @@ impl FleetStore {
         self.persist_locked(&data)
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
         Ok(machine)
+    }
+
+    pub fn diff_machine_config(
+        &self,
+        id: &str,
+        config_toml: &str,
+    ) -> Result<(String, u64, ConfigDiff), (u16, String)> {
+        let desired = NodeConfig::parse_toml(config_toml)
+            .map_err(|e| (400, format!("invalid node config TOML: {e}")))?;
+        let data = self.lock_state();
+        let Some(stored) = data.machines.get(id) else {
+            return Err((404, format!("machine '{id}' not found")));
+        };
+        if stored.machine.state == MachineState::Revoked {
+            return Err((409, "cannot diff config for a revoked machine".into()));
+        }
+        let baseline = stored.desired_config.clone().unwrap_or_else(|| NodeConfig {
+            schema: SCHEMA_V1.to_string(),
+            node: NodeMeta {
+                hostname: stored.machine.hostname.clone(),
+                image: stored.machine.os_image.clone(),
+                rollback_timeout_secs: 90,
+            },
+            fleet: Default::default(),
+            network: Default::default(),
+            workloads: Default::default(),
+            debug: Default::default(),
+        });
+        let diff = baseline.diff(&desired);
+        Ok((stored.machine.hostname.clone(), stored.machine.desired_fleet_rev, diff))
     }
 
     pub fn push_machine_config(
@@ -3821,6 +3851,13 @@ image = "Kiri Linux 0.2.0"
 [network.interfaces.eth0]
 dhcp = true
 "#;
+        // Dry-run diff must validate and return semantic diff without mutating revision or desired config.
+        let (diff_host, diff_rev, diff) = startup.store.diff_machine_config("km-a", valid_toml).unwrap();
+        assert_eq!(diff_host, "node-a");
+        assert_eq!(diff_rev, 0);
+        assert!(!diff.is_empty());
+        assert_eq!(startup.store.get_machine("km-a").unwrap().desired_fleet_rev, 0);
+
         let updated = startup.store.push_machine_config("km-a", valid_toml, "test-admin").unwrap();
         assert_eq!(updated.desired_fleet_rev, 1);
 
