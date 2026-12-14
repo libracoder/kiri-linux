@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Install &amp; Images · Kiri Linux</title>
-  <meta name="description" content="Install Kiri Linux anywhere: zero-QEMU local clusters on Mac/Linux, Hetzner/cloud Rescue Mode disk flash, 118 MiB hybrid BIOS+UEFI ISO, Proxmox/KVM raw GPT, and kernel boot flags.">
+  <meta name="description" content="Install Kiri Linux anywhere: zero-QEMU local clusters on Mac/Linux, Hetzner/cloud Rescue Mode disk flash, 104.5 MiB hybrid BIOS+UEFI ISO, Proxmox/KVM raw GPT, and kernel boot flags.">
   <link rel="canonical" href="https://os.runkiri.com/install/">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/site.css?v=4">
+  <link rel="stylesheet" href="/site.css?v=8">
   <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
 </head>
 <body>
@@ -24,7 +24,7 @@
         <span class="ver">v0.2.0-beta.3</span>
       </a>
 
-      <nav class="menu" aria-label="Main">
+      <nav class="menu" id="main-menu" aria-label="Main">
         <a href="/install/" aria-current="page">Install</a>
         <a href="/kubernetes/">Kubernetes</a>
         <a href="/fleet/">Fleet</a>
@@ -44,8 +44,8 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.43-2.7 5.41-5.27 5.69.42.36.79 1.07.79 2.16 0 1.56-.01 2.82-.01 3.2 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
           <span>GitHub</span>
         </a>
-        <a class="btn btn-p" href="/install/">Install</a>
-        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-expanded="false">
+        <a class="btn btn-p" href="/install/#picker">Install</a>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-controls="main-menu" aria-expanded="false">
           <svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
         </button>
       </div>
@@ -56,8 +56,14 @@
     <section class="phero">
       <div class="wrap">
         <p class="crumb"><a href="/">Kiri Linux</a><span>/</span>Install &amp; Images</p>
-        <h1 class="d1">One image for every machine.</h1>
-        <p class="lead">Zero baked-in keys. Boot with Fleet enrollment or pre-seeded mTLS credentials.</p>
+        <h1 class="d1">Install Kiri Linux.</h1>
+        <p class="lead">Try a local cluster, flash a server or boot a VM. Images contain no private keys. Enroll with Fleet or supply your own mTLS credentials.</p>
+        <nav class="jumps" aria-label="On this page">
+          <a href="#picker">Installer</a>
+          <a href="#artifacts">Images &amp; sizes</a>
+          <a href="#cmdline">Boot flags</a>
+          <a href="#hud">Console</a>
+        </nav>
       </div>
     </section>
 
@@ -65,28 +71,22 @@
       <div class="wrap">
         <div class="head">
           <p class="eyebrow"><b>Installer</b></p>
-          <h2 class="d2">Choose your target environment.</h2>
+          <h2 class="d2">Choose an install target.</h2>
           <p class="lead"><code>install.sh</code> verifies downloaded release artifacts against <code>SHA256SUMS</code> before installation. It falls back to GitHub Releases when the CDN checksum list is unavailable.</p>
         </div>
 
-        <div class="kl-inst-grid">
-          <div class="kl-split" id="kl-installer">
-            <div class="kl-rail" id="kl-rail" role="tablist" aria-label="Kiri Linux install targets"></div>
-            <div class="kl-pane">
-              <div class="kl-it-head">
-                <div class="kl-dock-title">
-                  <span class="kl-dock-ic" id="kl-dock-ic"></span>
-                  <span id="kl-dock-title">Local Cluster</span>
-                  <small id="kl-dock-badge">5s · Zero QEMU</small>
-                </div>
-                <button class="kl-it-cp" type="button" id="kl-copy">Copy commands</button>
-              </div>
-              <div class="kl-it-note" id="kl-note"></div>
-              <pre id="kl-pre"></pre>
-              <div class="kl-it-foot">
-                <span id="kl-foot-left">v0.2.0-beta.3 · SHA-256 verified · POSIX sh</span>
-                <span><a href="/install.sh">View install.sh</a> · <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.3">GitHub Release</a></span>
-              </div>
+        <div class="kl-split" id="kl-installer">
+          <div class="kl-rail" id="kl-rail" role="tablist" aria-label="Install target"></div>
+          <div class="kl-pane" id="kl-panel">
+            <div class="kl-it-head">
+              <h3 id="kl-dock-title">Local cluster</h3>
+              <span id="kl-dock-badge">macOS &amp; Linux</span>
+            </div>
+            <p id="kl-note"></p>
+            <div id="kl-pre"><noscript>Enable JavaScript for interactive commands or <a href="https://docs.runkiri.com/kiri-linux/quick-start/">open the quick start</a>.</noscript></div>
+            <div class="kl-it-foot">
+              <span id="kl-foot-left">v0.2.0-beta.3 · POSIX sh</span>
+              <span><a href="/install.sh">View install.sh</a> · <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.3">GitHub Release</a></span>
             </div>
           </div>
         </div>
@@ -97,7 +97,7 @@
       <div class="wrap">
         <div class="head">
           <p class="eyebrow"><b>Artifacts</b></p>
-          <h2 class="d2">Exact images, binaries, and sizes.</h2>
+          <h2 class="d2">Release files for v0.2.0-beta.3.</h2>
           <p class="lead">Linux binaries are static musl builds alongside native macOS binaries. Release archives and disk images are listed in <code>SHA256SUMS</code> on GitHub Releases.</p>
         </div>
 
@@ -164,7 +164,7 @@
       <div class="wrap">
         <div class="head">
           <p class="eyebrow"><b>Boot flags</b></p>
-          <h2 class="d2">Control first boot directly from the kernel command line.</h2>
+          <h2 class="d2">Set the first boot options.</h2>
           <p class="lead"><code>install.sh disk /dev/sda</code> injects these flags into GRUB automatically, or you can append them at PXE/IPMI boot time on <code>v0.2.0-beta.3</code> images.</p>
         </div>
 
@@ -195,8 +195,9 @@
       <div class="wrap two">
         <div>
           <p class="eyebrow"><b>Console HUD</b></p>
-          <h2 class="d2">What appears on screen when a server boots.</h2>
-          <p class="lead" style="margin-top:12px">Instead of a <code>login:</code> prompt, the VGA console (<code>/dev/tty0</code>) displays a live Console HUD while serial output (<code>ttyS0</code>) prints boot logs. Pending nodes show their deterministic <code>XXX-XXX</code> pairing code; approved nodes show their WireGuard mesh IP and peer count.</p>
+          <h2 class="d2">Read the boot console.</h2>
+          <p class="lead" style="margin-top:12px">The VGA console (<code>/dev/tty0</code>) shows a status display instead of a login prompt. Boot logs go to <code>ttyS0</code>.</p>
+          <p class="body">Look for the <code>XXX-XXX</code> pairing code. After approval, the screen shows the WireGuard mesh IP and peer count.</p>
           <div class="acts" style="margin-top:22px">
             <a class="btn btn-p" href="/fleet/">Next: Kiri Fleet &amp; pairing</a>
             <a class="btn" href="/kubernetes/">Next: Kubernetes &amp; CRI</a>
@@ -237,7 +238,7 @@
     </div>
   </footer>
 
-  <script src="/art.js?v=5" defer></script>
-  <script src="/site.js?v=7" defer></script>
+  <script src="/art.js?v=8" defer></script>
+  <script src="/site.js?v=8" defer></script>
 </body>
 </html>

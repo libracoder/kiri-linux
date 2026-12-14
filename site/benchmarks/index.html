@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmarks &amp; Conformance · Kiri Linux</title>
-  <meta name="description" content="Measured results on real Hetzner Cloud servers: 108/108 executed critest v1.37.0 specs, 3-node HA Kubernetes over WireGuard, canary A/B OS upgrades, 10-node 800-container scale test, and 309 Linux CI tests.">
+  <meta name="description" content="Measured results on real Hetzner Cloud servers: 108/108 executed critest v1.37.0 specs (34/142 skipped), 3-node HA Kubernetes over WireGuard, canary A/B OS upgrades, 10-node 800-container scale test, and 310 Linux CI tests.">
   <link rel="canonical" href="https://os.runkiri.com/benchmarks/">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/site.css?v=4">
+  <link rel="stylesheet" href="/site.css?v=8">
   <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
 </head>
 <body>
@@ -24,7 +24,7 @@
         <span class="ver">v0.2.0-beta.3</span>
       </a>
 
-      <nav class="menu" aria-label="Main">
+      <nav class="menu" id="main-menu" aria-label="Main">
         <a href="/install/">Install</a>
         <a href="/kubernetes/">Kubernetes</a>
         <a href="/fleet/">Fleet</a>
@@ -44,8 +44,8 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.43-2.7 5.41-5.27 5.69.42.36.79 1.07.79 2.16 0 1.56-.01 2.82-.01 3.2 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
           <span>GitHub</span>
         </a>
-        <a class="btn btn-p" href="/install/">Install</a>
-        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-expanded="false">
+        <a class="btn btn-p" href="/install/#picker">Install</a>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-controls="main-menu" aria-expanded="false">
           <svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
         </button>
       </div>
@@ -56,8 +56,14 @@
     <section class="phero">
       <div class="wrap">
         <p class="crumb"><a href="/">Kiri Linux</a><span>/</span>Benchmarks &amp; Conformance</p>
-        <h1 class="d1">Measured on real cloud servers.</h1>
-        <p class="lead">Live Hetzner E2E, 108/108 executed <code>critest</code> specs, 800-pod scale test, and 310 CI tests.</p>
+        <h1 class="d1">What the tests show.</h1>
+        <p class="lead">Kiri CRI passed 108/108 executed critest specs (34/142 skipped). See the historical Hetzner run, the separate 800-pod scale test and 310 Linux CI tests.</p>
+        <nav class="jumps" aria-label="On this page">
+          <a href="#hetzner">Hetzner results</a>
+          <a href="#scale">Scale test</a>
+          <a href="#footprint">Image sizes</a>
+          <a href="#tests">CI tests</a>
+        </nav>
       </div>
     </section>
 
@@ -65,8 +71,9 @@
       <div class="wrap">
         <div class="head">
           <p class="eyebrow"><b>Hetzner E2E</b></p>
-          <h2 class="d2">Full production lifecycle verified end to end.</h2>
-          <p class="lead">Provisioned 1 Linux Fleet controller, 3 HA control planes (<code>cx33</code>), and 1 standalone CRI node (<code>cx23</code>) via Rescue Mode disk flashing, verified each lifecycle stage on <code>v0.2.0-beta.1</code>, and tore down cleanly. (Note: the harness script has not yet been updated to the flat <code>beta.2</code> CLI.)</p>
+          <h2 class="d2">From rescue mode to a rolling upgrade.</h2>
+          <p class="lead">This <code>v0.2.0-beta.1</code> run used one Linux Fleet controller, three HA control-plane nodes (<code>cx33</code>) and one standalone CRI node (<code>cx23</code>). The test flashed servers in rescue mode and tore them down after verification.</p>
+          <p class="note">The harness predates the flat <code>beta.2</code> CLI.</p>
         </div>
 
         <div class="tbl-wrap">
@@ -116,7 +123,8 @@
         </div>
 
         <div class="callout" style="margin-top:20px">
-          <strong>Honest conformance scope:</strong> Kiri CRI passed <strong>108</strong> executed <code>critest v1.37.0</code> specs (0 failed); <strong>34 of 142</strong> were skipped, including project-defined seccomp exclusions. This is not full Kubernetes conformance certification. For Kubernetes conformance, the historical beta.1 Hetzner run executed 14 focused <code>hydrophone v0.8.0</code> specs via <code>--quick-conformance</code>; the full ~400-spec suite (the harness default) has not been run yet and is listed on the v1.0 roadmap.
+          <p><strong>CRI coverage:</strong> Kiri CRI passed <strong>108</strong> executed <code>critest v1.37.0</code> specs (0 failed); <strong>34 of 142</strong> were skipped, including project-defined seccomp exclusions. </p>
+          <p><strong>Not Kubernetes certification:</strong> The historical beta.1 Hetzner run executed 14 focused <code>hydrophone v0.8.0</code> specs via <code>--quick-conformance</code>; the full ~400-spec suite (the harness default) has not been run yet and is listed on the v1.0 roadmap.</p>
         </div>
       </div>
     </section>
@@ -125,8 +133,9 @@
       <div class="wrap two">
         <div>
           <p class="eyebrow"><b>Scale test</b></p>
-          <h2 class="d2">10 nodes, 45 WireGuard tunnels, 800 pods in 79.6 seconds.</h2>
-          <p class="lead" style="margin-top:12px">Executed via <code>scripts/benchmark-10node-800.py</code> on 10 QEMU ARM64 Kiri Linux VMs (1 control plane + 9 workers) wired into a 45-tunnel full-mesh WireGuard network, scheduling 800 real <code>busybox:1.36</code> pods (80 pods/node) on <code>kiri://0.0.0</code>. Phases are measured separately: <code>3.6s</code> for enrollment, <code>17.2s</code> for cluster readiness, and <code>79.6s</code> from deployment start to 800/800 Running.</p>
+          <h2 class="d2">800 pods running in 79.6 seconds.</h2>
+          <p class="lead" style="margin-top:12px">The scale test ran 80 <code>busybox:1.36</code> pods per node on 10 QEMU ARM64 VMs. One control plane and nine workers used <code>kiri://0.0.0</code> and 45 WireGuard tunnels.</p>
+          <p class="body"><code>scripts/benchmark-10node-800.py</code> measures each phase separately. The 79.6 seconds start at deployment, after enrollment and cluster readiness.</p>
           <div class="stats" style="margin-top:22px; grid-template-columns: repeat(2, minmax(0, 1fr))">
             <div><b>3.6s</b><span>10/10 zero-PKI cold boot &amp; Fleet join</span></div>
             <div><b>17.2s</b><span>10/10 Ready over 45 WireGuard tunnels</span></div>
@@ -137,7 +146,7 @@
 
         <figure class="term">
           <div class="term-h"><div class="dots"><i></i><i></i><i></i><span>10-node / 800-container rollout progression</span></div></div>
-          <pre>================ KIRI LINUX 10-NODE / 800-CONTAINER SCORECARD ================
+          <pre>KIRI LINUX · 10 NODES / 800 CONTAINERS
 Cold Boot + Fleet Join : 10/10 approved in 3.6s
 WireGuard + k3s Ready  : 10/10 Ready (kiri://0.0.0) in 17.2s
 Containers Running     : 800/800 in 79.6s (10.1 containers/sec)
@@ -158,21 +167,21 @@ T+79.6s  : <span class="g">800 / 800 Running (0 failed)</span></pre>
       <div class="wrap two">
         <div>
           <p class="eyebrow"><b>Footprint</b></p>
-          <h2 class="d2">Small static Rust binaries and compact OS images.</h2>
-          <p class="lead" style="margin-top:12px">Exact published sizes from GitHub Release <code>v0.2.0-beta.3</code>. The complete all-in-one A/B OS upgrade bundle (Linux kernel, <code>zstd -19</code> initramfs, Kiri CRI, all 6 CNI plugins, <code>mkfs.vfat</code>/<code>mkfs.ext4</code>, and <code>k3s</code>, zero features removed) is <code>89.4 MiB</code>.</p>
+          <h2 class="d2">Release sizes for v0.2.0-beta.3.</h2>
+          <p class="lead" style="margin-top:12px">The 89.4 MiB A/B bundle includes the Linux kernel, <code>zstd -19</code> initramfs, Kiri CRI, six CNI plugins, <code>mkfs.vfat</code>, <code>mkfs.ext4</code> and <code>k3s</code>.</p>
           <div class="bars" style="margin-top:20px">
-            <div class="bar-row"><span><code>kiri-fleetd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:1.5%"></div></div><span class="bar-val">1.4 MiB</span></div>
-            <div class="bar-row"><span><code>kirictl</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:1.8%"></div></div><span class="bar-val">1.5 MiB</span></div>
-            <div class="bar-row"><span><code>kiri-initd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:2.5%"></div></div><span class="bar-val">2.1 MiB</span></div>
+            <div class="bar-row"><span><code>kiri-fleetd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:0.58%"></div></div><span class="bar-val">1.4 MiB</span></div>
+            <div class="bar-row"><span><code>kirictl</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:0.62%"></div></div><span class="bar-val">1.5 MiB</span></div>
+            <div class="bar-row"><span><code>kiri-initd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:0.87%"></div></div><span class="bar-val">2.1 MiB</span></div>
             <div class="bar-row"><span>A/B OS upgrade bundle</span><div class="bar-track"><div class="bar-fill" style="width:36.9%"></div></div><span class="bar-val">89.4 MiB</span></div>
             <div class="bar-row"><span>Hybrid BIOS+UEFI ISO</span><div class="bar-track"><div class="bar-fill" style="width:43.1%"></div></div><span class="bar-val">104.5 MiB</span></div>
             <div class="bar-row"><span>Cloud raw GPT (.raw.gz)</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-val">242.2 MiB</span></div>
           </div>
         </div>
 
-        <div>
+        <div id="tests">
           <p class="eyebrow"><b>Test suite</b></p>
-          <h2 class="d2">Zero warnings across all 5 workspace crates.</h2>
+          <h2 class="d2">Five crates, zero Clippy warnings.</h2>
           <p class="lead" style="margin-top:12px"><code>310</code> tests pass on Linux <code>amd64</code> CI (<code>308</code> on macOS due to Linux-only platform-gated tests) and <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code> passes cleanly.</p>
           <div class="tbl-wrap" style="margin-top:20px">
             <table>
@@ -206,7 +215,7 @@ T+79.6s  : <span class="g">800 / 800 Running (0 failed)</span></pre>
     </div>
   </footer>
 
-  <script src="/art.js?v=5" defer></script>
-  <script src="/site.js?v=5" defer></script>
+  <script src="/art.js?v=8" defer></script>
+  <script src="/site.js?v=8" defer></script>
 </body>
 </html>
