@@ -294,4 +294,125 @@
   if (resetBtn) {
     resetBtn.addEventListener("click", function () { setApproved(false); });
   }
+
+  // Declarative kiri.node/v1 config switcher
+  var specBar = document.getElementById("spec-tabs");
+  var specPre = document.getElementById("spec-pre");
+  var specFile = document.getElementById("spec-file");
+  var specCopy = document.getElementById("spec-copy");
+  if (specBar && specPre) {
+    var SPECS = {
+      ha: {
+        file: "KIRI_STATE/state/node.toml · 3-node HA Kubernetes on Kiri CRI",
+        raw: 'schema = "kiri.node/v1"\n\n[node]\nhostname = "cp-eu-01"\nimage = "Kiri Linux 0.2.0"\n\n# Supervise Kiri CRI in its own leaf cgroup (/run/kiri/cri.sock)\n[workloads.runtime]\nengine = "kiri"\ndocker_api = false\n\n# 3-node embedded etcd bound to WireGuard wg0 (100.88.0.x)\n[workloads.kubernetes]\nenabled = true\nrole = "control-plane"\nha = true\n\n[debug]\nbreak_glass_enabled = true',
+        html: '<span class="k-hl">schema</span> = "kiri.node/v1"\n\n<span class="k-hl">[node]</span>\nhostname = "cp-eu-01"\nimage = "Kiri Linux 0.2.0"\n\n<span class="c"># Supervise Kiri CRI in its own leaf cgroup (/run/kiri/cri.sock)</span>\n<span class="k-hl">[workloads.runtime]</span>\nengine = <span class="g">"kiri"</span>\ndocker_api = false\n\n<span class="c"># 3-node embedded etcd bound to WireGuard wg0 (100.88.0.x)</span>\n<span class="k-hl">[workloads.kubernetes]</span>\nenabled = <span class="g">true</span>\nrole = <span class="g">"control-plane"</span>\nha = <span class="g">true</span>\n\n<span class="k-hl">[debug]</span>\nbreak_glass_enabled = true'
+      },
+      standalone: {
+        file: "KIRI_STATE/state/node.toml · Standalone Containers & Inference Host",
+        raw: 'schema = "kiri.node/v1"\n\n[node]\nhostname = "ai-infer-01"\nimage = "Kiri Linux 0.2.0"\n\n# Expose /run/kiri/docker.sock (API 1.47) + /run/kiri/cri.sock\n[workloads.runtime]\nengine = "kiri"\ndocker_api = true\n\n# Zero kubelet, zero etcd; standalone CNI bridge 10.88.0.0/16\n[workloads.kubernetes]\nenabled = false\n\n[debug]\nbreak_glass_enabled = true',
+        html: '<span class="k-hl">schema</span> = "kiri.node/v1"\n\n<span class="k-hl">[node]</span>\nhostname = "ai-infer-01"\nimage = "Kiri Linux 0.2.0"\n\n<span class="c"># Expose /run/kiri/docker.sock (API 1.47) + /run/kiri/cri.sock</span>\n<span class="k-hl">[workloads.runtime]</span>\nengine = <span class="g">"kiri"</span>\ndocker_api = <span class="g">true</span>\n\n<span class="c"># Zero kubelet, zero etcd; standalone CNI bridge 10.88.0.0/16</span>\n<span class="k-hl">[workloads.kubernetes]</span>\nenabled = <span class="k-del">false</span>\n\n<span class="k-hl">[debug]</span>\nbreak_glass_enabled = true'
+      },
+      diff: {
+        file: "kirictl apply --dry-run · Non-mutating diff + lockdown",
+        raw: 'kirictl apply -f node-lockdown.toml -n km-1e928e1ea5af --dry-run',
+        html: '<span class="p">$</span> kirictl apply -f node-lockdown.toml -n km-1e928e1ea5af --dry-run\n<span class="c">--- current (KIRI_STATE/state/node.toml · secrets redacted)</span>\n<span class="c">+++ desired (node-lockdown.toml)</span>\n  [workloads.runtime]\n  engine = "kiri"\n  [debug]\n<span class="k-del">- break_glass_enabled = true</span>\n<span class="k-add">+ break_glass_enabled = false</span>\n\n<span class="g">dry-run ok:</span> 1 key changed · reboot_required = false · no state mutated'
+      }
+    };
+    var specRaw = SPECS.ha.raw;
+    var specBtns = Array.from(specBar.querySelectorAll("[data-spec-tab]"));
+    function showSpec(key) {
+      var item = SPECS[key] || SPECS.ha;
+      specRaw = item.raw;
+      if (specFile) specFile.textContent = item.file;
+      specPre.innerHTML = item.html;
+      specBtns.forEach(function (b) {
+        var on = b.dataset.specTab === key;
+        b.setAttribute("aria-selected", String(on));
+        b.tabIndex = on ? 0 : -1;
+      });
+    }
+    specBtns.forEach(function (b) {
+      b.addEventListener("click", function () { showSpec(b.dataset.specTab); });
+    });
+    enableTabs(specBar, specBtns, [specPre]);
+    if (specCopy) {
+      specCopy.addEventListener("click", async function () {
+        var old = specCopy.textContent;
+        specCopy.disabled = true;
+        try {
+          await navigator.clipboard.writeText(specRaw);
+          specCopy.textContent = "Copied";
+        } catch {
+          specCopy.textContent = "Copy failed";
+        }
+        setTimeout(function () { specCopy.textContent = old; specCopy.disabled = false; }, 1400);
+      });
+    }
+    showSpec("ha");
+  }
+
+  // Interactive A/B Upgrade & GRUB Watchdog state machine
+  var abBar = document.getElementById("ab-steps");
+  var abPre = document.getElementById("ab-pre");
+  var abStatus = document.getElementById("ab-status");
+  var abFailBtn = document.getElementById("ab-sim-fail");
+  if (abBar && abPre) {
+    var AB_STATES = {
+      stage: {
+        status: "Slot A committed · verifying 89.4 MiB bundle SHA-256",
+        fail: false,
+        html: '<span class="c"># 1. kiri-initd streams bundle.tar.gz to KIRI_BOOT/staging/</span>\n<span class="k-hl">[kiri-initd]</span> sha256 verified: <span class="g">f35b7d47cea46d3f...</span> (89.4 MiB)\n<span class="k-hl">[kiri-initd]</span> archive guard: 0 symlinks, 0 device nodes, kernel+initramfs ok\n\n<span class="c"># KIRI_BOOT/boot.json (unchanged until unpack completes)</span>\n{\n  "committed_slot": <span class="g">"a"</span>,\n  "trial_slot": null,\n  "active_version": "Kiri Linux 0.2.0-beta.2"\n}'
+      },
+      swap: {
+        status: "Slot B unpacked · GRUB armed with set fallback=\"1\"",
+        fail: false,
+        html: '<span class="c"># 2. Atomic directory swap: slot-b.new -> slot-b, persist boot.json first</span>\n<span class="k-hl">[kiri-initd]</span> wrote KIRI_BOOT/boot.json (trial_slot="b", max_attempts=1)\n<span class="k-hl">[kiri-initd]</span> wrote EFI/BOOT/grub.cfg &amp; boot/grub/grub.cfg\n\n<span class="c"># GRUB boot order (default=0 tries Slot B; fallback=1 reverts to Slot A)</span>\nset default="0"\n<span class="k-add">set fallback="1"</span>\nmenuentry "Kiri Linux Slot B (trial)" { linux /kiri/slot-b/vmlinuz kiri.slot=b }\nmenuentry "Kiri Linux Slot A (safe)"  { linux /kiri/slot-a/vmlinuz kiri.slot=a }'
+      },
+      drain: {
+        status: "Canary max_unavailable=1 · Kubernetes cordon + drain",
+        fail: false,
+        html: '<span class="c"># 3. Fleet advances one node at a time (control plane first)</span>\n<span class="k-hl">[kiri-initd]</span> writing KIRI_STATE/fleet/drained-for-upgrade\n<span class="k-hl">[kiri-initd]</span> kubectl cordon cp-eu-02 &amp;&amp; drain (preserving HA etcd quorum)\n<span class="k-hl">[kiri-initd]</span> syncfs(KIRI_BOOT, KIRI_STATE) -> reboot(LINUX_REBOOT_CMD_RESTART)\n\n<span class="c"># KIRI_BOOT/boot.json</span>\n{\n  "committed_slot": "a",\n  "trial_slot": <span class="k-hl">"b"</span>,\n  "boot_attempts": 1\n}'
+      },
+      verify: {
+        status: "Trial boot in Slot B · 90s watchdog running",
+        fail: false,
+        html: '<span class="c"># 4. Booted kernel cmdline: kiri.slot=b · watchdog verifies health</span>\n<span class="k-hl">[kiri-initd]</span> /etc/kiri/os-version = <span class="g">0.2.0-beta.3</span> (matches Slot B)\n<span class="k-hl">[kiri-initd]</span> mTLS :7443 ready · wg0 mesh peers synced · Kiri CRI healthy\n<span class="k-hl">[kiri-initd]</span> k3s Ready -> uncordoning cp-eu-02 (spec.unschedulable=false)\n<span class="k-hl">[watchdog]</span>   trial health checks passed in 14.2s (deadline 90s)'
+      },
+      commit: {
+        status: "Slot B committed · Fleet advances to next canary node",
+        fail: false,
+        html: '<span class="c"># 5. Trial confirmed; Slot B becomes the new committed baseline</span>\n<span class="k-add">[kiri-initd]</span> confirm_trial idempotent ack -> KIRI_BOOT/boot.json committed\n<span class="k-add">[kiri-fleetd]</span> cp-eu-02 complete (3/3 Ready); advancing rollout wave\n\n<span class="c"># KIRI_BOOT/boot.json</span>\n{\n  "committed_slot": <span class="g">"b"</span>,\n  "trial_slot": null,\n  "active_version": "Kiri Linux 0.2.0-beta.3"\n}'
+      },
+      rollback: {
+        status: "Simulated boot failure -> GRUB auto-reverted to Slot A",
+        fail: true,
+        html: '<span class="k-del">[watchdog]</span>   Slot B failed to reach healthy state before 90s deadline\n<span class="k-del">[GRUB]</span>       boot attempt exhausted -> triggering set fallback="1" (Slot A)\n<span class="k-hl">[kiri-initd]</span> booted kiri.slot=a while trial_slot="b" was pending\n<span class="k-add">[kiri-initd]</span> restored GRUB default to Slot A; wrote KIRI_STATE/fleet/failed-upgrade\n<span class="k-add">[kiri-fleetd]</span> rollout paused automatically (max_unavailable=1 preserved; zero SSH needed)'
+      }
+    };
+    var abBtns = Array.from(abBar.querySelectorAll("[data-ab-step]"));
+    function showAb(key) {
+      var s = AB_STATES[key] || AB_STATES.stage;
+      abPre.innerHTML = s.html;
+      if (abStatus) {
+        abStatus.textContent = s.status;
+        abStatus.classList.toggle("fail", Boolean(s.fail));
+      }
+      abBtns.forEach(function (b) {
+        var on = b.dataset.abStep === key;
+        b.setAttribute("aria-selected", String(on));
+        b.tabIndex = on ? 0 : -1;
+      });
+      if (abFailBtn) {
+        abFailBtn.setAttribute("aria-selected", String(key === "rollback"));
+      }
+    }
+    abBtns.forEach(function (b) {
+      b.addEventListener("click", function () { showAb(b.dataset.abStep); });
+    });
+    if (abFailBtn) {
+      abFailBtn.addEventListener("click", function () { showAb("rollback"); });
+    }
+    enableTabs(abBar, abBtns, [abPre]);
+    showAb("stage");
+  }
 })();
