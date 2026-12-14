@@ -28,15 +28,15 @@ code,.mono{font-family:var(--f-mono);font-size:12.5px}
 .btn-d{color:var(--bad);border-color:#5a2c27}
 .btn svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.6}
 .app{display:grid;grid-template-columns:260px minmax(0,1fr);min-height:100vh;width:100%}
-.side{position:sticky;top:0;height:100vh;overflow-y:auto;border-right:1px solid var(--line);background:var(--bg-alt);padding:16px 12px;display:flex;flex-direction:column;gap:2px}
-.brand{display:flex;align-items:center;gap:10px;padding:4px 8px 16px;color:var(--ink);font-weight:600;font-size:14px}
+.side{position:sticky;top:0;height:100vh;overflow-y:auto;border-right:1px solid var(--line);background:var(--bg-alt);padding:16px 0;display:flex;flex-direction:column;gap:0}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 16px 16px;color:var(--ink);font-weight:600;font-size:14px}
 .brand svg{width:24px;height:24px;flex:none}
 .brand small{display:block;font:400 10px/1.2 var(--f-mono);letter-spacing:.06em;color:var(--muted);text-transform:uppercase;margin-top:2px}
-.side .grp{font:500 10px/1 var(--f-mono);letter-spacing:.09em;text-transform:uppercase;color:var(--muted);padding:14px 10px 6px}
-.side button{display:flex;align-items:center;gap:10px;width:100%;text-align:left;border:1px solid transparent;background:transparent;color:var(--text-2);padding:7px 10px;border-radius:var(--r);font-size:13px;white-space:nowrap}
+.side .grp{font:500 10px/1 var(--f-mono);letter-spacing:.09em;text-transform:uppercase;color:var(--muted);padding:14px 16px 6px}
+.side button{display:flex;align-items:center;gap:10px;width:100%;text-align:left;border:0;background:transparent;color:var(--text-2);padding:9px 16px;border-radius:0;font-size:13px;white-space:nowrap}
 .side button svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.55;flex:none;color:var(--muted)}
 .side button:hover{background:var(--surface);color:var(--ink)}
-.side button.on{background:var(--surface-2);color:var(--ink);border-color:var(--line-strong);box-shadow:inset 2px 0 0 var(--ember)}
+.side button.on{background:var(--surface-2);color:var(--ink);box-shadow:inset 3px 0 0 var(--ember),inset 0 1px 0 var(--line),inset 0 -1px 0 var(--line)}
 .side button.on svg{color:var(--ember)}
 .side .n{margin-left:auto;font:600 10.5px/1 var(--f-mono);padding:3px 6px;border-radius:4px;background:var(--warn-wash);color:var(--warn);font-variant-numeric:tabular-nums}
 .side .n.dim{background:var(--surface);border:1px solid var(--line);color:var(--muted)}
