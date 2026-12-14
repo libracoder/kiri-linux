@@ -22,6 +22,58 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 const CONSOLE_HTML: &str = include_str!("../assets/fleet-console.html");
 
+/// Edition and enabled modules reported by `GET /api/v1/capabilities`.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct FleetCapabilities {
+    pub edition: String,
+    pub version: String,
+    pub modules: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license_status: Option<String>,
+}
+
+impl FleetCapabilities {
+    /// Default open-source capabilities for public `kiri-fleetd`.
+    pub fn oss() -> Self {
+        Self {
+            edition: "oss".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            modules: Vec::new(),
+            license_status: None,
+        }
+    }
+}
+
+/// Authenticated `/api/v1/*` request context passed to an external [`FleetExtension`].
+#[derive(Debug)]
+pub struct ExtensionRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub body: &'a [u8],
+    pub principal: &'a Principal,
+}
+
+/// Extension hook allowing an external commercial wrapper crate to mount private
+/// routes and UI without modifying or forking the open-source `kiri-fleetd` codebase.
+pub trait FleetExtension: Send + Sync + 'static {
+    /// Capabilities advertised via `GET /api/v1/capabilities`.
+    fn capabilities(&self) -> FleetCapabilities;
+
+    /// Optional replacement HTML for `/` (falls back to the OSS console when `None`).
+    fn console_html(&self) -> Option<&str> {
+        None
+    }
+
+    /// Optional handler for authenticated `/api/v1/*` routes not matched by OSS `kiri-fleetd`.
+    fn handle_admin_api(
+        &self,
+        _store: &FleetStore,
+        _req: &ExtensionRequest<'_>,
+    ) -> Option<HttpResponse> {
+        None
+    }
+}
+
 #[derive(Debug)]
 struct HttpRequest {
     method: String,
@@ -31,7 +83,7 @@ struct HttpRequest {
 }
 
 #[derive(Debug)]
-struct HttpResponse {
+pub struct HttpResponse {
     status: u16,
     content_type: &'static str,
     extra_headers: Vec<(&'static str, &'static str)>,
@@ -41,7 +93,7 @@ struct HttpResponse {
 }
 
 impl HttpResponse {
-    fn json<T: Serialize>(status: u16, value: &T) -> Self {
+    pub fn json<T: Serialize>(status: u16, value: &T) -> Self {
         let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
         Self {
             status,
@@ -52,7 +104,7 @@ impl HttpResponse {
         }
     }
 
-    fn error(status: u16, message: impl Into<String>) -> Self {
+    pub fn error(status: u16, message: impl Into<String>) -> Self {
         let mut resp = Self::json(status, &serde_json::json!({ "error": message.into() }));
         if status == 401 {
             resp.extra_headers
@@ -61,7 +113,7 @@ impl HttpResponse {
         resp
     }
 
-    fn text(status: u16, content_type: &'static str, text: String) -> Self {
+    pub fn text(status: u16, content_type: &'static str, text: String) -> Self {
         Self {
             status,
             content_type,
@@ -115,11 +167,21 @@ impl HttpResponse {
 
 /// Runs the strict-TLS accept loop on `listener`, spawning one worker thread per connection.
 pub fn serve_tls(listener: TcpListener, store: Arc<FleetStore>) {
+    serve_tls_with_extension(listener, store, None);
+}
+
+/// Runs the strict-TLS accept loop with an optional external [`FleetExtension`].
+pub fn serve_tls_with_extension(
+    listener: TcpListener,
+    store: Arc<FleetStore>,
+    ext: Option<Arc<dyn FleetExtension>>,
+) {
     for incoming in listener.incoming() {
         let Ok(tcp) = incoming else {
             continue;
         };
         let store = Arc::clone(&store);
+        let ext = ext.clone();
         std::thread::spawn(move || {
             let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
             let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
@@ -128,7 +190,7 @@ pub fn serve_tls(listener: TcpListener, store: Arc<FleetStore>) {
                 return;
             };
             let mut tls_stream = StreamOwned::new(conn, tcp);
-            handle_connection(&mut tls_stream, &store, remote_ip);
+            handle_connection_with_extension(&mut tls_stream, &store, remote_ip, ext.as_deref());
             tls_stream.conn.send_close_notify();
             let _ = tls_stream.conn.write_tls(&mut tls_stream.sock);
             let _ = tls_stream.sock.flush();
@@ -138,16 +200,26 @@ pub fn serve_tls(listener: TcpListener, store: Arc<FleetStore>) {
 
 /// Runs an optional plain-HTTP accept loop (ONLY when the operator explicitly passes `--http-listen`).
 pub fn serve_plain_http(listener: TcpListener, store: Arc<FleetStore>) {
+    serve_plain_http_with_extension(listener, store, None);
+}
+
+/// Runs an optional plain-HTTP accept loop with an optional external [`FleetExtension`].
+pub fn serve_plain_http_with_extension(
+    listener: TcpListener,
+    store: Arc<FleetStore>,
+    ext: Option<Arc<dyn FleetExtension>>,
+) {
     for incoming in listener.incoming() {
         let Ok(mut tcp) = incoming else {
             continue;
         };
         let store = Arc::clone(&store);
+        let ext = ext.clone();
         std::thread::spawn(move || {
             let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
             let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
             let remote_ip = tcp.peer_addr().ok().map(|a| a.ip().to_string());
-            handle_connection(&mut tcp, &store, remote_ip);
+            handle_connection_with_extension(&mut tcp, &store, remote_ip, ext.as_deref());
         });
     }
 }
@@ -158,8 +230,18 @@ pub fn handle_connection<S: Read + Write>(
     store: &FleetStore,
     remote_ip: Option<String>,
 ) {
+    handle_connection_with_extension(stream, store, remote_ip, None);
+}
+
+/// Handles a single HTTP/1.1 request/response exchange with an optional [`FleetExtension`].
+pub fn handle_connection_with_extension<S: Read + Write>(
+    stream: &mut S,
+    store: &FleetStore,
+    remote_ip: Option<String>,
+    ext: Option<&dyn FleetExtension>,
+) {
     let response = match read_request(stream) {
-        Ok(Some(req)) => dispatch(store, &req, remote_ip),
+        Ok(Some(req)) => dispatch(store, &req, remote_ip, ext),
         Ok(None) => return,
         Err((status, msg)) => HttpResponse::error(status, msg),
     };
@@ -295,7 +377,12 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn dispatch(store: &FleetStore, req: &HttpRequest, remote_ip: Option<String>) -> HttpResponse {
+fn dispatch(
+    store: &FleetStore,
+    req: &HttpRequest,
+    remote_ip: Option<String>,
+    ext: Option<&dyn FleetExtension>,
+) -> HttpResponse {
     // Public console UI + health check
     if req.path == "/" || req.path == "/index.html" {
         if req.method != "GET" && req.method != "HEAD" {
@@ -305,7 +392,8 @@ fn dispatch(store: &FleetStore, req: &HttpRequest, remote_ip: Option<String>) ->
             serde_json::to_string(store.controller_url()).unwrap_or_else(|_| "\"\"".into());
         let ca_fp_json =
             serde_json::to_string(store.ca_fingerprint()).unwrap_or_else(|_| "\"\"".into());
-        let html = CONSOLE_HTML
+        let template = ext.and_then(|e| e.console_html()).unwrap_or(CONSOLE_HTML);
+        let html = template
             .replace("__KIRI_CONTROLLER_URL__", &controller_json)
             .replace("__KIRI_CA_FINGERPRINT__", &ca_fp_json);
         let mut resp = HttpResponse::text(200, "text/html; charset=utf-8", html);
@@ -361,7 +449,7 @@ fn dispatch(store: &FleetStore, req: &HttpRequest, remote_ip: Option<String>) ->
         let Some(principal) = authenticate(store, req) else {
             return HttpResponse::error(401, "unauthorized: valid Bearer API token required");
         };
-        return dispatch_admin(store, req, rest, &principal);
+        return dispatch_admin(store, req, rest, &principal, ext);
     }
 
     HttpResponse::error(404, "not found")
@@ -392,7 +480,7 @@ fn forbidden(role: TeamRole, needed: &str) -> HttpResponse {
 /// Enforces Team RBAC for `/api/v1/*`: viewers read only, operators operate, admins manage users.
 fn authorize(principal: &Principal, method: &str, segs: &[&str]) -> Result<(), HttpResponse> {
     let role = principal.role;
-    if segs.first() == Some(&"whoami") && method == "GET" {
+    if matches!(segs.first(), Some(&"whoami" | &"capabilities")) && method == "GET" {
         return Ok(());
     }
     if segs.first() == Some(&"users") {
@@ -472,6 +560,7 @@ fn dispatch_admin(
     req: &HttpRequest,
     rest: &str,
     principal: &Principal,
+    ext: Option<&dyn FleetExtension>,
 ) -> HttpResponse {
     let segs: Vec<String> = rest
         .trim_end_matches('/')
@@ -653,12 +742,31 @@ fn dispatch_admin(
                 Err((s, m)) => HttpResponse::error(s, m),
             }
         }
+        ("GET", ["capabilities"]) => {
+            let caps = ext
+                .map(FleetExtension::capabilities)
+                .unwrap_or_else(FleetCapabilities::oss);
+            HttpResponse::json(200, &caps)
+        }
         ("GET", ["clusters", name, "kubeconfig"]) => match store.get_cluster_kubeconfig(name) {
             Ok(kc) => HttpResponse::text(200, "application/yaml; charset=utf-8", kc),
             Err((s, m)) => HttpResponse::error(s, m),
         },
 
-        _ => HttpResponse::error(404, "unknown API endpoint"),
+        _ => {
+            if let Some(ext) = ext {
+                let ext_req = ExtensionRequest {
+                    method: req.method.as_str(),
+                    path: rest,
+                    body: &req.body,
+                    principal,
+                };
+                if let Some(resp) = ext.handle_admin_api(store, &ext_req) {
+                    return resp;
+                }
+            }
+            HttpResponse::error(404, "unknown API endpoint")
+        }
     }
 }
 
@@ -696,6 +804,7 @@ fn status_reason(status: u16) -> &'static str {
         201 => "Created",
         400 => "Bad Request",
         401 => "Unauthorized",
+        402 => "Payment Required",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -1814,5 +1923,66 @@ dhcp = true
         .unwrap();
         assert_eq!(st, 200);
         let _ = std::fs::remove_dir_all(&rel);
+    }
+
+    #[test]
+    fn capabilities_defaults_to_oss_and_extension_hook_overrides() {
+        // Default OSS server reports edition="oss" and empty modules.
+        let srv = TestTlsServer::start("caps-oss");
+        let (st, body) = tls_get(srv.addr, &srv.ca_fp, "/api/v1/capabilities", Some(&srv.admin_token)).unwrap();
+        assert_eq!(st, 200);
+        let caps: FleetCapabilities = serde_json::from_str(&body).unwrap();
+        assert_eq!(caps.edition, "oss");
+        assert!(caps.modules.is_empty());
+        assert!(caps.license_status.is_none());
+
+        // Custom FleetExtension mounts custom UI, capabilities, and /api/v1/enterprise/* routes.
+        struct DummyExt;
+        impl FleetExtension for DummyExt {
+            fn capabilities(&self) -> FleetCapabilities {
+                FleetCapabilities {
+                    edition: "enterprise".into(),
+                    version: "0.2.0".into(),
+                    modules: vec!["hypervisor".into(), "gpu".into()],
+                    license_status: Some("active".into()),
+                }
+            }
+            fn console_html(&self) -> Option<&str> {
+                Some("<html>ENT_CONSOLE __KIRI_CONTROLLER_URL__</html>")
+            }
+            fn handle_admin_api(
+                &self,
+                _store: &FleetStore,
+                req: &ExtensionRequest<'_>,
+            ) -> Option<HttpResponse> {
+                if req.method == "GET" && req.path == "enterprise/ping" {
+                    return Some(HttpResponse::json(
+                        200,
+                        &serde_json::json!({ "ok": true, "actor": req.principal.name }),
+                    ));
+                }
+                None
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = Arc::clone(&srv.store);
+        let ext: Arc<dyn FleetExtension> = Arc::new(DummyExt);
+        std::thread::spawn(move || serve_tls_with_extension(listener, store, Some(ext)));
+
+        let (st, html) = tls_get(addr, &srv.ca_fp, "/", None).unwrap();
+        assert_eq!(st, 200);
+        assert!(html.contains("ENT_CONSOLE"));
+
+        let (st, body) = tls_get(addr, &srv.ca_fp, "/api/v1/capabilities", Some(&srv.admin_token)).unwrap();
+        assert_eq!(st, 200);
+        let ent_caps: FleetCapabilities = serde_json::from_str(&body).unwrap();
+        assert_eq!(ent_caps.edition, "enterprise");
+        assert_eq!(ent_caps.modules, vec!["hypervisor", "gpu"]);
+
+        let (st, body) = tls_get(addr, &srv.ca_fp, "/api/v1/enterprise/ping", Some(&srv.admin_token)).unwrap();
+        assert_eq!(st, 200);
+        assert!(body.contains("\"ok\":true"));
     }
 }
