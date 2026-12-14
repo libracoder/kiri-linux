@@ -268,6 +268,10 @@ def ssh_base_opts(ssh_identity: Path, connect_timeout: int = 8) -> list[str]:
         "-o",
         "LogLevel=ERROR",
         "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=4",
+        "-o",
         f"ConnectTimeout={connect_timeout}",
     ]
 
@@ -1880,33 +1884,89 @@ kirictl exec --addr {shlex.quote(direct_addr)} --pki-dir /tmp/cri-pki --reason "
                         "--conformance"
                     )
 
-                remote_hydro = f"""set -euo pipefail
+                remote_hydro = f"""#!/usr/bin/env bash
+set -uo pipefail
 chmod 0600 /opt/kiri/hetzner-ha.kubeconfig
 if [ ! -x /usr/local/bin/hydrophone ]; then
   mkdir -p /tmp/hydro
-  curl -fsSL "https://github.com/kubernetes-sigs/hydrophone/releases/download/{HYDROPHONE_VERSION}/hydrophone_Linux_x86_64.tar.gz" -o /tmp/hydro/hydrophone.tgz
-  tar -xzf /tmp/hydro/hydrophone.tgz -C /tmp/hydro
-  install -m 0755 /tmp/hydro/hydrophone /usr/local/bin/hydrophone
+  curl -fsSL "https://github.com/kubernetes-sigs/hydrophone/releases/download/{HYDROPHONE_VERSION}/hydrophone_Linux_x86_64.tar.gz" -o /tmp/hydro/hydrophone.tgz || {{ echo 1 > /opt/kiri/hydrophone.done; exit 1; }}
+  tar -xzf /tmp/hydro/hydrophone.tgz -C /tmp/hydro || {{ echo 1 > /opt/kiri/hydrophone.done; exit 1; }}
+  install -m 0755 /tmp/hydro/hydrophone /usr/local/bin/hydrophone || {{ echo 1 > /opt/kiri/hydrophone.done; exit 1; }}
   rm -rf /tmp/hydro
 fi
 rm -rf /opt/kiri/hydrophone-out
 mkdir -p /opt/kiri/hydrophone-out
 {hydro_cmd}
-if [ -f /opt/kiri/hydrophone-out/e2e.log ]; then
-  grep -E 'Ran [0-9]+ of [0-9]+ Specs|Passed \\| [0-9]+ Failed|SUCCESS!|FAIL!' /opt/kiri/hydrophone-out/e2e.log | tail -n 8 || true
-fi
+rc=$?
+echo "$rc" > /opt/kiri/hydrophone.done
+exit "$rc"
 """
-                timeout_secs = 1200 if focus else 7200
-                h_res = ssh_run(
+                launch_cmd = (
+                    "rm -f /opt/kiri/hydrophone.done /opt/kiri/hydrophone.log /opt/kiri/run-hydrophone.sh\n"
+                    "cat > /opt/kiri/run-hydrophone.sh\n"
+                    "chmod 0755 /opt/kiri/run-hydrophone.sh\n"
+                    "nohup /opt/kiri/run-hydrophone.sh >/opt/kiri/hydrophone.log 2>&1 </dev/null &\n"
+                    "echo HYDRO_LAUNCHED=$!\n"
+                )
+                l_res = ssh_run(
                     ctrl_ip,
                     ssh_identity,
-                    "bash -s",
+                    launch_cmd,
                     input_text=remote_hydro,
-                    check=False,
-                    timeout=timeout_secs,
+                    check=True,
+                    timeout=45,
                     secrets=all_secrets,
                 )
-                combined = (h_res.stdout or "") + "\n" + (h_res.stderr or "")
+                if "HYDRO_LAUNCHED=" not in l_res.stdout:
+                    raise E2EError(f"failed to launch detached hydrophone:\n{l_res.stdout}\n{l_res.stderr}")
+
+                timeout_secs = 1500 if focus else 7200
+                poll_deadline = time.time() + timeout_secs
+                hydro_rc = -1
+                combined = ""
+                last_note = ""
+                while time.time() < poll_deadline:
+                    time.sleep(15.0)
+                    poll_cmd = (
+                        "if [ -f /opt/kiri/hydrophone.done ]; then\n"
+                        "  echo DONE_RC=$(cat /opt/kiri/hydrophone.done)\n"
+                        "  echo '===HYDRO_LOG==='\n"
+                        "  tail -n 60 /opt/kiri/hydrophone.log 2>/dev/null || true\n"
+                        "  if [ -f /opt/kiri/hydrophone-out/e2e.log ]; then\n"
+                        "    echo '===E2E_SUMMARY==='\n"
+                        "    grep -E 'Ran [0-9]+ of [0-9]+ Specs|Passed \\| [0-9]+ Failed|SUCCESS!|FAIL!' /opt/kiri/hydrophone-out/e2e.log | tail -n 12 || true\n"
+                        "  fi\n"
+                        "else\n"
+                        "  echo STILL_RUNNING=1\n"
+                        "  (tail -n 1 /opt/kiri/hydrophone-out/e2e.log 2>/dev/null || tail -n 1 /opt/kiri/hydrophone.log 2>/dev/null || true)\n"
+                        "fi\n"
+                    )
+                    pres = ssh_run(ctrl_ip, ssh_identity, poll_cmd, check=False, timeout=30)
+                    if pres.returncode != 0:
+                        continue
+                    if "DONE_RC=" in pres.stdout:
+                        combined = pres.stdout
+                        for line in pres.stdout.splitlines():
+                            if line.startswith("DONE_RC="):
+                                try:
+                                    hydro_rc = int(line.split("=", 1)[1].strip())
+                                except ValueError:
+                                    hydro_rc = 1
+                        break
+                    lines = [ln.strip() for ln in pres.stdout.splitlines() if ln.strip() and not ln.startswith("STILL_RUNNING=")]
+                    if lines and lines[-1] != last_note:
+                        last_note = lines[-1]
+                        log(f"    hydrophone: {last_note[:140]}")
+                else:
+                    diag = ssh_run(
+                        ctrl_ip,
+                        ssh_identity,
+                        "tail -n 25 /opt/kiri/hydrophone.log 2>/dev/null || true; echo ---; tail -n 25 /opt/kiri/hydrophone-out/e2e.log 2>/dev/null || true",
+                        check=False,
+                        timeout=30,
+                    ).stdout
+                    raise E2EError(f"hydrophone timed out after {timeout_secs}s:\n{diag}")
+
                 counts = re.findall(
                     r"(\d+)\s+Passed\s*\|\s*(\d+)\s+Failed\s*\|\s*(\d+)\s+Pending\s*\|\s*(\d+)\s+Skipped",
                     combined,
@@ -1916,13 +1976,13 @@ fi
                     metrics.hydrophone_summary = (
                         f"{p_n} Passed, {f_n} Failed, {s_n} Skipped ({mode_desc})"
                     )
-                    if h_res.returncode != 0 or f_n != 0:
+                    if hydro_rc != 0 or f_n != 0:
                         tail = "\n".join(combined.strip().splitlines()[-30:])
                         raise E2EError(f"hydrophone conformance failed ({metrics.hydrophone_summary}):\n{tail}")
                 else:
-                    if h_res.returncode != 0:
+                    if hydro_rc != 0:
                         tail = "\n".join(combined.strip().splitlines()[-30:])
-                        raise E2EError(f"hydrophone exited with rc={h_res.returncode}:\n{tail}")
+                        raise E2EError(f"hydrophone exited with rc={hydro_rc}:\n{tail}")
                     metrics.hydrophone_summary = f"PASS ({mode_desc})"
 
                 return f"hydrophone {HYDROPHONE_VERSION}: {metrics.hydrophone_summary}"
