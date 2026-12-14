@@ -724,20 +724,47 @@ def main(argv: list[str] | None = None) -> int:
         timeout: int = 45,
     ) -> subprocess.CompletedProcess[str]:
         tok = token_override if token_override is not None else admin_token
-        cmd = [
-            str(host_kirictl),
-            "fleet",
-            *subargs,
-            "--fleet",
-            fleet_url,
-            "--ca-fp",
-            ca_fp,
-            "--admin-token",
-            tok,
-        ]
+        isolated_home = work_dir / "kirictl-home"
+        isolated_home.mkdir(parents=True, exist_ok=True)
+        env_extra = {
+            "HOME": str(isolated_home),
+            "KIRI_CONFIG": str(work_dir / "kirictl-empty.toml"),
+            "KIRI_FLEET": fleet_url,
+            "KIRI_CA_FP": ca_fp,
+            "KIRI_ADMIN_TOKEN": tok,
+        }
+        mapped: list[str]
+        if subargs == ("overview",):
+            mapped = ["status", "--fleet"]
+        elif subargs == ("releases",):
+            mapped = ["release", "ls"]
+        elif subargs == ("machines",):
+            mapped = ["node", "ls"]
+        elif len(subargs) >= 2 and subargs[0] == "approve":
+            mapped = ["node", "approve", *subargs[1:]]
+        elif len(subargs) >= 2 and subargs[0] == "token":
+            mapped = ["token", *subargs[1:]]
+        elif len(subargs) >= 2 and subargs[0] == "users":
+            mapped = ["user", *subargs[1:]]
+        elif len(subargs) >= 2 and subargs[0] == "cluster" and subargs[1] == "list":
+            mapped = ["cluster", "ls", *subargs[2:]]
+        elif len(subargs) >= 2 and subargs[0] == "cluster" and subargs[1] == "kubeconfig":
+            mapped = ["kubeconfig", *subargs[2:]]
+        elif len(subargs) == 4 and subargs[0] == "cluster" and subargs[1] == "upgrade":
+            mapped = ["upgrade", subargs[3], "-c", subargs[2]]
+        elif len(subargs) >= 2 and subargs[0] == "cluster" and subargs[1] == "create":
+            mapped = ["cluster", "create", *subargs[2:]]
+        elif len(subargs) == 4 and subargs[0] == "config" and subargs[1] == "apply":
+            mapped = ["apply", subargs[3], "-n", subargs[2]]
+        elif len(subargs) >= 3 and subargs[0] == "config" and subargs[1] == "export":
+            mapped = ["node", "export", *subargs[2:]]
+        else:
+            mapped = list(subargs)
+
+        cmd = [str(host_kirictl), *mapped]
         if json_out:
             cmd.append("--json")
-        return run_local(cmd, check=check, timeout=timeout, secrets=all_secrets)
+        return run_local(cmd, env_extra=env_extra, check=check, timeout=timeout, secrets=all_secrets)
 
     def fetch_ready_kubeconfig(target_cp_ip: str | None = None) -> Path:
         res = fleet_ctl(
@@ -967,6 +994,7 @@ def main(argv: list[str] | None = None) -> int:
                     "mv /opt/kiri/bin/kirictl /usr/local/bin/kirictl\n"
                     "mv /opt/kiri/bin/build-hetzner-image.py /opt/kiri/build-hetzner-image.py\n"
                     "chmod 0755 /usr/local/bin/kiri-fleetd /usr/local/bin/kirictl /opt/kiri/bin/* /opt/kiri/build-hetzner-image.py\n"
+                    "command -v zstd >/dev/null 2>&1 || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd >/dev/null)\n"
                     "python3 /opt/kiri/build-hetzner-image.py --skip-raw-image --bin-dir /opt/kiri/bin --cache-dir /opt/kiri/cache --out /opt/kiri\n"
                     "rm -f /tmp/kiri-bins.tar.gz\n",
                     timeout=300,
@@ -1646,7 +1674,7 @@ done
             bg_res = run_local(
                 [
                     str(host_kirictl),
-                    "break-glass",
+                    "exec",
                     "--reason",
                     "hetzner-e2e-critest-v1.37.0",
                     "--ttl",
@@ -1655,11 +1683,16 @@ done
                     direct_addr,
                     "--pki-dir",
                     str(direct_dir),
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "echo DIRECT_EXEC_OK",
                 ],
                 timeout=20,
                 secrets=all_secrets,
             )
-            sess_id = json.loads(bg_res.stdout)["session_id"]
+            if "DIRECT_EXEC_OK" not in bg_res.stdout:
+                raise E2EError(f"unexpected direct audited exec output: {bg_res.stdout!r}")
 
             # Run critest in PID 1's REAL host mount namespace via nsenter (never break-glass's
             # private unshared mount namespace, which breaks mount propagation & readonly mount
@@ -1720,18 +1753,12 @@ TOK=$(cat /var/lib/kiri-fleet/admin.token)
 CA=$(find /var/lib/kiri-fleet -name ca.crt | head -n 1)
 FP=$(openssl x509 -in "$CA" -outform der | sha256sum | awk '{{print $1}}')
 rm -rf /tmp/cri-pki && mkdir -p /tmp/cri-pki
-kirictl fleet config export {shlex.quote(cri_id)} --out /tmp/cri-pki --fleet https://127.0.0.1:9443 --ca-fp "$FP" --admin-token "$TOK" >/dev/null
-SID=$(kirictl break-glass --addr {shlex.quote(direct_addr)} --pki-dir /tmp/cri-pki --reason "hetzner-e2e-critest-v1.37.0" --ttl 900 | python3 -c 'import sys,json; print(json.load(sys.stdin)["session_id"])')
-echo "BG_SID=$SID"
-kirictl exec --addr {shlex.quote(direct_addr)} --pki-dir /tmp/cri-pki --session "$SID" -- /bin/sh -c {shlex.quote(launch_cmd)}
+KIRI_FLEET=https://127.0.0.1:9443 KIRI_CA_FP="$FP" KIRI_ADMIN_TOKEN="$TOK" kirictl node export {shlex.quote(cri_id)} --out /tmp/cri-pki >/dev/null
+kirictl exec --addr {shlex.quote(direct_addr)} --pki-dir /tmp/cri-pki --reason "hetzner-e2e-critest-v1.37.0" --ttl 900 -- /bin/sh -c {shlex.quote(launch_cmd)}
 """
             launch_res = ssh_run(ctrl_ip, ssh_identity, ctrl_launch_script, timeout=60)
             if "CRITEST_LAUNCHED=1" not in launch_res.stdout:
                 raise E2EError(f"failed to launch detached critest on {CRI_NODE_NAME}:\n{launch_res.stdout}\n{launch_res.stderr}")
-            bg_sid = ""
-            for line in launch_res.stdout.splitlines():
-                if line.startswith("BG_SID="):
-                    bg_sid = line.split("=", 1)[1].strip()
 
             poll_deadline = time.time() + 900.0
             combined = ""
@@ -1740,7 +1767,7 @@ kirictl exec --addr {shlex.quote(direct_addr)} --pki-dir /tmp/cri-pki --session 
                 time.sleep(15.0)
                 poll_cmd = (
                     f"set -euo pipefail\n"
-                    f"kirictl exec --addr {shlex.quote(direct_addr)} --pki-dir /tmp/cri-pki --session {shlex.quote(bg_sid)} -- "
+                    f"kirictl exec --addr {shlex.quote(direct_addr)} --pki-dir /tmp/cri-pki --reason 'hetzner-e2e-critest-poll' --ttl 120 -- "
                     f"/bin/sh -c 'if [ -f /proc/1/root/tmp/critest.done ]; then "
                     f"echo DONE_RC=$(cat /proc/1/root/tmp/critest.done); "
                     f"grep -E \"ZERO_KUBELET_OK=|DOCKER_PING=|DOCKER_VERSION=|critest version\" /proc/1/root/tmp/critest.log || true; "

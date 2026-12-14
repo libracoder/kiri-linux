@@ -1404,11 +1404,18 @@ impl FleetStore {
             return (None, false);
         }
 
+        if ro.status == RolloutStatus::Completed {
+            let done_on_target = ro.nodes[node_idx].status == RolloutNodeStatus::Done
+                && current_image == ro.target_image;
+            return (None, done_on_target);
+        }
+
         if ro.status != RolloutStatus::Running {
             return (None, false);
         }
 
-        let mut confirm_trial = false;
+        let mut confirm_trial = ro.nodes[node_idx].status == RolloutNodeStatus::Done
+            && current_image == ro.target_image;
         let mut newly_promoted_machine: Option<(String, String)> = None;
         let mut completed_target: Option<String> = None;
 

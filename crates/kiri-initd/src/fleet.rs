@@ -784,10 +784,11 @@ pub fn spawn_agent(
                                         last_flash_failure = None;
                                         if resp.drain_before_reboot {
                                             let host = engine.lock().unwrap().config.node.hostname.clone();
-                                            // Persist marker before cordoning so even a timeout during drain
-                                            // guarantees automatic uncordon after reboot.
+                                            // Persist marker before cordoning so even a timeout or transient
+                                            // API error during cordon/drain guarantees automatic uncordon
+                                            // after reboot. Only remove it if k3s is not installed on this node.
                                             let _ = write_atomic_text(&drained_marker, &host, false);
-                                            if !drain_node(&store_root, &host) {
+                                            if drain_node(&store_root, &host) == DrainOutcome::Skipped {
                                                 let _ = fs::remove_file(&drained_marker);
                                             }
                                         }
@@ -838,10 +839,11 @@ pub fn spawn_agent(
                     }
 
                     // A node drained for an upgrade goes back into scheduling once it is no longer
-                    // on trial (confirmed, or rolled back). Retried every 10 s until k3s answers.
+                    // on trial (confirmed, or rolled back). Retried every 5 s until k3s confirms
+                    // the node is schedulable.
                     if drained_marker.exists()
                         && !matches!(engine.lock().unwrap().boot_state, kiri_node_proto::BootState::Trial { .. })
-                        && last_uncordon_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                        && last_uncordon_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
                     {
                         last_uncordon_try = Some(Instant::now());
                         let host = fs::read_to_string(&drained_marker)
@@ -1114,17 +1116,27 @@ fn kubectl(store_root: &Path, args: &[&str]) -> Option<Result<String, String>> {
     }
 }
 
-/// Best-effort `cordon` + `drain` before an upgrade reboot. Returns `true` when the node was
-/// cordoned (so it should be uncordoned after the upgrade settles).
-fn drain_node(store_root: &Path, host: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainOutcome {
+    /// No k3s binary or kubeconfig on this node (e.g. standalone container host).
+    Skipped,
+    /// `kubectl cordon` succeeded (and drain was attempted).
+    Cordoned,
+    /// `kubectl cordon` returned an error or timed out; the API server may still have applied
+    /// the cordon patch, so the caller MUST retain the drain marker for post-reboot uncordon.
+    AttemptedError,
+}
+
+/// Best-effort `cordon` + `drain` before an upgrade reboot.
+fn drain_node(store_root: &Path, host: &str) -> DrainOutcome {
     match kubectl(store_root, &["cordon", host]) {
         None => {
             eprintln!("fleet: drain skipped: no k3s kubeconfig or binary on this node");
-            false
+            DrainOutcome::Skipped
         }
         Some(Err(e)) => {
-            eprintln!("fleet: cordon {host} failed: {e}");
-            false
+            eprintln!("fleet: cordon {host} failed (keeping uncordon marker as safeguard): {e}");
+            DrainOutcome::AttemptedError
         }
         Some(Ok(out)) => {
             eprintln!("fleet: {out}");
@@ -1136,14 +1148,14 @@ fn drain_node(store_root: &Path, host: &str) -> bool {
                 Some(Err(e)) => eprintln!("fleet: drain {host} incomplete, rebooting anyway: {e}"),
                 None => {}
             }
-            true
+            DrainOutcome::Cordoned
         }
     }
 }
 
-/// Best-effort `uncordon`. Returns `true` only once `kubectl uncordon` actually succeeds.
-/// Returning `false` on `None` ensures a node that was drained before an A/B reboot keeps
-/// retrying until `k3s` finishes writing its kubeconfig after boot.
+/// Best-effort `uncordon`. Returns `true` only once `kubectl uncordon` succeeds AND the node
+/// object reports schedulable (`spec.unschedulable != true`), ensuring a node drained before an
+/// A/B reboot is never stranded `SchedulingDisabled`.
 fn uncordon_node(store_root: &Path, host: &str) -> bool {
     match kubectl(store_root, &["uncordon", host]) {
         None => {
@@ -1152,7 +1164,18 @@ fn uncordon_node(store_root: &Path, host: &str) -> bool {
         }
         Some(Ok(out)) => {
             eprintln!("fleet: {out}");
-            true
+            match kubectl(store_root, &["get", "node", host, "-o", "jsonpath={.spec.unschedulable}"]) {
+                Some(Ok(val)) if val.trim() == "true" => {
+                    eprintln!("fleet: {host} still reports spec.unschedulable=true after uncordon; will retry");
+                    false
+                }
+                Some(Ok(_)) => true,
+                Some(Err(e)) => {
+                    eprintln!("fleet: verify schedulable state for {host} failed: {e}; will retry");
+                    false
+                }
+                None => false,
+            }
         }
         Some(Err(e)) => {
             eprintln!("fleet: uncordon {host} not done yet: {e}");
