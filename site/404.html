@@ -8,11 +8,10 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/site.css?v=9">
+  <link rel="stylesheet" href="/site.css?v=5">
   <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
   <header class="nav" id="top">
     <div class="wrap nav-in">
       <a class="brand" href="/" aria-label="Kiri Linux home">
@@ -21,7 +20,7 @@
         <span class="ver">v0.2.0-beta.3</span>
       </a>
 
-      <nav class="menu" id="main-menu" aria-label="Main">
+      <nav class="menu" aria-label="Main">
         <a href="/install/">Install</a>
         <a href="/kubernetes/">Kubernetes</a>
         <a href="/fleet/">Fleet</a>
@@ -41,28 +40,24 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.43-2.7 5.41-5.27 5.69.42.36.79 1.07.79 2.16 0 1.56-.01 2.82-.01 3.2 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
           <span>GitHub</span>
         </a>
-        <a class="btn btn-p" href="/install/#picker">Install</a>
-        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-controls="main-menu" aria-expanded="false">
+        <a class="btn btn-p" href="/install/">Install</a>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-expanded="false">
           <svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
         </button>
       </div>
     </div>
   </header>
-  <main id="main">
-    <section class="phero missing">
-      <div class="wrap">
-        <p class="eyebrow"><b>404</b></p>
-        <h1 class="d1">Page not found.</h1>
-        <p class="lead">Check the address, or start again from the Kiri Linux home page.</p>
-        <div class="acts">
-          <a class="btn btn-p btn-lg" href="/">Kiri Linux home</a>
-          <a class="btn btn-lg" href="/install/">Install Kiri Linux</a>
-          <a class="btn btn-lg" href="https://docs.runkiri.com/kiri-linux/">Read the docs</a>
-        </div>
+  <main class="phero">
+    <div class="wrap">
+      <p class="eyebrow"><b>404</b></p>
+      <h1 class="d1">This page does not exist.</h1>
+      <p class="lead">Head back to the Kiri Linux home page or jump straight to the installer or documentation.</p>
+      <div class="acts">
+        <a class="btn btn-p btn-lg" href="/">Back to os.runkiri.com</a>
+        <a class="btn btn-lg" href="/install/">Install Kiri Linux</a>
+        <a class="btn btn-lg" href="https://docs.runkiri.com/kiri-linux/">Read Docs</a>
       </div>
-    </section>
+    </div>
   </main>
-  <script src="/art.js?v=9" defer></script>
-  <script src="/site.js?v=9" defer></script>
 </body>
 </html>

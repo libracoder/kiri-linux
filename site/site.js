@@ -1,202 +1,215 @@
+/* os.runkiri.com interactive helpers: theme switch, mobile nav, safe copy buttons, Option B installer. */
 (function () {
   var root = document.documentElement;
-  var themeBtn = document.getElementById("theme-toggle");
-  themeBtn.addEventListener("click", function () {
-    var next = root.dataset.theme === "dark" ? "light" : "dark";
-    root.dataset.theme = next;
-    try { localStorage.setItem("kiri-os-theme", next); } catch {}
-  });
 
+  // Theme toggle
+  var themeBtn = document.getElementById("theme-toggle");
+  if (themeBtn) {
+    themeBtn.addEventListener("click", function () {
+      var dark = root.getAttribute("data-theme")
+        ? root.getAttribute("data-theme") === "dark"
+        : window.matchMedia("(prefers-color-scheme: dark)").matches;
+      var next = dark ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      try { localStorage.setItem("kiri-os-theme", next); } catch (e) {}
+    });
+  }
+
+  // Mobile nav toggle
   var nav = document.querySelector(".nav");
   var menuBtn = document.getElementById("menu-toggle");
-  function toggleMenu(open) {
-    nav.classList.toggle("open", open);
-    menuBtn.setAttribute("aria-expanded", String(open));
+  if (nav && menuBtn) {
+    menuBtn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
   }
-  menuBtn.addEventListener("click", function () { toggleMenu(!nav.classList.contains("open")); });
-  document.addEventListener("click", function (event) {
-    if (!menuBtn.contains(event.target)) toggleMenu(false);
-  });
-  document.addEventListener("keydown", function (event) {
-    if (event.key === "Escape" && nav.classList.contains("open")) {
-      toggleMenu(false);
-      menuBtn.focus();
+
+  // Extract only prompted `$ ` shell commands (and their `\` continuation lines), never output or comments.
+  function extractPromptCommands(text) {
+    var lines = text.split("\n");
+    var out = [];
+    var continuing = false;
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (line.indexOf("$ ") === 0) {
+        var cmd = line.slice(2);
+        out.push(cmd);
+        continuing = /\\\s*$/.test(cmd);
+      } else if (continuing) {
+        out.push(line);
+        continuing = /\\\s*$/.test(line);
+      }
     }
+    return out.join("\n");
+  }
+
+  // Copy buttons on .term blocks (prefer explicit data-copy-text, else extract prompted commands only)
+  document.querySelectorAll("[data-copy-target]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var explicit = btn.getAttribute("data-copy-text");
+      var txt = explicit || "";
+      if (!txt) {
+        var pre = document.getElementById(btn.getAttribute("data-copy-target"));
+        if (!pre) return;
+        txt = extractPromptCommands(pre.textContent);
+      }
+      if (txt && navigator.clipboard) navigator.clipboard.writeText(txt);
+      var old = btn.textContent;
+      btn.textContent = "Copied";
+      setTimeout(function () { btn.textContent = old; }, 1300);
+    });
   });
 
-  function labelRows(table) {
-    var headings = table.tHead.rows[0].cells;
-    table.querySelectorAll("td").forEach(function (cell) {
-      cell.dataset.label = headings[cell.cellIndex].textContent;
-    });
-  }
-  document.querySelectorAll("table").forEach(labelRows);
-
-  function enableTabs(list, buttons, panels) {
-    list.setAttribute("role", "tablist");
-    buttons.forEach(function (button, index) {
-      var panel = panels[index] || panels[0];
-      button.setAttribute("role", "tab");
-      button.setAttribute("aria-controls", panel.id);
-      panel.setAttribute("role", "tabpanel");
-      panel.tabIndex = 0;
-      button.addEventListener("keydown", function (event) {
-        var next;
-        switch (event.key) {
-          case "ArrowDown": case "ArrowRight": next = (index + 1) % buttons.length; break;
-          case "ArrowUp": case "ArrowLeft": next = (index + buttons.length - 1) % buttons.length; break;
-          case "Home": next = 0; break;
-          case "End": next = buttons.length - 1; break;
-          default: return;
-        }
-        event.preventDefault();
-        buttons[next].focus();
-        buttons[next].click();
-      });
-    });
-  }
-
-  function copyButton(button, text) {
-    var label = button.textContent;
-    button.addEventListener("click", async function () {
-      button.disabled = true;
-      try {
-        await navigator.clipboard.writeText(text);
-        button.textContent = "Copied";
-      } catch {
-        button.textContent = "Copy failed";
-      }
-      setTimeout(function () {
-        button.textContent = label;
-        button.disabled = false;
-      }, 1400);
-    });
-  }
-  document.querySelectorAll("[data-copy-text]").forEach(function (button) {
-    copyButton(button, button.dataset.copyText);
-  });
-
-  function buildInstaller(rail) {
-    var ICONS = {
-      local: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M2 20h20M8 20l1-4M16 20l-1-4"/></svg>',
-      cli: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>',
-      controller: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="1.5"/><rect x="3" y="14" width="18" height="7" rx="1.5"/><circle cx="7" cy="6.5" r="1" fill="currentColor" stroke="none"/><circle cx="7" cy="17.5" r="1" fill="currentColor" stroke="none"/></svg>',
-      cloud: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H7a4.5 4.5 0 0 1-.5-8.97A6 6 0 0 1 18.2 9a4 4 0 0 1-.7 10z"/></svg>',
-      baremetal: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="1.5"/><path d="M9 7h6M9 11h6"/><circle cx="12" cy="16.5" r="1.2" fill="currentColor" stroke="none"/></svg>',
-      vm: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 4.5-9 4.5-9-4.5L12 3z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5L12 21l9-4.5"/></svg>'
-    };
-    var install = "curl -fsSL https://os.runkiri.com/install.sh | sh";
-    var flash = "curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk ";
-    var enroll = " --fleet https://<CONTROLLER>:8443 --ca-fp <SHA256> --join kjt_...";
-    var targets = [
-      {
-        id: "local", title: "Local cluster", badge: "macOS & Linux",
-        note: "Use Kiri Runtime, Docker, OrbStack or Podman. No QEMU required.",
-        steps: [
-          ["Install kirictl", install],
-          ["Create two nodes (~5s cached)", "kirictl cluster create demo --nodes 2 --runtime kiri"],
-          ["Check status over mTLS", "kirictl status -c demo"]
-        ],
-        foot: "arm64 + amd64 · ghcr.io/libracoder/kiri-linux:v0.2.0-beta.3"
-      },
-      {
-        id: "cli", title: "CLI only", badge: "kirictl",
-        note: "Installs a single Rust binary in /usr/local/bin or ~/.local/bin after SHA-256 verification.",
-        steps: [
-          ["Install on macOS or Linux", install],
-          ["Or use Homebrew on macOS", "brew install libracoder/kiri/kirictl"],
-          ["Optional: log in to Fleet (credentials saved with mode 0600)", "kirictl login https://<CONTROLLER_IP>:8443 --ca-fp <SHA256> --token kfa_..."]
-        ],
-        foot: "macOS and Linux musl · arm64 + amd64 · 1.3 - 1.5 MiB tarball"
-      },
-      {
-        id: "controller", title: "Fleet controller", badge: "HTTPS :8443",
-        note: "Installs kiri-fleetd with its web console and prints your login command.",
-        steps: [
-          ["Install on Linux with automatic IP detection", install + " -s -- controller"],
-          ["Or specify the public hostname or IP", install + " -s -- controller --public-url https://fleet.example.com:8443"]
-        ],
-        foot: "Linux x86_64 or arm64 · requires systemd and openssl"
-      },
-      {
-        id: "cloud", title: "Cloud rescue", badge: "Hetzner · Rescue",
-        note: "Erases the target disk and reboots. Use kirictl node join-cmd for your exact flags.",
-        steps: [
-          ["Flash from rescue mode (replace placeholders)", flash + "/dev/sda" + enroll],
-          ["From your laptop, compare the pairing code", "kirictl node ls"],
-          ["Approve only the matching node", 'kirictl node approve "$NODE_ID"'],
-          ["Create a cluster on approved nodes", "kirictl cluster create prod --fleet --runtime kiri"],
-          ["Fetch kubeconfig", "kirictl kubeconfig prod -o ./kubeconfig"]
-        ],
-        foot: "Check /dev/sda, /dev/vda or /dev/nvme0n1 first. Pass --no-reboot to stay."
-      },
-      {
-        id: "baremetal", title: "Bare metal", badge: "USB / IPMI",
-        note: "Boot the 104.5 MiB hybrid BIOS + UEFI ISO or flash an NVMe drive from rescue mode.",
-        steps: [
-          ["Download and verify the x86_64 ISO", install + " -s -- iso --version v0.2.0-beta.3"],
-          ["Write USB on Linux (erases /dev/sdX). On macOS use bs=4m without conv=fsync.", "sudo dd if=kiri-linux-v0.2.0-beta.3-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync"],
-          ["Or flash from live Linux with Fleet (erases /dev/nvme0n1)", flash + "/dev/nvme0n1" + enroll]
-        ],
-        foot: "NVMe and SATA · mkfs.vfat + mkfs.ext4 included · no private keys"
-      },
-      {
-        id: "vm", title: "Proxmox / KVM", badge: "Raw GPT / ISO",
-        note: "Boot the 242.2 MiB raw GPT image or hybrid ISO with SeaBIOS or OVMF UEFI.",
-        steps: [
-          ["Download and verify the cloud image", install + " -s -- cloud --version v0.2.0-beta.3"],
-          ["Unpack the disk image", "gunzip kiri-linux-v0.2.0-beta.3-x86_64-cloud.raw.gz"],
-          ["Or flash from rescue mode with Fleet (erases /dev/vda)", flash + "/dev/vda" + enroll]
-        ],
-        foot: "VirtIO SCSI, block and network modules included"
-      }
-    ];
-    var panel = document.getElementById("kl-panel");
-    var commands = document.getElementById("kl-pre");
-    var buttons = targets.map(function (target) {
-      var tab = document.createElement("button");
-      tab.type = "button";
-      tab.className = "kl-item";
-      tab.dataset.klTab = target.id;
-      tab.id = "kl-tab-" + target.id;
-      tab.innerHTML = ICONS[target.id] + target.title;
-      rail.appendChild(tab);
-      tab.addEventListener("click", function () {
-        buttons.forEach(function (button) {
-          button.setAttribute("aria-selected", String(button === tab));
-          button.tabIndex = button === tab ? 0 : -1;
-        });
-        panel.setAttribute("aria-labelledby", tab.id);
-        document.getElementById("kl-dock-title").textContent = target.title;
-        document.getElementById("kl-dock-badge").textContent = target.badge;
-        document.getElementById("kl-note").textContent = target.note;
-        document.getElementById("kl-foot-left").textContent = target.foot;
-        commands.replaceChildren();
-        target.steps.forEach(function (step, index) {
-          var row = document.createElement("div");
-          var label = document.createElement("span");
-          var command = document.createElement("code");
-          var copy = document.createElement("button");
-          label.textContent = step[0];
-          command.textContent = step[1];
-          copy.type = "button";
-          copy.className = "cp-sm";
-          copy.textContent = "Copy";
-          copy.setAttribute("aria-label", "Copy: " + step[0]);
-          if (index === 0) copy.id = "kl-copy";
-          copyButton(copy, step[1]);
-          row.append(label, command, copy);
-          commands.appendChild(row);
-        });
-      });
-      return tab;
-    });
-    enableTabs(rail, buttons, [panel]);
-    buttons[0].click();
-  }
+  // Option B Grouped Left-Rail + Push-Out Active Tab Installer
   var rail = document.getElementById("kl-rail");
-  if (rail) buildInstaller(rail);
+  if (!rail) return;
 
+  var ICONS = {
+    local: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M2 20h20M8 20l1-4M16 20l-1-4"/></svg>',
+    cli: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>',
+    controller: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="1.5"/><rect x="3" y="14" width="18" height="7" rx="1.5"/><circle cx="7" cy="6.5" r="1" fill="currentColor" stroke="none"/><circle cx="7" cy="17.5" r="1" fill="currentColor" stroke="none"/></svg>',
+    cloud: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H7a4.5 4.5 0 0 1-.5-8.97A6 6 0 0 1 18.2 9a4 4 0 0 1-.7 10z"/></svg>',
+    baremetal: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="1.5"/><path d="M9 7h6M9 11h6"/><circle cx="12" cy="16.5" r="1.2" fill="currentColor" stroke="none"/></svg>',
+    vm: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 4.5-9 4.5-9-4.5L12 3z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5L12 21l9-4.5"/></svg>'
+  };
+
+  var TARGETS = [
+    {
+      id: "local",
+      group: "Try locally",
+      title: "Local Cluster",
+      badge: "Zero QEMU",
+      short: "macOS & Linux via Kiri Runtime or Docker",
+      note: "<strong>Zero QEMU on macOS &amp; Linux:</strong> runs container nodes on Kiri Runtime, Docker, OrbStack, or Podman (~5s cached).",
+      foot: "Multi-arch ghcr.io/libracoder/kiri-linux:v0.2.0-beta.3 (arm64 + amd64) · macOS & Linux",
+      copyLabel: "Copy create command",
+      copy: "kirictl cluster create demo --nodes 2 --runtime kiri",
+      code: "<span class=\"c\"># 1. Install kirictl (macOS Homebrew, or curl -fsSL https://os.runkiri.com/install.sh | sh)</span>\n<span class=\"p\">$</span> brew install libracoder/kiri/kirictl\n\n<span class=\"c\"># 2. Boot a 2-node Kiri Linux + Kubernetes cluster on Kiri CRI</span>\n<span class=\"p\">$</span> kirictl cluster create demo --nodes 2 --runtime kiri\n\n<span class=\"c\"># 3. Inspect over mTLS (scale later with `kirictl cluster join demo`, delete with `destroy`)</span>\n<span class=\"p\">$</span> kirictl status -c demo"
+    },
+    {
+      id: "cli",
+      group: "Try locally",
+      title: "Laptop CLI (kirictl)",
+      badge: "macOS · Linux",
+      short: "Single Rust binary for clusters, nodes, and fleets",
+      note: "<strong>macOS &amp; Linux CLI:</strong> verifies <code>SHA256SUMS</code> and installs <code>kirictl</code> to <code>/usr/local/bin</code> or <code>~/.local/bin</code>.",
+      foot: "macOS (arm64 & amd64) and Linux musl (amd64 & arm64) · 1.3 - 1.5 MiB tarball",
+      copyLabel: "Copy install command",
+      copy: "curl -fsSL https://os.runkiri.com/install.sh | sh",
+      code: "<span class=\"c\"># macOS and Linux (downloads, verifies SHA256SUMS, installs to /usr/local/bin or ~/.local/bin)</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh\n\n<span class=\"c\"># Alternative on macOS via Homebrew</span>\n<span class=\"p\">$</span> brew install libracoder/kiri/kirictl\n\n<span class=\"c\"># After starting a Fleet Controller, save your pinned credentials (mode 0600)</span>\n<span class=\"p\">$</span> kirictl login https://&lt;CONTROLLER_IP&gt;:8443 --ca-fp &lt;SHA256&gt; --token kfa_..."
+    },
+    {
+      id: "controller",
+      group: "Deploy to servers",
+      title: "Fleet Controller",
+      badge: "systemd · :8443",
+      short: "Start kiri-fleetd + Web Console on any Linux host",
+      note: "<strong>Self-hosted Fleet server:</strong> installs <code>kiri-fleetd</code> + Web Console on Linux (<code>systemd</code>) and prints your login command.",
+      foot: "Linux x86_64 or arm64 · requires systemd + openssl · opens HTTPS :8443",
+      copyLabel: "Copy controller command",
+      copy: "curl -fsSL https://os.runkiri.com/install.sh | sh -s -- controller",
+      code: "<span class=\"c\"># Run on the Linux server hosting your Fleet Controller &amp; Web Console</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh -s -- controller\n\n<span class=\"c\"># Optional: pass an explicit public hostname or IP instead of auto-detection</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh -s -- controller --public-url https://fleet.example.com:8443"
+    },
+    {
+      id: "cloud",
+      group: "Deploy to servers",
+      title: "Cloud / Rescue",
+      badge: "Hetzner · Rescue",
+      short: "Flash /dev/sda in Rescue Mode and enroll in Fleet",
+      note: "<strong>Rescue Mode install:</strong> flashes target disk and enrolls in Fleet. Run <code>kirictl node join-cmd</code> for your exact flags.",
+      foot: "Wipes target disk (/dev/sda, /dev/vda, /dev/nvme0n1) and reboots · pass --no-reboot to stay",
+      copyLabel: "Copy disk flash template",
+      copy: "curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/sda --fleet https://<CONTROLLER>:8443 --ca-fp <SHA256> --join kjt_...",
+      code: "<span class=\"c\"># 1. On the target server in Rescue Mode: flash /dev/sda and enroll in Kiri Fleet</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/sda \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_...\n\n<span class=\"c\"># 2. From your laptop: compare console pairing code with `kirictl node ls`, then approve</span>\n<span class=\"p\">$</span> kirictl node ls\n<span class=\"p\">$</span> kirictl node approve \"$NODE_ID\"\n\n<span class=\"c\"># 3. Create a Fleet cluster on approved nodes and fetch kubeconfig</span>\n<span class=\"p\">$</span> kirictl cluster create prod --fleet --runtime kiri\n<span class=\"p\">$</span> kirictl kubeconfig prod -o ./kubeconfig"
+    },
+    {
+      id: "baremetal",
+      group: "Deploy to servers",
+      title: "Bare Metal (USB / IPMI)",
+      badge: "104.5 MiB ISO",
+      short: "Hybrid BIOS + UEFI ISO with NVMe/SATA disk installer",
+      note: "<strong>Physical servers (USB / IPMI):</strong> write the <code>104.5 MiB</code> hybrid BIOS+UEFI ISO or flash NVMe from Rescue Mode.",
+      foot: "Hybrid BIOS + UEFI x86_64 ISO (104.5 MiB) · mkfs.vfat + mkfs.ext4 bundled · zero private keys",
+      copyLabel: "Copy ISO download",
+      copy: "curl -fsSL https://os.runkiri.com/install.sh | sh -s -- iso --version v0.2.0-beta.3",
+      code: "<span class=\"c\"># 1. Download and SHA-256 verify the v0.2.0-beta.3 hybrid BIOS+UEFI ISO (104.5 MiB)</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh -s -- iso --version v0.2.0-beta.3\n\n<span class=\"c\"># 2. Write to USB on Linux (on macOS use bs=4m without conv=fsync)</span>\n<span class=\"p\">$</span> sudo dd if=kiri-linux-v0.2.0-beta.3-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync\n\n<span class=\"c\"># 3. Or from any live Linux / Rescue shell, flash NVMe directly with Fleet enrollment</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/nvme0n1 \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_..."
+    },
+    {
+      id: "vm",
+      group: "Deploy to servers",
+      title: "Proxmox / KVM",
+      badge: "ISO · Raw GPT",
+      short: "SeaBIOS & OVMF UEFI images with VirtIO drivers",
+      note: "<strong>Hypervisors &amp; homelabs:</strong> boot the <code>242.2 MiB</code> raw GPT image or hybrid ISO on SeaBIOS or OVMF UEFI.",
+      foot: "Works with SeaBIOS and OVMF UEFI · VirtIO SCSI, block, and net modules built in",
+      copyLabel: "Copy cloud image command",
+      copy: "curl -fsSL https://os.runkiri.com/install.sh | sh -s -- cloud --version v0.2.0-beta.3",
+      code: "<span class=\"c\"># Download and SHA-256 verify the v0.2.0-beta.3 raw GPT image (242.2 MiB)</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh -s -- cloud --version v0.2.0-beta.3\n<span class=\"p\">$</span> gunzip kiri-linux-v0.2.0-beta.3-x86_64-cloud.raw.gz\n\n<span class=\"c\"># Or flash directly inside a Linux VM running Rescue Mode with Fleet enrollment args</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/vda \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_..."
+    }
+  ];
+
+  var dockIc = document.getElementById("kl-dock-ic");
+  var dockTitle = document.getElementById("kl-dock-title");
+  var dockBadge = document.getElementById("kl-dock-badge");
+  var pre = document.getElementById("kl-pre");
+  var note = document.getElementById("kl-note");
+  var foot = document.getElementById("kl-foot-left");
+  var cp = document.getElementById("kl-copy");
+  var btns = [];
+  var activeTarget = TARGETS[0];
+
+  function select(t) {
+    activeTarget = t;
+    dockIc.innerHTML = ICONS[t.id];
+    dockTitle.textContent = t.title;
+    dockBadge.textContent = t.badge;
+    note.innerHTML = t.note;
+    pre.innerHTML = t.code;
+    foot.textContent = t.foot;
+    if (cp) cp.textContent = t.copyLabel || "Copy command";
+    for (var k = 0; k < btns.length; k++) {
+      btns[k].setAttribute("aria-selected", btns[k].getAttribute("data-kl-tab") === t.id ? "true" : "false");
+    }
+  }
+
+  var lastGroup = "";
+  for (var i = 0; i < TARGETS.length; i++) {
+    (function (t) {
+      if (t.group !== lastGroup) {
+        var g = document.createElement("div");
+        g.className = "kl-group";
+        g.textContent = t.group;
+        rail.appendChild(g);
+        lastGroup = t.group;
+      }
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "kl-item";
+      b.setAttribute("role", "tab");
+      b.setAttribute("data-kl-tab", t.id);
+      b.innerHTML = '<span class="kl-item-ic">' + ICONS[t.id] + '</span>' +
+        '<span class="kl-item-copy"><span class="kl-item-row"><b>' + t.title + '</b><em>' + t.badge + '</em></span><small>' + t.short + '</small></span>';
+      b.onclick = function () { select(t); };
+      rail.appendChild(b);
+      btns.push(b);
+    })(TARGETS[i]);
+  }
+
+  if (cp) {
+    cp.onclick = function () {
+      var txt = activeTarget.copy || extractPromptCommands(pre.textContent);
+      if (txt && navigator.clipboard) navigator.clipboard.writeText(txt);
+      var label = activeTarget.copyLabel || "Copy command";
+      cp.textContent = "Copied";
+      setTimeout(function () { cp.textContent = label; }, 1400);
+    };
+  }
+
+  select(TARGETS[0]);
+})();
+
+(function () {
   var demo = document.getElementById("fc-demo");
   if (!demo) return;
 
@@ -213,42 +226,31 @@
   var homeSub = document.getElementById("fc-home-sub");
   var needsN = document.getElementById("fc-needs-n");
   var needsBody = document.getElementById("fc-needs-body");
-  var panels = Array.from(navBtns, function (button) {
-    var name = button.dataset.fcTab;
-    var panel = demo.querySelector('[data-fc-view="' + name + '"]');
-    button.id = "fc-tab-" + name;
-    panel.id = "fc-panel-" + name;
-    panel.setAttribute("aria-labelledby", button.id);
-    return panel;
-  });
-  enableTabs(demo.querySelector(".fc-side"), navBtns, panels);
-  showView("machines");
+  var approved = false;
 
   function showView(name) {
-    navBtns.forEach(function (button) {
-      button.setAttribute("aria-selected", String(button.dataset.fcTab === name));
-      button.tabIndex = button.dataset.fcTab === name ? 0 : -1;
+    navBtns.forEach(function (b) {
+      b.setAttribute("aria-selected", String(b.getAttribute("data-fc-tab") === name));
     });
-    views.forEach(function (view) {
-      view.hidden = view.dataset.fcView !== name;
+    views.forEach(function (v) {
+      v.hidden = v.getAttribute("data-fc-view") !== name;
     });
   }
 
-  navBtns.forEach(function (button) {
-    button.addEventListener("click", function () {
-      showView(button.dataset.fcTab);
+  navBtns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      showView(b.getAttribute("data-fc-tab"));
     });
   });
 
-  demo.addEventListener("click", function (event) {
-    var jump = event.target.closest("[data-fc-jump]");
-    if (jump) {
-      showView(jump.dataset.fcJump);
-      document.getElementById("fc-tab-" + jump.dataset.fcJump).focus();
-    }
+  demo.querySelectorAll("[data-fc-jump]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      showView(b.getAttribute("data-fc-jump"));
+    });
   });
 
   function setApproved(next) {
+    approved = next;
     if (waitBody) waitBody.hidden = next;
     if (approvedBanner) approvedBanner.hidden = !next;
     if (resetBtn) resetBtn.hidden = !next;
@@ -271,9 +273,11 @@
     if (needsN) needsN.textContent = next ? "0" : "1";
     if (needsBody) {
       if (next) {
-        needsBody.innerHTML = '<code>rack2-gpu-01</code> is approved and ready to join a cluster.';
+        needsBody.innerHTML = 'Everything looks calm. <code>rack2-gpu-01</code> is approved and ready to join a cluster.';
       } else {
         needsBody.innerHTML = '<b style="color:#F6F2EA">1 machine is waiting for approval.</b> Check pairing code <code>7K4-M9P</code> on <code>rack2-gpu-01</code>, then approve.<div style="margin-top:10px"><button class="fc-btn" type="button" data-fc-jump="machines">Review in Machines</button></div>';
+        var jb = needsBody.querySelector("[data-fc-jump]");
+        if (jb) jb.addEventListener("click", function () { showView("machines"); });
       }
     }
     var added = document.getElementById("fc-added-row");
@@ -282,7 +286,6 @@
       tr.id = "fc-added-row";
       tr.innerHTML = '<td><b>rack2-gpu-01</b></td><td><span class="fc-st ok">Free</span></td><td><span style="color:#9AA3AE">unassigned</span></td><td><code>0.2.0-beta.3</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td><code>100.88.0.18</code></td><td>site=fsn</td>';
       machRows.insertBefore(tr, machRows.firstChild);
-      labelRows(machRows.closest("table"));
     } else if (!next && added && added.parentNode) {
       added.parentNode.removeChild(added);
     }
@@ -293,126 +296,5 @@
   }
   if (resetBtn) {
     resetBtn.addEventListener("click", function () { setApproved(false); });
-  }
-
-  // Declarative kiri.node/v1 config switcher
-  var specBar = document.getElementById("spec-tabs");
-  var specPre = document.getElementById("spec-pre");
-  var specFile = document.getElementById("spec-file");
-  var specCopy = document.getElementById("spec-copy");
-  if (specBar && specPre) {
-    var SPECS = {
-      ha: {
-        file: "KIRI_STATE/state/node.toml · 3-node HA Kubernetes on Kiri CRI",
-        raw: 'schema = "kiri.node/v1"\n\n[node]\nhostname = "cp-eu-01"\nimage = "Kiri Linux 0.2.0"\n\n# Supervise Kiri CRI in its own leaf cgroup (/run/kiri/cri.sock)\n[workloads.runtime]\nengine = "kiri"\ndocker_api = false\n\n# 3-node embedded etcd bound to WireGuard wg0 (100.88.0.x)\n[workloads.kubernetes]\nenabled = true\nrole = "control-plane"\nha = true\n\n[debug]\nbreak_glass_enabled = true',
-        html: '<span class="k-hl">schema</span> = "kiri.node/v1"\n\n<span class="k-hl">[node]</span>\nhostname = "cp-eu-01"\nimage = "Kiri Linux 0.2.0"\n\n<span class="c"># Supervise Kiri CRI in its own leaf cgroup (/run/kiri/cri.sock)</span>\n<span class="k-hl">[workloads.runtime]</span>\nengine = <span class="g">"kiri"</span>\ndocker_api = false\n\n<span class="c"># 3-node embedded etcd bound to WireGuard wg0 (100.88.0.x)</span>\n<span class="k-hl">[workloads.kubernetes]</span>\nenabled = <span class="g">true</span>\nrole = <span class="g">"control-plane"</span>\nha = <span class="g">true</span>\n\n<span class="k-hl">[debug]</span>\nbreak_glass_enabled = true'
-      },
-      standalone: {
-        file: "KIRI_STATE/state/node.toml · Standalone Containers & Inference Host",
-        raw: 'schema = "kiri.node/v1"\n\n[node]\nhostname = "ai-infer-01"\nimage = "Kiri Linux 0.2.0"\n\n# Expose /run/kiri/docker.sock (API 1.47) + /run/kiri/cri.sock\n[workloads.runtime]\nengine = "kiri"\ndocker_api = true\n\n# Zero kubelet, zero etcd; standalone CNI bridge 10.88.0.0/16\n[workloads.kubernetes]\nenabled = false\n\n[debug]\nbreak_glass_enabled = true',
-        html: '<span class="k-hl">schema</span> = "kiri.node/v1"\n\n<span class="k-hl">[node]</span>\nhostname = "ai-infer-01"\nimage = "Kiri Linux 0.2.0"\n\n<span class="c"># Expose /run/kiri/docker.sock (API 1.47) + /run/kiri/cri.sock</span>\n<span class="k-hl">[workloads.runtime]</span>\nengine = <span class="g">"kiri"</span>\ndocker_api = <span class="g">true</span>\n\n<span class="c"># Zero kubelet, zero etcd; standalone CNI bridge 10.88.0.0/16</span>\n<span class="k-hl">[workloads.kubernetes]</span>\nenabled = <span class="k-del">false</span>\n\n<span class="k-hl">[debug]</span>\nbreak_glass_enabled = true'
-      },
-      diff: {
-        file: "kirictl apply --dry-run · Non-mutating diff + lockdown",
-        raw: 'kirictl apply -f node-lockdown.toml -n km-1e928e1ea5af --dry-run',
-        html: '<span class="p">$</span> kirictl apply -f node-lockdown.toml -n km-1e928e1ea5af --dry-run\n<span class="c">--- current (KIRI_STATE/state/node.toml · secrets redacted)</span>\n<span class="c">+++ desired (node-lockdown.toml)</span>\n  [workloads.runtime]\n  engine = "kiri"\n  [debug]\n<span class="k-del">- break_glass_enabled = true</span>\n<span class="k-add">+ break_glass_enabled = false</span>\n\n<span class="g">dry-run ok:</span> 1 key changed · reboot_required = false · no state mutated'
-      }
-    };
-    var specRaw = SPECS.ha.raw;
-    var specBtns = Array.from(specBar.querySelectorAll("[data-spec-tab]"));
-    function showSpec(key) {
-      var item = SPECS[key] || SPECS.ha;
-      specRaw = item.raw;
-      if (specFile) specFile.textContent = item.file;
-      specPre.innerHTML = item.html;
-      specBtns.forEach(function (b) {
-        var on = b.dataset.specTab === key;
-        b.setAttribute("aria-selected", String(on));
-        b.tabIndex = on ? 0 : -1;
-      });
-    }
-    specBtns.forEach(function (b) {
-      b.addEventListener("click", function () { showSpec(b.dataset.specTab); });
-    });
-    enableTabs(specBar, specBtns, [specPre]);
-    if (specCopy) {
-      specCopy.addEventListener("click", async function () {
-        var old = specCopy.textContent;
-        specCopy.disabled = true;
-        try {
-          await navigator.clipboard.writeText(specRaw);
-          specCopy.textContent = "Copied";
-        } catch {
-          specCopy.textContent = "Copy failed";
-        }
-        setTimeout(function () { specCopy.textContent = old; specCopy.disabled = false; }, 1400);
-      });
-    }
-    showSpec("ha");
-  }
-
-  // Interactive A/B Upgrade & GRUB Watchdog state machine
-  var abBar = document.getElementById("ab-steps");
-  var abPre = document.getElementById("ab-pre");
-  var abStatus = document.getElementById("ab-status");
-  var abFailBtn = document.getElementById("ab-sim-fail");
-  if (abBar && abPre) {
-    var AB_STATES = {
-      stage: {
-        status: "Slot A committed · verifying 89.4 MiB bundle SHA-256",
-        fail: false,
-        html: '<span class="c"># 1. kiri-initd streams bundle.tar.gz to KIRI_BOOT/staging/</span>\n<span class="k-hl">[kiri-initd]</span> sha256 verified: <span class="g">f35b7d47cea46d3f...</span> (89.4 MiB)\n<span class="k-hl">[kiri-initd]</span> archive guard: 0 symlinks, 0 device nodes, kernel+initramfs ok\n\n<span class="c"># KIRI_BOOT/boot.json (unchanged until unpack completes)</span>\n{\n  "committed_slot": <span class="g">"a"</span>,\n  "trial_slot": null,\n  "active_version": "Kiri Linux 0.2.0-beta.2"\n}'
-      },
-      swap: {
-        status: "Slot B unpacked · GRUB armed with set fallback=\"1\"",
-        fail: false,
-        html: '<span class="c"># 2. Atomic directory swap: slot-b.new -> slot-b, persist boot.json first</span>\n<span class="k-hl">[kiri-initd]</span> wrote KIRI_BOOT/boot.json (trial_slot="b", max_attempts=1)\n<span class="k-hl">[kiri-initd]</span> wrote EFI/BOOT/grub.cfg &amp; boot/grub/grub.cfg\n\n<span class="c"># GRUB boot order (default=0 tries Slot B; fallback=1 reverts to Slot A)</span>\nset default="0"\n<span class="k-add">set fallback="1"</span>\nmenuentry "Kiri Linux Slot B (trial)" { linux /kiri/slot-b/vmlinuz kiri.slot=b }\nmenuentry "Kiri Linux Slot A (safe)"  { linux /kiri/slot-a/vmlinuz kiri.slot=a }'
-      },
-      drain: {
-        status: "Canary max_unavailable=1 · Kubernetes cordon + drain",
-        fail: false,
-        html: '<span class="c"># 3. Fleet advances one node at a time (control plane first)</span>\n<span class="k-hl">[kiri-initd]</span> writing KIRI_STATE/fleet/drained-for-upgrade\n<span class="k-hl">[kiri-initd]</span> kubectl cordon cp-eu-02 &amp;&amp; drain (preserving HA etcd quorum)\n<span class="k-hl">[kiri-initd]</span> syncfs(KIRI_BOOT, KIRI_STATE) -> reboot(LINUX_REBOOT_CMD_RESTART)\n\n<span class="c"># KIRI_BOOT/boot.json</span>\n{\n  "committed_slot": "a",\n  "trial_slot": <span class="k-hl">"b"</span>,\n  "boot_attempts": 1\n}'
-      },
-      verify: {
-        status: "Trial boot in Slot B · 90s watchdog running",
-        fail: false,
-        html: '<span class="c"># 4. Booted kernel cmdline: kiri.slot=b · watchdog verifies health</span>\n<span class="k-hl">[kiri-initd]</span> /etc/kiri/os-version = <span class="g">0.2.0-beta.3</span> (matches Slot B)\n<span class="k-hl">[kiri-initd]</span> mTLS :7443 ready · wg0 mesh peers synced · Kiri CRI healthy\n<span class="k-hl">[kiri-initd]</span> k3s Ready -> uncordoning cp-eu-02 (spec.unschedulable=false)\n<span class="k-hl">[watchdog]</span>   trial health checks passed in 14.2s (deadline 90s)'
-      },
-      commit: {
-        status: "Slot B committed · Fleet advances to next canary node",
-        fail: false,
-        html: '<span class="c"># 5. Trial confirmed; Slot B becomes the new committed baseline</span>\n<span class="k-add">[kiri-initd]</span> confirm_trial idempotent ack -> KIRI_BOOT/boot.json committed\n<span class="k-add">[kiri-fleetd]</span> cp-eu-02 complete (3/3 Ready); advancing rollout wave\n\n<span class="c"># KIRI_BOOT/boot.json</span>\n{\n  "committed_slot": <span class="g">"b"</span>,\n  "trial_slot": null,\n  "active_version": "Kiri Linux 0.2.0-beta.3"\n}'
-      },
-      rollback: {
-        status: "Simulated boot failure -> GRUB auto-reverted to Slot A",
-        fail: true,
-        html: '<span class="k-del">[watchdog]</span>   Slot B failed to reach healthy state before 90s deadline\n<span class="k-del">[GRUB]</span>       boot attempt exhausted -> triggering set fallback="1" (Slot A)\n<span class="k-hl">[kiri-initd]</span> booted kiri.slot=a while trial_slot="b" was pending\n<span class="k-add">[kiri-initd]</span> restored GRUB default to Slot A; wrote KIRI_STATE/fleet/failed-upgrade\n<span class="k-add">[kiri-fleetd]</span> rollout paused automatically (max_unavailable=1 preserved; zero SSH needed)'
-      }
-    };
-    var abBtns = Array.from(abBar.querySelectorAll("[data-ab-step]"));
-    function showAb(key) {
-      var s = AB_STATES[key] || AB_STATES.stage;
-      abPre.innerHTML = s.html;
-      if (abStatus) {
-        abStatus.textContent = s.status;
-        abStatus.classList.toggle("fail", Boolean(s.fail));
-      }
-      abBtns.forEach(function (b) {
-        var on = b.dataset.abStep === key;
-        b.setAttribute("aria-selected", String(on));
-        b.tabIndex = on ? 0 : -1;
-      });
-      if (abFailBtn) {
-        abFailBtn.setAttribute("aria-selected", String(key === "rollback"));
-      }
-    }
-    abBtns.forEach(function (b) {
-      b.addEventListener("click", function () { showAb(b.dataset.abStep); });
-    });
-    if (abFailBtn) {
-      abFailBtn.addEventListener("click", function () { showAb("rollback"); });
-    }
-    enableTabs(abBar, abBtns, [abPre]);
-    showAb("stage");
   }
 })();

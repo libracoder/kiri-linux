@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kubernetes &amp; Container Runtimes · Kiri Linux</title>
-  <meta name="description" content="Run cached two-node local clusters in about five seconds without QEMU, 3-node HA embedded-etcd Kubernetes on Kiri CRI over WireGuard, or standalone Docker Engine API hosts on Kiri Linux.">
+  <meta name="description" content="Run 5-second zero-QEMU local clusters, 3-node HA embedded-etcd Kubernetes on Kiri CRI over WireGuard, or standalone Docker Engine API hosts on Kiri Linux.">
   <link rel="canonical" href="https://os.runkiri.com/kubernetes/">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/site.css?v=9">
+  <link rel="stylesheet" href="/site.css?v=4">
   <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
 </head>
 <body>
@@ -24,7 +24,7 @@
         <span class="ver">v0.2.0-beta.3</span>
       </a>
 
-      <nav class="menu" id="main-menu" aria-label="Main">
+      <nav class="menu" aria-label="Main">
         <a href="/install/">Install</a>
         <a href="/kubernetes/" aria-current="page">Kubernetes</a>
         <a href="/fleet/">Fleet</a>
@@ -44,8 +44,8 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.43-2.7 5.41-5.27 5.69.42.36.79 1.07.79 2.16 0 1.56-.01 2.82-.01 3.2 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
           <span>GitHub</span>
         </a>
-        <a class="btn btn-p" href="/install/#picker">Install</a>
-        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-controls="main-menu" aria-expanded="false">
+        <a class="btn btn-p" href="/install/">Install</a>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-expanded="false">
           <svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
         </button>
       </div>
@@ -56,14 +56,8 @@
     <section class="phero">
       <div class="wrap">
         <p class="crumb"><a href="/">Kiri Linux</a><span>/</span>Kubernetes &amp; CRI</p>
-        <h1 class="d1">Containers with or without Kubernetes.</h1>
-        <p class="lead">Run a standalone Docker API host without a kubelet, or use Kiri CRI with a three-node Kubernetes control plane and embedded etcd.</p>
-        <nav class="jumps" aria-label="On this page">
-          <a href="#local">Local cluster</a>
-          <a href="#ha">HA Kubernetes</a>
-          <a href="#runtime">Runtimes</a>
-          <a href="#airgap">Direct setup</a>
-        </nav>
+        <h1 class="d1">Kubernetes or standalone containers.</h1>
+        <p class="lead">3-node HA embedded etcd on Kiri CRI, or standalone Docker Engine API with zero kubelet.</p>
       </div>
     </section>
 
@@ -71,8 +65,8 @@
       <div class="wrap two">
         <div>
           <p class="eyebrow"><b>Local</b></p>
-          <h2 class="d2">Try two nodes without QEMU.</h2>
-          <p class="lead" style="margin-top:12px">On macOS and Linux, <code>kirictl</code> detects Kiri Runtime, Docker, OrbStack or Podman. With the image cached, two nodes start in about five seconds with <code>k3s</code>, Kiri CRI and mTLS on <code>:7443</code>.</p>
+          <h2 class="d2">Multi-node Kiri Linux on macOS and Linux without QEMU.</h2>
+          <p class="lead" style="margin-top:12px">Auto-detects Kiri Runtime, Docker, OrbStack, or Podman to run container nodes with <code>k3s</code>, Kiri CRI, and mTLS on <code>:7443</code> (~5s cached).</p>
           <p class="body" style="margin-top:12px">Pass <code>--runtime kiri</code> for Kiri CRI, <code>--ha</code> for a 3-node control plane, or <code>kirictl cluster join</code> to add workers.</p>
         </div>
 
@@ -102,7 +96,7 @@
       <div class="wrap two">
         <div>
           <p class="eyebrow"><b>High availability</b></p>
-          <h2 class="d2">Set up a three-node control plane.</h2>
+          <h2 class="d2">3-node HA Kubernetes without bootstrap races.</h2>
           <p class="lead" style="margin-top:12px">When a cluster has 3 or more control planes, Kiri Fleet automatically configures embedded etcd across the encrypted WireGuard <code>wg0</code> mesh:</p>
           <div class="cells c2" style="margin-top:20px">
             <div>
@@ -143,7 +137,7 @@
       <div class="wrap two">
         <div>
           <p class="eyebrow"><b>Runtimes</b></p>
-          <h2 class="d2">Choose a container runtime.</h2>
+          <h2 class="d2">Pick Kiri CRI, containerd, custom CRI, or standalone Docker.</h2>
           <p class="lead" style="margin-top:12px">Configure the runtime and Kubernetes role in <code>kiri.node/v1</code>. Fleet supports <code>auto</code>, <code>kiri</code>, or <code>containerd</code>; <code>custom</code> accepts any <code>unix://</code> CRI socket per node.</p>
           <div class="tbl-wrap" style="margin-top:20px">
             <table>
@@ -159,7 +153,7 @@
         </div>
 
         <figure class="term">
-          <div class="term-h"><div class="dots"><i></i><i></i><i></i><span>node.toml · Standalone Docker API and CRI</span></div></div>
+          <div class="term-h"><div class="dots"><i></i><i></i><i></i><span>node.toml · Standalone Docker + CRI (no Kubernetes)</span></div></div>
           <pre>schema = "kiri.node/v1"
 
 [node]
@@ -180,13 +174,13 @@ enabled = false          <span class="c"># zero kubelet, zero etcd, standalone C
       <div class="wrap">
         <div class="head">
           <p class="eyebrow"><b>Direct mode</b></p>
-          <h2 class="d2">Set up nodes without Fleet.</h2>
+          <h2 class="d2">Bootstrap servers directly with zero Fleet controller.</h2>
           <p class="lead">Generate direct mTLS credentials and node configs with <code>kirictl pki kit</code> (admin on <code>:7443</code>, Kubernetes API on <code>:6443</code>).</p>
         </div>
 
         <figure class="term">
           <div class="term-h">
-            <div class="dots"><i></i><i></i><i></i><span>Direct cluster kit</span></div>
+            <div class="dots"><i></i><i></i><i></i><span>Direct zero-Fleet cluster kit</span></div>
             <button class="cp-sm" type="button" data-copy-target="k8s-airgap" data-copy-text="kirictl pki kit prod --ip 10.0.0.10 --runtime kiri">Copy kit command</button>
           </div>
           <pre id="k8s-airgap"><span class="p">$</span> kirictl pki kit prod --ip 10.0.0.10 --runtime kiri
@@ -215,7 +209,7 @@ enabled = false          <span class="c"># zero kubelet, zero etcd, standalone C
     </div>
   </footer>
 
-  <script src="/art.js?v=9" defer></script>
-  <script src="/site.js?v=9" defer></script>
+  <script src="/art.js?v=5" defer></script>
+  <script src="/site.js?v=5" defer></script>
 </body>
 </html>
