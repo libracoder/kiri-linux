@@ -208,3 +208,93 @@
 
   select(TARGETS[0]);
 })();
+
+(function () {
+  var demo = document.getElementById("fc-demo");
+  if (!demo) return;
+
+  var navBtns = demo.querySelectorAll("[data-fc-tab]");
+  var views = demo.querySelectorAll("[data-fc-view]");
+  var approveBtn = document.getElementById("fc-approve-btn");
+  var resetBtn = document.getElementById("fc-reset");
+  var waitBody = document.getElementById("fc-wait-body");
+  var waitSub = document.getElementById("fc-wait-sub");
+  var approvedBanner = document.getElementById("fc-approved-banner");
+  var machRows = document.getElementById("fc-mach-rows");
+  var allCount = document.getElementById("fc-all-count");
+  var badgeMach = document.getElementById("fc-badge-mach");
+  var homeSub = document.getElementById("fc-home-sub");
+  var needsN = document.getElementById("fc-needs-n");
+  var needsBody = document.getElementById("fc-needs-body");
+  var approved = false;
+
+  function showView(name) {
+    navBtns.forEach(function (b) {
+      b.setAttribute("aria-selected", String(b.getAttribute("data-fc-tab") === name));
+    });
+    views.forEach(function (v) {
+      v.hidden = v.getAttribute("data-fc-view") !== name;
+    });
+  }
+
+  navBtns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      showView(b.getAttribute("data-fc-tab"));
+    });
+  });
+
+  demo.querySelectorAll("[data-fc-jump]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      showView(b.getAttribute("data-fc-jump"));
+    });
+  });
+
+  function setApproved(next) {
+    approved = next;
+    if (waitBody) waitBody.hidden = next;
+    if (approvedBanner) approvedBanner.hidden = !next;
+    if (resetBtn) resetBtn.hidden = !next;
+    if (waitSub) {
+      waitSub.textContent = next
+        ? "No machines waiting"
+        : "Check that the code matches the machine's screen";
+    }
+    if (badgeMach) {
+      badgeMach.classList.toggle("warn", !next);
+    }
+    if (allCount) {
+      allCount.textContent = next ? "7 total" : "6 total";
+    }
+    if (homeSub) {
+      homeSub.textContent = next
+        ? "6 in clusters · 1 free · 0 waiting"
+        : "6 in clusters · 0 free · 1 waiting";
+    }
+    if (needsN) needsN.textContent = next ? "0" : "1";
+    if (needsBody) {
+      if (next) {
+        needsBody.innerHTML = 'Everything looks calm. <code>rack2-gpu-01</code> is approved and ready to join a cluster.';
+      } else {
+        needsBody.innerHTML = '<b style="color:#F6F2EA">1 machine is waiting for approval.</b> Check pairing code <code>7K4-M9P</code> on <code>rack2-gpu-01</code>, then approve.<div style="margin-top:10px"><button class="fc-btn" type="button" data-fc-jump="machines">Review in Machines</button></div>';
+        var jb = needsBody.querySelector("[data-fc-jump]");
+        if (jb) jb.addEventListener("click", function () { showView("machines"); });
+      }
+    }
+    var added = document.getElementById("fc-added-row");
+    if (next && !added && machRows) {
+      var tr = document.createElement("tr");
+      tr.id = "fc-added-row";
+      tr.innerHTML = '<td><b>rack2-gpu-01</b></td><td><span class="fc-st ok">Free</span></td><td><span style="color:#9AA3AE">unassigned</span></td><td><code>0.2.0-beta.3</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td><code>100.88.0.18</code></td><td>site=fsn</td>';
+      machRows.insertBefore(tr, machRows.firstChild);
+    } else if (!next && added && added.parentNode) {
+      added.parentNode.removeChild(added);
+    }
+  }
+
+  if (approveBtn) {
+    approveBtn.addEventListener("click", function () { setApproved(true); });
+  }
+  if (resetBtn) {
+    resetBtn.addEventListener("click", function () { setApproved(false); });
+  }
+})();

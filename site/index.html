@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/site.css?v=4">
+  <link rel="stylesheet" href="/site.css?v=5">
   <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
 </head>
 <body>
@@ -155,8 +155,256 @@
       </div>
     </section>
 
+    <!-- FLEET CONTROL PLANE UI SHOWCASE -->
+    <section class="sec alt" id="console">
+      <div class="wrap">
+        <div class="head">
+          <h2 class="d2">Built-in Fleet Control Plane UI.</h2>
+          <p class="lead">Run <code>kiri-fleetd</code> on any machine to get a self-hosted web console embedded right in the binary: approve pairing codes, form HA Kubernetes or standalone container clusters, monitor WireGuard mesh health, and run canary A/B rollouts.</p>
+        </div>
+
+        <figure class="fc-frame" id="fc-demo" aria-label="Interactive preview of the embedded Kiri Linux Fleet Console web UI">
+          <div class="fc-bar">
+            <span class="fc-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="fc-url"><b>HTTPS</b> https://fleet.internal:8443</span>
+            <div class="fc-bar-r">
+              <span class="fc-pill">Embedded in kiri-fleetd · Apache-2.0</span>
+              <button class="fc-reset" type="button" id="fc-reset" hidden>Reset demo</button>
+            </div>
+          </div>
+
+          <div class="fc-app">
+            <aside class="fc-side" aria-label="Fleet console navigation">
+              <div class="fc-sbrand">
+                <svg viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:#E0B420"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:#0F1419"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:#E0B420"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:#E0B420"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:#E0B420"/></svg>
+                <span>Kiri Linux<small>Fleet console</small></span>
+              </div>
+              <button class="fc-nav" type="button" data-fc-tab="home" aria-selected="false">
+                <svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg>
+                Home
+              </button>
+              <div class="fc-grp">Fleet</div>
+              <button class="fc-nav" type="button" data-fc-tab="machines" aria-selected="true">
+                <svg viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="6" rx="1.5"/><rect x="3.5" y="14" width="17" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>
+                Machines
+                <span class="fc-cnt warn" id="fc-badge-mach">7</span>
+              </button>
+              <button class="fc-nav" type="button" data-fc-tab="clusters" aria-selected="false">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="5.5" r="2.5"/><circle cx="5.5" cy="17.5" r="2.5"/><circle cx="18.5" cy="17.5" r="2.5"/><path d="M10.8 7.7L6.7 15.3M13.2 7.7l4.1 7.6M8 17.5h8"/></svg>
+                Clusters
+                <span class="fc-cnt">2</span>
+              </button>
+              <button class="fc-nav" type="button" data-fc-tab="upgrades" aria-selected="false">
+                <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+                Upgrades
+              </button>
+              <div class="fc-grp">Team</div>
+              <button class="fc-nav" type="button" data-fc-tab="access" aria-selected="false">
+                <svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5M16 4.8a3.5 3.5 0 0 1 0 6.4M18.5 14.8c1.6.8 2.6 2.5 3 5.2"/></svg>
+                People and access
+              </button>
+              <div class="fc-sfoot"><b>Operator</b>Admin · Kiri Fleet</div>
+            </aside>
+
+            <div class="fc-main">
+              <!-- VIEW: MACHINES (default) -->
+              <div class="fc-view" data-fc-view="machines">
+                <div class="fc-ph">
+                  <div>
+                    <h3>Machines</h3>
+                    <p>Machines that booted with a CA-pinned join token. New nodes wait until you match the pairing code.</p>
+                  </div>
+                  <button class="fc-btn" type="button" data-fc-jump="clusters">View clusters</button>
+                </div>
+
+                <div class="fc-card" id="fc-wait-card">
+                  <div class="fc-ch">
+                    <b>Waiting for approval</b>
+                    <span id="fc-wait-sub">Check that the code matches the machine's screen</span>
+                  </div>
+                  <div class="fc-wait" id="fc-wait-body">
+                    <div class="fc-wrow">
+                      <div class="fc-who">
+                        <b>rack2-gpu-01</b>
+                        <small>x86_64 · 16 cores · 64 GiB · site=fsn · 10.4.0.21</small>
+                      </div>
+                      <span class="fc-code">7K4-M9P</span>
+                      <button class="fc-btn pri" type="button" id="fc-approve-btn">Approve</button>
+                    </div>
+                    <div class="fc-tty"><span class="h">Kiri Linux 0.2.0-beta.3</span>  rack2-gpu-01
+kiri-init (PID 1)        <span class="g">ok</span>
+network  eth0 10.4.0.21  <span class="g">ok</span>
+fleet    fleet.internal:8443
+         <span class="g">connected</span>, waiting
+
+  pairing code  <span class="c">7K4-M9P</span>
+
+  Approve this machine in the
+  fleet console. Nothing runs
+  until it is approved.</div>
+                  </div>
+                  <div class="fc-ok-banner" id="fc-approved-banner" hidden>
+                    <span><b>Approved rack2-gpu-01.</b> Issued mTLS client certificate and assigned WireGuard mesh IP <code>100.88.0.18</code>.</span>
+                  </div>
+                </div>
+
+                <div class="fc-card">
+                  <div class="fc-ch"><b>All machines</b><span id="fc-all-count">6 total</span></div>
+                  <div class="fc-tbl-wrap">
+                    <table class="fc-tbl">
+                      <thead>
+                        <tr><th>Machine</th><th>Status</th><th>Cluster</th><th>Kiri Linux</th><th>Slots</th><th>Mesh IP</th><th>Labels</th></tr>
+                      </thead>
+                      <tbody id="fc-mach-rows">
+                        <tr><td><b>cp-eu-01</b></td><td><span class="fc-st ok">Running</span></td><td>prod-eu <span class="fc-tag ha">CP</span></td><td><code>0.2.0-beta.3</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td><code>100.88.0.11</code></td><td>site=fsn</td></tr>
+                        <tr><td><b>cp-eu-02</b></td><td><span class="fc-st ok">Running</span></td><td>prod-eu <span class="fc-tag ha">CP</span></td><td><code>0.2.0-beta.3</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td><code>100.88.0.12</code></td><td>site=fsn</td></tr>
+                        <tr><td><b>cp-eu-03</b></td><td><span class="fc-st ok">Running</span></td><td>prod-eu <span class="fc-tag ha">CP</span></td><td><code>0.2.0-beta.3</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td><code>100.88.0.13</code></td><td>site=nbg</td></tr>
+                        <tr><td><b>wk-eu-01</b></td><td><span class="fc-st ok">Running</span></td><td>prod-eu</td><td><code>0.2.0-beta.3</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td><code>100.88.0.14</code></td><td>site=fsn</td></tr>
+                        <tr><td><b>ai-host-01</b></td><td><span class="fc-st ok">Running</span></td><td>ai-infer <span class="fc-tag">CRI</span></td><td><code>0.2.0-beta.3</code></td><td><span class="fc-slots"><span>A</span><span class="run">B</span></span></td><td><code>100.88.0.16</code></td><td>role=infer</td></tr>
+                        <tr><td><b>ai-host-02</b></td><td><span class="fc-st ok">Running</span></td><td>ai-infer <span class="fc-tag">CRI</span></td><td><code>0.2.0-beta.3</code></td><td><span class="fc-slots"><span>A</span><span class="run">B</span></span></td><td><code>100.88.0.17</code></td><td>role=infer</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              <!-- VIEW: HOME -->
+              <div class="fc-view" data-fc-view="home" hidden>
+                <div class="fc-ph">
+                  <div>
+                    <h3>Kiri Fleet</h3>
+                    <p>Every Kiri Linux machine your team runs, and the clusters they form.</p>
+                  </div>
+                  <button class="fc-btn pri" type="button" data-fc-jump="machines">Review machines</button>
+                </div>
+                <div class="fc-g4">
+                  <div class="fc-card fc-stat"><small>Machines</small><b id="fc-home-total">7</b><i id="fc-home-sub">6 in clusters · 0 free · 1 waiting</i></div>
+                  <div class="fc-card fc-stat"><small>Clusters</small><b>2</b><i>prod-eu, ai-infer</i></div>
+                  <div class="fc-card fc-stat"><small>Kiri Linux</small><b class="mono">0.2.0-beta.3</b><i>no active rollout</i></div>
+                  <div class="fc-card fc-stat"><small>Rolled back</small><b>0</b><i>all nodes healthy</i></div>
+                </div>
+                <div class="fc-g2">
+                  <div class="fc-card">
+                    <div class="fc-ch"><b>Needs you</b><span id="fc-needs-n">1</span></div>
+                    <div class="fc-cb" id="fc-needs-body">
+                      <b style="color:#F6F2EA">1 machine is waiting for approval.</b> Check pairing code <code>7K4-M9P</code> on <code>rack2-gpu-01</code>, then approve.
+                      <div style="margin-top:10px"><button class="fc-btn" type="button" data-fc-jump="machines">Review in Machines</button></div>
+                    </div>
+                  </div>
+                  <div class="fc-card">
+                    <div class="fc-ch"><b>How machines reach you</b><span>CA-pinned TLS</span></div>
+                    <div class="fc-cb">
+                      Each machine dials out over pinned TLS. No inbound SSH or admin ports required.
+                      <dl class="fc-kv">
+                        <dt>Address</dt><dd>https://fleet.internal:8443</dd>
+                        <dt>CA pin</dt><dd>sha256:9c4e7f2a...4b10d8e3</dd>
+                        <dt>Mesh CIDR</dt><dd>100.88.0.0/16 (WireGuard)</dd>
+                        <dt>Join token</dt><dd>kjt_rack2... (9 uses left)</dd>
+                      </dl>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- VIEW: CLUSTERS -->
+              <div class="fc-view" data-fc-view="clusters" hidden>
+                <div class="fc-ph">
+                  <div>
+                    <h3>Clusters</h3>
+                    <p>Groups of machines wired into cluster-scoped WireGuard Kiri Mesh. With or without Kubernetes.</p>
+                  </div>
+                </div>
+                <div class="fc-card">
+                  <div class="fc-tbl-wrap">
+                    <table class="fc-tbl">
+                      <thead>
+                        <tr><th>Cluster</th><th>Health</th><th>Machines</th><th>Runs</th><th>Kiri Linux</th><th>Kubernetes</th><th>Upgrade</th></tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td><b>prod-eu</b></td>
+                          <td><span class="fc-st ok">Healthy</span></td>
+                          <td>4 <span class="fc-tag ha">HA etcd (3 CP)</span></td>
+                          <td>Kiri CRI + k3s</td>
+                          <td><code>0.2.0-beta.3</code></td>
+                          <td><code>v1.31.4+k3s1</code></td>
+                          <td>Up to date</td>
+                        </tr>
+                        <tr>
+                          <td><b>ai-infer</b></td>
+                          <td><span class="fc-st ok">Healthy</span></td>
+                          <td>2 <span class="fc-tag">Standalone</span></td>
+                          <td>Kiri CRI + Docker API</td>
+                          <td><code>0.2.0-beta.3</code></td>
+                          <td>None (no kubelet)</td>
+                          <td>Up to date</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              <!-- VIEW: UPGRADES -->
+              <div class="fc-view" data-fc-view="upgrades" hidden>
+                <div class="fc-ph">
+                  <div>
+                    <h3>Upgrades</h3>
+                    <p>Canary rolling upgrades (one machine at a time, control plane first) with automatic GRUB A/B rollback protection.</p>
+                  </div>
+                </div>
+                <div class="fc-card">
+                  <div class="fc-tbl-wrap">
+                    <table class="fc-tbl">
+                      <thead>
+                        <tr><th>Rollout</th><th>Cluster</th><th>Bundle</th><th>Watchdog</th><th>Result</th></tr>
+                      </thead>
+                      <tbody>
+                        <tr><td><b>0.2.0-beta.2 -> 0.2.0-beta.3</b></td><td>prod-eu</td><td><code>89.4 MiB</code> · SHA-256</td><td>90 s GRUB fallback</td><td><span class="fc-st ok">Completed (4/4)</span></td></tr>
+                        <tr><td><b>0.2.0-beta.2 -> 0.2.0-beta.3</b></td><td>ai-infer</td><td><code>89.4 MiB</code> · SHA-256</td><td>90 s GRUB fallback</td><td><span class="fc-st ok">Completed (2/2)</span></td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              <!-- VIEW: PEOPLE AND ACCESS -->
+              <div class="fc-view" data-fc-view="access" hidden>
+                <div class="fc-ph">
+                  <div>
+                    <h3>People and access</h3>
+                    <p>Team RBAC roles (<code>viewer</code>, <code>operator</code>, <code>admin</code>) with one-click kubeconfig and per-machine mTLS credential export.</p>
+                  </div>
+                </div>
+                <div class="fc-card">
+                  <div class="fc-ch"><b>Team users and API keys</b><span>Keys start with kfu_</span></div>
+                  <div class="fc-tbl-wrap">
+                    <table class="fc-tbl">
+                      <thead>
+                        <tr><th>Name</th><th>Role</th><th>API Key</th><th>Permissions</th></tr>
+                      </thead>
+                      <tbody>
+                        <tr><td><b>Platform Admin</b></td><td><span class="fc-tag ha">admin</span></td><td><code>kfu_a81e...</code></td><td>Full fleet, users, mTLS export, A/B upgrades</td></tr>
+                        <tr><td><b>Release Bot</b></td><td><span class="fc-tag">operator</span></td><td><code>kfu_4c92...</code></td><td>Approve nodes, config diff, canary rollouts</td></tr>
+                        <tr><td><b>SRE On-Call</b></td><td><span class="fc-tag">viewer</span></td><td><code>kfu_91d0...</code></td><td>Read-only telemetry, logs, and audit stream</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </figure>
+
+        <div class="fc-foot">
+          <span>Interactive preview of the embedded console served by <code>kiri-fleetd --listen 0.0.0.0:8443</code> (illustrative cluster data).</span>
+          <span><a href="/fleet/">Explore Kiri Fleet</a> · <a href="https://docs.runkiri.com/kiri-linux/fleet/">Fleet docs</a></span>
+        </div>
+      </div>
+    </section>
+
     <!-- ARCHITECTURE DIAGRAM -->
-    <section class="sec alt" id="architecture">
+    <section class="sec" id="architecture">
       <div class="wrap">
         <div class="head">
           <h2 class="d2">No systemd sprawl. Explicit on-disk state.</h2>
@@ -209,7 +457,7 @@
     </section>
 
     <!-- COMPARISON TABLE -->
-    <section class="sec" id="compare">
+    <section class="sec alt" id="compare">
       <div class="wrap">
         <div class="head">
           <h2 class="d2">How Kiri Linux compares.</h2>
@@ -269,7 +517,7 @@
     </section>
 
     <!-- EXPLORE ALL PAGES -->
-    <section class="sec alt" id="explore">
+    <section class="sec" id="explore">
       <div class="wrap">
         <div class="head">
           <h2 class="d2">Jump into any subsystem.</h2>
@@ -361,6 +609,6 @@
   </footer>
 
   <script src="/art.js?v=5" defer></script>
-  <script src="/site.js?v=5" defer></script>
+  <script src="/site.js?v=6" defer></script>
 </body>
 </html>
