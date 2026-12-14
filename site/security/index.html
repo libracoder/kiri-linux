@@ -98,7 +98,7 @@
         <div>
           <p class="eyebrow"><b>A/B upgrades</b></p>
           <h2 class="d2">Canary rollouts with automatic GRUB fallback and k8s draining.</h2>
-          <p class="lead" style="margin-top:12px">Upgrading Kiri Linux replaces the inactive OS slot on <code>KIRI_BOOT</code> instead of mutating running packages. Each node downloads the bundle to staging, verifies SHA-256 before unpacking, switches GRUB, attempts Kubernetes drain, and reboots into the new kernel and initramfs.</p>
+          <p class="lead" style="margin-top:12px">Upgrades replace the inactive slot on <code>KIRI_BOOT</code> instead of mutating live packages: SHA-256 verify, swap GRUB, drain Kubernetes, and reboot.</p>
           <div class="tbl-wrap" style="margin-top:20px">
             <table>
               <thead><tr><th>Stage</th><th>Safety invariant in <code>kiri-initd</code></th></tr></thead>
@@ -141,8 +141,7 @@ Kiri Linux 0.2.0   x86_64   93774910   f35b7d47cea46d3f
         <div>
           <p class="eyebrow"><b>Break-glass</b></p>
           <h2 class="d2">Expiring, reason-logged debug sessions. Disableable in production.</h2>
-          <p class="lead" style="margin-top:12px">When an incident requires direct diagnostics, Kiri Linux lets a <code>break-glass</code> or <code>admin</code> certificate open an audited, expiring debug session with a mandatory <code>--reason</code>. Commands run inside an ephemeral BusyBox rootfs; session <code>--ttl</code> bounds session authorization and does not terminate an already-running command.</p>
-          <p class="body" style="margin-top:12px">To disable break-glass completely on production nodes, set <code>break_glass_enabled = false</code> under <code>[debug]</code> in your <code>kiri.node/v1</code> config.</p>
+          <p class="lead" style="margin-top:12px">Run an audited, expiring BusyBox command with an <code>admin</code> or <code>break-glass</code> cert and a mandatory <code>--reason</code>. Set <code>break_glass_enabled = false</code> under <code>[debug]</code> to disable completely.</p>
         </div>
 
         <figure class="term">

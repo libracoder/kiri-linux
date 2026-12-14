@@ -93,7 +93,7 @@
         <div>
           <p class="eyebrow"><b>Enrollment</b></p>
           <h2 class="d2">Boot generic hardware. Approve once. Mesh automatically.</h2>
-          <p class="lead" style="margin-top:12px">Every Kiri Machine boots the exact same image with three kernel parameters (<code>kiri.fleet</code>, <code>kiri.ca_fp</code>, <code>kiri.join</code>). No per-node certificates baked into ISOs, and no SSH keys to distribute.</p>
+          <p class="lead" style="margin-top:12px">Every machine boots the same image with three kernel args (<code>kiri.fleet</code>, <code>kiri.ca_fp</code>, <code>kiri.join</code>). No baked certificates or SSH keys.</p>
           <div class="cells c2" style="margin-top:20px">
             <div>
               <span class="k">Pairing verification</span>
@@ -139,7 +139,7 @@
         <div>
           <p class="eyebrow"><b>RBAC</b></p>
           <h2 class="d2">Least-privilege access for engineers and automation.</h2>
-          <p class="lead" style="margin-top:12px">Give CI pipelines, SRE agents, or teammates scoped <code>kfu_</code> keys instead of sharing root credentials. Fleet stores SHA-256 hashes of Team API keys (while the bootstrap <code>admin.token</code> and CLI <code>~/.kiri/config.toml</code> require protected storage), and every Fleet mutation records the caller identity in the audit log.</p>
+          <p class="lead" style="margin-top:12px">Issue scoped <code>kfu_</code> keys for teammates and CI instead of sharing root tokens. Every Fleet mutation is logged with caller identity.</p>
           <div class="tbl-wrap" style="margin-top:20px">
             <table>
               <thead><tr><th>Role</th><th>Permissions on <code>kiri-fleetd :8443</code></th></tr></thead>

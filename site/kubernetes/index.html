@@ -66,8 +66,8 @@
         <div>
           <p class="eyebrow"><b>Local</b></p>
           <h2 class="d2">Multi-node Kiri Linux on macOS and Linux without QEMU.</h2>
-          <p class="lead" style="margin-top:12px"><code>kirictl cluster create</code> auto-detects Kiri Runtime, Docker, OrbStack, or Podman and runs privileged multi-arch container nodes (<code>ghcr.io/libracoder/kiri-linux:v0.2.0-beta.3</code>) with isolated cgroup v2 nesting, <code>k3s</code> as PID 1, Kiri CRI, and <code>kiri-initd</code> mTLS on <code>:7443</code> (~5 seconds in reported local macOS runs with a cached image; startup varies by host and image cache).</p>
-          <p class="body" style="margin-top:12px">Pass <code>--runtime kiri</code> to guarantee Kiri CRI (<code>auto</code> can fall back to <code>containerd</code>), add <code>--ha</code> for a 3-node embedded-etcd control plane locally, or run <code>kirictl cluster join</code> to add workers.</p>
+          <p class="lead" style="margin-top:12px">Auto-detects Kiri Runtime, Docker, OrbStack, or Podman to run container nodes with <code>k3s</code>, Kiri CRI, and mTLS on <code>:7443</code> (~5s cached).</p>
+          <p class="body" style="margin-top:12px">Pass <code>--runtime kiri</code> for Kiri CRI, <code>--ha</code> for a 3-node control plane, or <code>kirictl cluster join</code> to add workers.</p>
         </div>
 
         <figure class="term">
@@ -138,7 +138,7 @@
         <div>
           <p class="eyebrow"><b>Runtimes</b></p>
           <h2 class="d2">Pick Kiri CRI, containerd, custom CRI, or standalone Docker.</h2>
-          <p class="lead" style="margin-top:12px">Configure the runtime and Kubernetes role declaratively in <code>kiri.node/v1</code>. Custom CRI requires a <code>unix://</code> endpoint and is supported per node; Fleet cluster creation accepts <code>auto</code>, <code>kiri</code>, or <code>containerd</code>. HA secondary joins also declare their primary server endpoint and cluster token.</p>
+          <p class="lead" style="margin-top:12px">Configure the runtime and Kubernetes role in <code>kiri.node/v1</code>. Fleet supports <code>auto</code>, <code>kiri</code>, or <code>containerd</code>; <code>custom</code> accepts any <code>unix://</code> CRI socket per node.</p>
           <div class="tbl-wrap" style="margin-top:20px">
             <table>
               <thead><tr><th><code>engine</code></th><th>Behavior</th></tr></thead>
@@ -175,7 +175,7 @@ enabled = false          <span class="c"># zero kubelet, zero etcd, standalone C
         <div class="head">
           <p class="eyebrow"><b>Direct mode</b></p>
           <h2 class="d2">Bootstrap servers directly with zero Fleet controller.</h2>
-          <p class="lead">Generate direct mTLS credentials and example node configurations with <code>kirictl pki kit</code>. Node administration uses mTLS on port <code>7443</code>; workers join the Kubernetes API on port <code>6443</code>. Offline installations require separately staged artifacts.</p>
+          <p class="lead">Generate direct mTLS credentials and node configs with <code>kirictl pki kit</code> (admin on <code>:7443</code>, Kubernetes API on <code>:6443</code>).</p>
         </div>
 
         <figure class="term">
