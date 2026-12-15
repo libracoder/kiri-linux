@@ -1707,6 +1707,7 @@ impl FleetStore {
             fleet: Default::default(),
             network: Default::default(),
             workloads: Default::default(),
+            desktop: Default::default(),
             debug: Default::default(),
         });
         let diff = baseline.diff(&desired);
@@ -2054,6 +2055,11 @@ impl FleetStore {
                 fleet: fleet_cfg,
                 network,
                 workloads,
+                desktop: stored
+                    .desired_config
+                    .as_ref()
+                    .map(|c| c.desktop.clone())
+                    .unwrap_or_default(),
                 debug: stored
                     .desired_config
                     .as_ref()
@@ -2302,6 +2308,11 @@ impl FleetStore {
                 fleet: fleet_cfg,
                 network,
                 workloads,
+                desktop: stored
+                    .desired_config
+                    .as_ref()
+                    .map(|c| c.desktop.clone())
+                    .unwrap_or_default(),
                 debug: stored
                     .desired_config
                     .as_ref()

@@ -29,7 +29,123 @@ pub struct NodeConfig {
     #[serde(default)]
     pub workloads: WorkloadsConfig,
     #[serde(default)]
+    pub desktop: DesktopConfig,
+    #[serde(default)]
     pub debug: DebugConfig,
+}
+
+/// Largest accepted `desktop.gaps_px`.
+pub const MAX_DESKTOP_GAPS_PX: u16 = 64;
+/// Largest accepted `desktop.corner_radius_px`.
+pub const MAX_DESKTOP_CORNER_RADIUS_PX: u16 = 32;
+
+/// Kiri Linux Desktop settings (`[desktop]`).
+/// Immutable A/B base OS with persistent Flatpak apps, built-in Kiri Runtime containers,
+/// and optional `/nix` store bind-mounted from `KIRI_STATE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopConfig {
+    /// Start the zero-systemd Wayland desktop session (`niri` / `sway` + `kiri-shell`).
+    pub enabled: bool,
+    /// Login name of the desktop user. ASCII letters, digits, `-` and `_` only.
+    pub user: String,
+    /// Built-in theme name (see `kiri-theme list`) or the name of a custom theme.
+    pub theme: String,
+    pub dock: DockMode,
+    pub wallpaper: WallpaperStyle,
+    pub gaps_px: u16,
+    pub corner_radius_px: u16,
+    /// Terminal command bound to `Mod+Return`.
+    pub terminal: String,
+    /// Log the desktop user in automatically on the console.
+    pub autologin: bool,
+    /// Enable sandboxed Flatpak / Flathub apps persisted on `KIRI_STATE/flatpak`.
+    pub flatpak: bool,
+    /// Enable Kiri Runtime local OCI / Docker API for developer containers.
+    pub kiri_runtime: bool,
+    /// Bind-mount persistent `KIRI_STATE/nix` at `/nix` for declarative `nix develop` shells.
+    pub nix: bool,
+    /// System timezone (e.g. `UTC`, `America/New_York`, `Europe/Berlin`).
+    pub timezone: String,
+    /// XKB keyboard layout (e.g. `us`, `gb`, `de`, `fr`).
+    pub keyboard_layout: String,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            user: "kiri".to_string(),
+            theme: "kiri-blue".to_string(),
+            dock: DockMode::Autohide,
+            wallpaper: WallpaperStyle::VisorEmblem,
+            gaps_px: 10,
+            corner_radius_px: 12,
+            terminal: "foot".to_string(),
+            autologin: true,
+            flatpak: true,
+            kiri_runtime: true,
+            nix: false,
+            timezone: "UTC".to_string(),
+            keyboard_layout: "us".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DockMode {
+    #[default]
+    Hidden,
+    Autohide,
+}
+
+impl DockMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::Autohide => "autohide",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "hidden" => Some(Self::Hidden),
+            "autohide" => Some(Self::Autohide),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WallpaperStyle {
+    #[default]
+    VisorEmblem,
+    VisorCircuit,
+    AmberHorizon,
+    MinimalGrid,
+}
+
+impl WallpaperStyle {
+    pub const ALL: [Self; 4] = [Self::VisorEmblem, Self::VisorCircuit, Self::AmberHorizon, Self::MinimalGrid];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VisorEmblem => "visor-emblem",
+            Self::VisorCircuit => "visor-circuit",
+            Self::AmberHorizon => "amber-horizon",
+            Self::MinimalGrid => "minimal-grid",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.as_str() == raw)
+    }
+}
+
+fn valid_desktop_user(user: &str) -> bool {
+    !user.is_empty() && user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Optional Kiri Fleet registration and WireGuard mesh settings.
@@ -456,6 +572,32 @@ impl NodeConfig {
         if self.debug.max_ttl_secs == 0 || self.debug.max_ttl_secs > 3600 {
             errors.push("debug.max_ttl_secs must be between 1 and 3600".to_string());
         }
+        if self.desktop.enabled {
+            if !valid_desktop_user(&self.desktop.user) {
+                errors.push(format!(
+                    "desktop.user '{}' must be non-empty and contain only ASCII letters, digits, '-' or '_'",
+                    self.desktop.user
+                ));
+            }
+            if self.desktop.theme.trim().is_empty() {
+                errors.push("desktop.theme must not be empty when desktop is enabled".to_string());
+            }
+            if self.desktop.terminal.trim().is_empty() {
+                errors.push("desktop.terminal must not be empty when desktop is enabled".to_string());
+            }
+            if self.desktop.gaps_px > MAX_DESKTOP_GAPS_PX {
+                errors.push(format!("desktop.gaps_px must be <= {MAX_DESKTOP_GAPS_PX}"));
+            }
+            if self.desktop.corner_radius_px > MAX_DESKTOP_CORNER_RADIUS_PX {
+                errors.push(format!("desktop.corner_radius_px must be <= {MAX_DESKTOP_CORNER_RADIUS_PX}"));
+            }
+            if self.desktop.timezone.trim().is_empty() {
+                errors.push("desktop.timezone must not be empty when desktop is enabled".to_string());
+            }
+            if self.desktop.keyboard_layout.trim().is_empty() {
+                errors.push("desktop.keyboard_layout must not be empty when desktop is enabled".to_string());
+            }
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -541,6 +683,57 @@ impl NodeConfig {
                 op: DiffOp::Change,
                 path: "workloads.kubernetes".into(),
                 summary,
+            });
+        }
+        if self.desktop != desired.desktop {
+            let mut changed = Vec::new();
+            let (a, b) = (&self.desktop, &desired.desktop);
+            if a.enabled != b.enabled {
+                changed.push(format!("enabled: {} -> {}", a.enabled, b.enabled));
+            }
+            if a.user != b.user {
+                changed.push(format!("user: {} -> {}", a.user, b.user));
+            }
+            if a.theme != b.theme {
+                changed.push(format!("theme: {} -> {}", a.theme, b.theme));
+            }
+            if a.dock != b.dock {
+                changed.push(format!("dock: {} -> {}", a.dock.as_str(), b.dock.as_str()));
+            }
+            if a.wallpaper != b.wallpaper {
+                changed.push(format!("wallpaper: {} -> {}", a.wallpaper.as_str(), b.wallpaper.as_str()));
+            }
+            if a.gaps_px != b.gaps_px {
+                changed.push(format!("gaps_px: {} -> {}", a.gaps_px, b.gaps_px));
+            }
+            if a.corner_radius_px != b.corner_radius_px {
+                changed.push(format!("corner_radius_px: {} -> {}", a.corner_radius_px, b.corner_radius_px));
+            }
+            if a.terminal != b.terminal {
+                changed.push(format!("terminal: {} -> {}", a.terminal, b.terminal));
+            }
+            if a.autologin != b.autologin {
+                changed.push(format!("autologin: {} -> {}", a.autologin, b.autologin));
+            }
+            if a.flatpak != b.flatpak {
+                changed.push(format!("flatpak: {} -> {}", a.flatpak, b.flatpak));
+            }
+            if a.kiri_runtime != b.kiri_runtime {
+                changed.push(format!("kiri_runtime: {} -> {}", a.kiri_runtime, b.kiri_runtime));
+            }
+            if a.nix != b.nix {
+                changed.push(format!("nix: {} -> {}", a.nix, b.nix));
+            }
+            if a.timezone != b.timezone {
+                changed.push(format!("timezone: {} -> {}", a.timezone, b.timezone));
+            }
+            if a.keyboard_layout != b.keyboard_layout {
+                changed.push(format!("keyboard_layout: {} -> {}", a.keyboard_layout, b.keyboard_layout));
+            }
+            out.items.push(DiffItem {
+                op: DiffOp::Change,
+                path: "desktop".into(),
+                summary: changed.join(", "),
             });
         }
         if self.debug != desired.debug {
@@ -894,5 +1087,32 @@ autostart = true
         assert_eq!(diff_ha.items.len(), 1);
         assert_eq!(diff_ha.items[0].path, "workloads.kubernetes");
         assert!(diff_ha.items[0].summary.contains("cluster_init: false -> true"), "{}", diff_ha.items[0].summary);
+    }
+
+    #[test]
+    fn desktop_config_validates_and_diffs_nix_flatpak_runtime() {
+        let a = NodeConfig::parse_toml(SAMPLE).unwrap();
+        assert!(!a.desktop.enabled);
+        assert!(a.desktop.flatpak);
+        assert!(a.desktop.kiri_runtime);
+        assert!(!a.desktop.nix);
+
+        let mut b = a.clone();
+        b.desktop.enabled = true;
+        b.desktop.user = "alice".into();
+        b.desktop.theme = "kiri-blue".into();
+        b.desktop.nix = true;
+        b.desktop.timezone = "Europe/Berlin".into();
+        b.desktop.keyboard_layout = "de".into();
+        assert!(b.validate().is_ok());
+
+        let diff = a.diff(&b);
+        assert_eq!(diff.items.len(), 1);
+        assert_eq!(diff.items[0].path, "desktop");
+        assert!(diff.items[0].summary.contains("nix: false -> true"), "{}", diff.items[0].summary);
+
+        let mut bad = b.clone();
+        bad.desktop.user = "bad user!".into();
+        assert!(bad.validate().is_err());
     }
 }

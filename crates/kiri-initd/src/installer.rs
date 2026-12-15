@@ -140,6 +140,15 @@ pub struct InstallerState {
     pub logs: Vec<String>,
     pub error: Option<String>,
     pub live_ip: String,
+    pub desktop_mode: bool,
+    pub desktop_user: String,
+    pub desktop_theme: String,
+    pub desktop_autologin: bool,
+    pub desktop_flatpak: bool,
+    pub desktop_kiri_runtime: bool,
+    pub desktop_nix: bool,
+    pub desktop_timezone: String,
+    pub desktop_keyboard: String,
 }
 
 impl InstallerState {
@@ -166,7 +175,24 @@ impl InstallerState {
             logs: Vec::new(),
             error: None,
             live_ip,
+            desktop_mode: false,
+            desktop_user: "kiri".to_string(),
+            desktop_theme: "kiri-blue".to_string(),
+            desktop_autologin: true,
+            desktop_flatpak: true,
+            desktop_kiri_runtime: true,
+            desktop_nix: false,
+            desktop_timezone: "UTC".to_string(),
+            desktop_keyboard: "us".to_string(),
         }
+    }
+
+    pub fn new_desktop(disks: Vec<DiskCandidate>, live_ip: String) -> Self {
+        let mut st = Self::new(disks, live_ip);
+        st.desktop_mode = true;
+        st.hostname = "kiri-desktop".to_string();
+        st.workload = WorkloadMode::Containers;
+        st
     }
 
     pub fn current_disk(&self) -> Option<&DiskCandidate> {
@@ -366,13 +392,45 @@ impl InstallerState {
 
         let _ = writeln!(out, "[workloads.runtime]");
         let _ = writeln!(out, "engine = \"kiri\"");
-        let _ = writeln!(out, "docker_api = {}\n", matches!(self.workload, WorkloadMode::Containers));
+        let docker_api = if self.desktop_mode {
+            self.desktop_kiri_runtime
+        } else {
+            matches!(self.workload, WorkloadMode::Containers)
+        };
+        let _ = writeln!(out, "docker_api = {}\n", docker_api);
 
         let _ = writeln!(out, "[workloads.kubernetes]");
-        let _ = writeln!(out, "enabled = {}", matches!(self.workload, WorkloadMode::Kubernetes));
-        if matches!(self.workload, WorkloadMode::Kubernetes) {
+        let k8s_enabled = !self.desktop_mode && matches!(self.workload, WorkloadMode::Kubernetes);
+        let _ = writeln!(out, "enabled = {}", k8s_enabled);
+        if k8s_enabled {
             let _ = writeln!(out, "role = \"server\"");
             let _ = writeln!(out, "cluster_init = true");
+        }
+
+        if self.desktop_mode {
+            let user = sanitize_toml(&self.desktop_user);
+            let user = if user.is_empty() { "kiri".to_string() } else { user };
+            let theme = sanitize_toml(&self.desktop_theme);
+            let theme = if theme.is_empty() { "kiri-blue".to_string() } else { theme };
+            let tz = sanitize_toml(&self.desktop_timezone);
+            let tz = if tz.is_empty() { "UTC".to_string() } else { tz };
+            let kb = sanitize_toml(&self.desktop_keyboard);
+            let kb = if kb.is_empty() { "us".to_string() } else { kb };
+            let _ = writeln!(out, "\n[desktop]");
+            let _ = writeln!(out, "enabled = true");
+            let _ = writeln!(out, "user = \"{user}\"");
+            let _ = writeln!(out, "theme = \"{theme}\"");
+            let _ = writeln!(out, "dock = \"autohide\"");
+            let _ = writeln!(out, "wallpaper = \"visor-emblem\"");
+            let _ = writeln!(out, "gaps_px = 10");
+            let _ = writeln!(out, "corner_radius_px = 12");
+            let _ = writeln!(out, "terminal = \"foot\"");
+            let _ = writeln!(out, "autologin = {}", self.desktop_autologin);
+            let _ = writeln!(out, "flatpak = {}", self.desktop_flatpak);
+            let _ = writeln!(out, "kiri_runtime = {}", self.desktop_kiri_runtime);
+            let _ = writeln!(out, "nix = {}", self.desktop_nix);
+            let _ = writeln!(out, "timezone = \"{tz}\"");
+            let _ = writeln!(out, "keyboard_layout = \"{kb}\"");
         }
         out
     }
@@ -658,8 +716,34 @@ pub struct KiriGptLayout {
     pub total_sectors: u64,
 }
 
+/// Chooses the immutable A/B root slot size for a disk (4 GiB for Desktop disks >= 16 GiB,
+/// 2 GiB for Desktop disks >= 8 GiB, or 1 GiB for Server / compact disks).
+pub fn recommended_root_slot_bytes(disk_size_bytes: u64, desktop_mode: bool) -> u64 {
+    if desktop_mode {
+        if disk_size_bytes >= 16 * 1024 * MIB {
+            4 * 1024 * MIB
+        } else if disk_size_bytes >= 8 * 1024 * MIB {
+            2 * 1024 * MIB
+        } else {
+            ROOT_SLOT_BYTES
+        }
+    } else {
+        ROOT_SLOT_BYTES
+    }
+}
+
 /// Builds the complete Protective MBR, Primary GPT, and Backup GPT for Kiri Linux's 4-partition A/B scheme.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_kiri_gpt(disk_size_bytes: u64, disk_guid: [u8; 16]) -> Result<KiriGptLayout, String> {
+    build_kiri_gpt_with_slot_size(disk_size_bytes, disk_guid, ROOT_SLOT_BYTES)
+}
+
+/// Builds the 4-partition A/B GPT layout with a configurable per-slot rootfs size.
+pub fn build_kiri_gpt_with_slot_size(
+    disk_size_bytes: u64,
+    disk_guid: [u8; 16],
+    root_slot_bytes: u64,
+) -> Result<KiriGptLayout, String> {
     if disk_size_bytes < MIN_DISK_BYTES {
         return Err(format!(
             "disk size {} MiB is smaller than minimum {} MiB",
@@ -678,9 +762,9 @@ pub fn build_kiri_gpt(disk_size_bytes: u64, disk_guid: [u8; 16]) -> Result<KiriG
     let boot_start = align;
     let boot_end = boot_start + (BOOT_PART_BYTES / SECTOR_SIZE) - 1;
     let root_a_start = boot_end + 1;
-    let root_a_end = root_a_start + (ROOT_SLOT_BYTES / SECTOR_SIZE) - 1;
+    let root_a_end = root_a_start + (root_slot_bytes / SECTOR_SIZE) - 1;
     let root_b_start = root_a_end + 1;
-    let root_b_end = root_b_start + (ROOT_SLOT_BYTES / SECTOR_SIZE) - 1;
+    let root_b_end = root_b_start + (root_slot_bytes / SECTOR_SIZE) - 1;
     let state_start = root_b_end + 1;
     let state_end = (last_usable_lba / align) * align - 1;
     if state_end <= state_start {
@@ -993,6 +1077,62 @@ pub fn run_interactive_installer(dry_run: bool, _prefer_tui: bool) -> Result<boo
     }
 }
 
+/// Starts the embedded Kiri Linux Desktop Live Installer HTTP server (`0.0.0.0:8080`, `/desktop`)
+/// in the background so the live Wayland desktop boots immediately and launches the Ubuntu-style
+/// graphical installer window.
+#[cfg(target_os = "linux")]
+pub fn spawn_desktop_live_installer_server() {
+    use std::sync::{Arc, Mutex};
+
+    let disks = discover_install_disks();
+    let live_ip = crate::console::detect_primary_ipv4()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let shared = Arc::new(Mutex::new(InstallerState::new_desktop(disks, live_ip)));
+
+    let run_worker = {
+        let st_ref = Arc::clone(&shared);
+        move || {
+            let st_bg = Arc::clone(&st_ref);
+            std::thread::spawn(move || {
+                let res = execute_disk_install_shared(&st_bg);
+                let mut st = st_bg.lock().unwrap();
+                if let Err(e) = res {
+                    st.error = Some(e);
+                    st.step = InstallStep::Review;
+                } else {
+                    st.progress_pct = 100;
+                    st.step = InstallStep::Done;
+                }
+            });
+        }
+    };
+
+    let trigger_reboot = move || {
+        if std::process::id() == 1 {
+            // SAFETY: PID 1 sync + clean reboot syscall after flushing disks.
+            unsafe {
+                libc::sync();
+                libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+            }
+        }
+    };
+
+    if let Err(e) = crate::installer_web::spawn_web_installer(
+        "0.0.0.0:8080",
+        shared,
+        run_worker,
+        trigger_reboot,
+    ) {
+        eprintln!("desktop-installer: failed to bind web installer on :8080: {e}");
+    } else {
+        eprintln!("desktop-installer: serving Kiri Linux Desktop Installer at http://127.0.0.1:8080/desktop");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_desktop_live_installer_server() {}
+
 #[cfg(not(target_os = "linux"))]
 pub fn run_interactive_installer(_dry_run: bool, _prefer_tui: bool) -> Result<bool, String> {
     let state = InstallerState::new(discover_install_disks(), "127.0.0.1".to_string());
@@ -1073,13 +1213,13 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
     use std::os::fd::AsRawFd;
     use std::process::Command;
 
-    let (disk, grub_cfg, node_toml) = {
+    let (disk, grub_cfg, node_toml, desktop_mode) = {
         let st = shared.lock().unwrap();
         let disk = st
             .current_disk()
             .cloned()
             .ok_or_else(|| "no target disk selected".to_string())?;
-        (disk, st.render_installed_grub_cfg(), st.render_node_toml())
+        (disk, st.render_installed_grub_cfg(), st.render_node_toml(), st.desktop_mode)
     };
     let mut guid = [0x4bu8; 16];
     let now = std::time::SystemTime::now()
@@ -1089,8 +1229,17 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
         .to_le_bytes();
     guid.copy_from_slice(&now);
 
-    push_progress_shared(shared, 15, &format!("[gpt] Writing Protective MBR + GPT to {}", disk.dev));
-    let layout = build_kiri_gpt(disk.size_bytes, guid)?;
+    let slot_bytes = recommended_root_slot_bytes(disk.size_bytes, desktop_mode);
+    push_progress_shared(
+        shared,
+        15,
+        &format!(
+            "[gpt] Writing Protective MBR + GPT to {} (A/B slots: {} GiB each)",
+            disk.dev,
+            slot_bytes / (1024 * MIB)
+        ),
+    );
+    let layout = build_kiri_gpt_with_slot_size(disk.size_bytes, guid, slot_bytes)?;
     {
         let mut f = OpenOptions::new()
             .read(true)
@@ -1114,6 +1263,7 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
     std::thread::sleep(std::time::Duration::from_millis(800));
 
     let p_boot = partition_path(&disk.dev, 1);
+    let p_root_a = partition_path(&disk.dev, 2);
     let p_state = partition_path(&disk.dev, 4);
     for _ in 0..20 {
         if std::path::Path::new(&p_boot).exists() && std::path::Path::new(&p_state).exists() {
@@ -1246,6 +1396,36 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
         .map_err(|e| format!("write EFI/debian/grub.cfg: {e}"))?;
     std::fs::write(format!("{mnt_state}/state/node.toml"), &node_toml)
         .map_err(|e| format!("write node.toml: {e}"))?;
+
+    // When installing Kiri Linux Desktop from a Desktop Live ISO, stream the immutable
+    // desktop rootfs image directly into KIRI_ROOT_A (partition 2).
+    if desktop_mode {
+        let rootfs_srcs = [
+            format!("{src_root}/kiri/desktop/rootfs.img"),
+            format!("{src_root}/KIRI/DESKTOP/ROOTFS.IMG"),
+        ];
+        if let Some(rootfs_src) = rootfs_srcs.iter().find(|p| std::path::Path::new(p).exists()) {
+            push_progress_shared(
+                shared,
+                88,
+                &format!("[rootfs] Flashing immutable Kiri Linux Desktop image to {p_root_a}"),
+            );
+            let mut src_f = std::fs::File::open(rootfs_src)
+                .map_err(|e| format!("open desktop rootfs {rootfs_src}: {e}"))?;
+            let mut dst_f = OpenOptions::new()
+                .write(true)
+                .open(&p_root_a)
+                .map_err(|e| format!("open {p_root_a}: {e}"))?;
+            let written = std::io::copy(&mut src_f, &mut dst_f)
+                .map_err(|e| format!("flash desktop rootfs to {p_root_a}: {e}"))?;
+            dst_f.sync_all().map_err(|e| format!("sync {p_root_a}: {e}"))?;
+            push_progress_shared(
+                shared,
+                95,
+                &format!("[rootfs] Wrote {} MiB to {p_root_a} (Slot A)", written / MIB),
+            );
+        }
+    }
 
     if iso_mounted {
         unmount_simple(mnt_iso);
@@ -1446,5 +1626,31 @@ mod tests {
         assert!(cmdline_requests_install("console=tty0 kiri.slot=a kiri.install=1"));
         assert!(cmdline_requests_install("kiri.install=true quiet"));
         assert!(!cmdline_requests_install("console=tty0 kiri.slot=a quiet"));
+    }
+
+    #[test]
+    fn desktop_installer_emits_valid_desktop_node_toml_and_4gib_slots() {
+        let mut st = InstallerState::new_desktop(sample_disks(), "192.168.1.50".into());
+        st.hostname = "dev-workstation".into();
+        st.desktop_user = "alex".into();
+        st.desktop_theme = "kiri-blue".into();
+        st.desktop_nix = true;
+        st.desktop_timezone = "America/New_York".into();
+        st.desktop_keyboard = "us".into();
+        let toml = st.render_node_toml();
+        let parsed = NodeConfig::parse_toml(&toml).unwrap_or_else(|e| panic!("bad desktop toml: {e}\n{toml}"));
+        assert!(parsed.desktop.enabled);
+        assert_eq!(parsed.desktop.user, "alex");
+        assert_eq!(parsed.desktop.theme, "kiri-blue");
+        assert!(parsed.desktop.flatpak);
+        assert!(parsed.desktop.kiri_runtime);
+        assert!(parsed.desktop.nix);
+        assert_eq!(parsed.desktop.timezone, "America/New_York");
+        assert!(parsed.workloads.runtime.docker_api);
+        assert!(!parsed.workloads.kubernetes.enabled);
+
+        assert_eq!(recommended_root_slot_bytes(64 * 1024 * MIB, true), 4 * 1024 * MIB);
+        assert_eq!(recommended_root_slot_bytes(10 * 1024 * MIB, true), 2 * 1024 * MIB);
+        assert_eq!(recommended_root_slot_bytes(64 * 1024 * MIB, false), 1024 * MIB);
     }
 }

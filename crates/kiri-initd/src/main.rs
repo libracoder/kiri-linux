@@ -9,6 +9,8 @@ mod cgroup;
 mod console;
 mod container;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod desktop;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod dhcp;
 mod ebpf;
 mod fleet;
@@ -636,18 +638,24 @@ fn main() {
         return;
     }
 
+    let mut desktop_live_install = false;
     if is_pid1
         && let Ok(cmdline) = fs::read_to_string("/proc/cmdline")
         && installer::cmdline_requests_install(&cmdline)
     {
         // Bring up DHCP on primary Ethernet before starting the installer so the LAN Web UI
-        // (`http://<ip>:8080`) is immediately reachable alongside the local `/dev/fb0` UI.
+        // (`http://<ip>:8080`) is immediately reachable.
         if let Ok(raw) = fs::read_to_string(&config_path)
             && let Ok(boot_cfg) = NodeConfig::parse_toml(&raw)
         {
             pid1::apply_network_and_hostname(&boot_cfg);
         }
-        if let Err(e) = installer::run_interactive_installer(false, installer::cmdline_prefers_tui(&cmdline)) {
+        if desktop::cmdline_requests_desktop_install(&cmdline) {
+            // Desktop Live ISO mode: start the embedded web installer API in the background and
+            // continue straight into the Wayland desktop session where `kiri-desktop-install` opens.
+            desktop_live_install = true;
+            installer::spawn_desktop_live_installer_server();
+        } else if let Err(e) = installer::run_interactive_installer(false, installer::cmdline_prefers_tui(&cmdline)) {
             eprintln!("pid1: boot installer exited with error ({e}); continuing in live RAM mode");
         }
     }
@@ -773,9 +781,17 @@ fn main() {
         None
     };
 
+    let desktop_cfg = engine_inner.config.desktop.clone();
     let engine = Arc::new(Mutex::new(engine_inner));
     let fleet_hud: Arc<Mutex<Option<fleet::FleetHudState>>> = Arc::new(Mutex::new(None));
     let mut handles = Vec::new();
+
+    // Start the zero-systemd Desktop supervisor when [desktop] enabled = true or on a Desktop Live ISO.
+    let desktop_active = if is_pid1 {
+        desktop::start_supervisor(desktop_cfg, active_slot, store_root, desktop_live_install)
+    } else {
+        false
+    };
 
     if let Some(boot) = fleet_boot {
         fleet::spawn_agent(boot, Arc::clone(&engine), Arc::clone(&fleet_hud));
@@ -785,7 +801,7 @@ fn main() {
     if is_pid1 {
         let dcui_modal = Arc::new(Mutex::new(console::DcuiModal::None));
         #[cfg(target_os = "linux")]
-        {
+        if !desktop_active {
             let eng_act = Arc::clone(&engine);
             let eng_draw = Arc::clone(&engine);
             let hud_draw = Arc::clone(&fleet_hud);
@@ -857,9 +873,13 @@ fn main() {
         std::thread::spawn(move || {
             {
                 let status = sup.lock().unwrap().status();
-                let fl_snapshot = hud_ref.lock().unwrap().clone();
-                let modal_snapshot = modal_ref.lock().unwrap().clone();
-                console::draw_tty0_with_modal(&status, fl_snapshot.as_ref(), &modal_snapshot);
+                if desktop_active {
+                    desktop::write_live_telemetry(&status);
+                } else {
+                    let fl_snapshot = hud_ref.lock().unwrap().clone();
+                    let modal_snapshot = modal_ref.lock().unwrap().clone();
+                    console::draw_tty0_with_modal(&status, fl_snapshot.as_ref(), &modal_snapshot);
+                }
             }
             pid1::sync_clock_sntp();
             let (k8s_spec, k8s_store, exec) = {
@@ -905,9 +925,13 @@ fn main() {
                     guard.k3s.supervise(exec);
                     guard.status()
                 };
-                let fl_snapshot = hud_ref.lock().unwrap().clone();
-                let modal_snapshot = modal_ref.lock().unwrap().clone();
-                console::draw_tty0_with_modal(&status, fl_snapshot.as_ref(), &modal_snapshot);
+                if desktop_active {
+                    desktop::write_live_telemetry(&status);
+                } else {
+                    let fl_snapshot = hud_ref.lock().unwrap().clone();
+                    let modal_snapshot = modal_ref.lock().unwrap().clone();
+                    console::draw_tty0_with_modal(&status, fl_snapshot.as_ref(), &modal_snapshot);
+                }
             }
         });
     }

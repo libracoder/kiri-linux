@@ -1,0 +1,39 @@
+schema = "kiri.node/v1"
+
+# Stock offline-first ThinkPad x86_64 Kiri Desktop Profile.
+# Boots straight into Niri + Kiri Shell with zero Docker/internet required.
+# Customize live anytime via `kiri-theme` or ~/.config/kiri/desktop.toml.
+
+[node]
+hostname = "kiri-thinkpad-01"
+image = "Kiri Linux Desktop 0.2.0"
+rollback_timeout_secs = 90
+
+[network.interfaces.auto]
+dhcp = true
+
+[network.wireguard]
+enabled = false
+
+[desktop]
+enabled = true
+user = "kiri"
+theme = "kiri-blue"
+dock = "hidden"
+wallpaper = "visor-emblem"
+gaps_px = 10
+corner_radius_px = 12
+terminal = "foot"
+autologin = true
+flatpak = true
+kiri_runtime = true
+nix = false
+timezone = "UTC"
+keyboard_layout = "us"
+
+[workloads.kubernetes]
+enabled = false
+
+[debug]
+break_glass_enabled = true
+max_ttl_secs = 900

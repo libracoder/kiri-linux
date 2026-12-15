@@ -2296,13 +2296,19 @@ def build_iso_image(
     base_cmdline: str = DEFAULT_BASE_CMDLINE,
     arm64: bool = False,
     extra_efi_files: dict[str, bytes] | None = None,
+    extra_iso_files: dict[str, Path] | None = None,
+    custom_grub_cfg: bytes | None = None,
 ) -> Path:
     """Builds a pure-Python UEFI bootable El Torito ISO 9660 + Rock Ridge image (no xorriso required)."""
     ISO_BLK = 2048
     iso_path = out_dir / iso_name
     partial = out_dir / f"{iso_name}.partial"
 
-    iso_grub_cfg = render_iso_grub_cfg(cmdline_extra, base_cmdline=base_cmdline, arm64=arm64).encode("utf-8")
+    iso_grub_cfg = (
+        custom_grub_cfg
+        if custom_grub_cfg is not None
+        else render_iso_grub_cfg(cmdline_extra, base_cmdline=base_cmdline, arm64=arm64).encode("utf-8")
+    )
     efi_forward_cfg = (
         "insmod iso9660\n"
         "search --no-floppy --set=root --file /kiri/slot-a/vmlinuz\n"
@@ -2336,19 +2342,18 @@ def build_iso_image(
 
     # Build directory tree
     class _Node:
-        def __init__(self, name: str, is_dir: bool, data: bytes = b"") -> None:
+        def __init__(self, name: str, is_dir: bool, data: bytes = b"", src_path: Path | None = None) -> None:
             self.name = name
             self.is_dir = is_dir
             self.data = data
+            self.src_path = src_path
             self.children: dict[str, _Node] = {}
             self.parent: _Node | None = None
             self.lba = 0
-            self.size = len(data)
+            self.size = src_path.stat().st_size if src_path is not None else len(data)
             self.dir_bytes = b""
 
-    root = _Node("", True)
-    root.parent = root
-    for rel, data in iso_files.items():
+    def _add_file_node(rel: str, data: bytes = b"", src_path: Path | None = None) -> None:
         parts = [p for p in rel.strip("/").split("/") if p]
         cur = root
         for d in parts[:-1]:
@@ -2357,9 +2362,17 @@ def build_iso_image(
                 child.parent = cur
                 cur.children[d] = child
             cur = cur.children[d]
-        fnode = _Node(parts[-1], False, data)
+        fnode = _Node(parts[-1], False, data=data, src_path=src_path)
         fnode.parent = cur
         cur.children[parts[-1]] = fnode
+
+    root = _Node("", True)
+    root.parent = root
+    for rel, data in iso_files.items():
+        _add_file_node(rel, data=data)
+    if extra_iso_files:
+        for rel, fpath in extra_iso_files.items():
+            _add_file_node(rel, src_path=fpath)
 
     # Collect directories and files in deterministic BFS order
     dirs: list[_Node] = []
@@ -2483,8 +2496,16 @@ def build_iso_image(
         for d in dirs:
             f.write(d.dir_bytes)
         for fn in files:
-            f.write(fn.data)
-            rem = len(fn.data) % ISO_BLK
+            if fn.src_path is not None:
+                with fn.src_path.open("rb") as sf:
+                    while True:
+                        chunk = sf.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+            else:
+                f.write(fn.data)
+            rem = fn.size % ISO_BLK
             if rem:
                 f.write(b"\x00" * (ISO_BLK - rem))
         f.flush()
