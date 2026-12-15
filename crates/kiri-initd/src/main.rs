@@ -595,6 +595,7 @@ fn main() {
     let mut launch_install_ui = false;
     let mut install_dry_run = false;
     let mut render_gui_ppm: Option<PathBuf> = None;
+    let mut render_tour_dir: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -608,6 +609,11 @@ fn main() {
             "--render-gui-ppm" => {
                 if let Some(p) = args.next() {
                     render_gui_ppm = Some(PathBuf::from(p));
+                }
+            }
+            "--render-tour-dir" => {
+                if let Some(p) = args.next() {
+                    render_tour_dir = Some(PathBuf::from(p));
                 }
             }
             "--config" => {
@@ -633,6 +639,161 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    if let Some(tour_dir) = render_tour_dir {
+        let _ = fs::create_dir_all(&tour_dir);
+        let disks = vec![
+            installer::DiskCandidate {
+                dev: "/dev/nvme0n1".into(),
+                model: "Samsung PM9A3 1.92TB NVMe".into(),
+                size_bytes: 1920 * 1024 * 1024 * 1024,
+                transport: "NVMe".into(),
+                protected: false,
+                note: "Empty disk (recommended)".into(),
+            },
+            installer::DiskCandidate {
+                dev: "/dev/sda".into(),
+                model: "Intel S4520 960GB SATA SSD".into(),
+                size_bytes: 960 * 1024 * 1024 * 1024,
+                transport: "SATA".into(),
+                protected: false,
+                note: "Contains 2 existing partitions (will be wiped)".into(),
+            },
+            installer::DiskCandidate {
+                dev: "/dev/sdb".into(),
+                model: "SanDisk Ultra Fit 32GB USB".into(),
+                size_bytes: 32 * 1024 * 1024 * 1024,
+                transport: "USB".into(),
+                protected: true,
+                note: "Live boot media (protected)".into(),
+            },
+        ];
+        let mut st = installer::InstallerState::new(disks, "192.168.1.42".into());
+        let mut canvas = installer_gui::Canvas::new(1280, 720);
+
+        // 01: Disk
+        installer_gui::render_gui_frame(&mut canvas, &st, Some((660, 235)));
+        let _ = fs::write(tour_dir.join("01-disk.ppm"), canvas.to_ppm_bytes());
+
+        // 02: Network (Static view)
+        st.step = installer::InstallStep::Network;
+        st.net_mode = installer::NetworkMode::Static;
+        st.hostname = "hv-eu-01".into();
+        installer_gui::render_gui_frame(&mut canvas, &st, Some((820, 320)));
+        let _ = fs::write(tour_dir.join("02-network.ppm"), canvas.to_ppm_bytes());
+
+        // 03: Workload & Fleet
+        st.step = installer::InstallStep::Workload;
+        st.workload = installer::WorkloadMode::Fleet;
+        installer_gui::render_gui_frame(&mut canvas, &st, Some((640, 220)));
+        let _ = fs::write(tour_dir.join("03-workload.ppm"), canvas.to_ppm_bytes());
+
+        // 04: Review & Confirm
+        st.step = installer::InstallStep::Review;
+        st.confirm_input = "INSTALL".into();
+        installer_gui::render_gui_frame(&mut canvas, &st, Some((1140, 675)));
+        let _ = fs::write(tour_dir.join("04-review.ppm"), canvas.to_ppm_bytes());
+
+        // 05: Install Complete
+        st.step = installer::InstallStep::Done;
+        st.progress_pct = 100;
+        st.logs = vec![
+            "[gpt]   Wrote Protective MBR + Primary/Backup GPT to /dev/nvme0n1 (CRC32 OK)".into(),
+            "[gpt]   Partitions: KIRI_BOOT (512M), KIRI_ROOT_A (1G), KIRI_ROOT_B (1G), KIRI_STATE".into(),
+            "[mkfs]  Formatted /dev/nvme0n1p1 (FAT32) and /dev/nvme0n1p4 (ext4)".into(),
+            "[slot]  Copied vmlinuz + initramfs.cpio.gz (89.4 MiB) -> KIRI_BOOT/kiri/slot-a/".into(),
+            "[grub]  Installed UEFI BOOTX64.EFI + A/B grub.cfg + boot.json".into(),
+            "[cfg]   Wrote KIRI_STATE/state/node.toml (hostname=hv-eu-01, mode=fleet)".into(),
+            "[done]  Sync complete! Remove USB/ISO media and reboot.".into(),
+        ];
+        installer_gui::render_gui_frame(&mut canvas, &st, Some((1140, 675)));
+        let _ = fs::write(tour_dir.join("05-complete.ppm"), canvas.to_ppm_bytes());
+
+        // 06: After Reboot (First Boot -> Fleet Pairing Code on Monitor)
+        let status_pairing = NodeStatus {
+            hostname: "hv-eu-01".into(),
+            image: "v0.2.0-beta.3".into(),
+            active_slot: Slot::A,
+            boot_state: BootState::Committed,
+            config_revision: 1,
+            ssh_enabled: false,
+            break_glass_available: true,
+            telemetry: kiri_node_proto::HostTelemetry {
+                kernel_version: "6.12.120-0-lts".into(),
+                arch: "x86_64".into(),
+                uptime_secs: 6,
+                load_avg: [0.08, 0.04, 0.01],
+                cpu_cores: 16,
+                mem_total_kib: 64 * 1024 * 1024,
+                mem_available_kib: 63 * 1024 * 1024,
+                state_disk_mounted: true,
+                interfaces: vec![],
+            },
+            workloads: vec![],
+        };
+        let fl_pair = fleet::FleetHudState {
+            controller: "https://fleet.internal:8443".into(),
+            machine_id: "m_9a2c4f81".into(),
+            pairing_code: "7K4-M9P".into(),
+            approved: false,
+            revoked: false,
+            cluster: None,
+            mesh_ip: None,
+            peer_count: 0,
+            last_error: None,
+        };
+        installer_gui::render_post_install_hud(
+            &mut canvas,
+            &status_pairing,
+            Some(std::net::Ipv4Addr::new(10, 120, 4, 21)),
+            Some(&fl_pair),
+        );
+        let _ = fs::write(tour_dir.join("06-first-boot-pairing.ppm"), canvas.to_ppm_bytes());
+
+        // 07: After Approval in Fleet Console -> Running Production Cluster
+        let mut status_live = status_pairing;
+        status_live.telemetry.uptime_secs = 412;
+        status_live.telemetry.mem_available_kib = 58 * 1024 * 1024;
+        status_live.workloads = vec![
+            WorkloadStatus {
+                name: "kiri-cri".into(),
+                kind: "runtime".into(),
+                state: "running".into(),
+                detail: "unix:///run/kiri/cri.sock + docker.sock (0 kubelet overhead)".into(),
+            },
+            WorkloadStatus {
+                name: "k3s-server".into(),
+                kind: "k8s-cp".into(),
+                state: "running".into(),
+                detail: "v1.31.4+k3s1 · etcd quorum 3/3 · Ready".into(),
+            },
+            WorkloadStatus {
+                name: "wg0-mesh".into(),
+                kind: "wireguard".into(),
+                state: "running".into(),
+                detail: "100.88.0.11/16 · UDP 51820 · 3 peers (0.4 ms RTT)".into(),
+            },
+        ];
+        let fl_approved = fleet::FleetHudState {
+            controller: "https://fleet.internal:8443".into(),
+            machine_id: "m_9a2c4f81".into(),
+            pairing_code: "7K4-M9P".into(),
+            approved: true,
+            revoked: false,
+            cluster: Some("prod-eu (HA control-plane)".into()),
+            mesh_ip: Some("100.88.0.11".into()),
+            peer_count: 3,
+            last_error: None,
+        };
+        installer_gui::render_post_install_hud(
+            &mut canvas,
+            &status_live,
+            Some(std::net::Ipv4Addr::new(10, 120, 4, 21)),
+            Some(&fl_approved),
+        );
+        let _ = fs::write(tour_dir.join("07-running-enrolled.ppm"), canvas.to_ppm_bytes());
+        return;
     }
 
     if let Some(ppm_path) = render_gui_ppm {

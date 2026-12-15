@@ -210,13 +210,17 @@ pub fn detect_primary_ipv4() -> Option<Ipv4Addr> {
         .and_then(|s| parse_primary_ipv4_from_fib_trie(&s))
 }
 
-/// Renders the HUD directly to `/dev/tty0` when running as PID 1 on Linux.
+/// Renders the live node HUD directly to `/dev/fb0` (smooth TrueType graphical DCUI) when
+/// available, falling back to `/dev/tty0` ANSI text on serial/headless consoles.
 #[cfg(target_os = "linux")]
 pub fn draw_tty0(status: &NodeStatus, fleet: Option<&FleetHudState>) {
     if std::process::id() != 1 {
         return;
     }
     let ip = detect_primary_ipv4();
+    if crate::installer_gui::try_draw_fb0_hud(status, ip, fleet) {
+        return;
+    }
     let hud = render_hud_with_fleet(status, ip, fleet);
     if let Ok(mut tty) = OpenOptions::new().write(true).open(TTY_PATH) {
         let _ = tty.write_all(hud.as_bytes());

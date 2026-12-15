@@ -9,8 +9,11 @@
 //! - Real graphical mouse pointer (`/dev/input/mice`) + keyboard input (`/dev/tty0`), with
 //!   automatic fallback to the ANSI `/dev/tty0` TUI on headless serial consoles.
 
+use crate::fleet::FleetHudState;
 use crate::installer::{Action, InstallStep, InstallerState, Key, NetworkMode, WorkloadMode};
 use fontdue::{Font, FontSettings};
+use kiri_node_proto::{BootState, NodeStatus};
+use std::net::Ipv4Addr;
 use std::sync::OnceLock;
 
 const FONT_SANS_MED_BYTES: &[u8] = include_bytes!("../assets/fonts/InstrumentSans-Medium.ttf");
@@ -741,6 +744,267 @@ fn step_idx(step: InstallStep) -> usize {
         InstallStep::Review => 3,
         InstallStep::Installing | InstallStep::Done => 4,
     }
+}
+
+/// Renders the smooth TrueType `/dev/fb0` live node screen shown on the monitor AFTER
+/// Kiri Linux is installed and reboots into Slot A (ESXi DCUI style, zero SSH).
+pub fn render_post_install_hud(
+    canvas: &mut Canvas,
+    status: &NodeStatus,
+    primary_ip: Option<Ipv4Addr>,
+    fleet: Option<&FleetHudState>,
+) {
+    let w = canvas.w as i32;
+    let h = canvas.h as i32;
+    canvas.clear(COL_BG);
+
+    // Top bar (62px)
+    let top_h = 62;
+    canvas.fill_rect(0, 0, w, top_h, COL_SIDE);
+    canvas.fill_rect(0, top_h - 1, w, 1, COL_LINE);
+    canvas.draw_kiri_logo(22, 15, 32);
+    canvas.draw_text(64, 21, "Kiri Linux", COL_INK, Face::SansBold, 18.0);
+
+    let slot_txt = match &status.boot_state {
+        BootState::Committed => format!("SLOT {:?} · COMMITTED (RO)", status.active_slot),
+        BootState::Trial { .. } => format!("SLOT {:?} · TRIAL BOOT", status.active_slot),
+    };
+    let sw = canvas.measure_text(&slot_txt, Face::Mono, 11.5) + 20;
+    canvas.fill_rounded_rect(176, 19, sw, 24, 4, COL_MOSS_SOFT, Some(COL_MOSS));
+    canvas.draw_text(186, 24, &slot_txt, COL_MOSS, Face::Mono, 11.5);
+
+    let right_meta = format!("{}  ·  {} ({})", status.hostname, status.telemetry.kernel_version, status.telemetry.arch);
+    let rw = canvas.measure_text(&right_meta, Face::Mono, 12.0);
+    canvas.draw_text((w - rw - 24).max(460), 24, &right_meta, COL_MUTED, Face::Mono, 12.0);
+
+    let pad = 32;
+    let col_gap = 20;
+    let half_w = (w - pad * 2 - col_gap) / 2;
+    let y0 = top_h + 26;
+
+    let ip_str = primary_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "offline (no link)".to_string());
+    let mem_total_mib = status.telemetry.mem_total_kib / 1024;
+    let mem_used_mib = status
+        .telemetry
+        .mem_total_kib
+        .saturating_sub(status.telemetry.mem_available_kib)
+        / 1024;
+
+    // Card 1 (Left): System & Network
+    canvas.fill_rounded_rect(pad, y0, half_w, 250, 8, COL_SURFACE, Some(COL_LINE_STRONG));
+    canvas.fill_rect(pad + 1, y0 + 44, half_w - 2, 1, COL_LINE);
+    canvas.draw_text(pad + 18, y0 + 14, "System & Network", COL_INK, Face::SansBold, 15.5);
+    canvas.draw_text(pad + half_w - 134, y0 + 16, "PID 1 = kiri-initd", COL_MUTED, Face::Mono, 11.5);
+
+    let sys_rows = [
+        ("OS Release", format!("{} (rev {})", status.image, status.config_revision), COL_INK),
+        ("IPv4 Address", ip_str.clone(), COL_BLUE_LIGHT),
+        ("Control API", format!("mtls://{ip_str}:7443"), COL_BLUE_LIGHT),
+        (
+            "State Disk",
+            if status.telemetry.state_disk_mounted {
+                "KIRI_STATE mounted (/var/lib/kiri)".to_string()
+            } else {
+                "Ephemeral RAM mode".to_string()
+            },
+            if status.telemetry.state_disk_mounted { COL_MOSS } else { COL_BLUE_LIGHT },
+        ),
+        (
+            "Compute",
+            format!("{} vCPU  ·  {} / {} MiB RAM  ·  up {}s", status.telemetry.cpu_cores, mem_used_mib, mem_total_mib, status.telemetry.uptime_secs),
+            COL_TEXT_2,
+        ),
+        ("Host SSH", "Disabled (0 sshd shipped · mTLS RBAC)".to_string(), COL_MOSS),
+    ];
+    for (i, (k, v, col)) in sys_rows.iter().enumerate() {
+        let ry = y0 + 60 + (i as i32) * 30;
+        canvas.draw_text(pad + 18, ry, k, COL_MUTED, Face::SansMed, 13.0);
+        canvas.draw_text(pad + 142, ry, v, *col, Face::Mono, 12.5);
+    }
+
+    // Card 2 (Right): Kiri Fleet & WireGuard Mesh
+    let rx = pad + half_w + col_gap;
+    canvas.fill_rounded_rect(rx, y0, half_w, 250, 8, COL_SURFACE, Some(COL_LINE_STRONG));
+    canvas.fill_rect(rx + 1, y0 + 44, half_w - 2, 1, COL_LINE);
+    canvas.draw_text(rx + 18, y0 + 14, "Kiri Fleet & WireGuard Mesh", COL_INK, Face::SansBold, 15.5);
+
+    if let Some(fl) = fleet {
+        let badge = if fl.approved { "ENROLLED" } else { "AWAITING APPROVAL" };
+        let bcol = if fl.approved { COL_MOSS } else { COL_BLUE_LIGHT };
+        let bbg = if fl.approved { COL_MOSS_SOFT } else { COL_BLUE_SOFT };
+        let bw = canvas.measure_text(badge, Face::Mono, 11.0) + 18;
+        canvas.fill_rounded_rect(rx + half_w - bw - 16, y0 + 11, bw, 22, 4, bbg, Some(bcol));
+        canvas.draw_text(rx + half_w - bw - 7, y0 + 16, badge, bcol, Face::Mono, 11.0);
+
+        canvas.draw_text(rx + 18, y0 + 62, "Controller", COL_MUTED, Face::SansMed, 13.0);
+        canvas.draw_text(rx + 136, y0 + 62, &fl.controller, COL_INK, Face::Mono, 12.5);
+        canvas.draw_text(rx + 18, y0 + 92, "Machine ID", COL_MUTED, Face::SansMed, 13.0);
+        canvas.draw_text(rx + 136, y0 + 92, &fl.machine_id, COL_TEXT_2, Face::Mono, 12.5);
+
+        if !fl.approved {
+            canvas.fill_rounded_rect(rx + 18, y0 + 132, half_w - 36, 94, 7, COL_BLUE_SOFT, Some(COL_BLUE));
+            canvas.draw_text(rx + 34, y0 + 146, "PAIRING CODE (APPROVE IN FLEET CONSOLE)", COL_BLUE_LIGHT, Face::Mono, 11.0);
+            canvas.draw_text(rx + 34, y0 + 172, &fl.pairing_code, COL_WHITE, Face::Mono, 30.0);
+            canvas.draw_text(rx + 210, y0 + 182, "Zero-PKI CA-pinned TLS", COL_TEXT_2, Face::SansMed, 13.5);
+        } else {
+            let mesh = fl.mesh_ip.as_deref().unwrap_or("pending");
+            let cl = fl.cluster.as_deref().unwrap_or("free (unassigned)");
+            canvas.draw_text(rx + 18, y0 + 124, "Cluster", COL_MUTED, Face::SansMed, 13.0);
+            canvas.draw_text(rx + 136, y0 + 124, cl, COL_MOSS, Face::SansBold, 14.0);
+            canvas.draw_text(rx + 18, y0 + 154, "WireGuard", COL_MUTED, Face::SansMed, 13.0);
+            canvas.draw_text(rx + 136, y0 + 154, &format!("{mesh} ({} peers)", fl.peer_count), COL_BLUE_LIGHT, Face::Mono, 12.5);
+            canvas.fill_rounded_rect(rx + 18, y0 + 190, half_w - 36, 40, 6, COL_MOSS_SOFT, Some(COL_MOSS));
+            canvas.draw_text(rx + 32, y0 + 203, "Node approved & synced with Fleet control plane.", COL_MOSS, Face::SansMed, 13.0);
+        }
+    } else {
+        canvas.draw_text(rx + 18, y0 + 70, "Standalone Direct mTLS Mode (No Fleet server required)", COL_TEXT_2, Face::SansMed, 14.0);
+        canvas.draw_text(rx + 18, y0 + 104, &format!("kirictl status --addr {ip_str}:7443"), COL_BLUE_LIGHT, Face::Mono, 13.0);
+    }
+
+    // Card 3 (Bottom full-width): Active Workloads & Telemetry
+    let y1 = y0 + 272;
+    let wh = h - y1 - 74;
+    canvas.fill_rounded_rect(pad, y1, w - pad * 2, wh, 8, COL_SURFACE, Some(COL_LINE_STRONG));
+    canvas.fill_rect(pad + 1, y1 + 44, w - pad * 2 - 2, 1, COL_LINE);
+    canvas.draw_text(pad + 18, y1 + 14, "Supervised Workloads & eBPF Telemetry", COL_INK, Face::SansBold, 15.5);
+    canvas.draw_text(
+        pad + 340,
+        y1 + 16,
+        &format!("{} active", status.workloads.len()),
+        COL_MOSS,
+        Face::Mono,
+        12.0,
+    );
+
+    if status.workloads.is_empty() {
+        canvas.draw_text(
+            pad + 18,
+            y1 + 72,
+            "Node is idle and ready. Assign this machine to a cluster in Kiri Fleet or push config via kirictl.",
+            COL_MUTED,
+            Face::SansMed,
+            14.0,
+        );
+    } else {
+        canvas.draw_text(pad + 18, y1 + 56, "WORKLOAD              KIND         STATE       DETAILS", COL_MUTED, Face::Mono, 11.0);
+        for (i, wk) in status.workloads.iter().take(6).enumerate() {
+            let wy = y1 + 80 + (i as i32) * 32;
+            let scol = if wk.state == "running" { COL_MOSS } else { COL_BLUE_LIGHT };
+            canvas.draw_text(pad + 18, wy, &wk.name, COL_INK, Face::Mono, 13.0);
+            canvas.draw_text(pad + 178, wy, &wk.kind, COL_TEXT_2, Face::Mono, 12.5);
+            canvas.draw_text(pad + 276, wy, &wk.state, scol, Face::Mono, 12.5);
+            canvas.draw_text(pad + 368, wy, &wk.detail, COL_MUTED, Face::Mono, 12.0);
+        }
+    }
+
+    // Bottom status bar
+    let fy = h - 48;
+    canvas.fill_rect(0, fy, w, 48, COL_SIDE);
+    canvas.fill_rect(0, fy, w, 1, COL_LINE);
+    canvas.draw_text(
+        pad,
+        fy + 16,
+        &format!("Manage remotely:  kirictl status --addr {ip_str}:7443   |   No local shell login (Zero SSH)"),
+        COL_TEXT_2,
+        Face::Mono,
+        12.0,
+    );
+}
+
+/// Paints one frame of the smooth TrueType post-install HUD directly to `/dev/fb0` on Linux.
+/// Returns `true` if `/dev/fb0` was updated, or `false` so the caller can fall back to `/dev/tty0`.
+#[cfg(target_os = "linux")]
+pub fn try_draw_fb0_hud(
+    status: &NodeStatus,
+    primary_ip: Option<Ipv4Addr>,
+    fleet: Option<&FleetHudState>,
+) -> bool {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+
+    let Ok(fb_file) = OpenOptions::new().read(true).write(true).open("/dev/fb0") else {
+        return false;
+    };
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FbVarScreenInfo {
+        xres: u32,
+        yres: u32,
+        xres_virtual: u32,
+        yres_virtual: u32,
+        xoffset: u32,
+        yoffset: u32,
+        bits_per_pixel: u32,
+        _pad: [u32; 33],
+    }
+
+    const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
+    let mut vinfo = FbVarScreenInfo::default();
+    // SAFETY: valid fb0 fd and properly sized FBIOGET_VSCREENINFO struct.
+    if unsafe { libc::ioctl(fb_file.as_raw_fd(), FBIOGET_VSCREENINFO, &mut vinfo) } != 0 {
+        return false;
+    }
+    let w = (vinfo.xres as usize).clamp(640, 3840);
+    let h = (vinfo.yres as usize).clamp(480, 2160);
+    let bpp = vinfo.bits_per_pixel;
+    if bpp != 32 && bpp != 16 {
+        return false;
+    }
+    let stride = (vinfo.xres_virtual as usize).max(w) * (bpp as usize / 8);
+    let map_len = stride * h;
+    // SAFETY: valid mmap of /dev/fb0.
+    let fb_ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            map_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fb_file.as_raw_fd(),
+            0,
+        )
+    };
+    if fb_ptr == libc::MAP_FAILED {
+        return false;
+    }
+
+    let mut canvas = Canvas::new(w, h);
+    render_post_install_hud(&mut canvas, status, primary_ip, fleet);
+
+    // SAFETY: fb_ptr is a valid mmap of size `map_len = stride * h`.
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(fb_ptr as *mut u8, map_len);
+        if bpp == 32 {
+            for y in 0..h {
+                let row_off = y * stride;
+                for x in 0..w {
+                    let px = canvas.pixels[y * w + x];
+                    let o = row_off + x * 4;
+                    dst[o] = (px & 0xff) as u8;
+                    dst[o + 1] = ((px >> 8) & 0xff) as u8;
+                    dst[o + 2] = ((px >> 16) & 0xff) as u8;
+                    dst[o + 3] = 0xff;
+                }
+            }
+        } else {
+            for y in 0..h {
+                let row_off = y * stride;
+                for x in 0..w {
+                    let px = canvas.pixels[y * w + x];
+                    let r = ((px >> 16) & 0xff) >> 3;
+                    let g = ((px >> 8) & 0xff) >> 2;
+                    let b = (px & 0xff) >> 3;
+                    let rgb565 = ((r << 11) | (g << 5) | b) as u16;
+                    let o = row_off + x * 2;
+                    dst[o..o + 2].copy_from_slice(&rgb565.to_le_bytes());
+                }
+            }
+        }
+        libc::munmap(fb_ptr, map_len);
+    }
+    true
 }
 
 /// Applies a mouse click target to `InstallerState`.
