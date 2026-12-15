@@ -645,6 +645,7 @@ pub struct KiriGptLayout {
     pub primary_sectors: Vec<u8>,
     pub backup_sectors: Vec<u8>,
     pub backup_lba_start: u64,
+    #[allow(dead_code)]
     pub total_sectors: u64,
 }
 

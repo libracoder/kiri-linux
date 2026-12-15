@@ -1188,6 +1188,7 @@ pub fn render_post_install_hud_with_modal(
 /// Paints one frame of the smooth TrueType post-install HUD directly to `/dev/fb0` on Linux.
 /// Returns `true` if `/dev/fb0` was updated, or `false` so the caller can fall back to `/dev/tty0`.
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub fn try_draw_fb0_hud(
     status: &NodeStatus,
     primary_ip: Option<Ipv4Addr>,
