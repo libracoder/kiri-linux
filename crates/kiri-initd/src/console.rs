@@ -29,7 +29,8 @@ pub fn render_hud_with_fleet(status: &NodeStatus, primary_ip: Option<Ipv4Addr>, 
     // Clear screen, move cursor home, hide cursor.
     out.push_str("\x1b[2J\x1b[H\x1b[?25l");
 
-    let amber = "\x1b[1;33m";
+    let yellow = "\x1b[1;33m";
+    let blue = "\x1b[1;34m";
     let green = "\x1b[1;32m";
     let cyan = "\x1b[1;36m";
     let dim = "\x1b[90m";
@@ -39,20 +40,20 @@ pub fn render_hud_with_fleet(status: &NodeStatus, primary_ip: Option<Ipv4Addr>, 
     let slot_badge = match &status.boot_state {
         BootState::Committed => format!("{green}SLOT {:?} - COMMITTED (RO){reset}", status.active_slot),
         BootState::Trial { staged_image, .. } => {
-            format!("{amber}SLOT {:?} - TRIAL ({staged_image}){reset}", status.active_slot)
+            format!("{blue}SLOT {:?} - TRIAL ({staged_image}){reset}", status.active_slot)
         }
     };
 
-    // Visor Bot (Emblem G) ASCII header
-    out.push_str(&format!("\n  {amber}  /================\\ {reset}   {bold}KIRI LINUX{reset}  {dim}v0.1 (PID 1 = kiri-initd){reset}\n"));
-    out.push_str(&format!("  {amber} |   [  o    o  ]   |{reset}   {slot_badge}\n"));
+    // Visor Bot (Emblem G) ASCII header: icon stays Kiri Yellow, chrome is Kiri Blue.
+    out.push_str(&format!("\n  {yellow}  /================\\ {reset}   {bold}KIRI LINUX{reset}  {dim}(PID 1 = kiri-initd){reset}\n"));
+    out.push_str(&format!("  {yellow} |   [  o    o  ]   |{reset}   {slot_badge}\n"));
     out.push_str(&format!(
-        "  {amber}  \\================/ {reset}   {dim}Host:{reset} {bold}{}{reset}  {dim}Kernel:{reset} {} ({})\n",
+        "  {yellow}  \\================/ {reset}   {dim}Host:{reset} {bold}{}{reset}  {dim}Kernel:{reset} {} ({})\n",
         status.hostname, status.telemetry.kernel_version, status.telemetry.arch
     ));
-    out.push_str(&format!("  {amber}     ============    {reset}   {dim}Zero systemd  |  Zero SSH  |  mTLS RBAC Enforced{reset}\n\n"));
+    out.push_str(&format!("  {yellow}     ============    {reset}   {dim}Zero systemd  |  Zero SSH  |  mTLS RBAC Enforced{reset}\n\n"));
 
-    out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
+    out.push_str(&format!("  {blue}+--------------------------------------------------------------------------+{reset}\n"));
 
     let ip_str = primary_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "offline (no link)".to_string());
     let mem_total_mib = status.telemetry.mem_total_kib / 1024;
@@ -60,62 +61,67 @@ pub fn render_hud_with_fleet(status: &NodeStatus, primary_ip: Option<Ipv4Addr>, 
     let disk_state = if status.telemetry.state_disk_mounted {
         format!("{green}mounted (/var/lib/kiri){reset}")
     } else {
-        format!("{amber}ephemeral (RAM only){reset}")
+        format!("{blue}ephemeral (RAM live mode){reset}")
     };
 
-    out.push_str(&format!("  {amber}|{reset} {bold}SYSTEM & NETWORK{reset}\n"));
-    out.push_str(&format!("  {amber}|{reset}   OS Release   : {} (rev {})\n", status.image, status.config_revision));
-    out.push_str(&format!("  {amber}|{reset}   IPv4 Address : {cyan}{ip_str}{reset}\n"));
-    out.push_str(&format!("  {amber}|{reset}   Control API  : {amber}mtls://{ip_str}:7443{reset}\n"));
-    out.push_str(&format!("  {amber}|{reset}   State Disk   : {disk_state}\n"));
+    out.push_str(&format!("  {blue}|{reset} {bold}SYSTEM & NETWORK{reset}\n"));
+    out.push_str(&format!("  {blue}|{reset}   OS Release   : {} (rev {})\n", status.image, status.config_revision));
+    out.push_str(&format!("  {blue}|{reset}   IPv4 Address : {cyan}{ip_str}{reset}\n"));
+    out.push_str(&format!("  {blue}|{reset}   Control API  : {blue}mtls://{ip_str}:7443{reset}\n"));
+    out.push_str(&format!("  {blue}|{reset}   State Disk   : {disk_state}\n"));
     out.push_str(&format!(
-        "  {amber}|{reset}   Resources    : {} vCPU  |  {} / {} MiB RAM  |  uptime {}s\n",
+        "  {blue}|{reset}   Resources    : {} vCPU  |  {} / {} MiB RAM  |  uptime {}s\n",
         status.telemetry.cpu_cores, mem_used_mib, mem_total_mib, status.telemetry.uptime_secs
     ));
 
     if let Some(fl) = fleet {
-        out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
-        out.push_str(&format!("  {amber}|{reset} {bold}KIRI FLEET{reset}\n"));
-        out.push_str(&format!("  {amber}|{reset}   Controller   : {} ({})\n", fl.controller, fl.machine_id));
+        out.push_str(&format!("  {blue}+--------------------------------------------------------------------------+{reset}\n"));
+        out.push_str(&format!("  {blue}|{reset} {bold}KIRI FLEET{reset}\n"));
+        out.push_str(&format!("  {blue}|{reset}   Controller   : {} ({})\n", fl.controller, fl.machine_id));
         if fl.revoked {
-            out.push_str(&format!("  {amber}|{reset}   Status       : \x1b[1;31mREVOKED\x1b[0m\n"));
+            out.push_str(&format!("  {blue}|{reset}   Status       : \x1b[1;31mREVOKED\x1b[0m\n"));
         } else if !fl.approved {
             out.push_str(&format!(
-                "  {amber}|{reset}   Status       : {amber}connected, waiting for approval{reset}\n"
+                "  {blue}|{reset}   Status       : {blue}connected, waiting for approval{reset}\n"
             ));
             out.push_str(&format!(
-                "  {amber}|{reset}   Pairing Code : {bold}{amber}{}{reset}  {dim}(approve in Fleet Console or kirictl){reset}\n",
+                "  {blue}|{reset}   Pairing Code : {bold}{blue}{}{reset}  {dim}(approve in Fleet Console or kirictl){reset}\n",
                 fl.pairing_code
             ));
         } else {
             let mesh = fl.mesh_ip.as_deref().unwrap_or("pending");
             let cl = fl.cluster.as_deref().unwrap_or("free (not in a cluster)");
             out.push_str(&format!(
-                "  {amber}|{reset}   Status       : {green}approved{reset}  |  cluster: {bold}{cl}{reset}\n"
+                "  {blue}|{reset}   Status       : {green}approved{reset}  |  cluster: {bold}{cl}{reset}\n"
             ));
             out.push_str(&format!(
-                "  {amber}|{reset}   Kiri Mesh    : {cyan}{mesh}{reset}  ({} WireGuard peer(s))\n",
+                "  {blue}|{reset}   Kiri Mesh    : {cyan}{mesh}{reset}  ({} WireGuard peer(s))\n",
                 fl.peer_count
             ));
         }
     }
 
     if !status.workloads.is_empty() {
-        out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
-        out.push_str(&format!("  {amber}|{reset} {bold}WORKLOADS & eBPF TELEMETRY{reset}\n"));
+        out.push_str(&format!("  {blue}+--------------------------------------------------------------------------+{reset}\n"));
+        out.push_str(&format!("  {blue}|{reset} {bold}WORKLOADS & eBPF TELEMETRY{reset}\n"));
         for w in &status.workloads {
-            let state_col = if w.state == "running" { green } else { amber };
+            let state_col = if w.state == "running" { green } else { blue };
             out.push_str(&format!(
-                "  {amber}|{reset}   {bold}{:<12}{reset} [{:<9}] {state_col}{:<10}{reset} {}\n",
+                "  {blue}|{reset}   {bold}{:<12}{reset} [{:<9}] {state_col}{:<10}{reset} {}\n",
                 w.name, w.kind, w.state, w.detail
             ));
         }
     }
 
-    out.push_str(&format!("  {amber}+--------------------------------------------------------------------------+{reset}\n"));
+    out.push_str(&format!("  {blue}+--------------------------------------------------------------------------+{reset}\n"));
     out.push_str(&format!(
         "  {dim}Connect:{reset} {cyan}kirictl status --addr {ip_str}:7443 --pki-dir dist/pki{reset}\n"
     ));
+    if !status.telemetry.state_disk_mounted {
+        out.push_str(&format!(
+            "  {dim}Install:{reset} {blue}Select 'Install Kiri Linux to Disk' in GRUB (kiri.install=1){reset}\n"
+        ));
+    }
     out
 }
 

@@ -1870,6 +1870,10 @@ def render_grub_cfg(cmdline_extra: str) -> str:
         'menuentry "Kiri Linux slot B (fallback)" --id kiri-slot-b {\n'
         f"    linux /kiri/slot-b/vmlinuz {base} kiri.slot=b\n"
         "    initrd /kiri/slot-b/initramfs.cpio.gz\n"
+        "}\n\n"
+        'menuentry "Install Kiri Linux to Disk (Interactive UI)" --id kiri-install {\n'
+        f"    linux /kiri/slot-a/vmlinuz {base} kiri.slot=a kiri.install=1\n"
+        "    initrd /kiri/slot-a/initramfs.cpio.gz\n"
         "}\n"
     )
 

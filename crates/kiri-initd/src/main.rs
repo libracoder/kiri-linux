@@ -13,6 +13,8 @@ mod ebpf;
 mod fleet;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod hw;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod installer;
 mod k3s;
 mod netlink;
 mod oci;
@@ -586,9 +588,18 @@ fn main() {
     let mut listen_addr: Option<String> = if is_pid1 { Some("0.0.0.0:7443".to_string()) } else { None };
     let mut pki_dir: Option<PathBuf> = if is_pid1 { Some(PathBuf::from("/etc/kiri/pki")) } else { None };
     let state_dir: Option<PathBuf> = if state_disk_mounted { Some(PathBuf::from("/var/lib/kiri/state")) } else { None };
+    let mut launch_install_ui = false;
+    let mut install_dry_run = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--install-ui" => {
+                launch_install_ui = true;
+            }
+            "--install-dry-run" => {
+                launch_install_ui = true;
+                install_dry_run = true;
+            }
             "--config" => {
                 if let Some(p) = args.next() {
                     config_path = PathBuf::from(p);
@@ -612,6 +623,22 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    if launch_install_ui {
+        if let Err(e) = installer::run_interactive_installer(install_dry_run) {
+            eprintln!("kiri-initd installer error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if is_pid1
+        && let Ok(cmdline) = fs::read_to_string("/proc/cmdline")
+        && installer::cmdline_requests_install(&cmdline)
+        && let Err(e) = installer::run_interactive_installer(false)
+    {
+        eprintln!("pid1: boot installer exited with error ({e}); continuing in live RAM mode");
     }
 
     if socket_path.is_none() && listen_addr.is_none() {
