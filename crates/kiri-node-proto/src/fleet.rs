@@ -262,6 +262,12 @@ pub struct ReleaseArtifact {
     pub bundle_path: String,
     pub sha256: String,
     pub size_bytes: u64,
+    /// Optional offline Ed25519 signature (128-char hex) over `kiri-release-v1` canonical envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_ed25519: Option<String>,
+    /// Optional 16-char hex signing key ID matching the Ed25519 key used to sign this release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

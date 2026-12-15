@@ -11,6 +11,7 @@ mod container;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod dhcp;
 mod ebpf;
+mod firewall;
 mod fleet;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod hw;
@@ -19,6 +20,8 @@ mod installer;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod installer_web;
 mod k3s;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod luks;
 mod netlink;
 mod oci;
 mod pid1;
@@ -182,7 +185,7 @@ impl NodeEngine {
         DEFAULT_OS_VERSION.to_string()
     }
 
-    fn append_audit(&self, entry: &str) {
+    pub(crate) fn append_audit(&self, entry: &str) {
         let audit_dir = self.store_root.join("audit");
         let _ = fs::create_dir_all(&audit_dir);
         let path = audit_dir.join("break-glass.log");
@@ -287,7 +290,19 @@ impl NodeEngine {
             self.active_slot = self.active_slot.other();
         }
         if let Some(prev) = self.previous_config.take() {
+            let fw_changed = prev.network.firewall != self.config.network.firewall;
             self.config = prev;
+            self.persist_config();
+            if fw_changed && self.execute_workloads {
+                match firewall::apply_host_firewall(
+                    &self.config.network.firewall,
+                    self.config.fleet.mesh_port,
+                    firewall::DEFAULT_MTLS_CONTROL_PORT,
+                ) {
+                    Ok(backend) => eprintln!("watchdog: reverted host firewall via {}", backend.as_str()),
+                    Err(e) => eprintln!("watchdog: failed to revert host firewall: {e}"),
+                }
+            }
         }
         self.boot_state = BootState::Committed;
         self.trial_deadline = None;
@@ -350,6 +365,29 @@ impl NodeEngine {
                 }
                 let diff = self.config.diff(&desired);
                 if !dry_run && !diff.is_empty() {
+                    let fw_changed = self.config.network.firewall != desired.network.firewall;
+                    if fw_changed && self.execute_workloads {
+                        match firewall::apply_host_firewall(
+                            &desired.network.firewall,
+                            desired.fleet.mesh_port,
+                            firewall::DEFAULT_MTLS_CONTROL_PORT,
+                        ) {
+                            Ok(backend) => {
+                                self.append_audit(&format!(
+                                    "FIREWALL_APPLY cn={client_cn:?} backend={} enabled={} ingress={} egress={}",
+                                    backend.as_str(),
+                                    desired.network.firewall.enabled,
+                                    desired.network.firewall.ingress.len(),
+                                    desired.network.firewall.egress.len(),
+                                ));
+                            }
+                            Err(e) => {
+                                return Response::Error {
+                                    message: format!("failed to apply host firewall: {e}"),
+                                };
+                            }
+                        }
+                    }
                     let timeout = desired.node.rollback_timeout_secs;
                     if diff.rollback_armed {
                         self.previous_config = Some(self.config.clone());
@@ -1231,5 +1269,41 @@ image = "nginx:alpine"
         assert!(cfg_docker.workloads.runtime.docker_api);
         assert_eq!(cfg_docker.workloads.runtime.engine.as_deref(), Some("kiri"));
         assert!(cfg_docker.validate().is_ok());
+    }
+
+    #[test]
+    fn firewall_apply_arms_rollback_watchdog_and_reverts_on_expiry() {
+        use kiri_node_config::{FirewallAction, FirewallProtocol, FirewallRule};
+        let mut engine = NodeEngine::new(sample_cfg());
+        assert!(!engine.config.network.firewall.enabled);
+
+        let mut desired = engine.config.clone();
+        desired.network.firewall.enabled = true;
+        desired.network.firewall.ingress.push(FirewallRule {
+            name: Some("https".into()),
+            action: FirewallAction::Accept,
+            protocol: FirewallProtocol::Tcp,
+            port: Some(443),
+            port_end: None,
+            cidr: Some("0.0.0.0/0".into()),
+            interface: None,
+        });
+
+        let resp = engine.handle(Request::ApplyConfig { desired, dry_run: false });
+        match resp {
+            Response::Applied { diff, .. } => {
+                assert!(diff.rollback_armed, "firewall change must arm rollback watchdog");
+                assert!(diff.items.iter().any(|i| i.path == "network.firewall"));
+            }
+            other => panic!("expected Applied, got {other:?}"),
+        }
+        assert!(engine.config.network.firewall.enabled);
+        let deadline = match engine.status().boot_state {
+            BootState::Trial { deadline_epoch_secs, .. } => deadline_epoch_secs,
+            other => panic!("expected Trial boot state, got {other:?}"),
+        };
+        assert!(engine.check_watchdog(deadline + 1), "watchdog must roll back unconfirmed firewall change");
+        assert!(!engine.config.network.firewall.enabled);
+        assert!(engine.config.network.firewall.ingress.is_empty());
     }
 }

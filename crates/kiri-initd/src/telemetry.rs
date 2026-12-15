@@ -26,6 +26,17 @@ pub fn collect(state_disk_mounted: bool) -> HostTelemetry {
 
     let cpu_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let interfaces = collect_interfaces(Path::new("/sys/class/net"));
+    let state_encrypted = state_disk_mounted
+        && fs::read_to_string("/proc/mounts").is_ok_and(|m| {
+            m.lines().any(|line| {
+                let mut cols = line.split_whitespace();
+                let src = cols.next().unwrap_or_default();
+                let tgt = cols.next().unwrap_or_default();
+                tgt == "/var/lib/kiri"
+                    && (src == crate::luks::STATE_MAPPER_PATH || src.starts_with("/dev/mapper/") || src.starts_with("/dev/dm-"))
+            })
+        });
+    let tpm2_present = crate::luks::tpm2_present();
 
     HostTelemetry {
         kernel_version,
@@ -36,6 +47,8 @@ pub fn collect(state_disk_mounted: bool) -> HostTelemetry {
         mem_total_kib,
         mem_available_kib,
         state_disk_mounted,
+        state_encrypted,
+        tpm2_present,
         interfaces,
     }
 }

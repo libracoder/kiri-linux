@@ -964,6 +964,93 @@ fn download_bundle(ctx: &FlashContext<'_>, bundle_path: &str, expected_size: u64
     Ok(n)
 }
 
+/// Default path inside the initramfs or `/etc/kiri` holding pinned Ed25519 release public keys.
+const RELEASE_KEYS_FILE: &str = "/etc/kiri/release-keys.pub";
+
+/// Collects pinned Ed25519 release signing public keys from `NodeConfig`, an optional
+/// `/etc/kiri/release-keys.pub` file, and kernel cmdline (`kiri.release_pubkey=...`).
+pub fn collect_trusted_release_keys(
+    cfg_keys: &[String],
+    key_file: Option<&Path>,
+    cmdline: &str,
+) -> Result<Vec<[u8; 32]>, String> {
+    let mut keys = Vec::new();
+    for raw in cfg_keys {
+        let pk = kiri_node_proto::signing::parse_public_key(raw)
+            .map_err(|e| format!("invalid security.release_signing_keys entry: {e}"))?;
+        if !keys.contains(&pk) {
+            keys.push(pk);
+        }
+    }
+    if let Some(path) = key_file
+        && let Ok(text) = fs::read_to_string(path)
+    {
+        let parsed = kiri_node_proto::signing::parse_public_keys_text(&text)
+            .map_err(|e| format!("invalid release key file {}: {e}", path.display()))?;
+        for pk in parsed {
+            if !keys.contains(&pk) {
+                keys.push(pk);
+            }
+        }
+    }
+    let params = parse_cmdline_params(cmdline);
+    if let Some(val) = params.get("kiri.release_pubkey") {
+        for part in val.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pk = kiri_node_proto::signing::parse_public_key(trimmed)
+                .map_err(|e| format!("invalid kiri.release_pubkey cmdline entry: {e}"))?;
+            if !keys.contains(&pk) {
+                keys.push(pk);
+            }
+        }
+    }
+    Ok(keys)
+}
+
+/// Enforces the Ed25519 release bundle signature policy on a downloaded bundle file.
+///
+/// Returns `Ok(Some(key_id))` when verified against a trusted key, `Ok(None)` when no signing
+/// policy is enforced (no pinned keys and `require_signed == false`), or `Err` on rejection.
+pub fn enforce_artifact_signature(
+    trusted_keys: &[[u8; 32]],
+    require_signed: bool,
+    bundle_path: &Path,
+    artifact: &ReleaseArtifact,
+) -> Result<Option<String>, String> {
+    let enforce = require_signed || !trusted_keys.is_empty();
+    if !enforce {
+        if artifact.signature_ed25519.is_some() {
+            eprintln!("fleet: release bundle carries an Ed25519 signature, but no trusted release key is pinned on this node");
+        }
+        return Ok(None);
+    }
+    if trusted_keys.is_empty() {
+        return Err("refusing upgrade: require_signed_releases is enabled but no trusted Ed25519 public key is pinned".into());
+    }
+    let Some(sig) = artifact.signature_ed25519.as_deref() else {
+        return Err(format!(
+            "refusing unsigned release bundle {} ({}): node pins {} trusted Ed25519 release key(s)",
+            artifact.image,
+            artifact.arch,
+            trusted_keys.len()
+        ));
+    };
+    let key_id = kiri_node_proto::signing::verify_release_bundle_file(
+        trusted_keys,
+        bundle_path,
+        &artifact.image,
+        &artifact.arch,
+        &artifact.sha256,
+        artifact.size_bytes,
+        sig,
+    )
+    .map_err(|e| format!("refusing release bundle {} ({}): {e}", artifact.image, artifact.arch))?;
+    Ok(Some(key_id))
+}
+
 /// Downloads, verifies and unpacks `artifact` into the inactive slot, stages the A/B trial and
 /// points GRUB at the new slot (current slot as fallback). Returns the slot that was flashed.
 ///
@@ -975,13 +1062,21 @@ fn flash_release_bundle(
     artifact: &ReleaseArtifact,
     target_img: &str,
 ) -> Result<Slot, String> {
-    let (boot_dir, current) = {
+    let (boot_dir, current, cfg_keys, require_signed) = {
         let guard = engine.lock().unwrap();
-        match guard.ab.as_ref() {
+        let (bd, slot) = match guard.ab.as_ref() {
             Some(ab) => (ab.boot_dir().to_path_buf(), ab.active_slot()),
             None => (PathBuf::from(BOOT_MOUNT), guard.active_slot),
-        }
+        };
+        (
+            bd,
+            slot,
+            guard.config.security.release_signing_keys.clone(),
+            guard.config.security.require_signed_releases,
+        )
     };
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let trusted_keys = collect_trusted_release_keys(&cfg_keys, Some(Path::new(RELEASE_KEYS_FILE)), &cmdline)?;
     let target = current.other();
     if std::process::id() == 1 {
         let mounted = fs::read_to_string("/proc/mounts")
@@ -1005,6 +1100,26 @@ fn flash_release_bundle(
     );
     let result = (|| {
         let bytes = download_bundle(ctx, &artifact.bundle_path, artifact.size_bytes, &staging)?;
+        match enforce_artifact_signature(&trusted_keys, require_signed, &staging, artifact) {
+            Ok(Some(kid)) => {
+                eprintln!(
+                    "fleet: verified Ed25519 release signature (key_id={kid}) for {} ({})",
+                    artifact.image, artifact.arch
+                );
+                engine.lock().unwrap().append_audit(&format!(
+                    "UPGRADE_SIG_VERIFIED image={:?} arch={:?} key_id={kid}",
+                    artifact.image, artifact.arch
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                engine.lock().unwrap().append_audit(&format!(
+                    "UPGRADE_SIG_REJECTED image={:?} arch={:?} reason={e:?}",
+                    artifact.image, artifact.arch
+                ));
+                return Err(e);
+            }
+        }
         eprintln!("fleet: downloaded {bytes} bytes, verifying SHA-256 and unpacking into slot {}", ab::slot_letter(target));
         let report = ab::install_bundle_to_slot(&boot_dir, target, &staging, &artifact.sha256)?;
         eprintln!(
@@ -1400,5 +1515,54 @@ mod tests {
         assert_eq!(list[0].id, "1234567890ab");
         assert_eq!(list[0].started_epoch_secs, 1_700_000_050);
         assert_eq!(list[1].state, "exited");
+    }
+
+    #[test]
+    fn ed25519_release_signature_policy_enforces_pinned_keys() {
+        use kiri_node_proto::signing::ReleaseKeyPair;
+        let dir = std::env::temp_dir().join(format!("kiri-fleet-sig-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let bundle_path = dir.join("bundle.tar.gz");
+        let payload = b"fake-signed-bundle-tar-gz";
+        fs::write(&bundle_path, payload).unwrap();
+        let sha = sha256_hex(payload);
+
+        let kp = ReleaseKeyPair::generate().unwrap();
+        let sig = kp.sign_release("Kiri Linux 0.2.2", "x86_64", &sha, payload.len() as u64);
+
+        let signed_art = ReleaseArtifact {
+            image: "Kiri Linux 0.2.2".into(),
+            arch: "x86_64".into(),
+            bundle_path: "/v1/releases/0.2.2/x86_64/bundle.tar.gz".into(),
+            sha256: sha.clone(),
+            size_bytes: payload.len() as u64,
+            signature_ed25519: Some(sig.signature_hex.clone()),
+            signing_key_id: Some(sig.key_id.clone()),
+        };
+        let unsigned_art = ReleaseArtifact {
+            signature_ed25519: None,
+            signing_key_id: None,
+            ..signed_art.clone()
+        };
+
+        // 1. No pinned keys and require_signed=false allows unsigned dev bundles.
+        assert_eq!(enforce_artifact_signature(&[], false, &bundle_path, &unsigned_art).unwrap(), None);
+
+        // 2. Pinning key via cmdline collects and enforces signature.
+        let cmdline = format!("console=ttyS0 kiri.release_pubkey={}", kp.public_key_string());
+        let keys = collect_trusted_release_keys(&[], None, &cmdline).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert!(enforce_artifact_signature(&keys, false, &bundle_path, &unsigned_art).is_err());
+        let verified = enforce_artifact_signature(&keys, false, &bundle_path, &signed_art).unwrap();
+        assert_eq!(verified.as_deref(), Some(sig.key_id.as_str()));
+
+        // 3. Tampered image metadata fails verification.
+        let mut wrong_img = signed_art.clone();
+        wrong_img.image = "Kiri Linux 9.9.9".into();
+        assert!(enforce_artifact_signature(&keys, true, &bundle_path, &wrong_img).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

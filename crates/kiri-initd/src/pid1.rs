@@ -310,10 +310,11 @@ mod imp {
     }
 
     /// Discovers GPT partitions by label (`KIRI_BOOT` -> `/boot/kiri`, `KIRI_STATE` -> `/var/lib/kiri`)
-    /// across virtio, NVMe, SATA, USB, and eMMC, falling back to a single-partition whole disk.
-    pub fn mount_state_disk() -> bool {
+    /// across virtio, NVMe, SATA, USB, and eMMC, unlocking or provisioning LUKS2 + TPM 2.0
+    /// encryption when present/requested, and falling back to a single-partition whole disk.
+    pub fn mount_state_disk(params: &std::collections::BTreeMap<String, String>) -> (bool, bool) {
         if std::process::id() != 1 {
-            return false;
+            return (false, false);
         }
         let disks = wait_for_disks();
 
@@ -324,12 +325,25 @@ mod imp {
         }
 
         if let Some(state_dev) = &disks.state_part {
-            if mount_ext4(state_dev, STATE_MOUNT) {
+            let (mount_dev, encrypted) = match crate::luks::prepare_state_partition(state_dev, Path::new(BOOT_MOUNT), params) {
+                Ok(res) => {
+                    eprintln!("pid1: security: {}", res.summary);
+                    (res.mount_device, res.encrypted)
+                }
+                Err(e) => {
+                    eprintln!("pid1: security: LUKS2 state unlock/provision failed ({e}); attempting plain mount");
+                    (state_dev.clone(), false)
+                }
+            };
+            if mount_ext4(&mount_dev, STATE_MOUNT) {
                 make_mount_shared(STATE_MOUNT);
-                eprintln!("pid1: mounted GPT state partition {state_dev} at {STATE_MOUNT}");
-                return true;
+                eprintln!(
+                    "pid1: mounted GPT state partition {mount_dev} at {STATE_MOUNT}{}",
+                    if encrypted { " (LUKS2 encrypted)" } else { "" }
+                );
+                return (true, encrypted);
             }
-            return false;
+            return (false, encrypted);
         }
 
         if let Some(legacy_dev) = &disks.fallback_disk
@@ -337,9 +351,9 @@ mod imp {
         {
             make_mount_shared(STATE_MOUNT);
             eprintln!("pid1: mounted persistent state disk {legacy_dev} at {STATE_MOUNT} (ext4)");
-            return true;
+            return (true, false);
         }
-        false
+        (false, false)
     }
 
     pub fn bootstrap_early() -> bool {
@@ -378,9 +392,9 @@ mod imp {
             eprintln!("pid1: loaded {n} cloud/bare-metal modules");
         }
 
-        let state_mounted = mount_state_disk();
         let params = crate::fleet::parse_cmdline_params(&fs::read_to_string("/proc/cmdline").unwrap_or_default());
-        log_security_posture(&params);
+        let (state_mounted, state_encrypted) = mount_state_disk(&params);
+        log_security_posture(&params, state_encrypted);
 
         // Always bring up loopback via rtnetlink.
         if let Err(e) = netlink::configure_ipv4_interface("lo", Ipv4Addr::LOCALHOST, 8, None) {
@@ -497,6 +511,23 @@ mod imp {
                 Err(e) => eprintln!("pid1: WireGuard setup skipped: {e}"),
             }
         }
+        if cfg.network.firewall.enabled {
+            match crate::firewall::apply_host_firewall(
+                &cfg.network.firewall,
+                cfg.fleet.mesh_port,
+                crate::firewall::DEFAULT_MTLS_CONTROL_PORT,
+            ) {
+                Ok(backend) => eprintln!(
+                    "pid1: host firewall applied via {} (input={}, output={}, ingress={}, egress={})",
+                    backend.as_str(),
+                    cfg.network.firewall.default_input.as_str(),
+                    cfg.network.firewall.default_output.as_str(),
+                    cfg.network.firewall.ingress.len(),
+                    cfg.network.firewall.egress.len(),
+                ),
+                Err(e) => eprintln!("pid1: host firewall apply failed: {e}"),
+            }
+        }
         // Note: SNTP clock sync runs in a background thread from main() so boot never blocks on UDP/DNS.
 
         // `kiri.install=/dev/sdX`: install to a local disk now that the network is up.
@@ -507,18 +538,23 @@ mod imp {
     }
 
     /// Logs the disk-encryption and root-integrity posture asked for on the kernel command line.
-    fn log_security_posture(params: &std::collections::BTreeMap<String, String>) {
-        let tpm = Path::new("/dev/tpmrm0").exists() || Path::new("/dev/tpm0").exists();
+    fn log_security_posture(params: &std::collections::BTreeMap<String, String>, state_encrypted: bool) {
+        let tpm = crate::luks::tpm2_present();
         let dm_crypt = Path::new("/sys/module/dm_crypt").exists();
         let dm_verity = Path::new("/sys/module/dm_verity").exists();
         let want_luks = params.get("kiri.encrypt_state").is_some_and(|v| v == "1" || v == "true");
         let verity_root = params.get("kiri.verity_root").filter(|v| !v.is_empty());
-        if want_luks {
+        if state_encrypted {
             eprintln!(
-                "pid1: security: LUKS2 state encryption requested (dm_crypt={}, TPM2={}); KIRI_STATE is mounted {}",
+                "pid1: security: KIRI_STATE mounted encrypted via LUKS2 dm-crypt (TPM2={}, dm_crypt={})",
+                if tpm { "present" } else { "absent" },
+                if dm_crypt { "loaded" } else { "built-in" },
+            );
+        } else if want_luks {
+            eprintln!(
+                "pid1: security: LUKS2 state encryption requested (dm_crypt={}, TPM2={}); KIRI_STATE fell back to plain mount",
                 if dm_crypt { "loaded" } else { "missing" },
                 if tpm { "present" } else { "absent" },
-                if dm_crypt && tpm { "plain until the LUKS2 unlock hook is enabled" } else { "plain: encryption prerequisites missing" },
             );
         }
         if let Some(hash) = verity_root {

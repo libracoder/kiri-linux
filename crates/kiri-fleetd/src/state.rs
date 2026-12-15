@@ -216,6 +216,10 @@ struct ReleaseManifestFile {
     sha256: String,
     #[serde(default)]
     size_bytes: u64,
+    #[serde(default)]
+    signature_ed25519: Option<String>,
+    #[serde(default)]
+    signing_key_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -568,12 +572,28 @@ impl FleetStore {
         } else {
             manifest.arch.trim().to_string()
         };
+        let signature_ed25519 = manifest
+            .signature_ed25519
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fs::read_to_string(dir.join("bundle.tar.gz.sig"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let signing_key_id = manifest
+            .signing_key_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Some(ReleaseArtifact {
             image: manifest.image,
             bundle_path: format!("/v1/releases/{tag}/{arch}/bundle.tar.gz"),
             arch: arch_name,
             sha256,
             size_bytes,
+            signature_ed25519,
+            signing_key_id,
         })
     }
 
@@ -581,8 +601,10 @@ impl FleetStore {
     pub fn release_for_image(&self, image: &str, arch: &str) -> Option<ReleaseArtifact> {
         let tag = release_tag_from_image(image)?;
         let mut art = self.release_artifact(&tag, arch)?;
-        // Always advertise the exact image string the controller asked the node to boot.
-        art.image = image.to_string();
+        // Preserve the exact signed manifest image string when signed; otherwise mirror the requested target.
+        if art.signature_ed25519.is_none() || art.image.trim().is_empty() {
+            art.image = image.to_string();
+        }
         Some(art)
     }
 
@@ -1706,6 +1728,7 @@ impl FleetStore {
             },
             fleet: Default::default(),
             network: Default::default(),
+            security: Default::default(),
             workloads: Default::default(),
             debug: Default::default(),
         });
@@ -2053,6 +2076,11 @@ impl FleetStore {
                 },
                 fleet: fleet_cfg,
                 network,
+                security: stored
+                    .desired_config
+                    .as_ref()
+                    .map(|c| c.security.clone())
+                    .unwrap_or_default(),
                 workloads,
                 debug: stored
                     .desired_config
@@ -2301,6 +2329,11 @@ impl FleetStore {
                 },
                 fleet: fleet_cfg,
                 network,
+                security: stored
+                    .desired_config
+                    .as_ref()
+                    .map(|c| c.security.clone())
+                    .unwrap_or_default(),
                 workloads,
                 debug: stored
                     .desired_config
@@ -3250,6 +3283,48 @@ mod tests {
         assert_eq!(sa2.desired_upgrade.as_deref(), Some("Kiri Linux 0.2.1"));
         assert!(sa2.desired_upgrade_artifact.is_none());
         assert!(!sa2.drain_before_reboot);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&rel);
+    }
+
+    #[test]
+    fn signed_release_artifact_preserves_ed25519_signature_and_verifies() {
+        use kiri_node_proto::signing::{ReleaseKeyPair, verify_release};
+        let rel = std::env::temp_dir().join(format!("kiri-fleetd-signed-rel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&rel);
+        let bundle = b"signed release bundle payload";
+        let sha = sha256_hex(bundle);
+        let kp = ReleaseKeyPair::generate().unwrap();
+        let sig = kp.sign_release("Kiri Linux 0.2.4", "aarch64", &sha, bundle.len() as u64);
+        write_release(
+            &rel,
+            "0.2.4",
+            "arm64",
+            &format!(
+                r#"{{ "image": "Kiri Linux 0.2.4", "arch": "aarch64", "sha256": "{sha}", "size_bytes": {}, "signature_ed25519": "{}", "signing_key_id": "{}" }}"#,
+                bundle.len(),
+                sig.signature_hex,
+                sig.key_id
+            ),
+            bundle,
+        );
+        let (dir, startup) = test_store_releases("signed-rel", rel.clone());
+        let art = startup
+            .store
+            .release_for_image("Kiri Linux 0.2.4", "aarch64")
+            .expect("signed artifact");
+        assert_eq!(art.signature_ed25519.as_deref(), Some(sig.signature_hex.as_str()));
+        assert_eq!(art.signing_key_id.as_deref(), Some(sig.key_id.as_str()));
+        let matched = verify_release(
+            &[kp.public_key_bytes()],
+            &art.image,
+            &art.arch,
+            &art.sha256,
+            art.size_bytes,
+            art.signature_ed25519.as_deref().unwrap(),
+        )
+        .expect("signature from fleetd verifies");
+        assert_eq!(matched, kp.key_id());
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&rel);
     }

@@ -27,9 +27,63 @@ pub struct NodeConfig {
     #[serde(default)]
     pub network: NetworkConfig,
     #[serde(default)]
+    pub security: SecurityConfig,
+    #[serde(default)]
     pub workloads: WorkloadsConfig,
     #[serde(default)]
     pub debug: DebugConfig,
+}
+
+/// Supply-chain and at-rest security policy (`[security]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityConfig {
+    /// Pinned Ed25519 public keys (`ed25519:<64-hex>`) trusted to sign A/B OS release bundles.
+    #[serde(default)]
+    pub release_signing_keys: Vec<String>,
+    /// Require every A/B OS release bundle to carry a valid Ed25519 signature from a pinned key.
+    /// Automatically enforced whenever `release_signing_keys` is non-empty.
+    #[serde(default)]
+    pub require_signed_releases: bool,
+    /// LUKS2 / TPM 2.0 encryption policy for the persistent `KIRI_STATE` partition.
+    #[serde(default)]
+    pub state_encryption: StateEncryptionConfig,
+}
+
+/// Persistent `KIRI_STATE` (`/var/lib/kiri`) LUKS2 encryption policy (`[security.state_encryption]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateEncryptionConfig {
+    /// Enable LUKS2 encryption for `KIRI_STATE`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Key unlock provider: `"tpm2"` (default), `"keyfile"`, or `"tpm2-or-keyfile"`.
+    #[serde(default = "default_state_key_provider")]
+    pub provider: String,
+    /// SHA-256 PCR indices bound when sealing to TPM 2.0 (e.g. `[7]` for UEFI Secure Boot).
+    /// Empty binds only to the hardware Storage Root Key (SRK).
+    #[serde(default = "default_tpm_pcrs")]
+    pub tpm_pcrs: Vec<u8>,
+    /// Optional keyfile path (e.g. `/boot/kiri/state.key`) for headless or recovery unlock.
+    #[serde(default)]
+    pub keyfile: Option<String>,
+}
+
+impl Default for StateEncryptionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: default_state_key_provider(),
+            tpm_pcrs: default_tpm_pcrs(),
+            keyfile: None,
+        }
+    }
+}
+
+fn default_state_key_provider() -> String {
+    "tpm2".to_string()
+}
+
+fn default_tpm_pcrs() -> Vec<u8> {
+    vec![7]
 }
 
 /// Optional Kiri Fleet registration and WireGuard mesh settings.
@@ -92,6 +146,129 @@ pub struct NetworkConfig {
     pub interfaces: BTreeMap<String, InterfaceConfig>,
     #[serde(default)]
     pub wireguard: WireGuardConfig,
+    #[serde(default)]
+    pub firewall: HostFirewallConfig,
+}
+
+/// Default chain policy for `[network.firewall]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FirewallPolicy {
+    #[default]
+    Accept,
+    Drop,
+}
+
+impl FirewallPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Drop => "drop",
+        }
+    }
+}
+
+/// Verdict for a single declarative host firewall rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FirewallAction {
+    Accept,
+    Drop,
+    Reject,
+}
+
+impl FirewallAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Drop => "drop",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+/// L4 protocol selector for a host firewall rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FirewallProtocol {
+    #[default]
+    Tcp,
+    Udp,
+    Icmp,
+    Any,
+}
+
+impl FirewallProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Icmp => "icmp",
+            Self::Any => "any",
+        }
+    }
+}
+
+/// A single ordered rule inside `[network.firewall].ingress` or `.egress`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallRule {
+    /// Optional human-readable label (alphanumeric, `-`, `_`, space).
+    #[serde(default)]
+    pub name: Option<String>,
+    pub action: FirewallAction,
+    #[serde(default)]
+    pub protocol: FirewallProtocol,
+    /// Optional destination port (or inclusive range start when `port_end` is set).
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Optional inclusive destination port range end.
+    #[serde(default)]
+    pub port_end: Option<u16>,
+    /// Optional IPv4/IPv6 CIDR match (source CIDR for ingress, destination CIDR for egress).
+    #[serde(default)]
+    pub cidr: Option<String>,
+    /// Optional network interface match (e.g. `eth0`, `wg0`).
+    #[serde(default)]
+    pub interface: Option<String>,
+}
+
+/// Declarative host-level firewall (`[network.firewall]`), enforced atomically via `nftables`
+/// (with `iptables-restore` fallback) and guarded by the 90-second rollback watchdog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFirewallConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Default policy for inbound traffic when `enabled = true` (default: `drop`).
+    #[serde(default = "default_firewall_input")]
+    pub default_input: FirewallPolicy,
+    /// Default policy for outbound traffic when `enabled = true` (default: `accept`).
+    #[serde(default)]
+    pub default_output: FirewallPolicy,
+    /// Automatically allow Kiri mTLS control (:7443), WireGuard mesh UDP, and `wg0` traffic
+    /// so firewall updates never sever Fleet or `kirictl` management.
+    #[serde(default = "default_true")]
+    pub allow_kiri_control: bool,
+    #[serde(default)]
+    pub ingress: Vec<FirewallRule>,
+    #[serde(default)]
+    pub egress: Vec<FirewallRule>,
+}
+
+impl Default for HostFirewallConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            default_input: default_firewall_input(),
+            default_output: FirewallPolicy::Accept,
+            allow_kiri_control: true,
+            ingress: Vec::new(),
+            egress: Vec::new(),
+        }
+    }
+}
+
+fn default_firewall_input() -> FirewallPolicy {
+    FirewallPolicy::Drop
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,6 +597,8 @@ impl NodeConfig {
         if self.network.wireguard.enabled && self.network.wireguard.endpoint.as_deref().unwrap_or("").is_empty() {
             errors.push("network.wireguard.endpoint is required when wireguard is enabled".to_string());
         }
+        validate_firewall(&self.network.firewall, &mut errors);
+        validate_security(&self.security, &mut errors);
         for (name, c) in &self.workloads.containers {
             if c.image.trim().is_empty() {
                 errors.push(format!("workloads.containers.{name}.image must not be empty"));
@@ -493,12 +672,43 @@ impl NodeConfig {
                 ),
             });
         }
-        if self.network != desired.network {
+        if self.network.interfaces != desired.network.interfaces || self.network.wireguard != desired.network.wireguard {
             out.rollback_armed = true;
             out.items.push(DiffItem {
                 op: DiffOp::Change,
                 path: "network".into(),
                 summary: "network configuration changed (rollback timer armed)".into(),
+            });
+        }
+        if self.network.firewall != desired.network.firewall {
+            out.rollback_armed = true;
+            out.items.push(DiffItem {
+                op: DiffOp::Change,
+                path: "network.firewall".into(),
+                summary: format!(
+                    "enabled: {} -> {}, ingress: {} -> {}, egress: {} -> {} (rollback timer armed)",
+                    self.network.firewall.enabled,
+                    desired.network.firewall.enabled,
+                    self.network.firewall.ingress.len(),
+                    desired.network.firewall.ingress.len(),
+                    self.network.firewall.egress.len(),
+                    desired.network.firewall.egress.len(),
+                ),
+            });
+        }
+        if self.security != desired.security {
+            out.items.push(DiffItem {
+                op: DiffOp::Change,
+                path: "security".into(),
+                summary: format!(
+                    "signing_keys: {} -> {}, require_signed: {} -> {}, state_encryption: {} -> {}",
+                    self.security.release_signing_keys.len(),
+                    desired.security.release_signing_keys.len(),
+                    self.security.require_signed_releases,
+                    desired.security.require_signed_releases,
+                    self.security.state_encryption.enabled,
+                    desired.security.state_encryption.enabled,
+                ),
             });
         }
 
@@ -555,6 +765,109 @@ impl NodeConfig {
         }
 
         out
+    }
+}
+
+fn validate_firewall(fw: &HostFirewallConfig, errors: &mut Vec<String>) {
+    for (direction, rules) in [("ingress", &fw.ingress), ("egress", &fw.egress)] {
+        for (idx, rule) in rules.iter().enumerate() {
+            let prefix = format!("network.firewall.{direction}[{idx}]");
+            if let Some(name) = &rule.name
+                && (name.len() > 64
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b' ' | b'.')))
+            {
+                errors.push(format!("{prefix}.name contains disallowed characters or exceeds 64 chars"));
+            }
+            if rule.port == Some(0) {
+                errors.push(format!("{prefix}.port must be between 1 and 65535"));
+            }
+            if rule.port_end == Some(0) {
+                errors.push(format!("{prefix}.port_end must be between 1 and 65535"));
+            }
+            if let Some(end) = rule.port_end {
+                match rule.port {
+                    None => errors.push(format!("{prefix}.port_end requires port to be set")),
+                    Some(start) if end < start => {
+                        errors.push(format!("{prefix}.port_end ({end}) must be >= port ({start})"));
+                    }
+                    _ => {}
+                }
+            }
+            if rule.port.is_some() && matches!(rule.protocol, FirewallProtocol::Icmp | FirewallProtocol::Any) {
+                errors.push(format!(
+                    "{prefix}.port is only valid for protocol \"tcp\" or \"udp\""
+                ));
+            }
+            if let Some(cidr) = &rule.cidr
+                && !is_valid_cidr(cidr)
+            {
+                errors.push(format!("{prefix}.cidr '{cidr}' must be a valid IPv4 or IPv6 CIDR (e.g. 10.0.0.0/8)"));
+            }
+            if let Some(iface) = &rule.interface {
+                let valid = !iface.is_empty()
+                    && iface.len() <= 15
+                    && iface
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+                if !valid {
+                    errors.push(format!("{prefix}.interface '{iface}' is not a valid Linux interface name"));
+                }
+            }
+        }
+    }
+}
+
+fn validate_security(sec: &SecurityConfig, errors: &mut Vec<String>) {
+    for (idx, key) in sec.release_signing_keys.iter().enumerate() {
+        let hex = key.trim().strip_prefix("ed25519:").unwrap_or(key.trim());
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            errors.push(format!(
+                "security.release_signing_keys[{idx}] must be an Ed25519 public key (ed25519:<64-hex>)"
+            ));
+        }
+    }
+    if sec.require_signed_releases && sec.release_signing_keys.is_empty() {
+        errors.push(
+            "security.require_signed_releases is true but security.release_signing_keys is empty".to_string(),
+        );
+    }
+    let enc = &sec.state_encryption;
+    if !matches!(enc.provider.as_str(), "tpm2" | "keyfile" | "tpm2-or-keyfile") {
+        errors.push(format!(
+            "security.state_encryption.provider '{}' is invalid; expected \"tpm2\", \"keyfile\", or \"tpm2-or-keyfile\"",
+            enc.provider
+        ));
+    }
+    for &pcr in &enc.tpm_pcrs {
+        if pcr > 23 {
+            errors.push(format!("security.state_encryption.tpm_pcrs contains invalid PCR index {pcr} (expected 0..=23)"));
+        }
+    }
+    if enc.enabled && enc.provider == "keyfile" {
+        match enc.keyfile.as_deref().map(str::trim) {
+            Some(p) if p.starts_with('/') && p.len() > 1 => {}
+            _ => errors.push(
+                "security.state_encryption.keyfile must be an absolute path when provider = \"keyfile\"".to_string(),
+            ),
+        }
+    }
+}
+
+fn is_valid_cidr(cidr: &str) -> bool {
+    let Some((ip_str, prefix_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix_str.parse::<u8>() else {
+        return false;
+    };
+    if ip_str.parse::<std::net::Ipv4Addr>().is_ok() {
+        prefix <= 32
+    } else if ip_str.parse::<std::net::Ipv6Addr>().is_ok() {
+        prefix <= 128
+    } else {
+        false
     }
 }
 
@@ -894,5 +1207,66 @@ autostart = true
         assert_eq!(diff_ha.items.len(), 1);
         assert_eq!(diff_ha.items[0].path, "workloads.kubernetes");
         assert!(diff_ha.items[0].summary.contains("cluster_init: false -> true"), "{}", diff_ha.items[0].summary);
+    }
+
+    #[test]
+    fn host_firewall_validation_and_rollback_diff() {
+        let raw = format!(
+            "{SAMPLE}\n[network.firewall]\nenabled = true\ndefault_input = \"drop\"\ndefault_output = \"accept\"\nallow_kiri_control = true\n\n[[network.firewall.ingress]]\nname = \"https\"\naction = \"accept\"\nprotocol = \"tcp\"\nport = 443\ncidr = \"0.0.0.0/0\"\n\n[[network.firewall.ingress]]\nname = \"nodeports\"\naction = \"accept\"\nprotocol = \"tcp\"\nport = 30000\nport_end = 32767\ninterface = \"eth0\"\n\n[[network.firewall.egress]]\nname = \"block-smtp\"\naction = \"reject\"\nprotocol = \"tcp\"\nport = 25\n"
+        );
+        let cfg = NodeConfig::parse_toml(&raw).expect("valid firewall config");
+        assert!(cfg.network.firewall.enabled);
+        assert_eq!(cfg.network.firewall.default_input, FirewallPolicy::Drop);
+        assert_eq!(cfg.network.firewall.ingress.len(), 2);
+        assert_eq!(cfg.network.firewall.egress.len(), 1);
+
+        let base = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let diff = base.diff(&cfg);
+        assert!(diff.rollback_armed, "firewall changes must arm the rollback watchdog");
+        assert!(diff.items.iter().any(|i| i.path == "network.firewall"));
+
+        // Invalid CIDR, inverted range, ICMP+port, bad interface, injection chars must all fail.
+        let mut bad = cfg.clone();
+        bad.network.firewall.ingress[0].cidr = Some("10.0.0.1/33".into());
+        bad.network.firewall.ingress[1].port_end = Some(29999);
+        bad.network.firewall.egress[0].protocol = FirewallProtocol::Icmp;
+        bad.network.firewall.egress[0].interface = Some("eth0; drop".into());
+        bad.network.firewall.ingress[0].name = Some("bad\"quote".into());
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(err.contains("cidr"), "{err}");
+        assert!(err.contains("port_end"), "{err}");
+        assert!(err.contains("only valid for protocol"), "{err}");
+        assert!(err.contains("interface"), "{err}");
+        assert!(err.contains("name"), "{err}");
+    }
+
+    #[test]
+    fn security_signing_and_state_encryption_validation() {
+        let mut cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let key = format!("ed25519:{}", "ab".repeat(32));
+        cfg.security.release_signing_keys = vec![key];
+        cfg.security.require_signed_releases = true;
+        cfg.security.state_encryption.enabled = true;
+        cfg.security.state_encryption.provider = "tpm2-or-keyfile".into();
+        cfg.security.state_encryption.tpm_pcrs = vec![7, 14];
+        assert!(cfg.validate().is_ok());
+
+        let base = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let diff = base.diff(&cfg);
+        assert!(diff.items.iter().any(|i| i.path == "security"));
+
+        let mut bad = NodeConfig::parse_toml(SAMPLE).unwrap();
+        bad.security.release_signing_keys = vec!["ed25519:not-hex".into()];
+        bad.security.state_encryption.enabled = true;
+        bad.security.state_encryption.provider = "keyfile".into();
+        bad.security.state_encryption.tpm_pcrs = vec![24];
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(err.contains("release_signing_keys"), "{err}");
+        assert!(err.contains("tpm_pcrs"), "{err}");
+        assert!(err.contains("keyfile"), "{err}");
+
+        let mut missing_keys = NodeConfig::parse_toml(SAMPLE).unwrap();
+        missing_keys.security.require_signed_releases = true;
+        assert!(missing_keys.validate().unwrap_err().to_string().contains("release_signing_keys is empty"));
     }
 }

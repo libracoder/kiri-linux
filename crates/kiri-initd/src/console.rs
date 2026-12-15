@@ -569,6 +569,8 @@ mod tests {
                 mem_total_kib: 1024 * 1024,
                 mem_available_kib: 768 * 1024,
                 state_disk_mounted: true,
+                state_encrypted: false,
+                tpm2_present: false,
                 interfaces: vec![],
             },
             workloads: vec![WorkloadStatus {

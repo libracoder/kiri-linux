@@ -3,6 +3,7 @@
 
 pub mod fleet;
 pub mod rbac;
+pub mod signing;
 pub mod tls;
 
 pub use rbac::ClientRole;
@@ -75,6 +76,10 @@ pub struct HostTelemetry {
     pub mem_total_kib: u64,
     pub mem_available_kib: u64,
     pub state_disk_mounted: bool,
+    #[serde(default)]
+    pub state_encrypted: bool,
+    #[serde(default)]
+    pub tpm2_present: bool,
     pub interfaces: Vec<InterfaceTelemetry>,
 }
 

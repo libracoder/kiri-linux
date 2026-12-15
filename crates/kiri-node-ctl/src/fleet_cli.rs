@@ -748,9 +748,22 @@ pub fn users_table(users: &[TeamUserSummary]) -> String {
 pub fn releases_table(releases: &[ReleaseArtifact]) -> String {
     let rows: Vec<Vec<String>> = releases
         .iter()
-        .map(|r| vec![r.image.clone(), r.arch.clone(), r.size_bytes.to_string(), r.sha256.chars().take(16).collect()])
+        .map(|r| {
+            let sig = match (&r.signature_ed25519, &r.signing_key_id) {
+                (Some(_), Some(kid)) => format!("ed25519:{kid}"),
+                (Some(_), None) => "ed25519".into(),
+                (None, _) => "unsigned".into(),
+            };
+            vec![
+                r.image.clone(),
+                r.arch.clone(),
+                r.size_bytes.to_string(),
+                r.sha256.chars().take(16).collect(),
+                sig,
+            ]
+        })
         .collect();
-    render_table(&["IMAGE", "ARCH", "SIZE", "SHA256"], &rows)
+    render_table(&["IMAGE", "ARCH", "SIZE", "SHA256", "SIGNATURE"], &rows)
 }
 
 pub fn tokens_table(tokens: &[JoinTokenSummary]) -> String {
@@ -1875,6 +1888,8 @@ mod tests {
             bundle_path: "/v1/releases/0.2.1/x86_64/bundle.tar.gz".into(),
             sha256: "0123456789abcdef0123456789abcdef".into(),
             size_bytes: 42,
+            signature_ed25519: None,
+            signing_key_id: None,
         }]);
         assert!(r.lines().nth(1).unwrap().contains("0123456789abcdef"));
         assert!(fleet_usage().contains("--runtime <auto|kiri|containerd>"));

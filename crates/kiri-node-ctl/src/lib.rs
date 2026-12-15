@@ -95,7 +95,7 @@ Day-2 Operations (target with -c <cluster>, -n <node>, --addr + --pki-dir, or --
 Admin (when logged into Kiri Fleet):
   kirictl token create|ls|revoke [args...]              (alias: tokens)
   kirictl user ls|create|revoke [args...]               (alias: users)
-  kirictl release ls [--json]                           (alias: releases)
+  kirictl release ls|keygen|sign|verify [args...]       (alias: releases)
 
 Standalone & Air-Gapped:
   kirictl k8s start|stop|status [args...]
@@ -204,8 +204,20 @@ fn run_user(args: &[String]) -> Result<(), String> {
 
 fn run_release(args: &[String]) -> Result<(), String> {
     if args.first().is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
-        println!("Release commands:\n  kirictl release ls [--json]");
+        println!(
+            "Release commands:\n  \
+             kirictl release ls [--json]\n  \
+             kirictl release keygen --out <dir> [--force]\n  \
+             kirictl release sign --key <kiri-release.key> --bundle <bundle.tar.gz> --image <name> --arch <x86_64|aarch64> [--manifest <manifest.json>]\n  \
+             kirictl release verify --pubkey <ed25519:...|path.pub> --manifest <manifest.json> [--bundle <bundle.tar.gz>]"
+        );
         return Ok(());
+    }
+    match args.first().map(String::as_str) {
+        Some("keygen") => return run_release_keygen(&args[1..]),
+        Some("sign") => return run_release_sign(&args[1..]),
+        Some("verify") => return run_release_verify(&args[1..]),
+        _ => {}
     }
     let rest = if args.first().is_some_and(|a| matches!(a.as_str(), "ls" | "list")) {
         &args[1..]
@@ -215,6 +227,181 @@ fn run_release(args: &[String]) -> Result<(), String> {
     let mut f = vec!["releases".to_string()];
     f.extend_from_slice(rest);
     fleet_cli::run(&f)
+}
+
+fn run_release_keygen(args: &[String]) -> Result<(), String> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" if i + 1 < args.len() => {
+                out_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown `kirictl release keygen` option '{other}'")),
+        }
+    }
+    let dir = out_dir.ok_or_else(|| "usage: kirictl release keygen --out <dir> [--force]".to_string())?;
+    let priv_path = dir.join("kiri-release.key");
+    let pub_path = dir.join("kiri-release.pub");
+    if !force && (priv_path.exists() || pub_path.exists()) {
+        return Err(format!(
+            "refusing to overwrite existing keys in {} (pass --force to replace)",
+            dir.display()
+        ));
+    }
+    let kp = kiri_node_proto::signing::ReleaseKeyPair::generate().map_err(|e| e.to_string())?;
+    kp.write_private_file(&priv_path).map_err(|e| e.to_string())?;
+    kp.write_public_file(&pub_path).map_err(|e| e.to_string())?;
+    println!("Generated offline Ed25519 release signing keypair:");
+    println!("  private key : {} (mode 0600, keep offline)", priv_path.display());
+    println!("  public key  : {}", pub_path.display());
+    println!("  key id      : {}", kp.key_id());
+    println!("  pin value   : {}", kp.public_key_string());
+    Ok(())
+}
+
+fn run_release_sign(args: &[String]) -> Result<(), String> {
+    let mut key_path: Option<PathBuf> = None;
+    let mut bundle_path: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut image: Option<String> = None;
+    let mut arch: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--key" | "-k" if i + 1 < args.len() => {
+                key_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--bundle" | "-b" if i + 1 < args.len() => {
+                bundle_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--manifest" | "-m" if i + 1 < args.len() => {
+                manifest_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--image" if i + 1 < args.len() => {
+                image = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--arch" if i + 1 < args.len() => {
+                arch = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => return Err(format!("unknown `kirictl release sign` option '{other}'")),
+        }
+    }
+    let key = key_path.ok_or("missing --key <kiri-release.key>")?;
+    let bundle = bundle_path.ok_or("missing --bundle <bundle.tar.gz>")?;
+    let manifest_out = manifest_path.unwrap_or_else(|| {
+        bundle
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("manifest.json")
+    });
+    // Allow inheriting image/arch from an existing manifest.json when omitted on CLI.
+    let existing: Option<serde_json::Value> = fs::read_to_string(&manifest_out)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let img = image
+        .or_else(|| existing.as_ref().and_then(|v| v.get("image")?.as_str().map(str::to_string)))
+        .ok_or("missing --image <\"Kiri Linux 0.2.1\">")?;
+    let ar = arch
+        .or_else(|| existing.as_ref().and_then(|v| v.get("arch")?.as_str().map(str::to_string)))
+        .ok_or("missing --arch <x86_64|aarch64>")?;
+    let arch_norm = kiri_node_proto::signing::normalize_arch(&ar).to_string();
+
+    let kp = kiri_node_proto::signing::ReleaseKeyPair::load_file(&key).map_err(|e| e.to_string())?;
+    let (sha256, size_bytes) = kiri_node_proto::signing::hash_file_sha256(&bundle).map_err(|e| e.to_string())?;
+    let sig = kp.sign_release(&img, &arch_norm, &sha256, size_bytes);
+
+    let manifest = serde_json::json!({
+        "image": img,
+        "arch": arch_norm,
+        "sha256": sha256,
+        "size_bytes": size_bytes,
+        "signature_ed25519": sig.signature_hex,
+        "signing_key_id": sig.key_id,
+    });
+    let json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    fs::write(&manifest_out, format!("{json}\n"))
+        .map_err(|e| format!("failed to write {}: {e}", manifest_out.display()))?;
+    println!("Signed release bundle {} -> {}", bundle.display(), manifest_out.display());
+    println!("  image      : {img}");
+    println!("  arch       : {arch_norm}");
+    println!("  sha256     : {sha256}");
+    println!("  size_bytes : {size_bytes}");
+    println!("  key_id     : {}", sig.key_id);
+    Ok(())
+}
+
+fn run_release_verify(args: &[String]) -> Result<(), String> {
+    let mut pubkey_arg: Option<String> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut bundle_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pubkey" | "-p" if i + 1 < args.len() => {
+                pubkey_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--manifest" | "-m" if i + 1 < args.len() => {
+                manifest_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--bundle" | "-b" if i + 1 < args.len() => {
+                bundle_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => return Err(format!("unknown `kirictl release verify` option '{other}'")),
+        }
+    }
+    let pk_spec = pubkey_arg.ok_or("missing --pubkey <ed25519:...|path.pub>")?;
+    let manifest = manifest_path.ok_or("missing --manifest <manifest.json>")?;
+    let trusted_keys = if Path::new(&pk_spec).is_file() {
+        let text = fs::read_to_string(&pk_spec).map_err(|e| format!("failed to read {pk_spec}: {e}"))?;
+        kiri_node_proto::signing::parse_public_keys_text(&text).map_err(|e| e.to_string())?
+    } else {
+        vec![kiri_node_proto::signing::parse_public_key(&pk_spec).map_err(|e| e.to_string())?]
+    };
+    let raw = fs::read_to_string(&manifest).map_err(|e| format!("failed to read {}: {e}", manifest.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("invalid manifest JSON: {e}"))?;
+    let image = val.get("image").and_then(|v| v.as_str()).ok_or("manifest missing image")?;
+    let arch = val.get("arch").and_then(|v| v.as_str()).ok_or("manifest missing arch")?;
+    let sha256 = val.get("sha256").and_then(|v| v.as_str()).ok_or("manifest missing sha256")?;
+    let size_bytes = val.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    let sig = val
+        .get("signature_ed25519")
+        .and_then(|v| v.as_str())
+        .ok_or("manifest is unsigned (missing signature_ed25519)")?;
+
+    let bundle_to_check = bundle_path.or_else(|| {
+        let sibling = manifest.parent().unwrap_or_else(|| Path::new(".")).join("bundle.tar.gz");
+        sibling.is_file().then_some(sibling)
+    });
+    let matched_key = if let Some(bp) = &bundle_to_check {
+        kiri_node_proto::signing::verify_release_bundle_file(&trusted_keys, bp, image, arch, sha256, size_bytes, sig)
+            .map_err(|e| e.to_string())?
+    } else {
+        kiri_node_proto::signing::verify_release(&trusted_keys, image, arch, sha256, size_bytes, sig)
+            .map_err(|e| e.to_string())?
+    };
+    println!(
+        "OK: verified Ed25519 signature (key_id={matched_key}) for {image} ({arch}){}",
+        bundle_to_check
+            .as_ref()
+            .map(|p| format!(" and bundle {}", p.display()))
+            .unwrap_or_default()
+    );
+    Ok(())
 }
 
 fn run() -> Result<(), String> {
@@ -676,5 +863,58 @@ mod tests {
     #[test]
     fn emit_response_returns_ok_on_success() {
         assert!(emit_response(&Response::CertsRotated).is_ok());
+    }
+
+    #[test]
+    fn release_keygen_sign_and_verify_cli_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("kiri-ctl-rel-sign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let key_dir = dir.join("keys");
+        let rel_dir = dir.join("0.2.4/x86_64");
+        fs::create_dir_all(&rel_dir).unwrap();
+        let bundle = rel_dir.join("bundle.tar.gz");
+        fs::write(&bundle, b"kiri-release-bundle-test-bytes").unwrap();
+
+        run_release_keygen(&["--out".into(), key_dir.display().to_string()]).expect("keygen");
+        assert!(key_dir.join("kiri-release.key").is_file());
+        assert!(key_dir.join("kiri-release.pub").is_file());
+
+        // Refuses overwrite without --force.
+        assert!(run_release_keygen(&["--out".into(), key_dir.display().to_string()]).is_err());
+
+        let manifest = rel_dir.join("manifest.json");
+        run_release_sign(&[
+            "--key".into(),
+            key_dir.join("kiri-release.key").display().to_string(),
+            "--bundle".into(),
+            bundle.display().to_string(),
+            "--image".into(),
+            "Kiri Linux 0.2.4".into(),
+            "--arch".into(),
+            "x86_64".into(),
+            "--manifest".into(),
+            manifest.display().to_string(),
+        ])
+        .expect("sign");
+
+        run_release_verify(&[
+            "--pubkey".into(),
+            key_dir.join("kiri-release.pub").display().to_string(),
+            "--manifest".into(),
+            manifest.display().to_string(),
+        ])
+        .expect("verify");
+
+        // Tamper bundle and confirm verify rejects.
+        fs::write(&bundle, b"tampered-bundle").unwrap();
+        assert!(run_release_verify(&[
+            "--pubkey".into(),
+            key_dir.join("kiri-release.pub").display().to_string(),
+            "--manifest".into(),
+            manifest.display().to_string(),
+        ])
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
