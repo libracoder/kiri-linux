@@ -10,8 +10,6 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const DESKTOP_INSTALLER_HTML: &str = include_str!("../assets/desktop-installer.html");
-
 const INSTALLER_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -181,16 +179,6 @@ fn state_to_json(st: &InstallerState) -> serde_json::Value {
         "logs": st.logs,
         "error": st.error,
         "live_ip": st.live_ip,
-        "desktop_mode": st.desktop_mode,
-        "desktop_edition": st.desktop_edition,
-        "desktop_user": st.desktop_user,
-        "desktop_theme": st.desktop_theme,
-        "desktop_autologin": st.desktop_autologin,
-        "desktop_flatpak": st.desktop_flatpak,
-        "desktop_kiri_runtime": st.desktop_kiri_runtime,
-        "desktop_nix": st.desktop_nix,
-        "desktop_timezone": st.desktop_timezone,
-        "desktop_keyboard": st.desktop_keyboard,
     })
 }
 
@@ -253,20 +241,6 @@ fn handle_conn<F, R>(
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            let is_desktop = shared.lock().unwrap().desktop_mode;
-            let page = if is_desktop { DESKTOP_INSTALLER_HTML } else { INSTALLER_HTML };
-            write_http(&mut stream, 200, "OK", "text/html; charset=utf-8", page.as_bytes());
-        }
-        ("GET", "/desktop") | ("GET", "/desktop/") => {
-            write_http(
-                &mut stream,
-                200,
-                "OK",
-                "text/html; charset=utf-8",
-                DESKTOP_INSTALLER_HTML.as_bytes(),
-            );
-        }
-        ("GET", "/server") => {
             write_http(&mut stream, 200, "OK", "text/html; charset=utf-8", INSTALLER_HTML.as_bytes());
         }
         ("GET", "/api/state") => {
@@ -322,51 +296,6 @@ fn handle_conn<F, R>(
             }
             if let Some(s) = v.get("join_token").and_then(|x| x.as_str()) {
                 st.join_token = s.trim().to_string();
-            }
-            if let Some(b) = v.get("desktop_mode").and_then(|x| x.as_bool()) {
-                st.desktop_mode = b;
-            }
-            if let Some(s) = v.get("desktop_edition").and_then(|x| x.as_str()) {
-                let e = s.trim();
-                if e == "gnome" || e == "studio" {
-                    st.desktop_edition = e.to_string();
-                }
-            }
-            if let Some(s) = v.get("desktop_user").and_then(|x| x.as_str()) {
-                let u = s.trim();
-                if !u.is_empty() {
-                    st.desktop_user = u.to_string();
-                }
-            }
-            if let Some(s) = v.get("desktop_theme").and_then(|x| x.as_str()) {
-                let t = s.trim();
-                if !t.is_empty() {
-                    st.desktop_theme = t.to_string();
-                }
-            }
-            if let Some(b) = v.get("desktop_autologin").and_then(|x| x.as_bool()) {
-                st.desktop_autologin = b;
-            }
-            if let Some(b) = v.get("desktop_flatpak").and_then(|x| x.as_bool()) {
-                st.desktop_flatpak = b;
-            }
-            if let Some(b) = v.get("desktop_kiri_runtime").and_then(|x| x.as_bool()) {
-                st.desktop_kiri_runtime = b;
-            }
-            if let Some(b) = v.get("desktop_nix").and_then(|x| x.as_bool()) {
-                st.desktop_nix = b;
-            }
-            if let Some(s) = v.get("desktop_timezone").and_then(|x| x.as_str()) {
-                let tz = s.trim();
-                if !tz.is_empty() {
-                    st.desktop_timezone = tz.to_string();
-                }
-            }
-            if let Some(s) = v.get("desktop_keyboard").and_then(|x| x.as_str()) {
-                let kb = s.trim();
-                if !kb.is_empty() {
-                    st.desktop_keyboard = kb.to_string();
-                }
             }
             if let Some(s) = v.get("step").and_then(|x| x.as_str()) {
                 st.step = match s {
@@ -507,44 +436,5 @@ mod tests {
         ));
         assert!(ok_resp.contains("202 Accepted"));
         assert!(started.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn desktop_web_installer_serves_ubuntu_style_ui_and_updates_stack_toggles() {
-        let state = Arc::new(Mutex::new(InstallerState::new_desktop(
-            vec![DiskCandidate {
-                dev: "/dev/nvme0n1".into(),
-                model: "Test NVMe".into(),
-                size_bytes: 64 * 1024 * 1024 * 1024,
-                transport: "NVMe".into(),
-                protected: false,
-                note: "Empty".into(),
-            }],
-            "127.0.0.1".into(),
-        )));
-        let addr = spawn_web_installer("127.0.0.1:0", Arc::clone(&state), || {}, || {})
-            .expect("spawn desktop web installer");
-
-        let req = |raw: &str| -> String {
-            let mut s = TcpStream::connect(addr).unwrap();
-            s.write_all(raw.as_bytes()).unwrap();
-            let mut out = String::new();
-            s.read_to_string(&mut out).unwrap();
-            out
-        };
-
-        let html = req("GET /desktop HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(html.contains("Kiri Linux Desktop"));
-        assert!(html.contains("Nix Developer Shells"));
-        assert!(html.contains("Flatpak &amp; Flathub Apps"));
-
-        let cfg = r#"{"desktop_user":"maya","desktop_theme":"kiri-blue","desktop_nix":true,"desktop_keyboard":"gb"}"#;
-        let resp = req(&format!(
-            "POST /api/config HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{cfg}",
-            cfg.len()
-        ));
-        assert!(resp.contains(r#""desktop_user":"maya""#), "{resp}");
-        assert!(resp.contains(r#""desktop_nix":true"#), "{resp}");
-        assert!(resp.contains(r#""desktop_keyboard":"gb""#), "{resp}");
     }
 }
