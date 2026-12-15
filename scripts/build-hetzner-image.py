@@ -113,11 +113,31 @@ HETZNER_MODULES = [
     "nvme",
     "libahci",
     "ahci",
+    "ata_piix",
+    "sr_mod",
+    "isofs",
     "loop",
-    # Network & VirtIO NIC
+    # Network (VirtIO NIC + Intel e1000/e1000e for VirtualBox & bare metal)
     "failover",
     "net_failover",
     "virtio_net",
+    "e1000",
+    "e1000e",
+    # Framebuffer / DRM display drivers for /dev/fb0 graphical installer & DCUI
+    "simpledrm",
+    "vboxvideo",
+    "bochs",
+    "virtio-gpu",
+    "vmwgfx",
+    # Mouse & USB/HID input for /dev/input/mice in VirtualBox, QEMU & bare metal
+    "psmouse",
+    "mousedev",
+    "evdev",
+    "hid-generic",
+    "usbhid",
+    "xhci-pci",
+    "ehci-pci",
+    "ohci-pci",
     # Filesystems (FAT32 KIRI_BOOT, ext4 KIRI_STATE, container overlayfs)
     "fat",
     "vfat",
@@ -1862,7 +1882,9 @@ def render_grub_cfg(cmdline_extra: str) -> str:
         'set fallback="1"\n'
         "serial --unit=0 --speed=115200\n"
         "terminal_input serial console\n"
-        "terminal_output serial console\n\n"
+        "terminal_output serial console\n"
+        "set gfxmode=1280x720x32,1024x768x32,auto\n"
+        "set gfxpayload=keep\n\n"
         'menuentry "Kiri Linux slot A (active)" --id kiri-slot-a {\n'
         f"    linux /kiri/slot-a/vmlinuz {base} kiri.slot=a\n"
         "    initrd /kiri/slot-a/initramfs.cpio.gz\n"

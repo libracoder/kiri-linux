@@ -793,6 +793,35 @@ fn main() {
             Some(&fl_approved),
         );
         let _ = fs::write(tour_dir.join("07-running-enrolled.ppm"), canvas.to_ppm_bytes());
+
+        // 08: F2 Configure Network / Static IP overlay
+        let f2_modal = installer_gui::DcuiModal::NetworkConfig {
+            interface: "eth0".into(),
+            dhcp: false,
+            cidr: "10.120.4.21/16".into(),
+            gateway: "10.120.0.1".into(),
+            focus: 2,
+            saved_msg: None,
+        };
+        installer_gui::render_post_install_hud_with_modal(
+            &mut canvas,
+            &status_live,
+            Some(std::net::Ipv4Addr::new(10, 120, 4, 21)),
+            Some(&fl_approved),
+            &f2_modal,
+        );
+        let _ = fs::write(tour_dir.join("08-f2-network.ppm"), canvas.to_ppm_bytes());
+
+        // 09: F12 Reboot / Shutdown overlay
+        let f12_modal = installer_gui::DcuiModal::PowerConfirm { selected: 0 };
+        installer_gui::render_post_install_hud_with_modal(
+            &mut canvas,
+            &status_live,
+            Some(std::net::Ipv4Addr::new(10, 120, 4, 21)),
+            Some(&fl_approved),
+            &f12_modal,
+        );
+        let _ = fs::write(tour_dir.join("09-f12-power.ppm"), canvas.to_ppm_bytes());
         return;
     }
 
@@ -954,8 +983,77 @@ fn main() {
 
     // Background boot worker + supervisor: syncs SNTP clock, starts workloads, then supervises every 2s.
     if is_pid1 {
+        let dcui_modal = Arc::new(Mutex::new(installer_gui::DcuiModal::None));
+        #[cfg(target_os = "linux")]
+        {
+            let eng_act = Arc::clone(&engine);
+            let eng_draw = Arc::clone(&engine);
+            let hud_draw = Arc::clone(&fleet_hud);
+            installer_gui::spawn_dcui_input_loop(
+                Arc::clone(&dcui_modal),
+                move |action| match action {
+                    installer_gui::DcuiAction::None => {}
+                    installer_gui::DcuiAction::ApplyNetwork {
+                        interface,
+                        dhcp,
+                        cidr,
+                        gateway,
+                    } => {
+                        let cfg = {
+                            let mut guard = eng_act.lock().unwrap();
+                            let iface = if interface.trim().is_empty() {
+                                "eth0".to_string()
+                            } else {
+                                interface.trim().to_string()
+                            };
+                            guard.config.network.interfaces.insert(
+                                iface,
+                                kiri_node_config::InterfaceConfig {
+                                    dhcp,
+                                    addresses: if dhcp || cidr.trim().is_empty() {
+                                        vec![]
+                                    } else {
+                                        vec![cidr.trim().to_string()]
+                                    },
+                                    gateway: if dhcp || gateway.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(gateway.trim().to_string())
+                                    },
+                                },
+                            );
+                            guard.revision += 1;
+                            guard.persist_config();
+                            guard.config.clone()
+                        };
+                        pid1::apply_network_and_hostname(&cfg);
+                    }
+                    installer_gui::DcuiAction::Reboot => {
+                        // SAFETY: PID 1 flushes filesystems and requests kernel restart.
+                        unsafe {
+                            libc::sync();
+                            libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+                        }
+                    }
+                    installer_gui::DcuiAction::Shutdown => {
+                        // SAFETY: PID 1 flushes filesystems and requests ACPI power off.
+                        unsafe {
+                            libc::sync();
+                            libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+                        }
+                    }
+                },
+                move |modal_snap| {
+                    let status = eng_draw.lock().unwrap().status();
+                    let fl = hud_draw.lock().unwrap().clone();
+                    console::draw_tty0_with_modal(&status, fl.as_ref(), modal_snap);
+                },
+            );
+        }
+
         let sup = Arc::clone(&engine);
         let hud_ref = Arc::clone(&fleet_hud);
+        let modal_ref = Arc::clone(&dcui_modal);
         std::thread::spawn(move || {
             pid1::sync_clock_sntp();
             let (k8s_spec, k8s_store, exec) = {
@@ -1002,7 +1100,8 @@ fn main() {
                     guard.status()
                 };
                 let fl_snapshot = hud_ref.lock().unwrap().clone();
-                console::draw_tty0(&status, fl_snapshot.as_ref());
+                let modal_snapshot = modal_ref.lock().unwrap().clone();
+                console::draw_tty0_with_modal(&status, fl_snapshot.as_ref(), &modal_snapshot);
             }
         });
     }

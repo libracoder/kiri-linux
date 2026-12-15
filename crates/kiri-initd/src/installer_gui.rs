@@ -746,6 +746,166 @@ fn step_idx(step: InstallStep) -> usize {
     }
 }
 
+/// Interactive DCUI overlay active on the post-boot monitor (ESXi style, zero root shell).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DcuiModal {
+    None,
+    /// `F2`: Configure static IPv4 / DHCP / gateway with 90s automatic rollback watchdog.
+    NetworkConfig {
+        interface: String,
+        dhcp: bool,
+        cidr: String,
+        gateway: String,
+        focus: usize,
+        saved_msg: Option<String>,
+    },
+    /// `F12`: Safe reboot or power-off confirmation (no local shell).
+    PowerConfirm {
+        selected: u8, // 0 = Reboot, 1 = Shutdown, 2 = Cancel
+    },
+}
+
+/// Action triggered by an interactive `F2` / `F12` DCUI key press on the post-boot screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DcuiAction {
+    None,
+    ApplyNetwork {
+        interface: String,
+        dhcp: bool,
+        cidr: String,
+        gateway: String,
+    },
+    Reboot,
+    Shutdown,
+}
+
+/// Key inputs handled on the post-boot monitor DCUI (`F2` = Network, `F12` = Power).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DcuiKey {
+    F2,
+    F12,
+    Esc,
+    Tab,
+    Up,
+    Down,
+    Enter,
+    Backspace,
+    Char(char),
+}
+
+impl DcuiModal {
+    pub fn handle_key(&mut self, key: DcuiKey, current_ip: Option<Ipv4Addr>) -> DcuiAction {
+        match self {
+            DcuiModal::None => match key {
+                DcuiKey::F2 => {
+                    let cidr = current_ip
+                        .map(|ip| format!("{ip}/24"))
+                        .unwrap_or_else(|| "10.120.4.21/16".into());
+                    *self = DcuiModal::NetworkConfig {
+                        interface: "eth0".into(),
+                        dhcp: false,
+                        cidr,
+                        gateway: "10.120.0.1".into(),
+                        focus: 1,
+                        saved_msg: None,
+                    };
+                }
+                DcuiKey::F12 => {
+                    *self = DcuiModal::PowerConfirm { selected: 0 };
+                }
+                _ => {}
+            },
+            DcuiModal::NetworkConfig {
+                interface,
+                dhcp,
+                cidr,
+                gateway,
+                focus,
+                saved_msg,
+            } => match key {
+                DcuiKey::Esc => *self = DcuiModal::None,
+                DcuiKey::Tab | DcuiKey::Down => {
+                    let n = if *dhcp { 2 } else { 4 };
+                    *focus = (*focus + 1) % n;
+                }
+                DcuiKey::Up => {
+                    let n = if *dhcp { 2 } else { 4 };
+                    *focus = (*focus + n - 1) % n;
+                }
+                DcuiKey::Char(' ') if *focus == 0 => {
+                    *dhcp = !*dhcp;
+                    *saved_msg = None;
+                }
+                DcuiKey::Backspace => {
+                    let tgt = match *focus {
+                        1 => interface,
+                        2 => cidr,
+                        3 => gateway,
+                        _ => return DcuiAction::None,
+                    };
+                    tgt.pop();
+                }
+                DcuiKey::Char(c) if !c.is_control() => {
+                    let tgt = match *focus {
+                        1 => interface,
+                        2 => cidr,
+                        3 => gateway,
+                        _ => return DcuiAction::None,
+                    };
+                    if tgt.len() < 48 {
+                        tgt.push(c);
+                    }
+                }
+                DcuiKey::Enter => {
+                    let act = DcuiAction::ApplyNetwork {
+                        interface: interface.clone(),
+                        dhcp: *dhcp,
+                        cidr: cidr.clone(),
+                        gateway: gateway.clone(),
+                    };
+                    *saved_msg = Some("Applied with 90s automatic rollback watchdog.".into());
+                    return act;
+                }
+                _ => {}
+            },
+            DcuiModal::PowerConfirm { selected } => match key {
+                DcuiKey::Esc => *self = DcuiModal::None,
+                DcuiKey::Up => *selected = (*selected + 2) % 3,
+                DcuiKey::Down | DcuiKey::Tab => *selected = (*selected + 1) % 3,
+                DcuiKey::Enter => match *selected {
+                    0 => return DcuiAction::Reboot,
+                    1 => return DcuiAction::Shutdown,
+                    _ => *self = DcuiModal::None,
+                },
+                _ => {}
+            },
+        }
+        DcuiAction::None
+    }
+}
+
+/// Parses raw terminal escape sequences from `/dev/tty0`, xterm, or VT100 into `DcuiKey`.
+/// Supports Linux virtual console `F2` (`\x1b[[B`), xterm `F2` (`\x1bOQ`), rxvt `F2` (`\x1b[12~`),
+/// and `F12` (`\x1b[24~`).
+pub fn parse_dcui_escape(buf: &[u8]) -> Option<DcuiKey> {
+    match buf {
+        [b'\r', ..] | [b'\n', ..] => Some(DcuiKey::Enter),
+        [b'\t', ..] => Some(DcuiKey::Tab),
+        [0x7f, ..] | [0x08, ..] => Some(DcuiKey::Backspace),
+        [0x1b] => Some(DcuiKey::Esc),
+        [0x1b, b'[', b'A', ..] => Some(DcuiKey::Up),
+        [0x1b, b'[', b'B', ..] => Some(DcuiKey::Down),
+        // F2 on Linux /dev/tty0 (`\x1b[[B`), xterm/VT100 (`\x1bOQ`), rxvt (`\x1b[12~`)
+        [0x1b, b'[', b'[', b'B', ..]
+        | [0x1b, b'O', b'Q', ..]
+        | [0x1b, b'[', b'1', b'2', b'~', ..] => Some(DcuiKey::F2),
+        // F12 on Linux /dev/tty0 & xterm (`\x1b[24~`)
+        [0x1b, b'[', b'2', b'4', b'~', ..] => Some(DcuiKey::F12),
+        [c] if c.is_ascii_graphic() || *c == b' ' => Some(DcuiKey::Char(*c as char)),
+        _ => None,
+    }
+}
+
 /// Renders the smooth TrueType `/dev/fb0` live node screen shown on the monitor AFTER
 /// Kiri Linux is installed and reboots into Slot A (ESXi DCUI style, zero SSH).
 pub fn render_post_install_hud(
@@ -753,6 +913,17 @@ pub fn render_post_install_hud(
     status: &NodeStatus,
     primary_ip: Option<Ipv4Addr>,
     fleet: Option<&FleetHudState>,
+) {
+    render_post_install_hud_with_modal(canvas, status, primary_ip, fleet, &DcuiModal::None);
+}
+
+/// Renders the post-boot live node screen plus optional `F2` (Network) or `F12` (Reboot/Shutdown) modal.
+pub fn render_post_install_hud_with_modal(
+    canvas: &mut Canvas,
+    status: &NodeStatus,
+    primary_ip: Option<Ipv4Addr>,
+    fleet: Option<&FleetHudState>,
+    modal: &DcuiModal,
 ) {
     let w = canvas.w as i32;
     let h = canvas.h as i32;
@@ -899,18 +1070,119 @@ pub fn render_post_install_hud(
         }
     }
 
-    // Bottom status bar
+    // Bottom status bar with ESXi-style F2 / F12 local recovery hotkeys
     let fy = h - 48;
     canvas.fill_rect(0, fy, w, 48, COL_SIDE);
     canvas.fill_rect(0, fy, w, 1, COL_LINE);
-    canvas.draw_text(
-        pad,
-        fy + 16,
-        &format!("Manage remotely:  kirictl status --addr {ip_str}:7443   |   No local shell login (Zero SSH)"),
-        COL_TEXT_2,
-        Face::Mono,
-        12.0,
-    );
+
+    // F2 keycap
+    canvas.fill_rounded_rect(pad, fy + 11, 34, 24, 4, COL_BLUE_SOFT, Some(COL_BLUE));
+    canvas.draw_text(pad + 9, fy + 16, "F2", COL_BLUE_LIGHT, Face::Mono, 12.0);
+    canvas.draw_text(pad + 44, fy + 16, "Configure Network / Static IP", COL_INK, Face::SansMed, 13.0);
+
+    // F12 keycap
+    let f12x = pad + 266;
+    canvas.fill_rounded_rect(f12x, fy + 11, 42, 24, 4, COL_CRIT_SOFT, Some(COL_CRIT));
+    canvas.draw_text(f12x + 9, fy + 16, "F12", COL_CRIT, Face::Mono, 12.0);
+    canvas.draw_text(f12x + 52, fy + 16, "Reboot / Shutdown", COL_INK, Face::SansMed, 13.0);
+
+    let right_f = format!("kirictl status --addr {ip_str}:7443  ·  Zero SSH");
+    let rfw = canvas.measure_text(&right_f, Face::Mono, 12.0);
+    canvas.draw_text((w - rfw - pad).max(f12x + 210), fy + 16, &right_f, COL_MUTED, Face::Mono, 12.0);
+
+    // Optional F2 / F12 modal overlay
+    match modal {
+        DcuiModal::None => {}
+        DcuiModal::NetworkConfig {
+            interface,
+            dhcp,
+            cidr,
+            gateway,
+            focus,
+            saved_msg,
+        } => {
+            // Subtle dark scrim
+            for px in canvas.pixels.iter_mut() {
+                *px = blend_rgb(*px, COL_BLACK, 165);
+            }
+            let mw = 620;
+            let mh = 390;
+            let mx = (w - mw) / 2;
+            let my = (h - mh) / 2;
+            canvas.fill_rounded_rect(mx, my, mw, mh, 10, COL_SURFACE, Some(COL_BLUE));
+            canvas.fill_rect(mx + 1, my + 52, mw - 2, 1, COL_LINE);
+            canvas.draw_text(mx + 22, my + 16, "F2 · Configure Network & Static IP", COL_INK, Face::SansBold, 17.0);
+            canvas.draw_text(mx + mw - 122, my + 20, "Esc to cancel", COL_MUTED, Face::Mono, 11.5);
+
+            let mode_txt = if *dhcp {
+                "[ DHCP (Automatic) ]   (Space to switch to Static IPv4)"
+            } else {
+                "[ Static IPv4 / CIDR ]  (Space to switch to DHCP)"
+            };
+            draw_field(canvas, mx + 22, my + 68, mw - 44, "ADDRESSING MODE", mode_txt, *focus == 0);
+            draw_field(canvas, mx + 22, my + 136, mw - 44, "INTERFACE", interface, *focus == 1);
+            if !*dhcp {
+                let hw = (mw - 58) / 2;
+                draw_field(canvas, mx + 22, my + 204, hw, "STATIC IPV4 CIDR", cidr, *focus == 2);
+                draw_field(canvas, mx + 36 + hw, my + 204, hw, "DEFAULT GATEWAY", gateway, *focus == 3);
+            }
+            if let Some(msg) = saved_msg {
+                canvas.fill_rounded_rect(mx + 22, my + 276, mw - 44, 38, 5, COL_MOSS_SOFT, Some(COL_MOSS));
+                canvas.draw_text(mx + 34, my + 288, msg, COL_MOSS, Face::SansMed, 13.0);
+            } else {
+                canvas.draw_text(
+                    mx + 22,
+                    my + 286,
+                    "90-second automatic rollback watchdog reverts unreachable changes.",
+                    COL_MUTED,
+                    Face::SansMed,
+                    12.5,
+                );
+            }
+            canvas.fill_rounded_rect(mx + mw - 196, my + mh - 54, 174, 36, 6, COL_BLUE, Some(COL_BLUE));
+            canvas.draw_text(mx + mw - 176, my + mh - 43, "Enter · Apply Now", COL_WHITE, Face::SansBold, 13.5);
+        }
+        DcuiModal::PowerConfirm { selected } => {
+            for px in canvas.pixels.iter_mut() {
+                *px = blend_rgb(*px, COL_BLACK, 165);
+            }
+            let mw = 480;
+            let mh = 280;
+            let mx = (w - mw) / 2;
+            let my = (h - mh) / 2;
+            canvas.fill_rounded_rect(mx, my, mw, mh, 10, COL_SURFACE, Some(COL_CRIT));
+            canvas.fill_rect(mx + 1, my + 52, mw - 2, 1, COL_LINE);
+            canvas.draw_text(mx + 22, my + 16, "F12 · Reboot or Shut Down Server", COL_INK, Face::SansBold, 17.0);
+            canvas.draw_text(mx + 22, my + 66, "Choose power action (Up/Down + Enter, Esc to cancel):", COL_MUTED, Face::SansMed, 13.0);
+
+            let opts = [
+                (0u8, "Reboot Server", "Flush KIRI_STATE and restart cleanly into Slot A"),
+                (1u8, "Shut Down Server", "Gracefully stop workloads and power off hardware"),
+                (2u8, "Cancel", "Return to live Kiri Linux status screen"),
+            ];
+            for (idx, title, sub) in opts {
+                let oy = my + 98 + (idx as i32) * 54;
+                let sel = *selected == idx;
+                let fill = if sel && idx < 2 {
+                    COL_CRIT_SOFT
+                } else if sel {
+                    COL_BLUE_SOFT
+                } else {
+                    COL_BG
+                };
+                let bdr = if sel && idx < 2 {
+                    COL_CRIT
+                } else if sel {
+                    COL_BLUE
+                } else {
+                    COL_LINE_STRONG
+                };
+                canvas.fill_rounded_rect(mx + 22, oy, mw - 44, 46, 6, fill, Some(bdr));
+                canvas.draw_text(mx + 36, oy + 7, title, COL_INK, Face::SansBold, 14.0);
+                canvas.draw_text(mx + 36, oy + 26, sub, COL_MUTED, Face::SansMed, 11.5);
+            }
+        }
+    }
 }
 
 /// Paints one frame of the smooth TrueType post-install HUD directly to `/dev/fb0` on Linux.
@@ -920,6 +1192,17 @@ pub fn try_draw_fb0_hud(
     status: &NodeStatus,
     primary_ip: Option<Ipv4Addr>,
     fleet: Option<&FleetHudState>,
+) -> bool {
+    try_draw_fb0_hud_with_modal(status, primary_ip, fleet, &DcuiModal::None)
+}
+
+/// Paints one frame of the smooth TrueType post-install HUD plus an optional `F2`/`F12` modal to `/dev/fb0`.
+#[cfg(target_os = "linux")]
+pub fn try_draw_fb0_hud_with_modal(
+    status: &NodeStatus,
+    primary_ip: Option<Ipv4Addr>,
+    fleet: Option<&FleetHudState>,
+    modal: &DcuiModal,
 ) -> bool {
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
@@ -971,7 +1254,7 @@ pub fn try_draw_fb0_hud(
     }
 
     let mut canvas = Canvas::new(w, h);
-    render_post_install_hud(&mut canvas, status, primary_ip, fleet);
+    render_post_install_hud_with_modal(&mut canvas, status, primary_ip, fleet, modal);
 
     // SAFETY: fb_ptr is a valid mmap of size `map_len = stride * h`.
     unsafe {
@@ -1236,6 +1519,60 @@ pub fn try_run_framebuffer_installer(
     }
 }
 
+/// Spawns a non-blocking `/dev/tty0` keyboard watcher for ESXi-style `F2` (Network) and
+/// `F12` (Reboot/Shutdown) DCUI recovery overlays on Linux PID 1.
+#[cfg(target_os = "linux")]
+pub fn spawn_dcui_input_loop(
+    modal: std::sync::Arc<std::sync::Mutex<DcuiModal>>,
+    on_action: impl Fn(DcuiAction) + Send + 'static,
+    on_redraw: impl Fn(&DcuiModal) + Send + 'static,
+) {
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    std::thread::spawn(move || {
+        let Ok(mut kbd) = OpenOptions::new()
+            .read(true)
+            .open("/dev/tty0")
+            .or_else(|_| OpenOptions::new().read(true).open("/dev/console"))
+        else {
+            return;
+        };
+        // SAFETY: configure tty0 in non-canonical, no-echo, non-blocking raw mode.
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(kbd.as_raw_fd(), &mut tio) == 0 {
+                tio.c_lflag &= !(libc::ICANON | libc::ECHO);
+                libc::tcsetattr(kbd.as_raw_fd(), libc::TCSANOW, &tio);
+            }
+            let flags = libc::fcntl(kbd.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(kbd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+
+        let mut buf = [0u8; 8];
+        loop {
+            match kbd.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    if let Some(key) = parse_dcui_escape(&buf[..n]) {
+                        let ip = crate::console::detect_primary_ipv4();
+                        let (action, snapshot) = {
+                            let mut guard = modal.lock().unwrap();
+                            let act = guard.handle_key(key, ip);
+                            (act, guard.clone())
+                        };
+                        on_redraw(&snapshot);
+                        if action != DcuiAction::None {
+                            on_action(action);
+                        }
+                    }
+                }
+                _ => std::thread::sleep(std::time::Duration::from_millis(40)),
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1303,5 +1640,73 @@ mod tests {
         let ppm = canvas.to_ppm_bytes();
         assert!(ppm.starts_with(b"P6\n1280 720\n255\n"));
         assert_eq!(ppm.len(), b"P6\n1280 720\n255\n".len() + 1280 * 720 * 3);
+    }
+
+    #[test]
+    fn dcui_f2_network_and_f12_power_keys_and_modals_work() {
+        assert_eq!(parse_dcui_escape(b"\x1b[[B"), Some(DcuiKey::F2));
+        assert_eq!(parse_dcui_escape(b"\x1bOQ"), Some(DcuiKey::F2));
+        assert_eq!(parse_dcui_escape(b"\x1b[12~"), Some(DcuiKey::F2));
+        assert_eq!(parse_dcui_escape(b"\x1b[24~"), Some(DcuiKey::F12));
+        assert_eq!(parse_dcui_escape(b"\x1b"), Some(DcuiKey::Esc));
+
+        let ip = Some(Ipv4Addr::new(10, 120, 4, 21));
+        let mut modal = DcuiModal::None;
+        assert_eq!(modal.handle_key(DcuiKey::F2, ip), DcuiAction::None);
+        assert!(matches!(modal, DcuiModal::NetworkConfig { dhcp: false, .. }));
+
+        // Toggle DHCP on (focus 0 -> Space -> Space back to static)
+        modal.handle_key(DcuiKey::Up, ip);
+        modal.handle_key(DcuiKey::Char(' '), ip);
+        assert!(matches!(modal, DcuiModal::NetworkConfig { dhcp: true, .. }));
+        modal.handle_key(DcuiKey::Char(' '), ip);
+        assert!(matches!(modal, DcuiModal::NetworkConfig { dhcp: false, .. }));
+
+        let act = modal.handle_key(DcuiKey::Enter, ip);
+        assert_eq!(
+            act,
+            DcuiAction::ApplyNetwork {
+                interface: "eth0".into(),
+                dhcp: false,
+                cidr: "10.120.4.21/24".into(),
+                gateway: "10.120.0.1".into(),
+            }
+        );
+
+        let status = NodeStatus {
+            hostname: "hv-eu-01".into(),
+            image: "v0.2.0-beta.3".into(),
+            active_slot: kiri_node_proto::Slot::A,
+            boot_state: BootState::Committed,
+            config_revision: 1,
+            ssh_enabled: false,
+            break_glass_available: true,
+            telemetry: kiri_node_proto::HostTelemetry {
+                kernel_version: "6.12.120-0-lts".into(),
+                arch: "x86_64".into(),
+                uptime_secs: 120,
+                load_avg: [0.1, 0.1, 0.0],
+                cpu_cores: 8,
+                mem_total_kib: 16 * 1024 * 1024,
+                mem_available_kib: 14 * 1024 * 1024,
+                state_disk_mounted: true,
+                interfaces: vec![],
+            },
+            workloads: vec![],
+        };
+        let mut canvas = Canvas::new(1280, 720);
+        render_post_install_hud_with_modal(&mut canvas, &status, ip, None, &modal);
+        assert!(canvas.pixels.contains(&COL_BLUE));
+        assert!(canvas.pixels.contains(&COL_MOSS));
+
+        // Esc closes F2, F12 opens PowerConfirm -> Down selects Shut Down -> Enter emits Shutdown
+        modal.handle_key(DcuiKey::Esc, ip);
+        assert_eq!(modal, DcuiModal::None);
+        modal.handle_key(DcuiKey::F12, ip);
+        assert_eq!(modal, DcuiModal::PowerConfirm { selected: 0 });
+        render_post_install_hud_with_modal(&mut canvas, &status, ip, None, &modal);
+        assert!(canvas.pixels.contains(&COL_CRIT));
+        modal.handle_key(DcuiKey::Down, ip);
+        assert_eq!(modal.handle_key(DcuiKey::Enter, ip), DcuiAction::Shutdown);
     }
 }

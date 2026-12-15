@@ -117,6 +117,9 @@ pub fn render_hud_with_fleet(status: &NodeStatus, primary_ip: Option<Ipv4Addr>, 
     out.push_str(&format!(
         "  {dim}Connect:{reset} {cyan}kirictl status --addr {ip_str}:7443 --pki-dir dist/pki{reset}\n"
     ));
+    out.push_str(&format!(
+        "  {dim}Hotkeys:{reset} {blue}F2{reset} Configure Static IP / Network   {dim}|{reset}   \x1b[1;31mF12\x1b[0m Reboot / Shutdown\n"
+    ));
     if !status.telemetry.state_disk_mounted {
         out.push_str(&format!(
             "  {dim}Install:{reset} {blue}Select 'Install Kiri Linux to Disk' in GRUB (kiri.install=1){reset}\n"
@@ -213,12 +216,22 @@ pub fn detect_primary_ipv4() -> Option<Ipv4Addr> {
 /// Renders the live node HUD directly to `/dev/fb0` (smooth TrueType graphical DCUI) when
 /// available, falling back to `/dev/tty0` ANSI text on serial/headless consoles.
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub fn draw_tty0(status: &NodeStatus, fleet: Option<&FleetHudState>) {
+    draw_tty0_with_modal(status, fleet, &crate::installer_gui::DcuiModal::None);
+}
+
+#[cfg(target_os = "linux")]
+pub fn draw_tty0_with_modal(
+    status: &NodeStatus,
+    fleet: Option<&FleetHudState>,
+    modal: &crate::installer_gui::DcuiModal,
+) {
     if std::process::id() != 1 {
         return;
     }
     let ip = detect_primary_ipv4();
-    if crate::installer_gui::try_draw_fb0_hud(status, ip, fleet) {
+    if crate::installer_gui::try_draw_fb0_hud_with_modal(status, ip, fleet, modal) {
         return;
     }
     let hud = render_hud_with_fleet(status, ip, fleet);
@@ -229,7 +242,15 @@ pub fn draw_tty0(status: &NodeStatus, fleet: Option<&FleetHudState>) {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
 pub fn draw_tty0(_status: &NodeStatus, _fleet: Option<&FleetHudState>) {}
+
+#[cfg(not(target_os = "linux"))]
+pub fn draw_tty0_with_modal(
+    _status: &NodeStatus,
+    _fleet: Option<&FleetHudState>,
+    _modal: &crate::installer_gui::DcuiModal,
+) {}
 
 #[cfg(test)]
 mod tests {
