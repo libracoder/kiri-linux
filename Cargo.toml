@@ -19,6 +19,7 @@ rustls-pemfile = "2"
 ring = "0.17"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 flate2 = "1"
+fontdue = "0.9"
 tar = "0.4"
 
 [workspace.lints.rust]

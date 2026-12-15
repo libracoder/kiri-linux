@@ -1,15 +1,47 @@
 //! Pure-Rust Linux Framebuffer (`/dev/fb0`) Graphical Boot Installer UI (Red Hat Anaconda style).
 //!
-//! Draws a crisp graphical mouse + keyboard installer straight to the Linux framebuffer with
-//! **zero X11, zero Wayland, zero GTK, and zero external crate dependencies**:
-//! - Kiri Yellow (`#E0B420`) Visor Bot brand mark in the top-left header.
+//! Draws a smooth, anti-aliased graphical mouse + keyboard installer straight to `/dev/fb0`
+//! with **zero X11, zero Wayland, zero GTK, and zero browser engine**:
+//! - Bundled anti-aliased TrueType fonts (`Instrument Sans` + `JetBrains Mono`) rasterized by `fontdue`.
+//! - Signed-distance-field (SDF) anti-aliased rounded corners, circles, and Kiri Yellow (`#E0B420`)
+//!   Visor Bot brand mark.
 //! - Kiri Blue (`#0D6EFD`) primary buttons, active step rail, and selection highlights.
-//! - Clickable disk cards, network toggles, workload cards, partition table, progress bar,
-//!   and a real graphical mouse pointer (`/dev/input/mice`) + keyboard input (`/dev/tty0`).
-//! - Automatically falls back to the ANSI `/dev/tty0` TUI when `/dev/fb0` is unavailable
-//!   (such as headless serial `ttyS0` consoles).
+//! - Real graphical mouse pointer (`/dev/input/mice`) + keyboard input (`/dev/tty0`), with
+//!   automatic fallback to the ANSI `/dev/tty0` TUI on headless serial consoles.
 
 use crate::installer::{Action, InstallStep, InstallerState, Key, NetworkMode, WorkloadMode};
+use fontdue::{Font, FontSettings};
+use std::sync::OnceLock;
+
+const FONT_SANS_MED_BYTES: &[u8] = include_bytes!("../assets/fonts/InstrumentSans-Medium.ttf");
+const FONT_SANS_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/InstrumentSans-SemiBold.ttf");
+const FONT_MONO_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-SemiBold.ttf");
+
+struct FontKit {
+    sans_med: Font,
+    sans_bold: Font,
+    mono: Font,
+}
+
+fn fonts() -> &'static FontKit {
+    static KIT: OnceLock<FontKit> = OnceLock::new();
+    KIT.get_or_init(|| FontKit {
+        sans_med: Font::from_bytes(FONT_SANS_MED_BYTES, FontSettings::default())
+            .expect("bundled InstrumentSans-Medium.ttf"),
+        sans_bold: Font::from_bytes(FONT_SANS_BOLD_BYTES, FontSettings::default())
+            .expect("bundled InstrumentSans-SemiBold.ttf"),
+        mono: Font::from_bytes(FONT_MONO_BYTES, FontSettings::default())
+            .expect("bundled JetBrainsMono-SemiBold.ttf"),
+    })
+}
+
+/// Font face selector for anti-aliased text rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Face {
+    SansMed,
+    SansBold,
+    Mono,
+}
 
 // Kiri signature palette (0x00RRGGBB)
 const COL_BG: u32 = 0x000F_1419;
@@ -30,7 +62,7 @@ const COL_MOSS_SOFT: u32 = 0x0011_291F;
 const COL_CRIT: u32 = 0x00F8_7171;
 const COL_CRIT_SOFT: u32 = 0x002B_1415;
 const COL_WHITE: u32 = 0x00FF_FFFF;
-const COL_BLACK: u32 = 0x0005_080C;
+const COL_BLACK: u32 = 0x0007_0B10;
 
 /// Clickable UI region recorded during each frame render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +100,22 @@ pub struct Canvas {
     pub hits: Vec<HitRect>,
 }
 
+#[inline]
+fn blend_rgb(bg: u32, fg: u32, alpha: u8) -> u32 {
+    if alpha == 0 {
+        return bg;
+    }
+    if alpha == 255 {
+        return fg;
+    }
+    let a = u32::from(alpha);
+    let inv = 255 - a;
+    let r = (((fg >> 16) & 0xff) * a + ((bg >> 16) & 0xff) * inv + 127) / 255;
+    let g = (((fg >> 8) & 0xff) * a + ((bg >> 8) & 0xff) * inv + 127) / 255;
+    let b = ((fg & 0xff) * a + (bg & 0xff) * inv + 127) / 255;
+    (r << 16) | (g << 8) | b
+}
+
 impl Canvas {
     pub fn new(w: usize, h: usize) -> Self {
         Self {
@@ -90,6 +138,15 @@ impl Canvas {
         }
     }
 
+    #[inline]
+    pub fn blend_pixel(&mut self, x: i32, y: i32, color: u32, alpha: u8) {
+        if alpha == 0 || x < 0 || y < 0 || (x as usize) >= self.w || (y as usize) >= self.h {
+            return;
+        }
+        let idx = (y as usize) * self.w + (x as usize);
+        self.pixels[idx] = blend_rgb(self.pixels[idx], color, alpha);
+    }
+
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
         let x0 = x.max(0) as usize;
         let y0 = y.max(0) as usize;
@@ -101,117 +158,172 @@ impl Canvas {
         }
     }
 
-    pub fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
-        self.fill_rect(x, y, w, 1, color);
-        self.fill_rect(x, y + h - 1, w, 1, color);
-        self.fill_rect(x, y, 1, h, color);
-        self.fill_rect(x + w - 1, y, 1, h, color);
-    }
-
+    /// SDF anti-aliased rounded rectangle with optional smooth 1px border.
     #[allow(clippy::too_many_arguments)]
     pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, fill: u32, border: Option<u32>) {
         if w <= 0 || h <= 0 {
             return;
         }
-        let r = r.min(w / 2).min(h / 2).max(0);
-        for dy in 0..h {
-            let py = y + dy;
-            let inset = if dy < r {
-                let d = r - dy;
-                r - (((r * r - d * d) as f32).sqrt() as i32)
-            } else if dy >= h - r {
-                let d = dy - (h - 1 - r);
-                r - (((r * r - d * d) as f32).sqrt() as i32)
-            } else {
-                0
-            };
-            self.fill_rect(x + inset, py, w - 2 * inset, 1, fill);
-            if let Some(bc) = border {
-                if dy == 0 || dy == h - 1 {
-                    self.fill_rect(x + inset, py, w - 2 * inset, 1, bc);
+        let r = (r as f32).min(w as f32 * 0.5).min(h as f32 * 0.5).max(0.0);
+        let half_w = w as f32 * 0.5;
+        let half_h = h as f32 * 0.5;
+        let cx = x as f32 + half_w;
+        let cy = y as f32 + half_h;
+        let bx = half_w - r;
+        let by = half_h - r;
+
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.w as i32);
+        let y1 = (y + h).min(self.h as i32);
+
+        for py in y0..y1 {
+            let dy = ((py as f32 + 0.5) - cy).abs() - by;
+            for px in x0..x1 {
+                let dx = ((px as f32 + 0.5) - cx).abs() - bx;
+                let qx = dx.max(0.0);
+                let qy = dy.max(0.0);
+                let dist = (qx * qx + qy * qy).sqrt() + dx.max(dy).min(0.0) - r;
+                if dist > 0.75 {
+                    continue;
+                }
+                let outer_cov = (0.5 - dist).clamp(0.0, 1.0);
+                if let Some(bc) = border {
+                    let inner_cov = (-0.5 - dist).clamp(0.0, 1.0);
+                    let border_cov = (outer_cov - inner_cov).clamp(0.0, 1.0);
+                    if inner_cov > 0.0 {
+                        self.blend_pixel(px, py, fill, (inner_cov * 255.0) as u8);
+                    }
+                    if border_cov > 0.0 {
+                        self.blend_pixel(px, py, bc, (border_cov * 255.0) as u8);
+                    }
                 } else {
-                    self.put_pixel(x + inset, py, bc);
-                    self.put_pixel(x + w - 1 - inset, py, bc);
+                    self.blend_pixel(px, py, fill, (outer_cov * 255.0) as u8);
                 }
             }
         }
     }
 
+    /// SDF anti-aliased filled circle.
     pub fn draw_circle(&mut self, cx: i32, cy: i32, r: i32, color: u32) {
-        let r2 = r * r;
-        for dy in -r..=r {
-            for dx in -r..=r {
-                if dx * dx + dy * dy <= r2 {
-                    self.put_pixel(cx + dx, cy + dy, color);
+        let rf = r as f32;
+        let pad = r + 2;
+        for dy in -pad..=pad {
+            for dx in -pad..=pad {
+                let dist = ((dx * dx + dy * dy) as f32).sqrt() - rf;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(cx + dx, cy + dy, color, (cov * 255.0) as u8);
                 }
             }
         }
     }
 
-    /// Draws the signature Kiri Yellow Visor Bot logo natively in pixels.
+    /// Draws the signature Kiri Yellow Visor Bot logo natively with smooth SDF edges.
     pub fn draw_kiri_logo(&mut self, x: i32, y: i32, size: i32) {
-        let s = size.max(16);
+        let s = size.max(20);
         let head_h = (s * 54) / 100;
         let head_w = (s * 78) / 100;
         let hx = x + (s - head_w) / 2;
         let hy = y + (s * 12) / 100;
-        self.fill_rounded_rect(hx, hy, head_w, head_h, s / 6, COL_YELLOW, None);
+        self.fill_rounded_rect(hx, hy, head_w, head_h, s / 5, COL_YELLOW, None);
 
-        // Dark visor slot
         let vw = (head_w * 58) / 100;
         let vh = (head_h * 42) / 100;
         let vx = hx + (head_w - vw) / 2;
         let vy = hy + (head_h - vh) / 2;
         self.fill_rounded_rect(vx, vy, vw, vh, vh / 2, COL_BG, None);
 
-        // Two glowing yellow eyes
         let er = (vh / 4).max(2);
         self.draw_circle(vx + vw / 3, vy + vh / 2, er, COL_YELLOW);
         self.draw_circle(vx + (vw * 2) / 3, vy + vh / 2, er, COL_YELLOW);
 
-        // Base bar
         let bw = (s * 62) / 100;
-        let bh = (s * 10) / 100;
+        let bh = ((s * 11) / 100).max(3);
         let bx = x + (s - bw) / 2;
         let by = hy + head_h + (s * 10) / 100;
-        self.fill_rounded_rect(bx, by, bw, bh.max(3), bh / 2, COL_YELLOW, None);
+        self.fill_rounded_rect(bx, by, bw, bh, bh / 2, COL_YELLOW, None);
     }
 
-    /// Draws crisp ASCII text using the built-in 5x7 pixel font scaled by `scale`.
-    pub fn draw_text(&mut self, x: i32, y: i32, text: &str, color: u32, scale: i32) {
-        let sc = scale.max(1);
-        let advance = 6 * sc;
-        let mut cx = x;
+    /// Measures the pixel width of `text` rendered in `face` at `px_size`.
+    pub fn measure_text(&self, text: &str, face: Face, px_size: f32) -> i32 {
+        let font = match face {
+            Face::SansMed => &fonts().sans_med,
+            Face::SansBold => &fonts().sans_bold,
+            Face::Mono => &fonts().mono,
+        };
+        let mut width = 0.0f32;
+        let mut prev: Option<char> = None;
         for ch in text.chars() {
-            let glyph = glyph_5x7(ch);
-            for (row, &bits) in glyph.iter().enumerate() {
-                for col in 0..5 {
-                    if (bits & (1 << (4 - col))) != 0 {
-                        self.fill_rect(cx + col * sc, y + (row as i32) * sc, sc, sc, color);
+            if let Some(p) = prev
+                && let Some(kern) = font.horizontal_kern(p, ch, px_size)
+            {
+                width += kern;
+            }
+            width += font.metrics(ch, px_size).advance_width;
+            prev = Some(ch);
+        }
+        width.ceil() as i32
+    }
+
+    /// Draws smooth anti-aliased TrueType text (`y` is the top of the text box).
+    pub fn draw_text(&mut self, x: i32, y: i32, text: &str, color: u32, face: Face, px_size: f32) {
+        let font = match face {
+            Face::SansMed => &fonts().sans_med,
+            Face::SansBold => &fonts().sans_bold,
+            Face::Mono => &fonts().mono,
+        };
+        let ascent = font
+            .horizontal_line_metrics(px_size)
+            .map(|m| m.ascent)
+            .unwrap_or(px_size * 0.8);
+        let baseline_y = y as f32 + ascent;
+
+        let mut cursor_x = x as f32;
+        let mut prev: Option<char> = None;
+        for ch in text.chars() {
+            if let Some(p) = prev
+                && let Some(kern) = font.horizontal_kern(p, ch, px_size)
+            {
+                cursor_x += kern;
+            }
+            let (metrics, bitmap) = font.rasterize(ch, px_size);
+            let gx = cursor_x.round() as i32 + metrics.xmin;
+            let gy = baseline_y.round() as i32 - metrics.height as i32 - metrics.ymin;
+            for row in 0..metrics.height {
+                let py = gy + row as i32;
+                let row_off = row * metrics.width;
+                for col in 0..metrics.width {
+                    let cov = bitmap[row_off + col];
+                    if cov > 0 {
+                        self.blend_pixel(gx + col as i32, py, color, cov);
                     }
                 }
             }
-            cx += advance;
+            cursor_x += metrics.advance_width;
+            prev = Some(ch);
         }
     }
 
-    /// Draws a graphical arrow mouse cursor at `(mx, my)`.
+    /// Draws a crisp arrow mouse cursor at `(mx, my)`.
     pub fn draw_cursor(&mut self, mx: i32, my: i32) {
-        const SHAPE: [&str; 14] = [
-            "X.............",
-            "XX............",
-            "XOX...........",
-            "XOOX..........",
-            "XOOOX.........",
-            "XOOOOX........",
-            "XOOOOOX.......",
-            "XOOOOOOX......",
-            "XOOOOOOOX.....",
-            "XOOOOOXXXX....",
-            "XOOXOOX.......",
-            "XOX.XOOX......",
-            "XX..XOOX......",
-            ".....XX.......",
+        const SHAPE: [&str; 16] = [
+            "X...............",
+            "XX..............",
+            "XOX.............",
+            "XOOX............",
+            "XOOOX...........",
+            "XOOOOX..........",
+            "XOOOOOX.........",
+            "XOOOOOOX........",
+            "XOOOOOOOX.......",
+            "XOOOOOOOOX......",
+            "XOOOOOXXXXX.....",
+            "XOOXOOX.........",
+            "XOX.XOOX........",
+            "XX..XOOX........",
+            ".....XOOX.......",
+            "......XX........",
         ];
         for (dy, row) in SHAPE.iter().enumerate() {
             for (dx, ch) in row.chars().enumerate() {
@@ -248,42 +360,45 @@ pub fn render_gui_frame(canvas: &mut Canvas, state: &InstallerState, mouse: Opti
     let h = canvas.h as i32;
     canvas.clear(COL_BG);
 
-    // Top Header Bar (56px)
-    let top_h = 56;
+    // Top Header Bar (58px)
+    let top_h = 58;
     canvas.fill_rect(0, 0, w, top_h, COL_SIDE);
     canvas.fill_rect(0, top_h - 1, w, 1, COL_LINE);
-    canvas.draw_kiri_logo(18, 12, 32);
-    canvas.draw_text(60, 18, "KIRI LINUX INSTALLER", COL_INK, 2);
-    canvas.fill_rounded_rect(316, 16, 134, 24, 4, COL_BLUE_SOFT, Some(COL_BLUE));
-    canvas.draw_text(332, 24, "ISO v0.2.0-beta.3", COL_BLUE_LIGHT, 1);
+    canvas.draw_kiri_logo(18, 13, 32);
+    canvas.draw_text(60, 19, "Kiri Linux Installer", COL_INK, Face::SansBold, 17.0);
 
-    let lan_hint = format!("LAN WEB UI: http://{}:8080", state.live_ip);
-    let hint_x = (w - (lan_hint.len() as i32 * 6) - 24).max(470);
-    canvas.draw_text(hint_x, 24, &lan_hint, COL_BLUE_LIGHT, 1);
+    let badge_lbl = "ISO v0.2.0-beta.3";
+    let bw_top = canvas.measure_text(badge_lbl, Face::Mono, 11.5) + 18;
+    canvas.fill_rounded_rect(226, 17, bw_top, 24, 4, COL_BLUE_SOFT, Some(COL_BLUE));
+    canvas.draw_text(235, 22, badge_lbl, COL_BLUE_LIGHT, Face::Mono, 11.5);
 
-    // Left Step Rail (268px)
-    let rail_w = 268;
+    let lan_hint = format!("LAN Web Installer: http://{}:8080", state.live_ip);
+    let hint_w = canvas.measure_text(&lan_hint, Face::Mono, 12.0);
+    canvas.draw_text((w - hint_w - 24).max(400), 22, &lan_hint, COL_BLUE_LIGHT, Face::Mono, 12.0);
+
+    // Left Step Rail (252px)
+    let rail_w = 252;
     canvas.fill_rect(0, top_h, rail_w, h - top_h, COL_SIDE);
     canvas.fill_rect(rail_w - 1, top_h, 1, h - top_h, COL_LINE);
-    canvas.draw_text(20, top_h + 20, "INSTALLATION STEPS", COL_MUTED, 1);
+    canvas.draw_text(20, top_h + 22, "INSTALLATION STEPS", COL_MUTED, Face::Mono, 10.5);
 
     let steps = [
         (InstallStep::Disk, "1", "Target Disk"),
-        (InstallStep::Network, "2", "Hostname & Net"),
+        (InstallStep::Network, "2", "Hostname & Network"),
         (InstallStep::Workload, "3", "Workload & Fleet"),
         (InstallStep::Review, "4", "Review & Wipe"),
         (InstallStep::Installing, "5", "Install & Reboot"),
     ];
     let cur_rank = step_idx(state.step);
     for (i, (st, num, label)) in steps.iter().enumerate() {
-        let sy = top_h + 46 + (i as i32) * 46;
+        let sy = top_h + 48 + (i as i32) * 46;
         let is_active = *st == state.step || (state.step == InstallStep::Done && *st == InstallStep::Installing);
         let is_done = cur_rank > i || state.step == InstallStep::Done;
         if is_active {
-            canvas.fill_rect(0, sy, rail_w - 1, 40, COL_SURFACE_2);
-            canvas.fill_rect(0, sy, 4, 40, COL_BLUE);
+            canvas.fill_rect(0, sy, rail_w - 1, 42, COL_SURFACE_2);
+            canvas.fill_rect(0, sy, 3, 42, COL_BLUE);
             canvas.fill_rect(0, sy, rail_w - 1, 1, COL_LINE);
-            canvas.fill_rect(0, sy + 39, rail_w - 1, 1, COL_LINE);
+            canvas.fill_rect(0, sy + 41, rail_w - 1, 1, COL_LINE);
         }
         let circle_col = if is_active {
             COL_BLUE
@@ -292,94 +407,103 @@ pub fn render_gui_frame(canvas: &mut Canvas, state: &InstallerState, mouse: Opti
         } else {
             COL_SURFACE
         };
-        canvas.draw_circle(30, sy + 20, 11, circle_col);
+        canvas.draw_circle(30, sy + 21, 11, circle_col);
         let num_col = if is_active || is_done { COL_WHITE } else { COL_MUTED };
-        canvas.draw_text(27, sy + 16, num, num_col, 1);
-        canvas.draw_text(52, sy + 13, label, if is_active { COL_INK } else { COL_TEXT_2 }, 2);
+        let nw = canvas.measure_text(num, Face::Mono, 12.0);
+        canvas.draw_text(30 - nw / 2, sy + 14, num, num_col, Face::Mono, 12.0);
+        canvas.draw_text(
+            52,
+            sy + 13,
+            label,
+            if is_active { COL_INK } else { COL_TEXT_2 },
+            if is_active { Face::SansBold } else { Face::SansMed },
+            14.5,
+        );
         if i < cur_rank && state.step != InstallStep::Installing && state.step != InstallStep::Done {
             canvas.hits.push(HitRect {
                 x: 0,
                 y: sy,
                 w: rail_w,
-                h: 40,
+                h: 42,
                 target: ClickTarget::Step(*st),
             });
         }
     }
 
     // Left rail bottom hardware badge
-    canvas.fill_rect(0, h - 68, rail_w - 1, 1, COL_LINE);
-    canvas.draw_text(18, h - 52, "PID 1 = kiri-initd", COL_INK, 1);
-    canvas.draw_text(18, h - 36, "Zero SSH | A/B Root", COL_MUTED, 1);
-    canvas.draw_text(18, h - 20, "89.4 MiB Installed OS", COL_MOSS, 1);
+    canvas.fill_rect(0, h - 78, rail_w - 1, 1, COL_LINE);
+    canvas.draw_text(20, h - 62, "PID 1 = kiri-initd", COL_INK, Face::Mono, 12.0);
+    canvas.draw_text(20, h - 42, "Zero SSH · A/B Immutable", COL_MUTED, Face::SansMed, 12.5);
+    canvas.draw_text(20, h - 23, "89.4 MiB Installed OS", COL_MOSS, Face::Mono, 11.5);
 
     // Main Content Area
-    let mx = rail_w + 36;
-    let my = top_h + 28;
-    let mw = (w - mx - 36).max(320);
+    let mx = rail_w + 38;
+    let my = top_h + 30;
+    let mw = (w - mx - 38).max(320);
 
     match state.step {
         InstallStep::Disk => {
-            canvas.draw_text(mx, my, "Select Target Installation Disk", COL_INK, 3);
+            canvas.draw_text(mx, my, "Select Target Installation Disk", COL_INK, Face::SansBold, 26.0);
             canvas.draw_text(
                 mx,
-                my + 32,
-                "Click a drive below (or use Up/Down + Enter). Live boot media is protected.",
+                my + 36,
+                "Click a local drive below (or use Up/Down + Enter). Live boot media is automatically protected.",
                 COL_MUTED,
-                1,
+                Face::SansMed,
+                14.0,
             );
             for (i, disk) in state.disks.iter().enumerate() {
-                let cy = my + 62 + (i as i32) * 76;
+                let cy = my + 74 + (i as i32) * 84;
                 let selected = i == state.selected_disk;
                 let fill = if selected { COL_BLUE_SOFT } else { COL_SURFACE };
                 let border = if selected { COL_BLUE } else { COL_LINE_STRONG };
-                canvas.fill_rounded_rect(mx, cy, mw, 64, 6, fill, Some(border));
+                canvas.fill_rounded_rect(mx, cy, mw, 72, 7, fill, Some(border));
                 if selected {
-                    canvas.fill_rect(mx + 1, cy + 6, 4, 52, COL_BLUE);
+                    canvas.fill_rect(mx + 1, cy + 8, 3, 56, COL_BLUE);
                 }
                 let title_col = if disk.protected { COL_MUTED } else { COL_INK };
                 let title = format!("{}  -  {}", disk.dev, disk.model);
-                canvas.draw_text(mx + 18, cy + 14, &title, title_col, 2);
-                let sub = format!("{}  |  {}", disk.transport, disk.note);
-                canvas.draw_text(mx + 18, cy + 40, &sub, COL_MUTED, 1);
+                canvas.draw_text(mx + 20, cy + 14, &title, title_col, Face::SansBold, 16.0);
+                let sub = format!("{}  ·  {}", disk.transport, disk.note);
+                canvas.draw_text(mx + 20, cy + 41, &sub, COL_MUTED, Face::SansMed, 13.0);
 
                 let badge_txt = if disk.protected {
-                    "PROTECTED".to_string()
+                    "Boot Media".to_string()
                 } else {
                     disk.size_human()
                 };
-                let bw = (badge_txt.len() as i32 * 6) + 20;
-                let bx = mx + mw - bw - 16;
+                let bw = canvas.measure_text(&badge_txt, Face::Mono, 12.0) + 22;
+                let bx = mx + mw - bw - 18;
                 let bfill = if disk.protected { COL_SURFACE_2 } else { COL_MOSS_SOFT };
                 let bcol = if disk.protected { COL_MUTED } else { COL_MOSS };
-                canvas.fill_rounded_rect(bx, cy + 18, bw, 26, 4, bfill, Some(bcol));
-                canvas.draw_text(bx + 10, cy + 27, &badge_txt, bcol, 1);
+                canvas.fill_rounded_rect(bx, cy + 21, bw, 28, 5, bfill, Some(bcol));
+                canvas.draw_text(bx + 11, cy + 28, &badge_txt, bcol, Face::Mono, 12.0);
 
                 if !disk.protected {
                     canvas.hits.push(HitRect {
                         x: mx,
                         y: cy,
                         w: mw,
-                        h: 64,
+                        h: 72,
                         target: ClickTarget::Disk(i),
                     });
                 }
             }
         }
         InstallStep::Network => {
-            canvas.draw_text(mx, my, "Hostname & Network Configuration", COL_INK, 3);
+            canvas.draw_text(mx, my, "Hostname & Network Configuration", COL_INK, Face::SansBold, 26.0);
             canvas.draw_text(
                 mx,
-                my + 32,
-                "90-second automatic rollback watchdog protects all static network changes.",
+                my + 36,
+                "Static IP changes are guarded by the 90-second automatic network rollback watchdog.",
                 COL_MUTED,
-                1,
+                Face::SansMed,
+                14.0,
             );
-            draw_field(canvas, mx, my + 60, mw, "HOSTNAME", &state.hostname, state.net_focus == 0);
-            draw_field(canvas, mx, my + 122, mw, "PRIMARY INTERFACE", &state.interface, state.net_focus == 1);
+            draw_field(canvas, mx, my + 70, mw, "HOSTNAME", &state.hostname, state.net_focus == 0);
+            draw_field(canvas, mx, my + 140, mw, "PRIMARY INTERFACE", &state.interface, state.net_focus == 1);
 
-            // DHCP vs Static toggle buttons
-            let by = my + 190;
+            let by = my + 216;
             let bw = (mw - 14) / 2;
             let dhcp_sel = state.net_mode == NetworkMode::Dhcp;
             canvas.fill_rounded_rect(
@@ -391,7 +515,7 @@ pub fn render_gui_frame(canvas: &mut Canvas, state: &InstallerState, mouse: Opti
                 if dhcp_sel { COL_BLUE_SOFT } else { COL_SURFACE },
                 Some(if dhcp_sel { COL_BLUE } else { COL_LINE_STRONG }),
             );
-            canvas.draw_text(mx + 16, by + 16, "DHCP (Automatic)", if dhcp_sel { COL_WHITE } else { COL_TEXT_2 }, 2);
+            canvas.draw_text(mx + 16, by + 14, "DHCP (Automatic)", if dhcp_sel { COL_WHITE } else { COL_TEXT_2 }, Face::SansBold, 14.5);
             canvas.hits.push(HitRect {
                 x: mx,
                 y: by,
@@ -411,7 +535,7 @@ pub fn render_gui_frame(canvas: &mut Canvas, state: &InstallerState, mouse: Opti
                 if st_sel { COL_BLUE_SOFT } else { COL_SURFACE },
                 Some(if st_sel { COL_BLUE } else { COL_LINE_STRONG }),
             );
-            canvas.draw_text(sx + 16, by + 16, "Static IPv4 / CIDR", if st_sel { COL_WHITE } else { COL_TEXT_2 }, 2);
+            canvas.draw_text(sx + 16, by + 14, "Static IPv4 / CIDR", if st_sel { COL_WHITE } else { COL_TEXT_2 }, Face::SansBold, 14.5);
             canvas.hits.push(HitRect {
                 x: sx,
                 y: by,
@@ -421,95 +545,96 @@ pub fn render_gui_frame(canvas: &mut Canvas, state: &InstallerState, mouse: Opti
             });
 
             if st_sel {
-                draw_field(canvas, mx, by + 62, bw, "IPV4 CIDR", &state.static_cidr, state.net_focus == 3);
-                draw_field(canvas, sx, by + 62, bw, "GATEWAY", &state.gateway, state.net_focus == 4);
-                draw_field(canvas, mx, by + 124, mw, "DNS SERVER", &state.dns, state.net_focus == 5);
+                draw_field(canvas, mx, by + 64, bw, "IPV4 CIDR", &state.static_cidr, state.net_focus == 3);
+                draw_field(canvas, sx, by + 64, bw, "GATEWAY", &state.gateway, state.net_focus == 4);
+                draw_field(canvas, mx, by + 134, mw, "DNS SERVER", &state.dns, state.net_focus == 5);
             } else {
-                canvas.fill_rounded_rect(mx, by + 64, mw, 44, 6, COL_MOSS_SOFT, Some(COL_MOSS));
+                canvas.fill_rounded_rect(mx, by + 66, mw, 46, 6, COL_MOSS_SOFT, Some(COL_MOSS));
                 let msg = format!("Active DHCP lease on {}: {}", state.interface, state.live_ip);
-                canvas.draw_text(mx + 16, by + 82, &msg, COL_MOSS, 1);
+                canvas.draw_text(mx + 16, by + 81, &msg, COL_MOSS, Face::Mono, 13.0);
             }
         }
         InstallStep::Workload => {
-            canvas.draw_text(mx, my, "Workload Mode & Fleet Enrollment", COL_INK, 3);
+            canvas.draw_text(mx, my, "Workload Mode & Fleet Enrollment", COL_INK, Face::SansBold, 26.0);
             canvas.draw_text(
                 mx,
-                my + 32,
-                "Choose how this server boots after installation. Zero SSH in every mode.",
+                my + 36,
+                "Choose how this machine boots after installation. Zero host SSH in every mode.",
                 COL_MUTED,
-                1,
+                Face::SansMed,
+                14.0,
             );
             let modes = [
-                (WorkloadMode::Fleet, "Join Kiri Fleet Controller", "CA-pinned TLS :8443 + WireGuard mesh + 6-char pairing"),
-                (WorkloadMode::Kubernetes, "Kubernetes Node (Kiri CRI + k3s)", "Single-node or HA embedded-etcd control plane"),
+                (WorkloadMode::Fleet, "Join Kiri Fleet Controller", "CA-pinned TLS :8443 + encrypted WireGuard mesh + 6-char pairing"),
+                (WorkloadMode::Kubernetes, "Kubernetes Node (Kiri CRI + k3s)", "Single-node or 3-node HA embedded-etcd control plane"),
                 (WorkloadMode::Containers, "Standalone Containers", "Kiri CRI + Docker Engine API with zero kubelet overhead"),
             ];
             for (i, (m, title, desc)) in modes.iter().enumerate() {
-                let cy = my + 58 + (i as i32) * 70;
+                let cy = my + 68 + (i as i32) * 76;
                 let sel = state.workload == *m;
                 canvas.fill_rounded_rect(
                     mx,
                     cy,
                     mw,
-                    58,
-                    6,
+                    64,
+                    7,
                     if sel { COL_BLUE_SOFT } else { COL_SURFACE },
                     Some(if sel { COL_BLUE } else { COL_LINE_STRONG }),
                 );
-                canvas.draw_text(mx + 16, cy + 12, title, if sel { COL_WHITE } else { COL_INK }, 2);
-                canvas.draw_text(mx + 16, cy + 38, desc, COL_MUTED, 1);
+                canvas.draw_text(mx + 18, cy + 12, title, if sel { COL_WHITE } else { COL_INK }, Face::SansBold, 15.5);
+                canvas.draw_text(mx + 18, cy + 37, desc, COL_MUTED, Face::SansMed, 13.0);
                 canvas.hits.push(HitRect {
                     x: mx,
                     y: cy,
                     w: mw,
-                    h: 58,
+                    h: 64,
                     target: ClickTarget::Workload(*m),
                 });
             }
             if state.workload == WorkloadMode::Fleet {
-                draw_field(canvas, mx, my + 278, mw, "FLEET CONTROLLER URL", &state.fleet_url, state.workload_focus == 1);
+                draw_field(canvas, mx, my + 306, mw, "FLEET CONTROLLER URL", &state.fleet_url, state.workload_focus == 1);
             }
         }
         InstallStep::Review => {
             let dev = state.current_disk().map(|d| d.dev.as_str()).unwrap_or("none");
             let sz = state.current_disk().map(|d| d.size_human()).unwrap_or_default();
-            canvas.draw_text(mx, my, "Review Partition Plan & Confirm", COL_INK, 3);
+            canvas.draw_text(mx, my, "Review Partition Plan & Confirm", COL_INK, Face::SansBold, 26.0);
             canvas.draw_text(
                 mx,
-                my + 32,
-                &format!("Target: {dev} ({sz})  |  Host: {}  |  Mode: {}", state.hostname, state.workload.label()),
+                my + 36,
+                &format!("Target: {dev} ({sz})  ·  Host: {}  ·  Mode: {}", state.hostname, state.workload.label()),
                 COL_TEXT_2,
-                1,
+                Face::SansMed,
+                13.5,
             );
 
-            // Partition summary table
-            let ty = my + 58;
-            canvas.fill_rounded_rect(mx, ty, mw, 146, 6, COL_SURFACE, Some(COL_LINE_STRONG));
-            canvas.draw_text(mx + 14, ty + 14, "PARTITION         FS       SIZE       ROLE", COL_MUTED, 1);
-            canvas.fill_rect(mx + 1, ty + 30, mw - 2, 1, COL_LINE);
+            let ty = my + 68;
+            canvas.fill_rounded_rect(mx, ty, mw, 160, 7, COL_SURFACE, Some(COL_LINE_STRONG));
+            canvas.draw_text(mx + 16, ty + 14, "PARTITION         FS       SIZE        ROLE", COL_MUTED, Face::Mono, 11.5);
+            canvas.fill_rect(mx + 1, ty + 35, mw - 2, 1, COL_LINE);
             let rows = [
-                "1. KIRI_BOOT      FAT32    512 MiB    UEFI ESP + GRUB + Slot A/B",
-                "2. KIRI_ROOT_A    RAW      1.0 GiB    Immutable OS Slot A (active)",
-                "3. KIRI_ROOT_B    RAW      1.0 GiB    Immutable OS Slot B (upgrade)",
-                "4. KIRI_STATE     ext4     Remainder  /var/lib/kiri persistent state",
+                "1. KIRI_BOOT      FAT32    512 MiB     UEFI ESP + GRUB + Slot A/B",
+                "2. KIRI_ROOT_A    RAW      1.0 GiB     Immutable OS Slot A (active)",
+                "3. KIRI_ROOT_B    RAW      1.0 GiB     Immutable OS Slot B (upgrade)",
+                "4. KIRI_STATE     ext4     Remainder   /var/lib/kiri persistent state",
             ];
             for (i, r) in rows.iter().enumerate() {
-                canvas.draw_text(mx + 14, ty + 42 + (i as i32) * 24, r, COL_INK, 1);
+                canvas.draw_text(mx + 16, ty + 47 + (i as i32) * 26, r, COL_INK, Face::Mono, 12.5);
             }
 
-            // Destructive wipe banner
-            let wy = ty + 162;
-            canvas.fill_rounded_rect(mx, wy, mw, 52, 6, COL_CRIT_SOFT, Some(COL_CRIT));
+            let wy = ty + 174;
+            canvas.fill_rounded_rect(mx, wy, mw, 58, 7, COL_CRIT_SOFT, Some(COL_CRIT));
             canvas.draw_text(
                 mx + 16,
                 wy + 12,
-                &format!("DESTRUCTIVE ACTION: ALL DATA ON {dev} WILL BE PERMANENTLY ERASED."),
+                &format!("Destructive action: all data on {dev} will be permanently erased."),
                 COL_CRIT,
-                1,
+                Face::SansBold,
+                13.5,
             );
-            canvas.draw_text(mx + 16, wy + 30, "Type INSTALL on keyboard to unlock Wipe & Install.", COL_TEXT_2, 1);
+            canvas.draw_text(mx + 16, wy + 34, "Type INSTALL on the keyboard to unlock Wipe & Install.", COL_TEXT_2, Face::SansMed, 12.5);
 
-            draw_field(canvas, mx, wy + 66, mw, "CONFIRMATION (TYPE INSTALL)", &state.confirm_input, true);
+            draw_field(canvas, mx, wy + 72, mw, "CONFIRMATION (TYPE INSTALL)", &state.confirm_input, true);
         }
         InstallStep::Installing | InstallStep::Done => {
             let title = if state.step == InstallStep::Done {
@@ -517,56 +642,56 @@ pub fn render_gui_frame(canvas: &mut Canvas, state: &InstallerState, mouse: Opti
             } else {
                 "Installing Kiri Linux..."
             };
-            canvas.draw_text(mx, my, title, COL_INK, 3);
-            canvas.draw_text(mx, my + 32, &format!("Progress: {}%", state.progress_pct), COL_BLUE_LIGHT, 2);
+            canvas.draw_text(mx, my, title, COL_INK, Face::SansBold, 26.0);
+            canvas.draw_text(mx, my + 36, &format!("Progress: {}%", state.progress_pct), COL_BLUE_LIGHT, Face::Mono, 14.0);
 
-            // Progress bar
-            let py = my + 64;
-            canvas.fill_rounded_rect(mx, py, mw, 22, 4, COL_SURFACE, Some(COL_LINE_STRONG));
+            let py = my + 68;
+            canvas.fill_rounded_rect(mx, py, mw, 18, 5, COL_SURFACE, Some(COL_LINE_STRONG));
             let fw = ((mw - 4) * (state.progress_pct as i32)) / 100;
             if fw > 0 {
                 let pcol = if state.step == InstallStep::Done { COL_MOSS } else { COL_BLUE };
-                canvas.fill_rounded_rect(mx + 2, py + 2, fw, 18, 3, pcol, None);
+                canvas.fill_rounded_rect(mx + 2, py + 2, fw, 14, 4, pcol, None);
             }
 
-            // Log console box
-            let ly = py + 38;
-            canvas.fill_rounded_rect(mx, ly, mw, 210, 6, COL_BLACK, Some(COL_LINE));
+            let ly = py + 34;
+            canvas.fill_rounded_rect(mx, ly, mw, 226, 7, COL_BLACK, Some(COL_LINE));
             for (i, line) in state.logs.iter().rev().take(9).rev().enumerate() {
                 let lcol = if line.starts_with("[done]") { COL_MOSS } else { COL_TEXT_2 };
-                canvas.draw_text(mx + 14, ly + 14 + (i as i32) * 20, line, lcol, 1);
+                canvas.draw_text(mx + 16, ly + 14 + (i as i32) * 22, line, lcol, Face::Mono, 12.5);
             }
 
             if state.step == InstallStep::Done {
-                canvas.fill_rounded_rect(mx, ly + 224, mw, 48, 6, COL_MOSS_SOFT, Some(COL_MOSS));
+                canvas.fill_rounded_rect(mx, ly + 240, mw, 50, 7, COL_MOSS_SOFT, Some(COL_MOSS));
                 canvas.draw_text(
                     mx + 16,
-                    ly + 244,
+                    ly + 257,
                     "Kiri Linux installed cleanly! Remove USB/ISO media and click Reboot Server.",
                     COL_MOSS,
-                    1,
+                    Face::SansBold,
+                    14.0,
                 );
             }
         }
     }
 
     if let Some(err) = &state.error {
-        let ey = h - 108;
-        canvas.fill_rounded_rect(mx, ey, mw, 34, 4, COL_CRIT_SOFT, Some(COL_CRIT));
-        canvas.draw_text(mx + 12, ey + 13, err, COL_CRIT, 1);
+        let ey = h - 114;
+        canvas.fill_rounded_rect(mx, ey, mw, 36, 5, COL_CRIT_SOFT, Some(COL_CRIT));
+        canvas.draw_text(mx + 14, ey + 11, err, COL_CRIT, Face::SansMed, 13.0);
     }
 
     // Bottom Action Bar
     let fy = h - 62;
-    canvas.fill_rect(rail_w, fy - 12, w - rail_w, 1, COL_LINE);
+    canvas.fill_rect(rail_w, fy - 14, w - rail_w, 1, COL_LINE);
 
     if state.step != InstallStep::Disk && state.step != InstallStep::Installing && state.step != InstallStep::Done {
-        canvas.fill_rounded_rect(mx, fy, 110, 38, 6, COL_SURFACE, Some(COL_LINE_STRONG));
-        canvas.draw_text(mx + 32, fy + 12, "Back", COL_INK, 2);
+        canvas.fill_rounded_rect(mx, fy, 108, 38, 6, COL_SURFACE, Some(COL_LINE_STRONG));
+        let bw = canvas.measure_text("Back", Face::SansBold, 14.0);
+        canvas.draw_text(mx + (108 - bw) / 2, fy + 11, "Back", COL_INK, Face::SansBold, 14.0);
         canvas.hits.push(HitRect {
             x: mx,
             y: fy,
-            w: 110,
+            w: 108,
             h: 38,
             target: ClickTarget::Back,
         });
@@ -578,12 +703,13 @@ pub fn render_gui_frame(canvas: &mut Canvas, state: &InstallerState, mouse: Opti
         InstallStep::Done => ("Reboot Server", true, ClickTarget::Reboot),
         _ => ("Continue", true, ClickTarget::Next),
     };
-    let nw = (next_lbl.len() as i32 * 12) + 34;
+    let text_w = canvas.measure_text(next_lbl, Face::SansBold, 14.0);
+    let nw = (text_w + 38).max(118);
     let nx = mx + mw - nw;
     let nfill = if next_enabled { COL_BLUE } else { COL_SURFACE_2 };
     let ncol = if next_enabled { COL_WHITE } else { COL_MUTED };
     canvas.fill_rounded_rect(nx, fy, nw, 38, 6, nfill, Some(if next_enabled { COL_BLUE } else { COL_LINE }));
-    canvas.draw_text(nx + 17, fy + 12, next_lbl, ncol, 2);
+    canvas.draw_text(nx + (nw - text_w) / 2, fy + 11, next_lbl, ncol, Face::SansBold, 14.0);
     if next_enabled {
         canvas.hits.push(HitRect {
             x: nx,
@@ -600,11 +726,11 @@ pub fn render_gui_frame(canvas: &mut Canvas, state: &InstallerState, mouse: Opti
 }
 
 fn draw_field(canvas: &mut Canvas, x: i32, y: i32, w: i32, label: &str, value: &str, focused: bool) {
-    canvas.draw_text(x, y, label, COL_MUTED, 1);
+    canvas.draw_text(x, y, label, COL_MUTED, Face::Mono, 11.0);
     let border = if focused { COL_BLUE } else { COL_LINE_STRONG };
-    canvas.fill_rounded_rect(x, y + 14, w, 36, 5, COL_BLACK, Some(border));
+    canvas.fill_rounded_rect(x, y + 18, w, 38, 6, COL_BLACK, Some(border));
     let shown = if focused { format!("{value}_") } else { value.to_string() };
-    canvas.draw_text(x + 12, y + 25, &shown, COL_INK, 2);
+    canvas.draw_text(x + 14, y + 29, &shown, COL_INK, Face::Mono, 14.0);
 }
 
 fn step_idx(step: InstallStep) -> usize {
@@ -708,7 +834,6 @@ pub fn try_run_framebuffer_installer(
     let mut mx = (w / 2) as i32;
     let mut my = (h / 2) as i32;
 
-    // Optional non-blocking mouse reader (/dev/input/mice)
     let mut mice = OpenOptions::new().read(true).open("/dev/input/mice").ok();
     if let Some(ref mf) = mice {
         // SAFETY: set O_NONBLOCK on /dev/input/mice fd.
@@ -718,7 +843,6 @@ pub fn try_run_framebuffer_installer(
         }
     }
 
-    // Optional non-blocking keyboard reader (/dev/tty0 or stdin)
     let mut kbd = OpenOptions::new()
         .read(true)
         .open("/dev/tty0")
@@ -739,7 +863,6 @@ pub fn try_run_framebuffer_installer(
 
     let mut prev_left = false;
     loop {
-        // Poll PS/2 mouse packets
         if let Some(ref mut mf) = mice {
             let mut pkt = [0u8; 3];
             while mf.read(&mut pkt).unwrap_or(0) == 3 {
@@ -774,7 +897,6 @@ pub fn try_run_framebuffer_installer(
             }
         }
 
-        // Poll keyboard
         if let Some(ref mut kf) = kbd {
             let mut b = [0u8; 3];
             if let Ok(n) = kf.read(&mut b) && n > 0 {
@@ -811,7 +933,6 @@ pub fn try_run_framebuffer_installer(
             }
         }
 
-        // Render current frame into framebuffer memory
         {
             let st = shared.lock().unwrap();
             render_gui_frame(&mut canvas, &st, Some((mx, my)));
@@ -825,9 +946,9 @@ pub fn try_run_framebuffer_installer(
                     for x in 0..w {
                         let px = canvas.pixels[y * w + x];
                         let o = row_off + x * 4;
-                        dst[o] = (px & 0xff) as u8; // B
-                        dst[o + 1] = ((px >> 8) & 0xff) as u8; // G
-                        dst[o + 2] = ((px >> 16) & 0xff) as u8; // R
+                        dst[o] = (px & 0xff) as u8;
+                        dst[o + 1] = ((px >> 8) & 0xff) as u8;
+                        dst[o + 2] = ((px >> 16) & 0xff) as u8;
                         dst[o + 3] = 0xff;
                     }
                 }
@@ -848,66 +969,6 @@ pub fn try_run_framebuffer_installer(
         }
 
         std::thread::sleep(std::time::Duration::from_millis(33));
-    }
-}
-
-/// Compact 5x7 ASCII bitmap font (uppercase/lowercase/digits/punctuation).
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
-        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
-        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
-        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
-        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
-        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
-        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
-        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
-        _ => [0x00; 7],
     }
 }
 
@@ -949,17 +1010,15 @@ mod tests {
     }
 
     #[test]
-    fn renders_1280x720_framebuffer_with_yellow_logo_blue_cta_and_mouse_hits() {
+    fn renders_smooth_truetype_1280x720_framebuffer_with_mouse_hits() {
         let mut st = sample_state();
         let mut canvas = Canvas::new(1280, 720);
         render_gui_frame(&mut canvas, &st, Some((640, 360)));
 
-        // Must contain Kiri Yellow Visor Bot logo pixels AND Kiri Blue accent pixels
         assert!(canvas.pixels.contains(&COL_YELLOW));
         assert!(canvas.pixels.contains(&COL_BLUE));
         assert!(canvas.pixels.contains(&COL_MOSS));
 
-        // Clicking Disk(1) switches selection, clicking Continue advances to Network
         let disk1_hit = canvas
             .hits
             .iter()
@@ -977,7 +1036,6 @@ mod tests {
         apply_click(&mut st, next_hit.target);
         assert_eq!(st.step, InstallStep::Network);
 
-        // PPM export header check
         let ppm = canvas.to_ppm_bytes();
         assert!(ppm.starts_with(b"P6\n1280 720\n255\n"));
         assert_eq!(ppm.len(), b"P6\n1280 720\n255\n".len() + 1280 * 720 * 3);
