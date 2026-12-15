@@ -257,6 +257,42 @@ mod imp {
         cmd.spawn().map_err(|e| format!("spawn {program} failed: {e}"))
     }
 
+    fn spawn_tty1_login_in_sysroot(user: &str) -> Result<std::process::Child, String> {
+        let mut cmd = Command::new("/bin/login");
+        cmd.args(["-f", user]);
+        cmd.env_clear();
+        cmd.env("TERM", "linux");
+        cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        // SAFETY: pre_exec runs only async-signal-safe syscalls to detach, claim /dev/tty1 as
+        // controlling terminal (so pam_elogind registers seat0/VT1), and chroot into /sysroot.
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = libc::setsid();
+                let tty = CString::new("/dev/tty1").unwrap();
+                let fd = libc::open(tty.as_ptr(), libc::O_RDWR);
+                if fd >= 0 {
+                    let _ = libc::ioctl(fd, libc::TIOCSCTTY as _, 0);
+                    let _ = libc::dup2(fd, 0);
+                    let _ = libc::dup2(fd, 1);
+                    let _ = libc::dup2(fd, 2);
+                    if fd > 2 {
+                        libc::close(fd);
+                    }
+                }
+                let root = CString::new(SYSROOT).unwrap();
+                if libc::chroot(root.as_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let slash = CString::new("/").unwrap();
+                if libc::chdir(slash.as_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn().map_err(|e| format!("spawn /bin/login -f {user} failed: {e}"))
+    }
+
     /// Mounts the live Desktop ISO rootfs image (`/kiri/desktop/rootfs.img`) read-only via loop.
     fn mount_live_iso_desktop_rootfs() -> Result<(), String> {
         let mnt_iso = "/tmp/kiri-live-iso";
@@ -310,16 +346,20 @@ mod imp {
             mount_live_iso_desktop_rootfs()?;
         } else if let Some(dev) = root_dev {
             eprintln!("desktop: mounting immutable {dev} (slot {active_slot:?}) read-only at {SYSROOT}");
-            mount_call(dev, SYSROOT, Some("ext4"), libc::MS_RDONLY)?;
+            mount_call(dev, SYSROOT, Some("squashfs"), libc::MS_RDONLY)
+                .or_else(|_| mount_call(dev, SYSROOT, Some("ext4"), libc::MS_RDONLY))?;
         } else {
             // Fall back to live ISO desktop image if booted directly from a Desktop ISO.
             mount_live_iso_desktop_rootfs()?;
         }
 
+        let has_gnome = Path::new(SYSROOT).join("usr/bin/gnome-shell").exists();
         let has_niri = Path::new(SYSROOT).join("usr/bin/niri").exists();
         let has_sway = Path::new(SYSROOT).join("usr/bin/sway").exists();
-        if !has_niri && !has_sway {
-            return Err(format!("desktop rootfs at {SYSROOT} has neither /usr/bin/niri nor /usr/bin/sway"));
+        if !has_gnome && !has_niri && !has_sway {
+            return Err(format!(
+                "desktop rootfs at {SYSROOT} has no supported compositor (gnome-shell, niri, or sway)"
+            ));
         }
 
         // Bind-mount ROOT_A firmware into host /lib/firmware so late GPU/Wi-Fi drivers (i915, amdgpu,
@@ -332,6 +372,13 @@ mod imp {
         if late_mods.is_dir() {
             let n = hw::load_kernel_modules(late_mods);
             eprintln!("desktop: loaded {n} late firmware-backed GPU/Wi-Fi/audio modules");
+        }
+
+        // Ensure /tmp, /tmp/.X11-unix, and /tmp/.ICE-unix are sticky world-writable (01777) for XWayland/GNOME.
+        let _ = fs::set_permissions("/tmp", fs::Permissions::from_mode(0o1777));
+        for xdir in ["/tmp/.X11-unix", "/tmp/.ICE-unix"] {
+            let _ = fs::create_dir_all(xdir);
+            let _ = fs::set_permissions(xdir, fs::Permissions::from_mode(0o1777));
         }
 
         // Bind virtual filesystems and persistent writable user state into read-only sysroot.
@@ -368,6 +415,28 @@ mod imp {
         if sysroot_iwd.is_dir() {
             let _ = bind_mount(&host_iwd.to_string_lossy(), &sysroot_iwd.to_string_lossy(), false);
         }
+        // Persistent writable mounts required by GNOME 48 daemons on an immutable read-only rootfs.
+        for (state_sub, sysroot_rel, mode) in [
+            ("nm-connections", "etc/NetworkManager/system-connections", 0o700u32),
+            ("nm-state", "var/lib/NetworkManager", 0o755u32),
+            ("bluetooth", "var/lib/bluetooth", 0o700u32),
+            ("upower", "var/lib/upower", 0o755u32),
+            ("accounts", "var/lib/AccountsService", 0o755u32),
+        ] {
+            let dst = Path::new(SYSROOT).join(sysroot_rel);
+            if dst.is_dir() {
+                let src = store_root.join(state_sub);
+                let _ = fs::create_dir_all(&src);
+                let _ = fs::set_permissions(&src, fs::Permissions::from_mode(mode));
+                let _ = bind_mount(&src.to_string_lossy(), &dst.to_string_lossy(), false);
+            }
+        }
+        for tmp_rel in ["var/tmp", "var/cache"] {
+            let dst = Path::new(SYSROOT).join(tmp_rel);
+            if dst.is_dir() {
+                let _ = mount_call("tmpfs", &dst.to_string_lossy(), Some("tmpfs"), 0);
+            }
+        }
         // Share DHCPv4 DNS resolution into the read-only desktop rootfs so browsers have live DNS.
         if Path::new("/etc/resolv.conf").is_file() && Path::new(SYSROOT).join("etc/resolv.conf").exists() {
             let _ = bind_mount("/etc/resolv.conf", &format!("{SYSROOT}/etc/resolv.conf"), false);
@@ -382,6 +451,11 @@ mod imp {
         chown_path(runtime_dir, 1000, 1000);
         let _ = fs::create_dir_all("/run/dbus");
         let _ = fs::create_dir_all("/run/kiri");
+        if live_install_mode {
+            let _ = fs::write("/run/kiri/live-install", "1\n");
+        } else {
+            let _ = fs::remove_file("/run/kiri/live-install");
+        }
 
         // 1. Populate /run/udev/data so Smithay/Niri and libinput discover /dev/dri/card0 and input devices.
         // SYSTEMD_IGNORE_CHROOT=1 is required because PID 1 stays in initramfs while udevd runs in /sysroot.
@@ -426,7 +500,7 @@ mod imp {
             }
         }
 
-        // 2. Start standalone D-Bus system daemon (required by iwd and desktop portals, zero systemd).
+        // 2. Start standalone D-Bus system daemon (required by elogind, NetworkManager, and portals, zero systemd).
         if Path::new(SYSROOT).join("usr/bin/dbus-daemon").exists() {
             eprintln!("desktop: starting system dbus-daemon");
             let _ = spawn_in_sysroot(
@@ -441,6 +515,101 @@ mod imp {
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline && !Path::new("/run/dbus/system_bus_socket").exists() {
                 std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        // Full GNOME 48 desktop path: elogind + Polkit + NetworkManager + UPower + UDisks2 + Bluetooth,
+        // then launch PAM login on /dev/tty1 so pam_elogind registers seat0/VT1 for gnome-shell.
+        if has_gnome {
+            let elogind_bin = ["/usr/libexec/elogind", "/lib/elogind/elogind", "/usr/lib/elogind/elogind"]
+                .into_iter()
+                .find(|p| Path::new(SYSROOT).join(p.trim_start_matches('/')).exists());
+            if let Some(bin) = elogind_bin {
+                eprintln!("desktop: starting elogind ({bin})");
+                let _ = spawn_in_sysroot(bin, &[], None, None, &[], &root_env, Some(Path::new("/run/kiri/elogind.log")));
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline && !Path::new("/run/systemd/seats").exists() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            for (label, candidates, args, log) in [
+                (
+                    "polkitd",
+                    &["/usr/lib/polkit-1/polkitd", "/usr/libexec/polkitd"][..],
+                    &["--no-debug"][..],
+                    "/run/kiri/polkitd.log",
+                ),
+                (
+                    "NetworkManager",
+                    &["/usr/sbin/NetworkManager", "/usr/bin/NetworkManager"][..],
+                    &["--no-daemon"][..],
+                    "/run/kiri/networkmanager.log",
+                ),
+                (
+                    "upowerd",
+                    &["/usr/libexec/upowerd", "/usr/lib/upower/upowerd"][..],
+                    &[][..],
+                    "/run/kiri/upowerd.log",
+                ),
+                (
+                    "udisksd",
+                    &["/usr/libexec/udisks2/udisksd", "/usr/lib/udisks2/udisksd"][..],
+                    &[][..],
+                    "/run/kiri/udisksd.log",
+                ),
+                (
+                    "bluetoothd",
+                    &["/usr/libexec/bluetooth/bluetoothd", "/usr/lib/bluetooth/bluetoothd"][..],
+                    &[][..],
+                    "/run/kiri/bluetoothd.log",
+                ),
+            ] {
+                if let Some(bin) = candidates
+                    .iter()
+                    .find(|p| Path::new(SYSROOT).join(p.trim_start_matches('/')).exists())
+                {
+                    eprintln!("desktop: starting {label} ({bin})");
+                    let _ = spawn_in_sysroot(bin, args, None, None, &[], &root_env, Some(Path::new(log)));
+                }
+            }
+
+            // Mirror GNOME session logs to PID 1 serial console for diagnostics.
+            std::thread::spawn(|| {
+                let mut off: usize = 0;
+                for _ in 0..60 {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if let Ok(bytes) = fs::read("/tmp/gnome-session.log")
+                        && bytes.len() > off
+                    {
+                        let chunk = String::from_utf8_lossy(&bytes[off..]);
+                        for line in chunk.lines() {
+                            eprintln!("gnome: {line}");
+                        }
+                        off = bytes.len();
+                    }
+                }
+            });
+
+            loop {
+                eprintln!(
+                    "desktop: launching GNOME 48 Wayland session on /dev/tty1 for {} (live_install={live_install_mode})",
+                    cfg.user
+                );
+                match spawn_tty1_login_in_sysroot(&cfg.user) {
+                    Ok(mut child) => {
+                        let status = child.wait();
+                        eprintln!("desktop: GNOME session exited ({status:?}), restarting in 2s");
+                        if let Ok(txt) = fs::read_to_string("/tmp/gnome-session.log") {
+                            for line in txt.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+                                eprintln!("gnome-log: {line}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("desktop: failed to launch GNOME session ({e}), retrying in 3s");
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(2));
             }
         }
 

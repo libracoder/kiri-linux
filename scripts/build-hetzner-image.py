@@ -2397,7 +2397,7 @@ def build_iso_image(
         next_lba += 1
     for fn in files:
         fn.lba = next_lba
-        n_blks = max(1, (len(fn.data) + ISO_BLK - 1) // ISO_BLK)
+        n_blks = max(1, (fn.size + ISO_BLK - 1) // ISO_BLK)
         next_lba += n_blks
     total_blocks = next_lba
 

@@ -759,10 +759,10 @@ fn main() {
                     }
                 })
                 .or_else(|e| {
-                    if fleet_boot.is_some() {
-                        // Generic fleet image with zero pre-baked PKI: start with an ephemeral
-                        // bootstrap cert until Kiri Link installs the Fleet-signed mTLS cert.
-                        eprintln!("pid1: zero-PKI fleet boot ({e}); waiting for Fleet-signed mTLS cert");
+                    if fleet_boot.is_some() || is_pid1 {
+                        // Zero-PKI generic image (Fleet, Live Desktop ISO, or standalone install):
+                        // generate an ephemeral local cert instead of ever exiting PID 1.
+                        eprintln!("pid1: zero-PKI boot ({e}); generating ephemeral mTLS cert");
                         let tmp_pki = tls::PkiBundle::generate(&hostname, &[])?;
                         tls::LiveServerTls::from_pem(&tmp_pki.ca_cert_pem, &tmp_pki.node_cert_pem, &tmp_pki.node_key_pem)
                     } else {

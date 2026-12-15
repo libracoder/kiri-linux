@@ -4,9 +4,10 @@
 Combines:
   1. Microsoft-signed shim + Debian-signed GRUB2 + Debian-signed Linux kernel + signed .ko modules
      (boots out of the box with UEFI Secure Boot enabled in VirtualBox 7.2, QEMU, and bare metal).
-  2. Immutable Kiri Linux Desktop rootfs (/kiri/desktop/rootfs.img) built from
-     profiles/desktop/Containerfile.arm64 (Debian Trixie + Sway + Chromium + Thunar + Fuzzel +
-     Foot + Flatpak + PipeWire + iwd + kiri-shell + kiri-theme + /nix mountpoint).
+  2. Immutable Kiri Linux Desktop rootfs (/kiri/desktop/rootfs.img, SquashFS zstd) built from
+     profiles/desktop/Containerfile.gnome (Debian 13 Trixie + GNOME 48 + Settings + Software Store
+     + Nautilus Files + Chromium + Flatpak/Flathub + Dash-to-Dock + elogind + NetworkManager
+     + PipeWire + Bluetooth + Kiri Blue wallpaper & Yellow Visor Bot logo + /nix mountpoint).
   3. Live Ubuntu-style Kiri Linux Desktop Graphical Installer (`kiri.install=1 kiri.desktop_install=1`)
      served by PID 1 kiri-initd on http://127.0.0.1:8080/desktop.
 
@@ -25,13 +26,15 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ARM64_ISO_SCRIPT = REPO_ROOT / "scripts" / "build-arm64-iso.py"
-CONTAINERFILE = REPO_ROOT / "profiles" / "desktop" / "Containerfile.arm64"
+CONTAINERFILE = REPO_ROOT / "profiles" / "desktop" / "Containerfile.gnome"
 
 DESKTOP_EXTRA_MODULES = [
     "loop",
     "squashfs",
+    "zstd_decompress",
     "drm",
     "drm_kms_helper",
+    "vmwgfx",
     "virtio-gpu",
     "virtio_input",
     "evdev",
@@ -73,7 +76,6 @@ def build_desktop_rootfs_img(
     image_tag: str,
     bins: dict[str, Path],
     dest_img: Path,
-    size_mib: int,
     rebuild_image: bool,
 ) -> Path:
     inspect = subprocess.run(["docker", "image", "inspect", image_tag], capture_output=True, check=False)
@@ -89,8 +91,23 @@ def build_desktop_rootfs_img(
             check=True,
         )
 
-    bhi.log(f"packing immutable desktop rootfs ({size_mib} MiB ext4) -> {dest_img.name}")
+    # Generate Kiri Blue procedural wallpaper locally with host kiri-theme so GNOME 48 boots
+    # straight into Kiri's Obsidian + Blue Visor Bot wallpaper.
+    wallpaper_png = dest_img.parent / "kiri-wallpaper.png"
     dest_img.parent.mkdir(parents=True, exist_ok=True)
+    bhi.log("rendering 1920x1080 Kiri Blue desktop wallpaper")
+    subprocess.run(
+        [
+            "cargo", "run", "--quiet", "--bin", "kiri-theme", "--",
+            "render-wallpaper", str(wallpaper_png),
+            "--theme", "kiri-blue", "--style", "visor-emblem",
+            "--width", "1920", "--height", "1080",
+        ],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+
+    bhi.log(f"packing immutable GNOME 48 desktop rootfs (SquashFS zstd) -> {dest_img.name}")
     cid = subprocess.run(
         ["docker", "create", "--platform", docker_platform, image_tag, "/bin/true"],
         capture_output=True, text=True, check=True,
@@ -101,38 +118,41 @@ def build_desktop_rootfs_img(
             (bins["kiri-shell"], "/usr/bin/kiri-shell"),
             (bins["kiri-theme"], "/usr/bin/kiri-theme"),
             (bins["kiri-node"], "/usr/bin/kiri-node"),
+            (wallpaper_png, "/usr/share/backgrounds/kiri/kiri-wallpaper.png"),
         ]:
             subprocess.run(["docker", "cp", str(src), f"{cid}:{dst}"], check=True)
 
         export_proc = subprocess.Popen(["docker", "export", cid], stdout=subprocess.PIPE)
         assert export_proc.stdout is not None
-        mkfs_script = (
+        mksq_script = (
             "set -e; "
-            "apk add --no-cache e2fsprogs >/dev/null; "
+            "apk add --no-cache squashfs-tools >/dev/null; "
             "mkdir -p /tmp/root; "
             "tar -x -C /tmp/root; "
             "rm -rf /tmp/root/.dockerenv /tmp/root/proc/* /tmp/root/sys/* /tmp/root/dev/*; "
             "mkdir -p /tmp/root/dev /tmp/root/proc /tmp/root/sys /tmp/root/run /tmp/root/tmp "
-            "/tmp/root/home /tmp/root/var/lib/flatpak /tmp/root/var/lib/iwd /tmp/root/nix; "
-            "printf 'SLOT=A\\nIMAGE=Kiri Linux Desktop 0.2.0\\n' > /tmp/root/etc/kiri-release; "
+            "/tmp/root/home /tmp/root/var/lib/flatpak /tmp/root/var/lib/bluetooth "
+            "/tmp/root/var/lib/NetworkManager /tmp/root/var/lib/upower /tmp/root/var/lib/AccountsService "
+            "/tmp/root/etc/NetworkManager/system-connections /tmp/root/nix; "
+            "printf 'SLOT=A\\nIMAGE=Kiri Linux Desktop 0.2.0 (GNOME 48)\\n' > /tmp/root/etc/kiri-release; "
             "chmod 0755 /tmp/root/sbin/kiri-initd /tmp/root/usr/bin/kiri-shell /tmp/root/usr/bin/kiri-theme /tmp/root/usr/bin/kiri-node; "
             "chown -R 1000:1000 /tmp/root/home/kiri 2>/dev/null || true; "
-            f"truncate -s {size_mib}M /out/{dest_img.name}; "
-            f"mkfs.ext4 -q -F -d /tmp/root -L ROOT_A -O ^metadata_csum_seed /out/{dest_img.name}"
+            f"rm -f /out/{dest_img.name}; "
+            f"mksquashfs /tmp/root /out/{dest_img.name} -comp zstd -Xcompression-level 9 -noappend -no-progress >/dev/null"
         )
-        mkfs_proc = subprocess.run(
+        mksq_proc = subprocess.run(
             [
                 "docker", "run", "--rm", "-i", "--platform", docker_platform,
                 "-v", f"{dest_img.parent}:/out",
-                "alpine:3.21", "sh", "-c", mkfs_script,
+                "alpine:3.21", "sh", "-c", mksq_script,
             ],
             stdin=export_proc.stdout,
             check=False,
         )
         export_proc.stdout.close()
         export_proc.wait()
-        if mkfs_proc.returncode != 0:
-            raise SystemExit(f"failed to build desktop rootfs image {dest_img}")
+        if mksq_proc.returncode != 0:
+            raise SystemExit(f"failed to build desktop rootfs SquashFS image {dest_img}")
     finally:
         subprocess.run(["docker", "rm", "-f", cid], capture_output=True, check=False)
     return dest_img
@@ -178,7 +198,7 @@ def main() -> None:
     args = parser.parse_args()
 
     iso_mod = load_arm64_iso_module()
-    bhi = iso_mod.load_bhi()
+    bhi = iso_mod.load_base()
     arch = iso_mod.ARCH_SPECS[args.arch]
     out_dir = args.out_dir or (REPO_ROOT / "dist" / "desktop" / arch.out_subdir)
     cache = out_dir / arch.cache_subdir
@@ -202,19 +222,18 @@ def main() -> None:
     rootfs_img = args.rootfs_img or (out_dir / "rootfs.img")
     if args.rootfs_img is None:
         docker_platform = "linux/arm64" if arch.is_arm64 else "linux/amd64"
-        image_tag = f"kiri-desktop-rootfs-{args.arch}:latest"
+        image_tag = f"kiri-desktop-gnome-{args.arch}:latest"
         build_desktop_rootfs_img(
             bhi,
             docker_platform,
             image_tag,
             bins,
             rootfs_img,
-            args.rootfs_mib,
             args.rebuild_rootfs,
         )
 
     bhi.log(f"fetching Microsoft/Debian UEFI Secure Boot chain for {arch.name} desktop ISO")
-    shim_efi, extra_efi, vmlinuz, modules = iso_mod.fetch_debian_secure_boot_bundle(bhi, cache, arch)
+    shim_efi, extra_efi, vmlinuz, modules = iso_mod.ensure_secure_boot_chain(bhi, cache, arch)
     index = iso_mod.fetch_alpine_index(bhi, cache, arch)
     initramfs_gz = iso_mod.build_initramfs_gz(bhi, cache, arch, index, bins["kiri-initd"].read_bytes(), modules)
 

@@ -335,7 +335,7 @@ function render() {
     }).join("") +
     `<div class="rail-meta">
       <b>Kiri Linux Desktop 0.2</b>
-      Immutable A/B rootfs<br>
+      GNOME 48 + Immutable A/B<br>
       Zero systemd PID 1<br>
       UEFI Secure Boot ready
     </div>`;
@@ -349,17 +349,17 @@ function render() {
         <h1>Welcome to Kiri Linux Desktop</h1>
         <p class="sub">Try the live Wayland desktop with zero changes to your drive, or install Kiri's immutable A/B workstation OS.</p>
       </div>
-      ${tryModeNotice ? `<div class="try-banner"><span><b>Live Try Mode active:</b> Close this window anytime to explore Chromium, Files, and Foot Terminal, or run <code>kiri-desktop-install</code> to reopen setup.</span><button class="btn" onclick="tryModeNotice=false;render()">Dismiss</button></div>` : ""}
+      ${tryModeNotice ? `<div class="try-banner"><span><b>Live Try Mode active:</b> Close this window anytime to explore GNOME 48, Chromium, Files, and Software Store, or click <b>Install Kiri Linux Desktop</b> on the dock to reopen setup.</span><button class="btn" onclick="tryModeNotice=false;render()">Dismiss</button></div>` : ""}
       <div class="choice-grid">
         <button class="hero-card sel" onclick="goStep('disk')">
           <span class="kicker">Recommended</span>
           <span class="title">Install Kiri Linux Desktop</span>
-          <p>Atomic A/B OS slots with automatic 90s rollback, persistent Flatpak apps, Kiri Runtime containers, and optional /nix dev shells.</p>
+          <p>Full GNOME 48 workstation on immutable A/B slots with 90s rollback, Software Store (Flatpak/Flathub), Kiri Runtime containers, and optional /nix dev shells.</p>
         </button>
         <button class="hero-card" onclick="tryModeNotice=true;render()">
           <span class="kicker">Zero Disk Changes</span>
           <span class="title">Try Kiri Linux Desktop</span>
-          <p>Stay in the live session right now. Test display scaling, Wi-Fi, browser, and themes before touching your storage drive.</p>
+          <p>Explore the live GNOME 48 desktop right now. Test display scaling, Wi-Fi, Bluetooth, browser, and Settings before touching your drive.</p>
         </button>
       </div>
       <div class="grid2">
