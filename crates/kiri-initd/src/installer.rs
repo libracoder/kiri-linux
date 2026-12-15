@@ -379,7 +379,11 @@ impl InstallerState {
 
     /// Generates A/B GRUB config with optional Fleet enrollment parameters.
     pub fn render_installed_grub_cfg(&self) -> String {
-        let mut extra = String::from("console=tty0 console=ttyS0,115200n8 quiet");
+        let mut extra = if cfg!(target_arch = "aarch64") {
+            String::from("rdinit=/init console=ttyAMA0,115200 console=tty0 net.ifnames=0 quiet")
+        } else {
+            String::from("rdinit=/init console=ttyS0,115200n8 console=tty0 net.ifnames=0 quiet")
+        };
         if self.workload == WorkloadMode::Fleet && !self.fleet_url.trim().is_empty() {
             let _ = write!(extra, " kiri.fleet={}", self.fleet_url.trim());
             if !self.ca_fp.trim().is_empty() {

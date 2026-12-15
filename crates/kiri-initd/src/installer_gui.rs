@@ -1226,6 +1226,27 @@ pub fn render_post_install_hud_with_modal(
     }
 }
 
+/// Switches `/dev/tty0` from `KD_TEXT` to `KD_GRAPHICS` (`KDSETMODE = 0x4B3A, KD_GRAPHICS = 1`)
+/// so Linux `fbcon` never paints kernel/stderr text or a blinking cursor over `/dev/fb0`.
+#[cfg(target_os = "linux")]
+fn enable_tty0_graphics_mode() {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    use std::sync::Once;
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        const KDSETMODE: libc::Ioctl = 0x4B3A;
+        const KD_GRAPHICS: libc::c_int = 1;
+        if let Ok(tty) = OpenOptions::new().read(true).write(true).open("/dev/tty0") {
+            // SAFETY: valid tty0 fd and standard Linux KDSETMODE ioctl with KD_GRAPHICS.
+            unsafe {
+                libc::ioctl(tty.as_raw_fd(), KDSETMODE, KD_GRAPHICS);
+            }
+        }
+    });
+}
+
 /// Paints one frame of the smooth TrueType post-install HUD directly to `/dev/fb0` on Linux.
 /// Returns `true` if `/dev/fb0` was updated, or `false` so the caller can fall back to `/dev/tty0`.
 #[cfg(target_os = "linux")]
@@ -1252,6 +1273,7 @@ pub fn try_draw_fb0_hud_with_modal(
     let Ok(fb_file) = OpenOptions::new().read(true).write(true).open("/dev/fb0") else {
         return false;
     };
+    enable_tty0_graphics_mode();
 
     #[repr(C)]
     struct FbVarScreenInfo {
@@ -1376,6 +1398,7 @@ pub fn try_run_framebuffer_installer(
     let Ok(fb_file) = OpenOptions::new().read(true).write(true).open("/dev/fb0") else {
         return Ok(None);
     };
+    enable_tty0_graphics_mode();
 
     #[repr(C)]
     struct FbVarScreenInfo {
