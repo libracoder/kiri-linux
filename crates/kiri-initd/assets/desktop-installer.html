@@ -188,6 +188,7 @@ let S = {
   error: null,
   live_ip: "127.0.0.1",
   desktop_mode: true,
+  desktop_edition: "gnome",
   desktop_user: "kiri",
   desktop_theme: "kiri-blue",
   desktop_autologin: true,
@@ -235,6 +236,7 @@ async function startInstall() {
   if (liveApi) {
     await syncPatch({
       desktop_mode: true,
+      desktop_edition: S.desktop_edition,
       selected_disk: S.selected_disk,
       hostname: S.hostname,
       desktop_user: S.desktop_user,
@@ -423,6 +425,21 @@ function render() {
           <input class="inp mono" id="i-host" value="${esc(S.hostname)}" placeholder="kiri-desktop">
         </div>
       </div>
+      <div>
+        <label class="lbl">Desktop Edition</label>
+        <div class="choice-grid">
+          <button class="hero-card ${S.desktop_edition!=="studio"?"sel":""}" style="padding:12px 14px" onclick="saveAccountInputs();syncPatch({desktop_edition:'gnome'})">
+            <span class="kicker">Everyday Desktop</span>
+            <span class="title" style="font-size:14.5px">GNOME 48</span>
+            <p>Floating windows, Settings, Software Store (Flathub), Dash-to-Dock.</p>
+          </button>
+          <button class="hero-card ${S.desktop_edition==="studio"?"sel":""}" style="padding:12px 14px" onclick="saveAccountInputs();syncPatch({desktop_edition:'studio'})">
+            <span class="kicker">Omarchy Style</span>
+            <span class="title" style="font-size:14.5px">Kiri Studio</span>
+            <p>Tiling Wayland, Waybar, Kiri Menu, 11 live themes, Neovim, Lazygit, Web Apps.</p>
+          </button>
+        </div>
+      </div>
       <div class="stack-card ${S.desktop_autologin?"on":""}" onclick="saveAccountInputs();syncPatch({desktop_autologin:!S.desktop_autologin})">
         <div>
           <b>Automatic Sign-In</b>
@@ -492,7 +509,7 @@ function render() {
       <div class="summary">
         <div><span>Target Drive</span><b class="mono">${esc(d.dev)} (${esc(d.size)})</b></div>
         <div><span>User &amp; Hostname</span><b class="mono">${esc(S.desktop_user)}@${esc(S.hostname)}</b></div>
-        <div><span>Theme &amp; Locale</span><b>${esc(S.desktop_theme)} · ${esc(S.desktop_keyboard.toUpperCase())} · ${esc(S.desktop_timezone)}</b></div>
+        <div><span>Theme &amp; Edition</span><b>${S.desktop_edition==="studio"?"Kiri Studio (Omarchy)":"GNOME 48"} · ${esc(S.desktop_theme)} · ${esc(S.desktop_keyboard.toUpperCase())}</b></div>
         <div><span>Apps &amp; Dev Stack</span><b>${esc(stackList)}</b></div>
       </div>
       <div class="warn">
@@ -559,6 +576,7 @@ async function advance(next) {
   saveAccountInputs();
   const patch = {
     desktop_mode: true,
+    desktop_edition: S.desktop_edition,
     hostname: S.hostname,
     desktop_user: S.desktop_user,
     desktop_theme: S.desktop_theme,

@@ -12,8 +12,9 @@ Combines:
      served by PID 1 kiri-initd on http://127.0.0.1:8080/desktop.
 
 Usage:
-  python3 scripts/build-desktop-iso.py --arch arm64 --build
-  python3 scripts/build-desktop-iso.py --arch amd64 --build
+  python3 scripts/build-desktop-iso.py --edition gnome --arch arm64 --build
+  python3 scripts/build-desktop-iso.py --edition studio --arch arm64 --build
+  python3 scripts/build-desktop-iso.py --edition studio --arch amd64 --build
 """
 
 from __future__ import annotations
@@ -26,7 +27,10 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ARM64_ISO_SCRIPT = REPO_ROOT / "scripts" / "build-arm64-iso.py"
-CONTAINERFILE = REPO_ROOT / "profiles" / "desktop" / "Containerfile.gnome"
+EDITION_CONTAINERFILES = {
+    "gnome": REPO_ROOT / "profiles" / "desktop" / "Containerfile.gnome",
+    "studio": REPO_ROOT / "profiles" / "desktop" / "Containerfile.studio",
+}
 
 DESKTOP_EXTRA_MODULES = [
     "loop",
@@ -73,6 +77,8 @@ def build_desktop_rust_binaries(bhi, rust_target: str) -> dict[str, Path]:
 def build_desktop_rootfs_img(
     bhi,
     docker_platform: str,
+    edition: str,
+    containerfile: Path,
     image_tag: str,
     bins: dict[str, Path],
     dest_img: Path,
@@ -80,18 +86,18 @@ def build_desktop_rootfs_img(
 ) -> Path:
     inspect = subprocess.run(["docker", "image", "inspect", image_tag], capture_output=True, check=False)
     if rebuild_image or inspect.returncode != 0:
-        bhi.log(f"building {image_tag} ({docker_platform}) from {CONTAINERFILE.relative_to(REPO_ROOT)}")
+        bhi.log(f"building {image_tag} ({docker_platform}) from {containerfile.relative_to(REPO_ROOT)}")
         subprocess.run(
             [
                 "docker", "buildx", "build", "--platform", docker_platform, "--load",
                 "-t", image_tag,
-                "-f", str(CONTAINERFILE),
-                str(CONTAINERFILE.parent),
+                "-f", str(containerfile),
+                str(containerfile.parent),
             ],
             check=True,
         )
 
-    # Generate Kiri Blue procedural wallpaper locally with host kiri-theme so GNOME 48 boots
+    # Generate Kiri Blue procedural wallpaper locally with host kiri-theme so desktop boots
     # straight into Kiri's Obsidian + Blue Visor Bot wallpaper.
     wallpaper_png = dest_img.parent / "kiri-wallpaper.png"
     dest_img.parent.mkdir(parents=True, exist_ok=True)
@@ -107,7 +113,8 @@ def build_desktop_rootfs_img(
         check=True,
     )
 
-    bhi.log(f"packing immutable GNOME 48 desktop rootfs (SquashFS zstd) -> {dest_img.name}")
+    label = "GNOME 48" if edition == "gnome" else "Kiri Studio (Omarchy-Style)"
+    bhi.log(f"packing immutable {label} desktop rootfs (SquashFS zstd) -> {dest_img.name}")
     cid = subprocess.run(
         ["docker", "create", "--platform", docker_platform, image_tag, "/bin/true"],
         capture_output=True, text=True, check=True,
@@ -134,7 +141,7 @@ def build_desktop_rootfs_img(
             "/tmp/root/home /tmp/root/var/lib/flatpak /tmp/root/var/lib/bluetooth "
             "/tmp/root/var/lib/NetworkManager /tmp/root/var/lib/upower /tmp/root/var/lib/AccountsService "
             "/tmp/root/etc/NetworkManager/system-connections /tmp/root/nix; "
-            "printf 'SLOT=A\\nIMAGE=Kiri Linux Desktop 0.2.0 (GNOME 48)\\n' > /tmp/root/etc/kiri-release; "
+            f"printf 'SLOT=A\\nIMAGE=Kiri Linux Desktop 0.2.0 ({label})\\n' > /tmp/root/etc/kiri-release; "
             "chmod 0755 /tmp/root/sbin/kiri-initd /tmp/root/usr/bin/kiri-shell /tmp/root/usr/bin/kiri-theme /tmp/root/usr/bin/kiri-node; "
             "chown -R 1000:1000 /tmp/root/home/kiri 2>/dev/null || true; "
             f"rm -f /out/{dest_img.name}; "
@@ -158,20 +165,21 @@ def build_desktop_rootfs_img(
     return dest_img
 
 
-def render_desktop_iso_grub_cfg(base_cmdline: str, arm64: bool) -> bytes:
+def render_desktop_iso_grub_cfg(base_cmdline: str, arm64: bool, edition: str) -> bytes:
+    title = "Kiri Linux Studio (Omarchy Style)" if edition == "studio" else "Kiri Linux Desktop (GNOME 48)"
     serial = (
         "terminal_input console\nterminal_output console\n"
         if arm64
         else "serial --unit=0 --speed=115200\nterminal_input serial console\nterminal_output serial console\n"
     )
     cfg = (
-        "# Kiri Linux Desktop UEFI Secure Boot ISO\n"
+        f"# {title} UEFI Secure Boot ISO\n"
         "set timeout=5\n"
         'set default="0"\n'
         f"{serial}"
         "set gfxmode=1280x800x32,1280x720x32,auto\n"
         "set gfxpayload=keep\n\n"
-        'menuentry "Try or Install Kiri Linux Desktop (UEFI Secure Boot)" --id kiri-desktop-live {\n'
+        f'menuentry "Try or Install {title} (UEFI Secure Boot)" --id kiri-desktop-live {{\n'
         f"    linux /kiri/slot-a/vmlinuz {base_cmdline} quiet kiri.slot=a kiri.install=1 kiri.desktop_install=1\n"
         "    initrd /kiri/slot-a/initramfs.cpio.gz\n"
         "}\n\n"
@@ -189,17 +197,19 @@ def render_desktop_iso_grub_cfg(base_cmdline: str, arm64: bool) -> bytes:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build UEFI Secure Boot Kiri Linux Desktop ISO")
+    parser.add_argument("--edition", choices=["gnome", "studio"], default="gnome")
     parser.add_argument("--arch", choices=["arm64", "amd64"], default="arm64")
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--build", action="store_true", help="Cross-compile desktop Rust binaries with cargo zigbuild")
     parser.add_argument("--rebuild-rootfs", action="store_true", help="Rebuild Docker desktop rootfs image")
-    parser.add_argument("--rootfs-mib", type=int, default=1600, help="Size in MiB for immutable ROOT_A ext4 image")
+    parser.add_argument("--rootfs-mib", type=int, default=1600, help="Unused for SquashFS; kept for CLI compatibility")
     parser.add_argument("--rootfs-img", type=Path, default=None, help="Reuse an existing prebuilt rootfs.img")
     args = parser.parse_args()
 
     iso_mod = load_arm64_iso_module()
     bhi = iso_mod.load_base()
     arch = iso_mod.ARCH_SPECS[args.arch]
+    containerfile = EDITION_CONTAINERFILES[args.edition]
     out_dir = args.out_dir or (REPO_ROOT / "dist" / "desktop" / arch.out_subdir)
     cache = out_dir / arch.cache_subdir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -219,13 +229,15 @@ def main() -> None:
         if missing:
             raise SystemExit("missing binaries (re-run with --build): " + ", ".join(missing))
 
-    rootfs_img = args.rootfs_img or (out_dir / "rootfs.img")
+    rootfs_img = args.rootfs_img or (out_dir / f"rootfs-{args.edition}.img")
     if args.rootfs_img is None:
         docker_platform = "linux/arm64" if arch.is_arm64 else "linux/amd64"
-        image_tag = f"kiri-desktop-gnome-{args.arch}:latest"
+        image_tag = f"kiri-desktop-{args.edition}-{args.arch}:latest"
         build_desktop_rootfs_img(
             bhi,
             docker_platform,
+            args.edition,
+            containerfile,
             image_tag,
             bins,
             rootfs_img,
@@ -237,8 +249,12 @@ def main() -> None:
     index = iso_mod.fetch_alpine_index(bhi, cache, arch)
     initramfs_gz = iso_mod.build_initramfs_gz(bhi, cache, arch, index, bins["kiri-initd"].read_bytes(), modules)
 
-    iso_name = f"kiri-linux-desktop-{arch.name}.iso"
-    grub_cfg = render_desktop_iso_grub_cfg(arch.base_cmdline, arm64=arch.is_arm64)
+    iso_name = (
+        f"kiri-linux-studio-{arch.name}.iso"
+        if args.edition == "studio"
+        else f"kiri-linux-desktop-{arch.name}.iso"
+    )
+    grub_cfg = render_desktop_iso_grub_cfg(arch.base_cmdline, arm64=arch.is_arm64, edition=args.edition)
     iso_path = bhi.build_iso_image(
         out_dir,
         "",

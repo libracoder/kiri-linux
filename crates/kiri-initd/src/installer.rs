@@ -141,6 +141,7 @@ pub struct InstallerState {
     pub error: Option<String>,
     pub live_ip: String,
     pub desktop_mode: bool,
+    pub desktop_edition: String,
     pub desktop_user: String,
     pub desktop_theme: String,
     pub desktop_autologin: bool,
@@ -176,6 +177,7 @@ impl InstallerState {
             error: None,
             live_ip,
             desktop_mode: false,
+            desktop_edition: "gnome".to_string(),
             desktop_user: "kiri".to_string(),
             desktop_theme: "kiri-blue".to_string(),
             desktop_autologin: true,
@@ -416,8 +418,14 @@ impl InstallerState {
             let tz = if tz.is_empty() { "UTC".to_string() } else { tz };
             let kb = sanitize_toml(&self.desktop_keyboard);
             let kb = if kb.is_empty() { "us".to_string() } else { kb };
+            let edition = if self.desktop_edition.trim().eq_ignore_ascii_case("studio") {
+                "studio"
+            } else {
+                "gnome"
+            };
             let _ = writeln!(out, "\n[desktop]");
             let _ = writeln!(out, "enabled = true");
+            let _ = writeln!(out, "edition = \"{edition}\"");
             let _ = writeln!(out, "user = \"{user}\"");
             let _ = writeln!(out, "theme = \"{theme}\"");
             let _ = writeln!(out, "dock = \"autohide\"");

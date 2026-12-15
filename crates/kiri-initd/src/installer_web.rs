@@ -182,6 +182,7 @@ fn state_to_json(st: &InstallerState) -> serde_json::Value {
         "error": st.error,
         "live_ip": st.live_ip,
         "desktop_mode": st.desktop_mode,
+        "desktop_edition": st.desktop_edition,
         "desktop_user": st.desktop_user,
         "desktop_theme": st.desktop_theme,
         "desktop_autologin": st.desktop_autologin,
@@ -324,6 +325,12 @@ fn handle_conn<F, R>(
             }
             if let Some(b) = v.get("desktop_mode").and_then(|x| x.as_bool()) {
                 st.desktop_mode = b;
+            }
+            if let Some(s) = v.get("desktop_edition").and_then(|x| x.as_str()) {
+                let e = s.trim();
+                if e == "gnome" || e == "studio" {
+                    st.desktop_edition = e.to_string();
+                }
             }
             if let Some(s) = v.get("desktop_user").and_then(|x| x.as_str()) {
                 let u = s.trim();

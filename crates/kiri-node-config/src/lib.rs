@@ -39,14 +39,42 @@ pub const MAX_DESKTOP_GAPS_PX: u16 = 64;
 /// Largest accepted `desktop.corner_radius_px`.
 pub const MAX_DESKTOP_CORNER_RADIUS_PX: u16 = 32;
 
+/// Selectable Kiri Linux Desktop edition (`gnome` everyday desktop or `studio` Omarchy-style tiling).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesktopEdition {
+    #[default]
+    Gnome,
+    Studio,
+}
+
+impl DesktopEdition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gnome => "gnome",
+            Self::Studio => "studio",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "gnome" => Some(Self::Gnome),
+            "studio" => Some(Self::Studio),
+            _ => None,
+        }
+    }
+}
+
 /// Kiri Linux Desktop settings (`[desktop]`).
 /// Immutable A/B base OS with persistent Flatpak apps, built-in Kiri Runtime containers,
 /// and optional `/nix` store bind-mounted from `KIRI_STATE`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
-    /// Start the zero-systemd Wayland desktop session (`niri` / `sway` + `kiri-shell`).
+    /// Start the zero-systemd Wayland desktop session.
     pub enabled: bool,
+    /// Desktop edition: `gnome` (GNOME 48 everyday desktop) or `studio` (Omarchy-style tiling dev desktop).
+    pub edition: DesktopEdition,
     /// Login name of the desktop user. ASCII letters, digits, `-` and `_` only.
     pub user: String,
     /// Built-in theme name (see `kiri-theme list`) or the name of a custom theme.
@@ -75,6 +103,7 @@ impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            edition: DesktopEdition::Gnome,
             user: "kiri".to_string(),
             theme: "kiri-blue".to_string(),
             dock: DockMode::Autohide,
@@ -690,6 +719,9 @@ impl NodeConfig {
             let (a, b) = (&self.desktop, &desired.desktop);
             if a.enabled != b.enabled {
                 changed.push(format!("enabled: {} -> {}", a.enabled, b.enabled));
+            }
+            if a.edition != b.edition {
+                changed.push(format!("edition: {} -> {}", a.edition.as_str(), b.edition.as_str()));
             }
             if a.user != b.user {
                 changed.push(format!("user: {} -> {}", a.user, b.user));

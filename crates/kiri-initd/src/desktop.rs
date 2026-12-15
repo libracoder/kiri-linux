@@ -301,7 +301,7 @@ mod imp {
         if Path::new("/boot/kiri/kiri/desktop/rootfs.img").exists() {
             iso_root = Some("/boot/kiri");
         } else {
-            for dev in ["/dev/sr0", "/dev/sr1", "/dev/cdrom"] {
+            for dev in ["/dev/sr0", "/dev/sr1", "/dev/cdrom", "/dev/vda", "/dev/vdb", "/dev/sda"] {
                 if Path::new(dev).exists() && mount_call(dev, mnt_iso, Some("iso9660"), libc::MS_RDONLY).is_ok() {
                     iso_root = Some(mnt_iso);
                     break;
@@ -518,9 +518,17 @@ mod imp {
             }
         }
 
-        // Full GNOME 48 desktop path: elogind + Polkit + NetworkManager + UPower + UDisks2 + Bluetooth,
-        // then launch PAM login on /dev/tty1 so pam_elogind registers seat0/VT1 for gnome-shell.
-        if has_gnome {
+        // Full elogind-managed desktop path (GNOME 48 or Kiri Studio Omarchy-Style):
+        // elogind + Polkit + NetworkManager + UPower + UDisks2 + Bluetooth, then launch PAM
+        // login on /dev/tty1 so pam_elogind registers seat0/VT1 for the Wayland compositor.
+        let has_studio = Path::new(SYSROOT).join("usr/local/bin/kiri-studio-session").exists();
+        if has_gnome || has_studio {
+            let edition_label = if has_gnome { "GNOME 48" } else { "Kiri Studio (Omarchy-Style)" };
+            let session_log_path = if has_gnome {
+                "/tmp/gnome-session.log"
+            } else {
+                "/tmp/desktop-session.log"
+            };
             let elogind_bin = ["/usr/libexec/elogind", "/lib/elogind/elogind", "/usr/lib/elogind/elogind"]
                 .into_iter()
                 .find(|p| Path::new(SYSROOT).join(p.trim_start_matches('/')).exists());
@@ -573,17 +581,18 @@ mod imp {
                 }
             }
 
-            // Mirror GNOME session logs to PID 1 serial console for diagnostics.
-            std::thread::spawn(|| {
+            // Mirror desktop session logs to PID 1 console for diagnostics.
+            let log_watch = session_log_path.to_string();
+            std::thread::spawn(move || {
                 let mut off: usize = 0;
                 for _ in 0..60 {
                     std::thread::sleep(Duration::from_secs(1));
-                    if let Ok(bytes) = fs::read("/tmp/gnome-session.log")
+                    if let Ok(bytes) = fs::read(&log_watch)
                         && bytes.len() > off
                     {
                         let chunk = String::from_utf8_lossy(&bytes[off..]);
                         for line in chunk.lines() {
-                            eprintln!("gnome: {line}");
+                            eprintln!("session: {line}");
                         }
                         off = bytes.len();
                     }
@@ -592,21 +601,21 @@ mod imp {
 
             loop {
                 eprintln!(
-                    "desktop: launching GNOME 48 Wayland session on /dev/tty1 for {} (live_install={live_install_mode})",
+                    "desktop: launching {edition_label} Wayland session on /dev/tty1 for {} (live_install={live_install_mode})",
                     cfg.user
                 );
                 match spawn_tty1_login_in_sysroot(&cfg.user) {
                     Ok(mut child) => {
                         let status = child.wait();
-                        eprintln!("desktop: GNOME session exited ({status:?}), restarting in 2s");
-                        if let Ok(txt) = fs::read_to_string("/tmp/gnome-session.log") {
+                        eprintln!("desktop: {edition_label} session exited ({status:?}), restarting in 2s");
+                        if let Ok(txt) = fs::read_to_string(session_log_path) {
                             for line in txt.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
-                                eprintln!("gnome-log: {line}");
+                                eprintln!("session-log: {line}");
                             }
                         }
                     }
                     Err(e) => {
-                        eprintln!("desktop: failed to launch GNOME session ({e}), retrying in 3s");
+                        eprintln!("desktop: failed to launch {edition_label} session ({e}), retrying in 3s");
                     }
                 }
                 std::thread::sleep(Duration::from_secs(2));

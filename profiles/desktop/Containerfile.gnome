@@ -232,6 +232,8 @@ RUN glib-compile-schemas /usr/share/glib-2.0/schemas
 RUN cat <<'EOF' > /usr/local/bin/kiri-gnome-session
 #!/bin/sh
 export KIRI_GNOME_STARTED=1
+export LANG=C.UTF-8
+export LC_ALL=C.UTF-8
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=GNOME
 export XDG_SESSION_DESKTOP=gnome
