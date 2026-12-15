@@ -1126,31 +1126,72 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
     mount_simple(&p_state, mnt_state, "ext4")?;
 
     let _ = std::fs::create_dir_all(format!("{mnt_boot}/boot/grub"));
+    let _ = std::fs::create_dir_all(format!("{mnt_boot}/grub"));
     let _ = std::fs::create_dir_all(format!("{mnt_boot}/EFI/BOOT"));
+    let _ = std::fs::create_dir_all(format!("{mnt_boot}/EFI/debian"));
     let _ = std::fs::create_dir_all(format!("{mnt_boot}/kiri/slot-a"));
+    let _ = std::fs::create_dir_all(format!("{mnt_boot}/kiri/slot-b"));
     let _ = std::fs::create_dir_all(format!("{mnt_state}/state"));
 
-    // Copy active boot media artifacts if present on live ISO /boot/kiri.
-    for (src, dst) in [
-        ("/boot/kiri/kiri/slot-a/vmlinuz", format!("{mnt_boot}/kiri/slot-a/vmlinuz")),
-        (
-            "/boot/kiri/kiri/slot-a/initramfs.cpio.gz",
-            format!("{mnt_boot}/kiri/slot-a/initramfs.cpio.gz"),
-        ),
-        ("/boot/kiri/EFI/BOOT/BOOTX64.EFI", format!("{mnt_boot}/EFI/BOOT/BOOTX64.EFI")),
-    ] {
-        if std::path::Path::new(src).exists() {
-            let _ = std::fs::copy(src, dst);
+    // Locate live boot media artifacts: mounted /boot/kiri (USB/disk) or optical ISO (/dev/sr0).
+    let mnt_iso = "/tmp/kiri-inst-iso";
+    let mut iso_mounted = false;
+    let src_root = if std::path::Path::new("/boot/kiri/kiri/slot-a/vmlinuz").exists() {
+        "/boot/kiri"
+    } else {
+        let _ = std::fs::create_dir_all(mnt_iso);
+        for dev in ["/dev/sr0", "/dev/sr1", "/dev/cdrom"] {
+            if std::path::Path::new(dev).exists() && mount_ro(dev, mnt_iso, "iso9660").is_ok() {
+                iso_mounted = true;
+                break;
+            }
         }
-    }
+        if iso_mounted { mnt_iso } else { "/boot/kiri" }
+    };
 
+    let copy_first = |candidates: &[String], dst: &str| {
+        for c in candidates {
+            if std::path::Path::new(c).exists() && std::fs::copy(c, dst).is_ok() {
+                return true;
+            }
+        }
+        false
+    };
+
+    let vmlinuz_srcs = [
+        format!("{src_root}/kiri/slot-a/vmlinuz"),
+        format!("{src_root}/KIRI/SLOT_A/VMLINUZ"),
+    ];
+    let initrd_srcs = [
+        format!("{src_root}/kiri/slot-a/initramfs.cpio.gz"),
+        format!("{src_root}/KIRI/SLOT_A/INITRAMF.GZ"),
+    ];
+    let efi_srcs = [
+        format!("{src_root}/EFI/BOOT/BOOTX64.EFI"),
+        format!("{src_root}/efi/boot/bootx64.efi"),
+    ];
+
+    copy_first(&vmlinuz_srcs, &format!("{mnt_boot}/kiri/slot-a/vmlinuz"));
+    copy_first(&initrd_srcs, &format!("{mnt_boot}/kiri/slot-a/initramfs.cpio.gz"));
+    copy_first(&vmlinuz_srcs, &format!("{mnt_boot}/kiri/slot-b/vmlinuz"));
+    copy_first(&initrd_srcs, &format!("{mnt_boot}/kiri/slot-b/initramfs.cpio.gz"));
+    copy_first(&efi_srcs, &format!("{mnt_boot}/EFI/BOOT/BOOTX64.EFI"));
+
+    let forward_cfg = "search --no-floppy --set=root --file /boot/grub/grub.cfg\nconfigfile /boot/grub/grub.cfg\n";
     std::fs::write(format!("{mnt_boot}/boot/grub/grub.cfg"), &grub_cfg)
         .map_err(|e| format!("write grub.cfg: {e}"))?;
-    std::fs::write(format!("{mnt_boot}/EFI/BOOT/grub.cfg"), &grub_cfg)
-        .map_err(|e| format!("write EFI grub.cfg: {e}"))?;
+    std::fs::write(format!("{mnt_boot}/grub/grub.cfg"), forward_cfg)
+        .map_err(|e| format!("write /grub/grub.cfg: {e}"))?;
+    std::fs::write(format!("{mnt_boot}/EFI/BOOT/grub.cfg"), forward_cfg)
+        .map_err(|e| format!("write EFI/BOOT/grub.cfg: {e}"))?;
+    std::fs::write(format!("{mnt_boot}/EFI/debian/grub.cfg"), forward_cfg)
+        .map_err(|e| format!("write EFI/debian/grub.cfg: {e}"))?;
     std::fs::write(format!("{mnt_state}/state/node.toml"), &node_toml)
         .map_err(|e| format!("write node.toml: {e}"))?;
 
+    if iso_mounted {
+        unmount_simple(mnt_iso);
+    }
     unmount_simple(mnt_boot);
     unmount_simple(mnt_state);
     // SAFETY: flush all filesystem buffers before completion prompt.
@@ -1159,6 +1200,28 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
     }
     push_progress_shared(shared, 100, "[done] Install complete! Ready to reboot.");
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn mount_ro(src: &str, dst: &str, fstype: &str) -> Result<(), String> {
+    let c_src = std::ffi::CString::new(src).map_err(|e| e.to_string())?;
+    let c_dst = std::ffi::CString::new(dst).map_err(|e| e.to_string())?;
+    let c_fs = std::ffi::CString::new(fstype).map_err(|e| e.to_string())?;
+    // SAFETY: valid NUL-terminated strings for read-only Linux mount(2).
+    let rc = unsafe {
+        libc::mount(
+            c_src.as_ptr(),
+            c_dst.as_ptr(),
+            c_fs.as_ptr(),
+            libc::MS_RDONLY,
+            std::ptr::null(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("mount ro {src} -> {dst} ({fstype}): {}", std::io::Error::last_os_error()))
+    }
 }
 
 #[cfg(target_os = "linux")]
