@@ -1212,7 +1212,6 @@ pub fn try_draw_fb0_hud_with_modal(
     };
 
     #[repr(C)]
-    #[derive(Default)]
     struct FbVarScreenInfo {
         xres: u32,
         yres: u32,
@@ -1224,8 +1223,9 @@ pub fn try_draw_fb0_hud_with_modal(
         _pad: [u32; 33],
     }
 
-    const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
-    let mut vinfo = FbVarScreenInfo::default();
+    const FBIOGET_VSCREENINFO: libc::Ioctl = 0x4600;
+    // SAFETY: FbVarScreenInfo is plain-old-data C struct filled by FBIOGET_VSCREENINFO.
+    let mut vinfo: FbVarScreenInfo = unsafe { std::mem::zeroed() };
     // SAFETY: valid fb0 fd and properly sized FBIOGET_VSCREENINFO struct.
     if unsafe { libc::ioctl(fb_file.as_raw_fd(), FBIOGET_VSCREENINFO, &mut vinfo) } != 0 {
         return false;
@@ -1336,7 +1336,6 @@ pub fn try_run_framebuffer_installer(
     };
 
     #[repr(C)]
-    #[derive(Default)]
     struct FbVarScreenInfo {
         xres: u32,
         yres: u32,
@@ -1348,8 +1347,9 @@ pub fn try_run_framebuffer_installer(
         _pad: [u32; 33],
     }
 
-    const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
-    let mut vinfo = FbVarScreenInfo::default();
+    const FBIOGET_VSCREENINFO: libc::Ioctl = 0x4600;
+    // SAFETY: FbVarScreenInfo is plain-old-data C struct filled by FBIOGET_VSCREENINFO.
+    let mut vinfo: FbVarScreenInfo = unsafe { std::mem::zeroed() };
     // SAFETY: valid fb0 fd and properly sized FBIOGET_VSCREENINFO buffer.
     if unsafe { libc::ioctl(fb_file.as_raw_fd(), FBIOGET_VSCREENINFO, &mut vinfo) } != 0 {
         return Ok(None);
