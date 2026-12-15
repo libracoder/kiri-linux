@@ -847,9 +847,17 @@ fn main() {
     if is_pid1
         && let Ok(cmdline) = fs::read_to_string("/proc/cmdline")
         && installer::cmdline_requests_install(&cmdline)
-        && let Err(e) = installer::run_interactive_installer(false, installer::cmdline_prefers_tui(&cmdline))
     {
-        eprintln!("pid1: boot installer exited with error ({e}); continuing in live RAM mode");
+        // Bring up DHCP on primary Ethernet before starting the installer so the LAN Web UI
+        // (`http://<ip>:8080`) is immediately reachable alongside the local `/dev/fb0` UI.
+        if let Ok(raw) = fs::read_to_string(&config_path)
+            && let Ok(boot_cfg) = NodeConfig::parse_toml(&raw)
+        {
+            pid1::apply_network_and_hostname(&boot_cfg);
+        }
+        if let Err(e) = installer::run_interactive_installer(false, installer::cmdline_prefers_tui(&cmdline)) {
+            eprintln!("pid1: boot installer exited with error ({e}); continuing in live RAM mode");
+        }
     }
 
     if socket_path.is_none() && listen_addr.is_none() {

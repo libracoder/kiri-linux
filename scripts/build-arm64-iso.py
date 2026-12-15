@@ -311,7 +311,7 @@ def build_arm64_initramfs_gz(bhi, cache: Path, index: dict, initd_bytes: bytes, 
     # Collect mkfs.ext4 / mkfs.vfat + musl dynamic linker & libs for live ISO disk installation
     tool_files: dict[str, tuple[int, bytes]] = {}
     tool_links: dict[str, str] = {}
-    for pkg in ("musl", "libblkid", "libuuid", "libcom_err", "e2fsprogs-libs", "e2fsprogs", "dosfstools"):
+    for pkg in ("musl", "libeconf", "libblkid", "libuuid", "libcom_err", "e2fsprogs-libs", "e2fsprogs", "dosfstools"):
         if pkg not in index:
             continue
         apk = fetch_arm64_apk(bhi, cache, index, pkg)
@@ -324,6 +324,7 @@ def build_arm64_initramfs_gz(bhi, cache: Path, index: dict, initd_bytes: bytes, 
                     want = (
                         norm.startswith("lib/ld-musl-")
                         or norm.startswith("lib/libc.musl-")
+                        or norm.startswith("usr/lib/libeconf")
                         or norm.startswith("usr/lib/libext2fs")
                         or norm.startswith("usr/lib/libe2p")
                         or norm.startswith("usr/lib/libcom_err")
@@ -331,7 +332,7 @@ def build_arm64_initramfs_gz(bhi, cache: Path, index: dict, initd_bytes: bytes, 
                         or norm.startswith("usr/lib/libuuid")
                         or norm.startswith("lib/libblkid")
                         or norm.startswith("lib/libuuid")
-                        or norm in ("sbin/mkfs.ext4", "usr/sbin/mkfs.ext4", "sbin/mke2fs", "usr/sbin/mke2fs", "sbin/mkfs.vfat", "usr/sbin/mkfs.vfat", "sbin/mkfs.fat", "usr/sbin/mkfs.fat")
+                        or norm in ("etc/mke2fs.conf", "sbin/mkfs.ext4", "usr/sbin/mkfs.ext4", "sbin/mke2fs", "usr/sbin/mke2fs", "sbin/mkfs.vfat", "usr/sbin/mkfs.vfat", "sbin/mkfs.fat", "usr/sbin/mkfs.fat")
                     )
                     if not want:
                         continue
@@ -376,7 +377,9 @@ def build_arm64_initramfs_gz(bhi, cache: Path, index: dict, initd_bytes: bytes, 
     for path, target in sorted(tool_links.items()):
         add_entry(path, link_mode, target.encode("utf-8"))
 
-    # Ensure /sbin/mkfs.vfat and /sbin/mkfs.ext4 resolve cleanly
+    # Ensure /sbin/mkfs.fat, /sbin/mkfs.vfat, and /sbin/mkfs.ext4 resolve cleanly
+    if "usr/sbin/mkfs.fat" in tool_files or "usr/sbin/mkfs.fat" in tool_links:
+        add_entry("sbin/mkfs.fat", link_mode, b"../usr/sbin/mkfs.fat")
     if "usr/sbin/mkfs.vfat" in tool_files or "usr/sbin/mkfs.vfat" in tool_links:
         add_entry("sbin/mkfs.vfat", link_mode, b"../usr/sbin/mkfs.vfat")
     if "usr/sbin/mkfs.ext4" in tool_files or "usr/sbin/mkfs.ext4" in tool_links:
@@ -391,7 +394,7 @@ def build_arm64_initramfs_gz(bhi, cache: Path, index: dict, initd_bytes: bytes, 
     # Default node.toml + os-version
     add_entry("etc/kiri/os-version", file_mode, b"Kiri Linux 0.2.0 (aarch64)\n")
     default_cfg = (
-        'api_version = "kiri.node/v1"\n\n'
+        'schema = "kiri.node/v1"\n\n'
         "[node]\n"
         'hostname = "kiri-arm64"\n'
         'image = "Kiri Linux 0.2.0 (aarch64)"\n'

@@ -1101,23 +1101,40 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
 
     let p_boot = partition_path(&disk.dev, 1);
     let p_state = partition_path(&disk.dev, 4);
+    for _ in 0..20 {
+        if std::path::Path::new(&p_boot).exists() && std::path::Path::new(&p_state).exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    let run_first = |bins: &[&str], args: &[&str]| -> Result<std::process::ExitStatus, String> {
+        let mut last_err = String::new();
+        for b in bins {
+            match Command::new(b).args(args).status() {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = format!("{b}: {e}"),
+            }
+        }
+        Err(last_err)
+    };
 
     push_progress_shared(shared, 40, &format!("[mkfs] Formatting {p_boot} (FAT32 KIRI_BOOT)"));
-    let st = Command::new("/sbin/mkfs.fat")
-        .args(["-F", "32", "-n", "KIRI_BOOT", &p_boot])
-        .status()
-        .or_else(|_| Command::new("mkfs.fat").args(["-F", "32", "-n", "KIRI_BOOT", &p_boot]).status())
-        .map_err(|e| format!("mkfs.fat failed: {e}"))?;
+    let st = run_first(
+        &["/sbin/mkfs.fat", "/usr/sbin/mkfs.fat", "/sbin/mkfs.vfat", "/usr/sbin/mkfs.vfat", "mkfs.fat", "mkfs.vfat"],
+        &["-F", "32", "-n", "KIRI_BOOT", &p_boot],
+    )
+    .map_err(|e| format!("mkfs.fat failed: {e}"))?;
     if !st.success() {
         return Err(format!("mkfs.fat exited with {st}"));
     }
 
     push_progress_shared(shared, 60, &format!("[mkfs] Formatting {p_state} (ext4 KIRI_STATE)"));
-    let st2 = Command::new("/sbin/mkfs.ext4")
-        .args(["-q", "-F", "-L", "KIRI_STATE", &p_state])
-        .status()
-        .or_else(|_| Command::new("mkfs.ext4").args(["-q", "-F", "-L", "KIRI_STATE", &p_state]).status())
-        .map_err(|e| format!("mkfs.ext4 failed: {e}"))?;
+    let st2 = run_first(
+        &["/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4", "mkfs.ext4"],
+        &["-q", "-F", "-L", "KIRI_STATE", &p_state],
+    )
+    .map_err(|e| format!("mkfs.ext4 failed: {e}"))?;
     if !st2.success() {
         return Err(format!("mkfs.ext4 exited with {st2}"));
     }
@@ -1180,12 +1197,19 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
         format!("{src_root}/efi/boot/bootaa64.efi"),
     ];
 
-    copy_first(&vmlinuz_srcs, &format!("{mnt_boot}/kiri/slot-a/vmlinuz"));
-    copy_first(&initrd_srcs, &format!("{mnt_boot}/kiri/slot-a/initramfs.cpio.gz"));
-    copy_first(&vmlinuz_srcs, &format!("{mnt_boot}/kiri/slot-b/vmlinuz"));
-    copy_first(&initrd_srcs, &format!("{mnt_boot}/kiri/slot-b/initramfs.cpio.gz"));
-    copy_first(&efi_x64_srcs, &format!("{mnt_boot}/EFI/BOOT/BOOTX64.EFI"));
-    copy_first(&efi_aa64_srcs, &format!("{mnt_boot}/EFI/BOOT/BOOTAA64.EFI"));
+    if !copy_first(&vmlinuz_srcs, &format!("{mnt_boot}/kiri/slot-a/vmlinuz")) {
+        return Err(format!("could not copy vmlinuz from live boot media ({src_root})"));
+    }
+    if !copy_first(&initrd_srcs, &format!("{mnt_boot}/kiri/slot-a/initramfs.cpio.gz")) {
+        return Err(format!("could not copy initramfs.cpio.gz from live boot media ({src_root})"));
+    }
+    let _ = copy_first(&vmlinuz_srcs, &format!("{mnt_boot}/kiri/slot-b/vmlinuz"));
+    let _ = copy_first(&initrd_srcs, &format!("{mnt_boot}/kiri/slot-b/initramfs.cpio.gz"));
+    let copied_x64 = copy_first(&efi_x64_srcs, &format!("{mnt_boot}/EFI/BOOT/BOOTX64.EFI"));
+    let copied_aa64 = copy_first(&efi_aa64_srcs, &format!("{mnt_boot}/EFI/BOOT/BOOTAA64.EFI"));
+    if !copied_x64 && !copied_aa64 {
+        return Err(format!("could not copy UEFI bootloader from live boot media ({src_root})"));
+    }
 
     let forward_cfg = "search --no-floppy --set=root --file /boot/grub/grub.cfg\nconfigfile /boot/grub/grub.cfg\n";
     std::fs::write(format!("{mnt_boot}/boot/grub/grub.cfg"), &grub_cfg)

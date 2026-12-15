@@ -269,6 +269,28 @@ impl Canvas {
         width.ceil() as i32
     }
 
+    /// Draws text clipped with `...` so long values never overflow narrow 800x600 framebuffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_clipped(&mut self, x: i32, y: i32, max_w: i32, text: &str, color: u32, face: Face, px_size: f32) {
+        if max_w <= 12 {
+            return;
+        }
+        if self.measure_text(text, face, px_size) <= max_w {
+            self.draw_text(x, y, text, color, face, px_size);
+            return;
+        }
+        let mut s = String::new();
+        for ch in text.chars() {
+            s.push(ch);
+            if self.measure_text(&format!("{s}..."), face, px_size) > max_w {
+                s.pop();
+                break;
+            }
+        }
+        s.push_str("...");
+        self.draw_text(x, y, &s, color, face, px_size);
+    }
+
     /// Draws smooth anti-aliased TrueType text (`y` is the top of the text box).
     pub fn draw_text(&mut self, x: i32, y: i32, text: &str, color: u32, face: Face, px_size: f32) {
         let font = match face {
@@ -450,7 +472,7 @@ pub fn render_gui_frame(canvas: &mut Canvas, state: &InstallerState, mouse: Opti
             canvas.draw_text(
                 mx,
                 my + 36,
-                "Click a local drive below (or use Up/Down + Enter). Live boot media is automatically protected.",
+                "Click a local drive below (Up/Down + Enter). Live boot media is protected.",
                 COL_MUTED,
                 Face::SansMed,
                 14.0,
@@ -665,13 +687,14 @@ pub fn render_gui_frame(canvas: &mut Canvas, state: &InstallerState, mouse: Opti
 
             if state.step == InstallStep::Done {
                 canvas.fill_rounded_rect(mx, ly + 240, mw, 50, 7, COL_MOSS_SOFT, Some(COL_MOSS));
-                canvas.draw_text(
-                    mx + 16,
+                canvas.draw_text_clipped(
+                    mx + 14,
                     ly + 257,
-                    "Kiri Linux installed cleanly! Remove USB/ISO media and click Reboot Server.",
+                    mw - 28,
+                    "Installed cleanly! Eject ISO / USB media and click Reboot Server.",
                     COL_MOSS,
                     Face::SansBold,
-                    14.0,
+                    13.5,
                 );
             }
         }
@@ -991,47 +1014,57 @@ pub fn render_post_install_hud_with_modal(
     ];
     for (i, (k, v, col)) in sys_rows.iter().enumerate() {
         let ry = y0 + 60 + (i as i32) * 30;
-        canvas.draw_text(pad + 18, ry, k, COL_MUTED, Face::SansMed, 13.0);
-        canvas.draw_text(pad + 142, ry, v, *col, Face::Mono, 12.5);
+        let val_x = if half_w < 440 { pad + 114 } else { pad + 142 };
+        let font_sz = if half_w < 440 { 11.5 } else { 12.5 };
+        canvas.draw_text(pad + 16, ry, k, COL_MUTED, Face::SansMed, if half_w < 440 { 12.0 } else { 13.0 });
+        canvas.draw_text_clipped(val_x, ry, pad + half_w - val_x - 14, v, *col, Face::Mono, font_sz);
     }
 
     // Card 2 (Right): Kiri Fleet & WireGuard Mesh
     let rx = pad + half_w + col_gap;
     canvas.fill_rounded_rect(rx, y0, half_w, 250, 8, COL_SURFACE, Some(COL_LINE_STRONG));
     canvas.fill_rect(rx + 1, y0 + 44, half_w - 2, 1, COL_LINE);
-    canvas.draw_text(rx + 18, y0 + 14, "Kiri Fleet & WireGuard Mesh", COL_INK, Face::SansBold, 15.5);
+    let fleet_title = if half_w < 440 { "Kiri Fleet & Mesh" } else { "Kiri Fleet & WireGuard Mesh" };
+    canvas.draw_text(rx + 16, y0 + 14, fleet_title, COL_INK, Face::SansBold, 15.0);
 
     if let Some(fl) = fleet {
-        let badge = if fl.approved { "ENROLLED" } else { "AWAITING APPROVAL" };
+        let badge = if fl.approved { "ENROLLED" } else { "PAIRING" };
         let bcol = if fl.approved { COL_MOSS } else { COL_BLUE_LIGHT };
         let bbg = if fl.approved { COL_MOSS_SOFT } else { COL_BLUE_SOFT };
         let bw = canvas.measure_text(badge, Face::Mono, 11.0) + 18;
-        canvas.fill_rounded_rect(rx + half_w - bw - 16, y0 + 11, bw, 22, 4, bbg, Some(bcol));
-        canvas.draw_text(rx + half_w - bw - 7, y0 + 16, badge, bcol, Face::Mono, 11.0);
+        canvas.fill_rounded_rect(rx + half_w - bw - 14, y0 + 11, bw, 22, 4, bbg, Some(bcol));
+        canvas.draw_text(rx + half_w - bw - 5, y0 + 16, badge, bcol, Face::Mono, 11.0);
 
-        canvas.draw_text(rx + 18, y0 + 62, "Controller", COL_MUTED, Face::SansMed, 13.0);
-        canvas.draw_text(rx + 136, y0 + 62, &fl.controller, COL_INK, Face::Mono, 12.5);
-        canvas.draw_text(rx + 18, y0 + 92, "Machine ID", COL_MUTED, Face::SansMed, 13.0);
-        canvas.draw_text(rx + 136, y0 + 92, &fl.machine_id, COL_TEXT_2, Face::Mono, 12.5);
+        let fval_x = if half_w < 440 { rx + 106 } else { rx + 136 };
+        let fmax_w = rx + half_w - fval_x - 14;
+        let fsz = if half_w < 440 { 11.5 } else { 12.5 };
+        canvas.draw_text(rx + 16, y0 + 62, "Controller", COL_MUTED, Face::SansMed, 12.5);
+        canvas.draw_text_clipped(fval_x, y0 + 62, fmax_w, &fl.controller, COL_INK, Face::Mono, fsz);
+        canvas.draw_text(rx + 16, y0 + 92, "Machine ID", COL_MUTED, Face::SansMed, 12.5);
+        canvas.draw_text_clipped(fval_x, y0 + 92, fmax_w, &fl.machine_id, COL_TEXT_2, Face::Mono, fsz);
 
         if !fl.approved {
-            canvas.fill_rounded_rect(rx + 18, y0 + 132, half_w - 36, 94, 7, COL_BLUE_SOFT, Some(COL_BLUE));
-            canvas.draw_text(rx + 34, y0 + 146, "PAIRING CODE (APPROVE IN FLEET CONSOLE)", COL_BLUE_LIGHT, Face::Mono, 11.0);
-            canvas.draw_text(rx + 34, y0 + 172, &fl.pairing_code, COL_WHITE, Face::Mono, 30.0);
-            canvas.draw_text(rx + 210, y0 + 182, "Zero-PKI CA-pinned TLS", COL_TEXT_2, Face::SansMed, 13.5);
+            canvas.fill_rounded_rect(rx + 16, y0 + 130, half_w - 32, 96, 7, COL_BLUE_SOFT, Some(COL_BLUE));
+            canvas.draw_text_clipped(rx + 28, y0 + 142, half_w - 56, "PAIRING CODE (APPROVE IN FLEET)", COL_BLUE_LIGHT, Face::Mono, 10.5);
+            canvas.draw_text(rx + 28, y0 + 166, &fl.pairing_code, COL_WHITE, Face::Mono, if half_w < 440 { 26.0 } else { 30.0 });
+            if half_w >= 460 {
+                canvas.draw_text(rx + 206, y0 + 178, "Zero-PKI CA-pinned TLS", COL_TEXT_2, Face::SansMed, 13.0);
+            } else {
+                canvas.draw_text(rx + 28, y0 + 204, "Zero-PKI CA-pinned TLS", COL_TEXT_2, Face::SansMed, 11.5);
+            }
         } else {
             let mesh = fl.mesh_ip.as_deref().unwrap_or("pending");
             let cl = fl.cluster.as_deref().unwrap_or("free (unassigned)");
-            canvas.draw_text(rx + 18, y0 + 124, "Cluster", COL_MUTED, Face::SansMed, 13.0);
-            canvas.draw_text(rx + 136, y0 + 124, cl, COL_MOSS, Face::SansBold, 14.0);
-            canvas.draw_text(rx + 18, y0 + 154, "WireGuard", COL_MUTED, Face::SansMed, 13.0);
-            canvas.draw_text(rx + 136, y0 + 154, &format!("{mesh} ({} peers)", fl.peer_count), COL_BLUE_LIGHT, Face::Mono, 12.5);
-            canvas.fill_rounded_rect(rx + 18, y0 + 190, half_w - 36, 40, 6, COL_MOSS_SOFT, Some(COL_MOSS));
-            canvas.draw_text(rx + 32, y0 + 203, "Node approved & synced with Fleet control plane.", COL_MOSS, Face::SansMed, 13.0);
+            canvas.draw_text(rx + 16, y0 + 124, "Cluster", COL_MUTED, Face::SansMed, 12.5);
+            canvas.draw_text_clipped(fval_x, y0 + 124, fmax_w, cl, COL_MOSS, Face::SansBold, 13.5);
+            canvas.draw_text(rx + 16, y0 + 154, "WireGuard", COL_MUTED, Face::SansMed, 12.5);
+            canvas.draw_text_clipped(fval_x, y0 + 154, fmax_w, &format!("{mesh} ({} peers)", fl.peer_count), COL_BLUE_LIGHT, Face::Mono, fsz);
+            canvas.fill_rounded_rect(rx + 16, y0 + 190, half_w - 32, 40, 6, COL_MOSS_SOFT, Some(COL_MOSS));
+            canvas.draw_text_clipped(rx + 28, y0 + 203, half_w - 56, "Node approved & synced with Fleet.", COL_MOSS, Face::SansMed, 12.5);
         }
     } else {
-        canvas.draw_text(rx + 18, y0 + 70, "Standalone Direct mTLS Mode (No Fleet server required)", COL_TEXT_2, Face::SansMed, 14.0);
-        canvas.draw_text(rx + 18, y0 + 104, &format!("kirictl status --addr {ip_str}:7443"), COL_BLUE_LIGHT, Face::Mono, 13.0);
+        canvas.draw_text_clipped(rx + 16, y0 + 70, half_w - 32, "Standalone Direct mTLS Mode", COL_TEXT_2, Face::SansMed, 14.0);
+        canvas.draw_text_clipped(rx + 16, y0 + 104, half_w - 32, &format!("kirictl status --addr {ip_str}:7443"), COL_BLUE_LIGHT, Face::Mono, 12.0);
     }
 
     // Card 3 (Bottom full-width): Active Workloads & Telemetry
@@ -1050,23 +1083,31 @@ pub fn render_post_install_hud_with_modal(
     );
 
     if status.workloads.is_empty() {
-        canvas.draw_text(
+        canvas.draw_text_clipped(
             pad + 18,
             y1 + 72,
+            w - pad * 2 - 36,
             "Node is idle and ready. Assign this machine to a cluster in Kiri Fleet or push config via kirictl.",
             COL_MUTED,
             Face::SansMed,
-            14.0,
+            13.5,
         );
     } else {
-        canvas.draw_text(pad + 18, y1 + 56, "WORKLOAD              KIND         STATE       DETAILS", COL_MUTED, Face::Mono, 11.0);
+        let kind_x = pad + 148;
+        let state_x = pad + 236;
+        let detail_x = pad + 332;
+        let detail_w = (w - pad - 18 - detail_x).max(120);
+        canvas.draw_text(pad + 18, y1 + 56, "WORKLOAD", COL_MUTED, Face::Mono, 11.0);
+        canvas.draw_text(kind_x, y1 + 56, "KIND", COL_MUTED, Face::Mono, 11.0);
+        canvas.draw_text(state_x, y1 + 56, "STATE", COL_MUTED, Face::Mono, 11.0);
+        canvas.draw_text(detail_x, y1 + 56, "DETAILS", COL_MUTED, Face::Mono, 11.0);
         for (i, wk) in status.workloads.iter().take(6).enumerate() {
             let wy = y1 + 80 + (i as i32) * 32;
             let scol = if wk.state == "running" { COL_MOSS } else { COL_BLUE_LIGHT };
-            canvas.draw_text(pad + 18, wy, &wk.name, COL_INK, Face::Mono, 13.0);
-            canvas.draw_text(pad + 178, wy, &wk.kind, COL_TEXT_2, Face::Mono, 12.5);
-            canvas.draw_text(pad + 276, wy, &wk.state, scol, Face::Mono, 12.5);
-            canvas.draw_text(pad + 368, wy, &wk.detail, COL_MUTED, Face::Mono, 12.0);
+            canvas.draw_text_clipped(pad + 18, wy, 122, &wk.name, COL_INK, Face::Mono, 12.5);
+            canvas.draw_text_clipped(kind_x, wy, 82, &wk.kind, COL_TEXT_2, Face::Mono, 12.0);
+            canvas.draw_text_clipped(state_x, wy, 88, &wk.state, scol, Face::Mono, 12.0);
+            canvas.draw_text_clipped(detail_x, wy, detail_w, &wk.detail, COL_MUTED, Face::Mono, 11.5);
         }
     }
 

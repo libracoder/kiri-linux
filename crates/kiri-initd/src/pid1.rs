@@ -93,6 +93,14 @@ mod imp {
     /// Waits for GPT partitions (`KIRI_BOOT` / `KIRI_STATE`) to appear in sysfs across virtio,
     /// NVMe, SATA, USB, or eMMC block devices.
     fn wait_for_disks() -> hw::DiscoveredDisks {
+        // Live ISO install mode: don't stall waiting for a KIRI_STATE partition that doesn't exist yet.
+        if fs::read_to_string("/proc/cmdline")
+            .ok()
+            .is_some_and(|c| crate::installer::cmdline_requests_install(&c))
+        {
+            std::thread::sleep(Duration::from_millis(350));
+            return hw::discover_gpt_partitions();
+        }
         let start = Instant::now();
         let has_modules = Path::new(MODULES_DIR).is_dir();
         loop {
