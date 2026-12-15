@@ -37,6 +37,18 @@ RUN apt-get update \
         pipewire \
         wireplumber \
         pipewire-pulse \
+        pipewire-alsa \
+        libspa-0.2-bluetooth \
+        pavucontrol \
+        gstreamer1.0-plugins-good \
+        gstreamer1.0-plugins-bad \
+        gstreamer1.0-plugins-ugly \
+        gstreamer1.0-libav \
+        gstreamer1.0-pipewire \
+        ffmpeg \
+        amberol \
+        celluloid \
+        mpv \
         sway \
         waybar \
         swaybg \
@@ -232,10 +244,12 @@ pick() {
 PROMPT="kiri menu >"
 CHOICE="$(pick \
     "Apps Launcher (Super+Space)" \
+    "Music & Media (Amberol, Spotify, YouTube Music)" \
     "Switch Theme (11 Built-in Themes)" \
     "Web Apps (GitHub, ChatGPT, Linear...)" \
     "Install Kiri Linux Desktop" \
     "Dev Tools (Neovim, Lazygit, btop)" \
+    "Audio Mixer (pavucontrol)" \
     "Network & Wi-Fi (nmtui)" \
     "Screenshot (Region)" \
     "Lock Screen" \
@@ -244,6 +258,18 @@ CHOICE="$(pick \
 
 case "$CHOICE" in
     "Apps Launcher"*) exec fuzzel ;;
+    "Music & Media"*)
+        PROMPT="media >"
+        M="$(pick "Amberol (Local Music)" "Celluloid (Video Player)" "Spotify Web" "YouTube Music" "SoundCloud" "Audio Mixer (pavucontrol)")"
+        case "$M" in
+            "Amberol"*) exec amberol ;;
+            "Celluloid"*) exec celluloid ;;
+            "Spotify Web") exec kiri-webapp "https://open.spotify.com" ;;
+            "YouTube Music") exec kiri-webapp "https://music.youtube.com" ;;
+            "SoundCloud") exec kiri-webapp "https://soundcloud.com" ;;
+            "Audio Mixer"*) exec pavucontrol ;;
+        esac
+        ;;
     "Switch Theme"*)
         PROMPT="theme >"
         T="$(pick kiri-blue obsidian-amber tokyo-night nord-frost catppuccin-mocha gruvbox-dark everforest-moss rose-pine thinkpad-red kyoto-light monochrome-eink)"
@@ -277,6 +303,7 @@ case "$CHOICE" in
             "Files"*) exec thunar ;;
         esac
         ;;
+    "Audio Mixer"*) exec pavucontrol ;;
     "Network & Wi-Fi"*) exec foot -e nmtui ;;
     "Screenshot"*) exec kiri-screenshot region ;;
     "Lock Screen") exec swaylock -f -c 0f1419 ;;

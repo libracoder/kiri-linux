@@ -41,7 +41,8 @@ exec qemu-system-aarch64 \
     -drive if=pflash,format=raw,readonly=on,file="$FW" \
     -drive if=pflash,format=raw,file="$VARS" \
     -device virtio-gpu-pci,xres=1440,yres=900 \
-    -device qemu-xhci -device usb-kbd -device usb-tablet \
+    -audiodev coreaudio,id=snd0 \
+    -device qemu-xhci -device usb-kbd -device usb-tablet -device usb-audio,audiodev=snd0 \
     -device virtio-net-pci,netdev=net0 \
     -netdev user,id=net0,hostfwd=tcp:127.0.0.1:18081-:8080 \
     -device virtio-scsi-pci \

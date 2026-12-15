@@ -48,6 +48,17 @@ DESKTOP_EXTRA_MODULES = [
     "bochs",
     "vboxvideo",
     "simpledrm",
+    # Audio (load codecs before snd-hda-intel so HDA probing finds them immediately) & Bluetooth
+    "snd-hda-codec-generic",
+    "snd-hda-codec-realtek",
+    "snd-hda-codec-hdmi",
+    "snd-hda-intel",
+    "snd-usb-audio",
+    "snd-ac97-codec",
+    "bluetooth",
+    "btusb",
+    "rfcomm",
+    "bnep",
 ]
 
 
@@ -215,10 +226,18 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
 
-    # Extend signed kernel module list with desktop DRM/input/loop modules.
+    # Extend signed kernel module list with desktop DRM/input/audio/Bluetooth/loop modules.
     for m in DESKTOP_EXTRA_MODULES:
         if m not in iso_mod.ISO_MODULES:
             iso_mod.ISO_MODULES.append(m)
+
+    # Refresh extracted kernel module cache automatically whenever the requested module set changes.
+    mod_sig = ",".join(iso_mod.ISO_MODULES)
+    mod_stamp = cache / "secureboot" / "kernel" / "desktop-modules.stamp"
+    if mod_stamp.parent.is_dir() and (not mod_stamp.is_file() or mod_stamp.read_text().strip() != mod_sig):
+        dep_f = mod_stamp.parent / "modules.dep"
+        if dep_f.exists():
+            dep_f.unlink()
 
     if args.build:
         bins = build_desktop_rust_binaries(bhi, arch.rust_target)
@@ -246,6 +265,8 @@ def main() -> None:
 
     bhi.log(f"fetching Microsoft/Debian UEFI Secure Boot chain for {arch.name} desktop ISO")
     shim_efi, extra_efi, vmlinuz, modules = iso_mod.ensure_secure_boot_chain(bhi, cache, arch)
+    mod_stamp.parent.mkdir(parents=True, exist_ok=True)
+    mod_stamp.write_text(mod_sig + "\n")
     index = iso_mod.fetch_alpine_index(bhi, cache, arch)
     initramfs_gz = iso_mod.build_initramfs_gz(bhi, cache, arch, index, bins["kiri-initd"].read_bytes(), modules)
 

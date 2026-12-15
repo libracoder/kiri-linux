@@ -500,12 +500,15 @@ bindsym $mod+Shift+8 move container to workspace number 8\n\
 bindsym $mod+Shift+9 move container to workspace number 9\n\
 bindsym $mod+Shift+e exit\n\
 \n\
-# Brightness and audio keys\n\
+# Brightness, audio, and media playback keys\n\
 bindsym XF86MonBrightnessUp exec brightnessctl set +10%\n\
 bindsym XF86MonBrightnessDown exec brightnessctl set 10%-\n\
 bindsym XF86AudioRaiseVolume exec wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+\n\
 bindsym XF86AudioLowerVolume exec wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-\n\
 bindsym XF86AudioMute exec wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle\n\
+bindsym XF86AudioPlay exec playerctl play-pause\n\
+bindsym XF86AudioNext exec playerctl next\n\
+bindsym XF86AudioPrev exec playerctl previous\n\
 \n\
 # Floating dialogs and installer window\n\
 for_window [app_id=\"chromium\" title=\"Kiri Linux Desktop Installer\"] floating enable, resize set 1040 680, move position center\n\
