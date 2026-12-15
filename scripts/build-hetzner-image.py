@@ -2096,7 +2096,7 @@ def render_iso_grub_cfg(
         "insmod all_video\n"
         "set gfxmode=1280x720x32,1024x768x32,auto\n"
         "set gfxpayload=keep\n\n"
-        'menuentry "Install Kiri Linux to Disk (Interactive Graphical UI)" --id kiri-install {\n'
+        'menuentry "Install Kiri Linux to Disk (Interactive TUI)" --id kiri-install {\n'
         '    echo "Loading Kiri Linux kernel and initramfs..."\n'
         f"    linux /kiri/slot-a/vmlinuz {base} kiri.slot=a kiri.install=1\n"
         "    initrd /kiri/slot-a/initramfs.cpio.gz\n"
@@ -2104,11 +2104,6 @@ def render_iso_grub_cfg(
         'menuentry "Boot Kiri Linux Live (RAM Mode, No Disk Wipe)" --id kiri-live {\n'
         '    echo "Loading Kiri Linux live system..."\n'
         f"    linux /kiri/slot-a/vmlinuz {base} kiri.slot=a\n"
-        "    initrd /kiri/slot-a/initramfs.cpio.gz\n"
-        "}\n\n"
-        'menuentry "Install Kiri Linux to Disk (Serial / Text TUI)" --id kiri-install-tui {\n'
-        '    echo "Loading Kiri Linux installer (TUI)..."\n'
-        f"    linux /kiri/slot-a/vmlinuz {base} kiri.slot=a kiri.install=1 kiri.install_ui=tui\n"
         "    initrd /kiri/slot-a/initramfs.cpio.gz\n"
         "}\n"
     )

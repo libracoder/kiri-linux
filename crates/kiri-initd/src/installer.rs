@@ -872,7 +872,7 @@ pub fn discover_install_disks() -> Vec<DiskCandidate> {
 ///    (mouse + keyboard).
 /// 3. Falls back automatically to the ANSI `/dev/tty0` TUI on headless/serial consoles.
 #[cfg(target_os = "linux")]
-pub fn run_interactive_installer(dry_run: bool, prefer_tui: bool) -> Result<bool, String> {
+pub fn run_interactive_installer(dry_run: bool, _prefer_tui: bool) -> Result<bool, String> {
     use std::fs::OpenOptions;
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
@@ -916,25 +916,13 @@ pub fn run_interactive_installer(dry_run: bool, prefer_tui: bool) -> Result<bool
         }
     };
 
-    // Start LAN Web Installer on :8080 (best effort, never blocks local monitor UI)
+    // Start LAN Web Installer on :8080 (best effort, never blocks local pure-text TUI)
     let _ = crate::installer_web::spawn_web_installer(
         "0.0.0.0:8080",
         Arc::clone(&shared),
         run_worker.clone(),
         trigger_reboot,
     );
-
-    // Try pure-Rust /dev/fb0 Graphical Installer first (unless kiri.install_ui=tui)
-    if !prefer_tui {
-        if let Some(should_reboot) =
-            crate::installer_gui::try_run_framebuffer_installer(Arc::clone(&shared), run_worker.clone())?
-        {
-            if should_reboot {
-                trigger_reboot();
-            }
-            return Ok(should_reboot);
-        }
-    }
 
     let (mut input, mut output): (Box<dyn Read>, Box<dyn Write>) = if std::process::id() == 1 {
         let tty_r = OpenOptions::new()
@@ -948,38 +936,59 @@ pub fn run_interactive_installer(dry_run: bool, prefer_tui: bool) -> Result<bool
             .or_else(|_| OpenOptions::new().write(true).open("/dev/console"))
             .map_err(|e| format!("open tty for write: {e}"))?;
         set_raw_mode(tty_r.as_raw_fd());
+        // SAFETY: non-blocking read so the pure-text TUI stays live with LAN :8080 updates.
+        unsafe {
+            let flags = libc::fcntl(tty_r.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(tty_r.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
         (Box::new(tty_r), Box::new(tty_w))
     } else {
         set_raw_mode(std::io::stdin().as_raw_fd());
         (Box::new(std::io::stdin()), Box::new(std::io::stdout()))
     };
 
+    let mut last_frame = String::new();
     loop {
         let frame = shared.lock().unwrap().render_screen();
-        let _ = output.write_all(frame.as_bytes());
-        let _ = output.flush();
+        if frame != last_frame {
+            let _ = output.write_all(frame.as_bytes());
+            let _ = output.flush();
+            last_frame = frame;
+        }
 
-        let Some(key) = read_key(&mut *input) else {
-            return Ok(false);
-        };
-        let action = shared.lock().unwrap().handle_key(key);
-        match action {
-            Action::None => {}
-            Action::ExitToLive => return Ok(false),
-            Action::Reboot => {
-                trigger_reboot();
-                return Ok(true);
+        let mut buf = [0u8; 4];
+        match input.read(&mut buf) {
+            Ok(0) => {
+                if std::process::id() != 1 {
+                    return Ok(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
             }
-            Action::StartInstall => {
-                run_worker();
-                // Refresh TUI progress until installation finishes
-                while shared.lock().unwrap().step == InstallStep::Installing {
-                    let f = shared.lock().unwrap().render_screen();
-                    let _ = output.write_all(f.as_bytes());
-                    let _ = output.flush();
-                    std::thread::sleep(std::time::Duration::from_millis(120));
+            Ok(n) => {
+                let key = match (n, buf[0], buf[1], buf[2]) {
+                    (_, b'\r' | b'\n', _, _) => Some(Key::Enter),
+                    (_, b'\t', _, _) => Some(Key::Tab),
+                    (_, 0x7f | 0x08, _, _) => Some(Key::Backspace),
+                    (3, 0x1b, b'[', b'A') => Some(Key::Up),
+                    (3, 0x1b, b'[', b'B') => Some(Key::Down),
+                    (1, 0x1b, _, _) => Some(Key::Esc),
+                    (_, c, _, _) if c.is_ascii_graphic() || c == b' ' => Some(Key::Char(c as char)),
+                    _ => None,
+                };
+                if let Some(k) = key {
+                    let action = shared.lock().unwrap().handle_key(k);
+                    match action {
+                        Action::None => {}
+                        Action::ExitToLive => return Ok(false),
+                        Action::Reboot => {
+                            trigger_reboot();
+                            return Ok(true);
+                        }
+                        Action::StartInstall => run_worker(),
+                    }
                 }
             }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(80)),
         }
     }
 }
@@ -1006,6 +1015,7 @@ fn set_raw_mode(fd: std::os::fd::RawFd) {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 fn read_key(r: &mut dyn std::io::Read) -> Option<Key> {
     let mut b = [0u8; 1];
     if r.read(&mut b).ok()? == 0 {
