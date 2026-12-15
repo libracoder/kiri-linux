@@ -15,6 +15,10 @@ mod fleet;
 mod hw;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod installer;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod installer_gui;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod installer_web;
 mod k3s;
 mod netlink;
 mod oci;
@@ -590,6 +594,7 @@ fn main() {
     let state_dir: Option<PathBuf> = if state_disk_mounted { Some(PathBuf::from("/var/lib/kiri/state")) } else { None };
     let mut launch_install_ui = false;
     let mut install_dry_run = false;
+    let mut render_gui_ppm: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -599,6 +604,11 @@ fn main() {
             "--install-dry-run" => {
                 launch_install_ui = true;
                 install_dry_run = true;
+            }
+            "--render-gui-ppm" => {
+                if let Some(p) = args.next() {
+                    render_gui_ppm = Some(PathBuf::from(p));
+                }
             }
             "--config" => {
                 if let Some(p) = args.next() {
@@ -625,8 +635,19 @@ fn main() {
         }
     }
 
+    if let Some(ppm_path) = render_gui_ppm {
+        let st = installer::InstallerState::new(installer::discover_install_disks(), "192.168.1.42".into());
+        let mut canvas = installer_gui::Canvas::new(1280, 720);
+        installer_gui::render_gui_frame(&mut canvas, &st, Some((720, 260)));
+        if let Err(e) = fs::write(&ppm_path, canvas.to_ppm_bytes()) {
+            eprintln!("failed to write {}: {e}", ppm_path.display());
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if launch_install_ui {
-        if let Err(e) = installer::run_interactive_installer(install_dry_run) {
+        if let Err(e) = installer::run_interactive_installer(install_dry_run, false) {
             eprintln!("kiri-initd installer error: {e}");
             std::process::exit(1);
         }
@@ -636,7 +657,7 @@ fn main() {
     if is_pid1
         && let Ok(cmdline) = fs::read_to_string("/proc/cmdline")
         && installer::cmdline_requests_install(&cmdline)
-        && let Err(e) = installer::run_interactive_installer(false)
+        && let Err(e) = installer::run_interactive_installer(false, installer::cmdline_prefers_tui(&cmdline))
     {
         eprintln!("pid1: boot installer exited with error ({e}); continuing in live RAM mode");
     }

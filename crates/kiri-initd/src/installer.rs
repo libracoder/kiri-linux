@@ -766,6 +766,11 @@ pub fn cmdline_requests_install(cmdline: &str) -> bool {
     })
 }
 
+/// Returns `true` when the kernel cmdline explicitly requests text-only TUI mode (`kiri.install_ui=tui`).
+pub fn cmdline_prefers_tui(cmdline: &str) -> bool {
+    cmdline.split_whitespace().any(|tok| tok == "kiri.install_ui=tui")
+}
+
 /// Discovers local installable block devices on Linux from `/sys/block`.
 #[cfg(target_os = "linux")]
 pub fn discover_install_disks() -> Vec<DiskCandidate> {
@@ -851,18 +856,75 @@ pub fn discover_install_disks() -> Vec<DiskCandidate> {
     ]
 }
 
-/// Runs the interactive `/dev/tty0` (or stdio) installer loop.
+/// Runs the unified boot installer:
+/// 1. Starts the RHEL 10-style LAN Web Installer on `http://0.0.0.0:8080`.
+/// 2. Unless `prefer_tui` is set, launches the pure-Rust `/dev/fb0` Graphical Installer UI
+///    (mouse + keyboard).
+/// 3. Falls back automatically to the ANSI `/dev/tty0` TUI on headless/serial consoles.
 #[cfg(target_os = "linux")]
-pub fn run_interactive_installer(dry_run: bool) -> Result<bool, String> {
+pub fn run_interactive_installer(dry_run: bool, prefer_tui: bool) -> Result<bool, String> {
     use std::fs::OpenOptions;
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
+    use std::sync::{Arc, Mutex};
 
     let disks = discover_install_disks();
     let live_ip = crate::console::detect_primary_ipv4()
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "offline".to_string());
-    let mut state = InstallerState::new(disks, live_ip);
+    let shared = Arc::new(Mutex::new(InstallerState::new(disks, live_ip.clone())));
+
+    let run_worker = {
+        let st_ref = Arc::clone(&shared);
+        move || {
+            let st_bg = Arc::clone(&st_ref);
+            std::thread::spawn(move || {
+                let res = if dry_run {
+                    simulate_install_shared(&st_bg)
+                } else {
+                    execute_disk_install_shared(&st_bg)
+                };
+                let mut st = st_bg.lock().unwrap();
+                if let Err(e) = res {
+                    st.error = Some(e);
+                    st.step = InstallStep::Review;
+                } else {
+                    st.progress_pct = 100;
+                    st.step = InstallStep::Done;
+                }
+            });
+        }
+    };
+
+    let trigger_reboot = move || {
+        if std::process::id() == 1 && !dry_run {
+            // SAFETY: PID 1 sync + clean reboot syscall after flushing disks.
+            unsafe {
+                libc::sync();
+                libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+            }
+        }
+    };
+
+    // Start LAN Web Installer on :8080 (best effort, never blocks local monitor UI)
+    let _ = crate::installer_web::spawn_web_installer(
+        "0.0.0.0:8080",
+        Arc::clone(&shared),
+        run_worker.clone(),
+        trigger_reboot,
+    );
+
+    // Try pure-Rust /dev/fb0 Graphical Installer first (unless kiri.install_ui=tui)
+    if !prefer_tui {
+        if let Some(should_reboot) =
+            crate::installer_gui::try_run_framebuffer_installer(Arc::clone(&shared), run_worker.clone())?
+        {
+            if should_reboot {
+                trigger_reboot();
+            }
+            return Ok(should_reboot);
+        }
+    }
 
     let (mut input, mut output): (Box<dyn Read>, Box<dyn Write>) = if std::process::id() == 1 {
         let tty_r = OpenOptions::new()
@@ -883,38 +945,29 @@ pub fn run_interactive_installer(dry_run: bool) -> Result<bool, String> {
     };
 
     loop {
-        let frame = state.render_screen();
+        let frame = shared.lock().unwrap().render_screen();
         let _ = output.write_all(frame.as_bytes());
         let _ = output.flush();
 
         let Some(key) = read_key(&mut *input) else {
             return Ok(false);
         };
-        match state.handle_key(key) {
+        let action = shared.lock().unwrap().handle_key(key);
+        match action {
             Action::None => {}
             Action::ExitToLive => return Ok(false),
             Action::Reboot => {
-                if std::process::id() == 1 && !dry_run {
-                    // SAFETY: PID 1 sync + clean reboot syscall after flushing disks.
-                    unsafe {
-                        libc::sync();
-                        libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
-                    }
-                }
+                trigger_reboot();
                 return Ok(true);
             }
             Action::StartInstall => {
-                let res = if dry_run {
-                    simulate_install(&mut state, &mut *output)
-                } else {
-                    execute_disk_install(&mut state, &mut *output)
-                };
-                if let Err(e) = res {
-                    state.error = Some(e);
-                    state.step = InstallStep::Review;
-                } else {
-                    state.progress_pct = 100;
-                    state.step = InstallStep::Done;
+                run_worker();
+                // Refresh TUI progress until installation finishes
+                while shared.lock().unwrap().step == InstallStep::Installing {
+                    let f = shared.lock().unwrap().render_screen();
+                    let _ = output.write_all(f.as_bytes());
+                    let _ = output.flush();
+                    std::thread::sleep(std::time::Duration::from_millis(120));
                 }
             }
         }
@@ -922,7 +975,7 @@ pub fn run_interactive_installer(dry_run: bool) -> Result<bool, String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn run_interactive_installer(_dry_run: bool) -> Result<bool, String> {
+pub fn run_interactive_installer(_dry_run: bool, _prefer_tui: bool) -> Result<bool, String> {
     let state = InstallerState::new(discover_install_disks(), "127.0.0.1".to_string());
     print!("{}", state.render_screen());
     Ok(false)
@@ -971,33 +1024,43 @@ fn read_key(r: &mut dyn std::io::Read) -> Option<Key> {
 }
 
 #[cfg(target_os = "linux")]
-fn push_progress(state: &mut InstallerState, out: &mut dyn std::io::Write, pct: u8, msg: &str) {
-    state.progress_pct = pct;
-    state.logs.push(msg.to_string());
-    let _ = out.write_all(state.render_screen().as_bytes());
-    let _ = out.flush();
+fn push_progress_shared(shared: &std::sync::Mutex<InstallerState>, pct: u8, msg: &str) {
+    let mut st = shared.lock().unwrap();
+    st.progress_pct = pct;
+    st.logs.push(msg.to_string());
 }
 
 #[cfg(target_os = "linux")]
-fn simulate_install(state: &mut InstallerState, out: &mut dyn std::io::Write) -> Result<(), String> {
-    let dev = state.current_disk().map(|d| d.dev.clone()).unwrap_or_default();
-    push_progress(state, out, 25, &format!("[dry-run] Built Kiri 4-partition GPT for {dev}"));
-    push_progress(state, out, 60, "[dry-run] Validated node.toml and A/B grub.cfg");
-    push_progress(state, out, 100, "[dry-run] Simulation complete (no disk modified)");
+fn simulate_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Result<(), String> {
+    let dev = shared
+        .lock()
+        .unwrap()
+        .current_disk()
+        .map(|d| d.dev.clone())
+        .unwrap_or_default();
+    push_progress_shared(shared, 25, &format!("[dry-run] Built Kiri 4-partition GPT for {dev}"));
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    push_progress_shared(shared, 60, "[dry-run] Validated node.toml and A/B grub.cfg");
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    push_progress_shared(shared, 100, "[dry-run] Simulation complete (no disk modified)");
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn execute_disk_install(state: &mut InstallerState, out: &mut dyn std::io::Write) -> Result<(), String> {
+fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Result<(), String> {
     use std::fs::OpenOptions;
     use std::io::{Seek, SeekFrom, Write};
     use std::os::fd::AsRawFd;
     use std::process::Command;
 
-    let disk = state
-        .current_disk()
-        .cloned()
-        .ok_or_else(|| "no target disk selected".to_string())?;
+    let (disk, grub_cfg, node_toml) = {
+        let st = shared.lock().unwrap();
+        let disk = st
+            .current_disk()
+            .cloned()
+            .ok_or_else(|| "no target disk selected".to_string())?;
+        (disk, st.render_installed_grub_cfg(), st.render_node_toml())
+    };
     let mut guid = [0x4bu8; 16];
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1006,7 +1069,7 @@ fn execute_disk_install(state: &mut InstallerState, out: &mut dyn std::io::Write
         .to_le_bytes();
     guid.copy_from_slice(&now);
 
-    push_progress(state, out, 15, &format!("[gpt] Writing Protective MBR + GPT to {}", disk.dev));
+    push_progress_shared(shared, 15, &format!("[gpt] Writing Protective MBR + GPT to {}", disk.dev));
     let layout = build_kiri_gpt(disk.size_bytes, guid)?;
     {
         let mut f = OpenOptions::new()
@@ -1033,7 +1096,7 @@ fn execute_disk_install(state: &mut InstallerState, out: &mut dyn std::io::Write
     let p_boot = partition_path(&disk.dev, 1);
     let p_state = partition_path(&disk.dev, 4);
 
-    push_progress(state, out, 40, &format!("[mkfs] Formatting {p_boot} (FAT32 KIRI_BOOT)"));
+    push_progress_shared(shared, 40, &format!("[mkfs] Formatting {p_boot} (FAT32 KIRI_BOOT)"));
     let st = Command::new("/sbin/mkfs.fat")
         .args(["-F", "32", "-n", "KIRI_BOOT", &p_boot])
         .status()
@@ -1043,7 +1106,7 @@ fn execute_disk_install(state: &mut InstallerState, out: &mut dyn std::io::Write
         return Err(format!("mkfs.fat exited with {st}"));
     }
 
-    push_progress(state, out, 60, &format!("[mkfs] Formatting {p_state} (ext4 KIRI_STATE)"));
+    push_progress_shared(shared, 60, &format!("[mkfs] Formatting {p_state} (ext4 KIRI_STATE)"));
     let st2 = Command::new("/sbin/mkfs.ext4")
         .args(["-q", "-F", "-L", "KIRI_STATE", &p_state])
         .status()
@@ -1053,7 +1116,7 @@ fn execute_disk_install(state: &mut InstallerState, out: &mut dyn std::io::Write
         return Err(format!("mkfs.ext4 exited with {st2}"));
     }
 
-    push_progress(state, out, 80, "[cfg] Writing grub.cfg, boot.json, and KIRI_STATE/state/node.toml");
+    push_progress_shared(shared, 80, "[cfg] Writing grub.cfg, boot.json, and KIRI_STATE/state/node.toml");
     let mnt_boot = "/tmp/kiri-inst-boot";
     let mnt_state = "/tmp/kiri-inst-state";
     let _ = std::fs::create_dir_all(mnt_boot);
@@ -1080,12 +1143,10 @@ fn execute_disk_install(state: &mut InstallerState, out: &mut dyn std::io::Write
         }
     }
 
-    let grub_cfg = state.render_installed_grub_cfg();
     std::fs::write(format!("{mnt_boot}/boot/grub/grub.cfg"), &grub_cfg)
         .map_err(|e| format!("write grub.cfg: {e}"))?;
     std::fs::write(format!("{mnt_boot}/EFI/BOOT/grub.cfg"), &grub_cfg)
         .map_err(|e| format!("write EFI grub.cfg: {e}"))?;
-    let node_toml = state.render_node_toml();
     std::fs::write(format!("{mnt_state}/state/node.toml"), &node_toml)
         .map_err(|e| format!("write node.toml: {e}"))?;
 
@@ -1095,7 +1156,7 @@ fn execute_disk_install(state: &mut InstallerState, out: &mut dyn std::io::Write
     unsafe {
         libc::sync();
     }
-    push_progress(state, out, 100, "[done] Install complete! Ready to reboot.");
+    push_progress_shared(shared, 100, "[done] Install complete! Ready to reboot.");
     Ok(())
 }
 

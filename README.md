@@ -74,7 +74,16 @@ curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/sda \
 
 Or boot `kiri-linux-v0.2.0-beta.3-x86_64.iso` on any machine and pick **Install Kiri Linux to Disk (Interactive UI)** in GRUB (`kiri.install=1`).
 
-### 3. Deploy a 3-Node HA Cluster with Kiri Fleet
+### 3. Network Boot Any PC on Your LAN (PXE / iPXE / UEFI HTTP)
+
+```sh
+# Start Kiri Fleet with built-in ProxyDHCP (UDP 67/4011) + TFTP (UDP 69) + HTTP iPXE (:8080)
+kiri-fleetd --netboot --releases-dir ./releases
+```
+
+Plug in any PC or server on Ethernet and select Network Boot (`F12` / PXE / UEFI HTTP). It pulls `vmlinuz` + `initramfs` (`89.4 MiB`) over HTTP and boots straight into either the **Graphical Framebuffer Installer UI** (`/dev/fb0` + mouse/keyboard + LAN `http://<ip>:8080` Web UI) or **Diskless RAM Fleet Mode** with zero USB sticks.
+
+### 4. Deploy a 3-Node HA Cluster with Kiri Fleet
 
 ```sh
 # Start the Fleet Controller (prints CA fingerprint, admin token, and web console URL)
