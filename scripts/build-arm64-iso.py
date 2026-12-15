@@ -187,6 +187,175 @@ def fetch_arm64_apk(bhi, cache: Path, index: dict, pkg_name: str) -> Path:
     return bhi.fetch(url, cache / "alpine" / rec.filename)
 
 
+def _parse_deb_stanzas(bhi, cache: Path) -> dict[str, dict[str, str]]:
+    pkgs_gz = bhi.fetch(DEBIAN_ARM64_PACKAGES, cache / "grub" / "Packages-arm64.gz")
+    pkgs_txt = gzip.decompress(pkgs_gz.read_bytes()).decode("utf-8", errors="replace")
+    out: dict[str, dict[str, str]] = {}
+    for stanza in pkgs_txt.split("\n\n"):
+        fields: dict[str, str] = {}
+        for line in stanza.splitlines():
+            if ":" in line and not line[0].isspace():
+                k, v = line.split(":", 1)
+                fields[k.strip()] = v.strip()
+        if "Package" in fields:
+            out[fields["Package"]] = fields
+    return out
+
+
+def _fetch_deb(bhi, cache: Path, pkgs: dict[str, dict[str, str]], pkg_name: str, sub: str = "secureboot") -> Path:
+    st = pkgs.get(pkg_name)
+    if not st or "Filename" not in st:
+        raise bhi.BuildError(f"Debian arm64 package {pkg_name!r} not found in Packages-arm64.gz")
+    dest = cache / sub / Path(st["Filename"]).name
+    return bhi.fetch(DEBIAN_MIRROR_BASE + st["Filename"], dest, expected_sha256=st.get("SHA256"))
+
+
+def _extract_deb_files(bhi, deb_path: Path, predicate) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    for name, payload in bhi.parse_ar_members(deb_path.read_bytes()):
+        if not name.startswith("data.tar"):
+            continue
+        if name.endswith(".xz"):
+            tar_raw = lzma.decompress(payload)
+        elif name.endswith(".gz"):
+            tar_raw = gzip.decompress(payload)
+        else:
+            tar_raw = payload
+        with tarfile.open(fileobj=io.BytesIO(tar_raw), mode="r:") as tar:
+            for info in tar.getmembers():
+                norm = bhi.normalize_member(info.name)
+                if info.isfile() and predicate(norm):
+                    f = tar.extractfile(info)
+                    if f is not None:
+                        out[norm] = f.read()
+    return out
+
+
+def ensure_arm64_secure_boot_chain(bhi, cache: Path) -> tuple[bytes, dict[str, bytes], bytes, list[tuple[str, bytes]]]:
+    """Fetches Microsoft-signed shim + Debian-signed GRUB + Debian-signed arm64 kernel & signed .ko modules."""
+    sb_dir = cache / "secureboot"
+    sb_dir.mkdir(parents=True, exist_ok=True)
+    shim_p = sb_dir / "BOOTAA64.EFI"
+    grub_p = sb_dir / "grubaa64.efi"
+    mm_p = sb_dir / "mmaa64.efi"
+    kdir = sb_dir / "kernel"
+    ko_dir = kdir / "ko"
+    vmlinuz_p = kdir / "vmlinuz"
+    dep_p = kdir / "modules.dep"
+    builtin_p = kdir / "modules.builtin"
+    ver_p = kdir / "version"
+
+    pkgs = None
+    if not (shim_p.is_file() and grub_p.is_file() and mm_p.is_file()):
+        pkgs = _parse_deb_stanzas(bhi, cache)
+        shim_deb = _fetch_deb(bhi, cache, pkgs, "shim-signed")
+        grub_deb = _fetch_deb(bhi, cache, pkgs, "grub-efi-arm64-signed")
+        mm_deb = _fetch_deb(bhi, cache, pkgs, "shim-helpers-arm64-signed")
+
+        shim_files = _extract_deb_files(bhi, shim_deb, lambda n: n.endswith("shimaa64.efi.signed"))
+        grub_files = _extract_deb_files(bhi, grub_deb, lambda n: n.endswith("grubaa64.efi.signed"))
+        mm_files = _extract_deb_files(bhi, mm_deb, lambda n: n.endswith("mmaa64.efi.signed"))
+        if not shim_files or not grub_files or not mm_files:
+            raise bhi.BuildError("missing signed shim/grub/mm binaries in Debian Secure Boot packages")
+        shim_p.write_bytes(next(iter(shim_files.values())))
+        grub_p.write_bytes(next(iter(grub_files.values())))
+        mm_p.write_bytes(next(iter(mm_files.values())))
+        bhi.log(
+            f"Secure Boot EFI chain cached: shim ({shim_p.stat().st_size:,} B) + "
+            f"grubaa64 ({grub_p.stat().st_size:,} B) + mmaa64 ({mm_p.stat().st_size:,} B)"
+        )
+
+    if not (vmlinuz_p.is_file() and dep_p.is_file() and builtin_p.is_file()):
+        if pkgs is None:
+            pkgs = _parse_deb_stanzas(bhi, cache)
+        meta = pkgs.get("linux-image-arm64")
+        if not meta or "Depends" not in meta:
+            raise bhi.BuildError("linux-image-arm64 missing from Debian arm64 Packages.gz")
+        concrete = meta["Depends"].split(",")[0].split("(")[0].strip()
+        bhi.log(f"fetching Debian Secure Boot signed kernel package {concrete}")
+        kdeb = _fetch_deb(bhi, cache, pkgs, concrete)
+        kdir.mkdir(parents=True, exist_ok=True)
+        ko_dir.mkdir(parents=True, exist_ok=True)
+
+        # Single streaming pass over data.tar.xz: read vmlinuz, modules.builtin, and all .ko blobs
+        # so we can derive exact dependencies from ELF `.modinfo` (`depends=a,b`) without depmod.
+        vmlinuz_bytes = None
+        builtin_bytes = b""
+        all_ko: dict[str, tuple[str, bytes]] = {}
+        for name, payload in bhi.parse_ar_members(kdeb.read_bytes()):
+            if not name.startswith("data.tar"):
+                continue
+            tar_raw = lzma.decompress(payload) if name.endswith(".xz") else (gzip.decompress(payload) if name.endswith(".gz") else payload)
+            with tarfile.open(fileobj=io.BytesIO(tar_raw), mode="r:") as tar:
+                for info in tar.getmembers():
+                    if not info.isfile():
+                        continue
+                    norm = bhi.normalize_member(info.name)
+                    if norm.startswith("boot/vmlinuz-"):
+                        f = tar.extractfile(info)
+                        if f is not None:
+                            vmlinuz_bytes = f.read()
+                    elif norm.endswith("/modules.builtin"):
+                        f = tar.extractfile(info)
+                        if f is not None:
+                            builtin_bytes = f.read()
+                    elif (norm.startswith("lib/modules/") or norm.startswith("usr/lib/modules/")) and norm.endswith(".ko"):
+                        f = tar.extractfile(info)
+                        if f is not None:
+                            key = bhi.module_key(norm)
+                            all_ko[key] = (Path(norm).name, f.read())
+        if not vmlinuz_bytes:
+            raise bhi.BuildError(f"{concrete} missing boot/vmlinuz-*")
+
+        import re as _re
+        builtin = {bhi.module_key(l.strip()) for l in builtin_bytes.decode("utf-8", errors="replace").splitlines() if l.strip()}
+        dep_lines: list[str] = []
+        queue = [bhi.module_key(m) for m in ARM64_MODULES]
+        visited: set[str] = set()
+        while queue:
+            k = queue.pop(0)
+            if k in visited or k in builtin or k not in all_ko:
+                continue
+            visited.add(k)
+            fname, raw = all_ko[k]
+            (ko_dir / fname).write_bytes(raw)
+            m = _re.search(rb"\x00depends=([^\x00]*)\x00", raw)
+            dep_keys: list[str] = []
+            if m and m.group(1):
+                for d in m.group(1).decode("ascii", errors="ignore").split(","):
+                    dk = bhi.module_key(d.strip())
+                    if dk and dk in all_ko:
+                        dep_keys.append(all_ko[dk][0])
+                        if dk not in visited:
+                            queue.append(dk)
+            dep_lines.append(f"{fname}: {' '.join(dep_keys)}")
+
+        vmlinuz_p.write_bytes(vmlinuz_bytes)
+        builtin_p.write_bytes(builtin_bytes)
+        dep_p.write_text("\n".join(dep_lines) + "\n")
+        ver_p.write_text(concrete + "\n")
+    else:
+        concrete = ver_p.read_text().strip() if ver_p.is_file() else "linux-image-arm64"
+
+    files, deps = bhi.parse_modules_dep(dep_p.read_text())
+    builtin = {bhi.module_key(l.strip()) for l in builtin_p.read_text().splitlines() if l.strip()}
+    order, missing, built_in = bhi.resolve_modules(ARM64_MODULES, files, deps, builtin)
+    modules = [(files[k], (ko_dir / files[k]).read_bytes()) for k in order if (ko_dir / files[k]).is_file()]
+    bhi.log(
+        f"Secure Boot kernel ({concrete}): {len(modules)} signed .ko modules resolved, "
+        f"{len(built_in)} built-in, skipped={missing}"
+    )
+    return (
+        shim_p.read_bytes(),
+        {
+            "EFI/BOOT/grubaa64.efi": grub_p.read_bytes(),
+            "EFI/BOOT/mmaa64.efi": mm_p.read_bytes(),
+        },
+        vmlinuz_p.read_bytes(),
+        modules,
+    )
+
+
 def ensure_arm64_grub_efi(bhi, cache: Path) -> bytes:
     efi_dest = cache / "grub" / "BOOTAA64.EFI"
     if efi_dest.is_file() and efi_dest.stat().st_size > 0:
@@ -419,6 +588,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE)
     parser.add_argument("--build", action="store_true", help="Compile kiri-initd for aarch64-unknown-linux-musl")
+    parser.add_argument("--no-secure-boot", action="store_true", help="Use unsigned Alpine kernel + GRUB instead of Microsoft/Debian Secure Boot chain")
     parser.add_argument("--cmdline-extra", default="")
     args = parser.parse_args()
 
@@ -431,24 +601,30 @@ def main() -> int:
 
     initd_path = build_arm64_initd(bhi, args.build)
     index = fetch_arm64_alpine_index(bhi, cache_dir)
-    vmlinuz, modules = load_arm64_kernel(bhi, cache_dir, index)
-    grub_efi = ensure_arm64_grub_efi(bhi, cache_dir)
+    if args.no_secure_boot:
+        vmlinuz, modules = load_arm64_kernel(bhi, cache_dir, index)
+        boot_efi = ensure_arm64_grub_efi(bhi, cache_dir)
+        extra_efi: dict[str, bytes] | None = None
+    else:
+        boot_efi, extra_efi, vmlinuz, modules = ensure_arm64_secure_boot_chain(bhi, cache_dir)
     initramfs_gz = build_arm64_initramfs_gz(bhi, cache_dir, index, initd_path.read_bytes(), modules)
 
     iso_path = bhi.build_iso_image(
         out_dir=out_dir,
         cmdline_extra=args.cmdline_extra,
-        grub_efi=grub_efi,
+        grub_efi=boot_efi,
         vmlinuz=vmlinuz,
         initramfs_gz=initramfs_gz,
         efi_name="BOOTAA64.EFI",
         iso_name="kiri-linux-aarch64.iso",
         base_cmdline="rdinit=/init console=ttyAMA0,115200 console=tty0 net.ifnames=0",
         arm64=True,
+        extra_efi_files=extra_efi,
     )
     dt = time.time() - t0
+    mode = "unsigned" if args.no_secure_boot else "UEFI Secure Boot (shim + signed GRUB + signed kernel)"
     bhi.log(
-        f"Built Apple Silicon / ARM64 UEFI ISO in {dt:.1f}s: {iso_path} "
+        f"Built Apple Silicon / ARM64 {mode} ISO in {dt:.1f}s: {iso_path} "
         f"({iso_path.stat().st_size:,} B, sha256={bhi.sha256_file(iso_path)})"
     )
     return 0

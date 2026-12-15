@@ -1063,6 +1063,12 @@ fn main() {
         let hud_ref = Arc::clone(&fleet_hud);
         let modal_ref = Arc::clone(&dcui_modal);
         std::thread::spawn(move || {
+            {
+                let status = sup.lock().unwrap().status();
+                let fl_snapshot = hud_ref.lock().unwrap().clone();
+                let modal_snapshot = modal_ref.lock().unwrap().clone();
+                console::draw_tty0_with_modal(&status, fl_snapshot.as_ref(), &modal_snapshot);
+            }
             pid1::sync_clock_sntp();
             let (k8s_spec, k8s_store, exec) = {
                 let mut guard = sup.lock().unwrap();

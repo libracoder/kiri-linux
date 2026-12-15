@@ -2300,6 +2300,7 @@ def build_iso_image(
     iso_name: str = "kiri-linux-x86_64.iso",
     base_cmdline: str = DEFAULT_BASE_CMDLINE,
     arm64: bool = False,
+    extra_efi_files: dict[str, bytes] | None = None,
 ) -> Path:
     """Builds a pure-Python UEFI bootable El Torito ISO 9660 + Rock Ridge image (no xorriso required)."""
     ISO_BLK = 2048
@@ -2313,14 +2314,16 @@ def build_iso_image(
         "configfile /boot/grub/grub.cfg\n"
     ).encode("utf-8")
 
-    efiboot_img = _build_fat16_efi_img(
-        {
-            f"EFI/BOOT/{efi_name}": grub_efi,
-            "EFI/BOOT/grub.cfg": efi_forward_cfg,
-            "EFI/debian/grub.cfg": efi_forward_cfg,
-        },
-        size_mib=8,
-    )
+    efi_map: dict[str, bytes] = {
+        f"EFI/BOOT/{efi_name}": grub_efi,
+        "EFI/BOOT/grub.cfg": efi_forward_cfg,
+        "EFI/debian/grub.cfg": efi_forward_cfg,
+    }
+    if extra_efi_files:
+        for rel, data in extra_efi_files.items():
+            efi_map[rel] = data
+
+    efiboot_img = _build_fat16_efi_img(efi_map, size_mib=8)
 
     iso_files: dict[str, bytes] = {
         "boot/grub/grub.cfg": iso_grub_cfg,
@@ -2332,6 +2335,9 @@ def build_iso_image(
         "kiri/slot-a/initramfs.cpio.gz": initramfs_gz,
         "efiboot.img": efiboot_img,
     }
+    if extra_efi_files:
+        for rel, data in extra_efi_files.items():
+            iso_files[rel] = data
 
     # Build directory tree
     class _Node:

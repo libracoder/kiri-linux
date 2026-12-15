@@ -1214,6 +1214,16 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
     if !copied_x64 && !copied_aa64 {
         return Err(format!("could not copy UEFI bootloader from live boot media ({src_root})"));
     }
+    // Copy Secure Boot companion binaries (signed GRUB + MokManager loaded by shim) when present.
+    for companion in ["grubx64.efi", "mmx64.efi", "grubaa64.efi", "mmaa64.efi"] {
+        let up = companion.to_ascii_uppercase();
+        let srcs = [
+            format!("{src_root}/EFI/BOOT/{companion}"),
+            format!("{src_root}/EFI/BOOT/{up}"),
+            format!("{src_root}/efi/boot/{companion}"),
+        ];
+        let _ = copy_first(&srcs, &format!("{mnt_boot}/EFI/BOOT/{companion}"));
+    }
 
     let forward_cfg = "search --no-floppy --set=root --file /boot/grub/grub.cfg\nconfigfile /boot/grub/grub.cfg\n";
     std::fs::write(format!("{mnt_boot}/boot/grub/grub.cfg"), &grub_cfg)
