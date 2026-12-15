@@ -505,6 +505,29 @@ pub fn detect_primary_ipv4() -> Option<Ipv4Addr> {
         .and_then(|s| parse_primary_ipv4_from_fib_trie(&s))
 }
 
+/// Redirects PID 1 `stderr` into `/run/kiri/initd.log` once the pure-text DCUI owns `/dev/tty0`,
+/// preventing background `fleet:` / supervisor `eprintln!` messages from scrolling underneath the HUD.
+#[cfg(target_os = "linux")]
+fn quiet_tty0_stderr() {
+    use std::os::fd::AsRawFd;
+    use std::sync::Once;
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = std::fs::create_dir_all("/run/kiri");
+        if let Ok(log) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/run/kiri/initd.log")
+        {
+            // SAFETY: dup2 onto STDERR_FILENO (2) with a valid open file descriptor.
+            unsafe {
+                libc::dup2(log.as_raw_fd(), 2);
+            }
+        }
+    });
+}
+
 /// Renders the live pure-text ANSI DCUI HUD directly to `/dev/tty0`.
 #[cfg(target_os = "linux")]
 pub fn draw_tty0_with_modal(status: &NodeStatus, fleet: Option<&FleetHudState>, modal: &DcuiModal) {
@@ -514,6 +537,7 @@ pub fn draw_tty0_with_modal(status: &NodeStatus, fleet: Option<&FleetHudState>, 
     let ip = detect_primary_ipv4();
     let hud = render_hud_with_modal(status, ip, fleet, modal);
     if let Ok(mut tty) = OpenOptions::new().write(true).open(TTY_PATH) {
+        quiet_tty0_stderr();
         let _ = tty.write_all(hud.as_bytes());
         let _ = tty.flush();
     }
