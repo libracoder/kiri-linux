@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/site.css?v=4">
+  <link rel="stylesheet" href="/site.css?v=8">
   <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
 </head>
 <body>
@@ -21,7 +21,7 @@
       <a class="brand" href="/" aria-label="Kiri Linux home">
         <svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg>
         <span>Kiri Linux</span>
-        <span class="ver">v0.2.0-beta.3</span>
+        <span class="ver">v0.2.0-beta.4</span>
       </a>
 
       <nav class="menu" aria-label="Main">
@@ -159,14 +159,13 @@ T+79.6s  : <span class="g">800 / 800 Running (0 failed)</span></pre>
         <div>
           <p class="eyebrow"><b>Footprint</b></p>
           <h2 class="d2">Small static Rust binaries and compact OS images.</h2>
-          <p class="lead" style="margin-top:12px">Exact published sizes from GitHub Release <code>v0.2.0-beta.3</code>. The complete all-in-one A/B OS upgrade bundle (Linux kernel, <code>zstd -19</code> initramfs, Kiri CRI, all 6 CNI plugins, <code>mkfs.vfat</code>/<code>mkfs.ext4</code>, and <code>k3s</code>, zero features removed) is <code>89.4 MiB</code>.</p>
+          <p class="lead" style="margin-top:12px">Exact published sizes from GitHub Release <code>v0.2.0-beta.4</code> (plus the all-in-one A/B OS upgrade bundle built with <code>zstd -19</code> initramfs, Kiri CRI, CNI plugins, and <code>k3s</code>).</p>
           <div class="bars" style="margin-top:20px">
-            <div class="bar-row"><span><code>kiri-fleetd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:1.5%"></div></div><span class="bar-val">1.4 MiB</span></div>
-            <div class="bar-row"><span><code>kirictl</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:1.8%"></div></div><span class="bar-val">1.5 MiB</span></div>
-            <div class="bar-row"><span><code>kiri-initd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:2.5%"></div></div><span class="bar-val">2.1 MiB</span></div>
-            <div class="bar-row"><span>A/B OS upgrade bundle</span><div class="bar-track"><div class="bar-fill" style="width:36.9%"></div></div><span class="bar-val">89.4 MiB</span></div>
-            <div class="bar-row"><span>Hybrid BIOS+UEFI ISO</span><div class="bar-track"><div class="bar-fill" style="width:43.1%"></div></div><span class="bar-val">104.5 MiB</span></div>
-            <div class="bar-row"><span>Cloud raw GPT (.raw.gz)</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-val">242.2 MiB</span></div>
+            <div class="bar-row"><span><code>kirictl</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:2.8%"></div></div><span class="bar-val">1.4 - 1.6 MiB</span></div>
+            <div class="bar-row"><span><code>kiri-initd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:4.2%"></div></div><span class="bar-val">2.2 - 2.4 MiB</span></div>
+            <div class="bar-row"><span><code>kiri-fleetd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:5.2%"></div></div><span class="bar-val">2.5 - 2.9 MiB</span></div>
+            <div class="bar-row"><span>x86_64 UEFI Secure Boot ISO</span><div class="bar-track"><div class="bar-fill" style="width:58.4%"></div></div><span class="bar-val">32.2 MiB</span></div>
+            <div class="bar-row"><span>aarch64 UEFI Secure Boot ISO</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-val">55.2 MiB</span></div>
           </div>
         </div>
 
@@ -207,6 +206,6 @@ T+79.6s  : <span class="g">800 / 800 Running (0 failed)</span></pre>
   </footer>
 
   <script src="/art.js?v=5" defer></script>
-  <script src="/site.js?v=5" defer></script>
+  <script src="/site.js?v=8" defer></script>
 </body>
 </html>

@@ -82,7 +82,7 @@
       badge: "Zero QEMU",
       short: "macOS & Linux via Kiri Runtime or Docker",
       note: "<strong>Zero QEMU on macOS &amp; Linux:</strong> runs container nodes on Kiri Runtime, Docker, OrbStack, or Podman (~5s cached).",
-      foot: "Multi-arch ghcr.io/libracoder/kiri-linux:v0.2.0-beta.3 (arm64 + amd64) · macOS & Linux",
+      foot: "Multi-arch ghcr.io/libracoder/kiri-linux:v0.2.0-beta.4 (arm64 + amd64) · macOS & Linux",
       copyLabel: "Copy create command",
       copy: "kirictl cluster create demo --nodes 2 --runtime kiri",
       code: "<span class=\"c\"># 1. Install kirictl (macOS Homebrew, or curl -fsSL https://os.runkiri.com/install.sh | sh)</span>\n<span class=\"p\">$</span> brew install libracoder/kiri/kirictl\n\n<span class=\"c\"># 2. Boot a 2-node Kiri Linux + Kubernetes cluster on Kiri CRI</span>\n<span class=\"p\">$</span> kirictl cluster create demo --nodes 2 --runtime kiri\n\n<span class=\"c\"># 3. Inspect over mTLS (scale later with `kirictl cluster join demo`, delete with `destroy`)</span>\n<span class=\"p\">$</span> kirictl status -c demo"
@@ -132,8 +132,8 @@
       note: "<strong>Physical servers (USB / IPMI):</strong> write the <code>104.5 MiB</code> hybrid BIOS+UEFI ISO or flash NVMe from Rescue Mode.",
       foot: "Hybrid BIOS + UEFI x86_64 ISO (104.5 MiB) · mkfs.vfat + mkfs.ext4 bundled · zero private keys",
       copyLabel: "Copy ISO download",
-      copy: "curl -fsSL https://os.runkiri.com/install.sh | sh -s -- iso --version v0.2.0-beta.3",
-      code: "<span class=\"c\"># 1. Download and SHA-256 verify the v0.2.0-beta.3 hybrid BIOS+UEFI ISO (104.5 MiB)</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh -s -- iso --version v0.2.0-beta.3\n\n<span class=\"c\"># 2. Write to USB on Linux (on macOS use bs=4m without conv=fsync)</span>\n<span class=\"p\">$</span> sudo dd if=kiri-linux-v0.2.0-beta.3-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync\n\n<span class=\"c\"># 3. Or from any live Linux / Rescue shell, flash NVMe directly with Fleet enrollment</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/nvme0n1 \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_..."
+      copy: "curl -fsSL https://os.runkiri.com/install.sh | sh -s -- iso --version v0.2.0-beta.4",
+      code: "<span class=\"c\"># 1. Download and SHA-256 verify the v0.2.0-beta.4 UEFI Secure Boot ISO (x86_64 33.8 MiB / arm64 57.9 MiB)</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh -s -- iso --version v0.2.0-beta.4\n\n<span class=\"c\"># 2. Write to USB on Linux (on macOS use bs=4m without conv=fsync)</span>\n<span class=\"p\">$</span> sudo dd if=kiri-linux-v0.2.0-beta.4-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync\n\n<span class=\"c\"># 3. Or from any live Linux / Rescue shell, flash NVMe directly with Fleet enrollment</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/nvme0n1 \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_..."
     },
     {
       id: "vm",
@@ -144,8 +144,8 @@
       note: "<strong>Hypervisors &amp; homelabs:</strong> boot the <code>242.2 MiB</code> raw GPT image or hybrid ISO on SeaBIOS or OVMF UEFI.",
       foot: "Works with SeaBIOS and OVMF UEFI · VirtIO SCSI, block, and net modules built in",
       copyLabel: "Copy cloud image command",
-      copy: "curl -fsSL https://os.runkiri.com/install.sh | sh -s -- cloud --version v0.2.0-beta.3",
-      code: "<span class=\"c\"># Download and SHA-256 verify the v0.2.0-beta.3 raw GPT image (242.2 MiB)</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh -s -- cloud --version v0.2.0-beta.3\n<span class=\"p\">$</span> gunzip kiri-linux-v0.2.0-beta.3-x86_64-cloud.raw.gz\n\n<span class=\"c\"># Or flash directly inside a Linux VM running Rescue Mode with Fleet enrollment args</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/vda \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_..."
+      copy: "curl -fsSL https://os.runkiri.com/install.sh | sh -s -- iso --version v0.2.0-beta.4",
+      code: "<span class=\"c\"># Download the v0.2.0-beta.4 UEFI Secure Boot ISO (OVMF / VirtualBox / Proxmox)</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sh -s -- iso --version v0.2.0-beta.4\n\n<span class=\"c\"># Or start PXE / iPXE Netboot from Kiri Fleet (zero USB sticks)</span>\n<span class=\"p\">$</span> kiri-fleetd --netboot --releases-dir ./releases\n\n<span class=\"c\"># Or flash directly inside a Linux VM running Rescue Mode with Fleet enrollment args</span>\n<span class=\"p\">$</span> curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk /dev/vda \\\n    --fleet https://&lt;CONTROLLER&gt;:8443 --ca-fp &lt;SHA256&gt; --join kjt_..."
     }
   ];
 
@@ -249,6 +249,71 @@
     });
   });
 
+  var mSearch = document.getElementById("fc-m-search");
+  var mStatus = document.getElementById("fc-m-status");
+  var mMeta = document.getElementById("fc-m-meta");
+  var mediaBoot = document.getElementById("fc-media-boot");
+  var mediaArch = document.getElementById("fc-media-arch");
+  var mediaCmd = document.getElementById("fc-media-cmd");
+  var selBoot = "iso";
+  var selArch = "x86_64";
+
+  function filterMachines() {
+    if (!machRows) return;
+    var q = mSearch ? mSearch.value.trim().toLowerCase() : "";
+    var st = mStatus ? mStatus.value : "";
+    var rows = machRows.querySelectorAll("tr");
+    var shown = 0;
+    rows.forEach(function (tr) {
+      var okQ = !q || tr.textContent.toLowerCase().indexOf(q) !== -1;
+      var okS = !st || tr.getAttribute("data-status") === st;
+      tr.hidden = !(okQ && okS);
+      if (!tr.hidden) shown++;
+    });
+    if (mMeta) mMeta.textContent = shown + " shown";
+  }
+
+  function updateMediaCmd() {
+    if (!mediaCmd) return;
+    if (selBoot === "pxe") {
+      mediaCmd.textContent =
+        "# Serve ProxyDHCP + TFTP + HTTP iPXE for " + selArch + ":\n" +
+        "kiri-fleetd --netboot --releases-dir ./releases\n" +
+        "# Boot any LAN machine with F12 -> Network Boot (iPXE)";
+    } else {
+      mediaCmd.textContent =
+        "kiri.install=1 kiri.fleet=https://fleet.internal:8443 \\\n" +
+        "  kiri.ca_fp=9c4e7f2a...4b10d8e3 \\\n" +
+        "  kiri.join=kjt_8f31a9... \\\n" +
+        "  kiri.encrypt_state=1  # " + selArch + " UEFI Secure Boot";
+    }
+  }
+
+  if (mSearch) mSearch.addEventListener("input", filterMachines);
+  if (mStatus) mStatus.addEventListener("change", filterMachines);
+  if (mediaBoot) {
+    mediaBoot.querySelectorAll("button").forEach(function (b) {
+      b.addEventListener("click", function () {
+        selBoot = b.getAttribute("data-boot") || "iso";
+        mediaBoot.querySelectorAll("button").forEach(function (x) {
+          x.setAttribute("aria-pressed", String(x === b));
+        });
+        updateMediaCmd();
+      });
+    });
+  }
+  if (mediaArch) {
+    mediaArch.querySelectorAll("button").forEach(function (b) {
+      b.addEventListener("click", function () {
+        selArch = b.getAttribute("data-arch") || "x86_64";
+        mediaArch.querySelectorAll("button").forEach(function (x) {
+          x.setAttribute("aria-pressed", String(x === b));
+        });
+        updateMediaCmd();
+      });
+    });
+  }
+
   function setApproved(next) {
     approved = next;
     if (waitBody) waitBody.hidden = next;
@@ -260,7 +325,9 @@
         : "Check that the code matches the machine's screen";
     }
     if (badgeMach) {
+      badgeMach.textContent = next ? "0" : "1";
       badgeMach.classList.toggle("warn", !next);
+      badgeMach.hidden = next;
     }
     if (allCount) {
       allCount.textContent = next ? "7 total" : "6 total";
@@ -275,7 +342,7 @@
       if (next) {
         needsBody.innerHTML = 'Everything looks calm. <code>rack2-gpu-01</code> is approved and ready to join a cluster.';
       } else {
-        needsBody.innerHTML = '<b style="color:#F6F2EA">1 machine is waiting for approval.</b> Check pairing code <code>7K4-M9P</code> on <code>rack2-gpu-01</code>, then approve.<div style="margin-top:10px"><button class="fc-btn" type="button" data-fc-jump="machines">Review in Machines</button></div>';
+        needsBody.innerHTML = '<b style="color:#F2F0EB">1 machine is waiting for approval.</b> Check pairing code <code>7K4-M9P</code> on <code>rack2-gpu-01</code>, then approve.<div style="margin-top:10px"><button class="fc-btn" type="button" data-fc-jump="machines">Review in Machines</button></div>';
         var jb = needsBody.querySelector("[data-fc-jump]");
         if (jb) jb.addEventListener("click", function () { showView("machines"); });
       }
@@ -284,11 +351,13 @@
     if (next && !added && machRows) {
       var tr = document.createElement("tr");
       tr.id = "fc-added-row";
-      tr.innerHTML = '<td><b>rack2-gpu-01</b></td><td><span class="fc-st ok">Free</span></td><td><span style="color:#9AA3AE">unassigned</span></td><td><code>0.2.0-beta.3</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td><code>100.88.0.18</code></td><td>site=fsn</td>';
+      tr.setAttribute("data-status", "free");
+      tr.innerHTML = '<td><b>rack2-gpu-01</b></td><td><span class="fc-st ok">Free</span></td><td><span style="color:#98A1AC">unassigned</span></td><td><code>0.2.0-beta.4</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td>16c · 64 GiB</td><td><code>100.88.0.18</code></td><td>site=fsn</td>';
       machRows.insertBefore(tr, machRows.firstChild);
     } else if (!next && added && added.parentNode) {
       added.parentNode.removeChild(added);
     }
+    filterMachines();
   }
 
   if (approveBtn) {

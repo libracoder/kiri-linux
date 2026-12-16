@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/site.css?v=4">
+  <link rel="stylesheet" href="/site.css?v=8">
   <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
 </head>
 <body>
@@ -21,7 +21,7 @@
       <a class="brand" href="/" aria-label="Kiri Linux home">
         <svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg>
         <span>Kiri Linux</span>
-        <span class="ver">v0.2.0-beta.3</span>
+        <span class="ver">v0.2.0-beta.4</span>
       </a>
 
       <nav class="menu" aria-label="Main">
@@ -84,8 +84,8 @@
               <div class="kl-it-note" id="kl-note"></div>
               <pre id="kl-pre"></pre>
               <div class="kl-it-foot">
-                <span id="kl-foot-left">v0.2.0-beta.3 · SHA-256 verified · POSIX sh</span>
-                <span><a href="/install.sh">View install.sh</a> · <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.3">GitHub Release</a></span>
+                <span id="kl-foot-left">v0.2.0-beta.4 · SHA-256 verified · POSIX sh</span>
+                <span><a href="/install.sh">View install.sh</a> · <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.4">GitHub Release</a></span>
               </div>
             </div>
           </div>
@@ -113,46 +113,40 @@
             </thead>
             <tbody>
               <tr>
-                <td><code>ghcr.io/libracoder/kiri-linux:v0.2.0-beta.3</code></td>
+                <td><code>ghcr.io/libracoder/kiri-linux:v0.2.0-beta.4</code></td>
                 <td>Multi-arch OCI</td>
                 <td><code>linux/arm64</code>, <code>linux/amd64</code></td>
                 <td>Zero-QEMU local cluster nodes (<code>kiri-initd</code> + Kiri CRI + <code>k3s</code>)</td>
               </tr>
               <tr>
-                <td><code>kirictl-v0.2.0-beta.3-*.tar.gz</code></td>
-                <td>1.3 - 1.5 MiB</td>
+                <td><code>kirictl-v0.2.0-beta.4-*.tar.gz</code></td>
+                <td>1.4 - 1.6 MiB</td>
                 <td>macOS &amp; Linux (arm64, amd64)</td>
                 <td>Unified flat CLI for local clusters, direct mTLS nodes, and Kiri Fleet</td>
               </tr>
               <tr>
-                <td><code>kiri-fleetd-v0.2.0-beta.3-*.tar.gz</code></td>
-                <td>1.1 - 1.4 MiB</td>
+                <td><code>kiri-fleetd-v0.2.0-beta.4-*.tar.gz</code></td>
+                <td>2.5 - 2.9 MiB</td>
                 <td>macOS &amp; Linux (arm64, amd64)</td>
-                <td>Fleet control-plane daemon with embedded Web Console</td>
+                <td>Fleet control-plane daemon with SQLite WAL, ACME TLS, PXE netboot, and embedded Web Console</td>
               </tr>
               <tr>
-                <td><code>kiri-initd-v0.2.0-beta.3-linux-*.tar.gz</code></td>
-                <td>2.0 - 2.1 MiB</td>
+                <td><code>kiri-initd-v0.2.0-beta.4-linux-*.tar.gz</code></td>
+                <td>2.2 - 2.4 MiB</td>
                 <td>Linux musl (arm64, amd64)</td>
-                <td>Static Rust PID 1 node daemon</td>
+                <td>Static Rust PID 1 node daemon with nftables firewall and LUKS2/TPM2 support</td>
               </tr>
               <tr>
-                <td><code>kiri-linux-v0.2.0-beta.3-x86_64-bundle.tar.gz</code></td>
-                <td>89.4 MiB</td>
-                <td><code>x86_64</code></td>
-                <td>All-in-one A/B OS upgrade payload (<code>vmlinuz</code> + <code>zstd</code> <code>initramfs.cpio.gz</code> + <code>os-version</code>, nothing removed)</td>
+                <td><code>kiri-linux-v0.2.0-beta.4-x86_64.iso</code></td>
+                <td>32.2 MiB</td>
+                <td><code>x86_64</code> (UEFI Secure Boot + BIOS)</td>
+                <td>Bootable ISO with Microsoft-signed shim, live RAM boot, text-mode installer, and NVMe/SATA disk install</td>
               </tr>
               <tr>
-                <td><code>kiri-linux-v0.2.0-beta.3-x86_64.iso</code></td>
-                <td>104.5 MiB</td>
-                <td><code>x86_64</code> (BIOS + UEFI)</td>
-                <td>Hybrid BIOS+UEFI ISO with Live RAM boot and NVMe/SATA disk installer (<code>mkfs.vfat</code> + <code>mkfs.ext4</code> bundled)</td>
-              </tr>
-              <tr>
-                <td><code>kiri-linux-v0.2.0-beta.3-x86_64-cloud.raw.gz</code></td>
-                <td>242.2 MiB</td>
-                <td><code>x86_64</code> GPT</td>
-                <td>Pre-partitioned GPT image (<code>BIOS_BOOT</code>, FAT32 <code>KIRI_BOOT</code> A/B, ext4 <code>KIRI_STATE</code>)</td>
+                <td><code>kiri-linux-v0.2.0-beta.4-aarch64.iso</code></td>
+                <td>55.2 MiB</td>
+                <td><code>aarch64</code> (UEFI Secure Boot)</td>
+                <td>Bootable ARM64 ISO with Microsoft-signed shim, live RAM boot, and VirtualBox/UTM/bare-metal support</td>
               </tr>
             </tbody>
           </table>
@@ -165,7 +159,7 @@
         <div class="head">
           <p class="eyebrow"><b>Boot flags</b></p>
           <h2 class="d2">Control first boot directly from the kernel command line.</h2>
-          <p class="lead"><code>install.sh disk /dev/sda</code> injects these flags into GRUB automatically, or you can append them at PXE/IPMI boot time on <code>v0.2.0-beta.3</code> images.</p>
+          <p class="lead"><code>install.sh disk /dev/sda</code> injects these flags into GRUB automatically, or you can append them at PXE/IPMI boot time on <code>v0.2.0-beta.4</code> images.</p>
         </div>
 
         <div class="tbl-wrap">
@@ -238,6 +232,6 @@
   </footer>
 
   <script src="/art.js?v=5" defer></script>
-  <script src="/site.js?v=7" defer></script>
+  <script src="/site.js?v=8" defer></script>
 </body>
 </html>

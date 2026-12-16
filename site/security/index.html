@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/site.css?v=4">
+  <link rel="stylesheet" href="/site.css?v=8">
   <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
 </head>
 <body>
@@ -21,7 +21,7 @@
       <a class="brand" href="/" aria-label="Kiri Linux home">
         <svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg>
         <span>Kiri Linux</span>
-        <span class="ver">v0.2.0-beta.3</span>
+        <span class="ver">v0.2.0-beta.4</span>
       </a>
 
       <nav class="menu" aria-label="Main">
@@ -168,21 +168,22 @@ break_glass_enabled = false</pre>
       <div class="wrap">
         <div class="head">
           <p class="eyebrow"><b>Status</b></p>
-          <h2 class="d2">What ships in v0.2.0-beta.3 vs the v1.0 security roadmap.</h2>
+          <h2 class="d2">What ships in v0.2.0-beta.4 vs the v1.0 security roadmap.</h2>
         </div>
 
         <div class="callout">
-          <strong>Current Beta boundary:</strong> In <code>v0.2.0-beta.3</code>, <code>KIRI_STATE</code> is unencrypted ext4, and the kernel flags <code>kiri.encrypt_state</code> and <code>kiri.verity_root</code> currently log TPM 2.0 / <code>dm-crypt</code> / <code>dm-verity</code> readiness status without enforcing disk encryption or verified-boot locking yet.
+          <strong>Current Beta boundary:</strong> In <code>v0.2.0-beta.4</code>, offline Ed25519 release signing, declarative <code>nftables</code> host firewalling, Microsoft-signed UEFI Secure Boot ISOs (<code>x86_64</code> + <code>aarch64</code>), and LUKS2 / TPM 2.0 <code>KIRI_STATE</code> sealing (<code>kiri.encrypt_state=1</code>) are all shipped. Remaining v1.0 items are <code>dm-verity</code> rootfs enforcement, UKI image signing, OIDC/SSO, and WireGuard NAT relay fallback.
         </div>
 
         <div class="tbl-wrap" style="margin-top:20px">
           <table>
             <thead><tr><th>Control</th><th>Status</th><th>Detail</th></tr></thead>
             <tbody>
-              <tr><td>Zero SSH login, RAM-backed image root, mTLS <code>:7443</code>, CA pinning, Team RBAC</td><td><span class="badge-pass">Shipped</span></td><td>Active in <code>v0.2.0-beta.3</code> and covered by 310 Linux CI tests + historical beta.1 Hetzner E2E</td></tr>
-              <tr><td>SHA-256 verified A/B bundle streaming + GRUB fallback + k8s drain</td><td><span class="badge-pass">Shipped</span></td><td>Verified live across a 3-node HA Hetzner cluster (<code>0.2.0 -> 0.2.1</code>)</td></tr>
-              <tr><td>LUKS2 + TPM 2.0 sealing for <code>KIRI_STATE</code>, UEFI Secure Boot UKI, <code>dm-verity</code></td><td><span class="badge-beta">v1.0 Roadmap</span></td><td>Kernel modules bundled and readiness probes wired; listed in the README v1.0 production roadmap</td></tr>
-              <tr><td>Offline Ed25519 release signing, OIDC/SSO, SQLite/Postgres Fleet store, WireGuard NAT relay</td><td><span class="badge-beta">v1.0 Roadmap</span></td><td>Listed in the README v1.0 production roadmap</td></tr>
+              <tr><td>Zero SSH login, RAM-backed image root, mTLS <code>:7443</code>, CA pinning, Team RBAC</td><td><span class="badge-pass">Shipped</span></td><td>Active in <code>v0.2.0-beta.4</code> and covered by 343 workspace tests + Hetzner E2E</td></tr>
+              <tr><td>Offline Ed25519 release signing + SHA-256 A/B bundle streaming + GRUB fallback</td><td><span class="badge-pass">Shipped</span></td><td><code>kirictl release keygen|sign|verify</code> + pinned keys enforced before flashing Slot B</td></tr>
+              <tr><td>Declarative host firewall (<code>[network.firewall]</code>) + 90s rollback watchdog</td><td><span class="badge-pass">Shipped</span></td><td>Atomic <code>nftables</code> (<code>table inet kiri_host</code>) with <code>iptables-restore</code> fallback</td></tr>
+              <tr><td>LUKS2 + TPM 2.0 sealing for <code>KIRI_STATE</code> + UEFI Secure Boot ISOs</td><td><span class="badge-pass">Shipped</span></td><td>Pure-Rust <code>/dev/tpmrm0</code> SRK + SHA-256 PCR sealing (<code>kiri.encrypt_state=1</code>) + dual-arch Secure Boot ISOs</td></tr>
+              <tr><td><code>dm-verity</code> rootfs lock, UKI signing, OIDC/SSO, Postgres Fleet store</td><td><span class="badge-beta">v1.0 Roadmap</span></td><td>Tracked on the v1.0 production roadmap</td></tr>
             </tbody>
           </table>
         </div>
@@ -206,6 +207,6 @@ break_glass_enabled = false</pre>
   </footer>
 
   <script src="/art.js?v=5" defer></script>
-  <script src="/site.js?v=5" defer></script>
+  <script src="/site.js?v=8" defer></script>
 </body>
 </html>
