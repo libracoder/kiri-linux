@@ -3,7 +3,8 @@
 use kiri_fleetd::acme::{self, AcmeConfig};
 use kiri_fleetd::http;
 use kiri_fleetd::netboot::{self, NetbootConfig};
-use kiri_fleetd::state::{FleetStore, FleetStoreConfig};
+use kiri_fleetd::oidc::OidcConfig;
+use kiri_fleetd::state::{FleetStore, FleetStoreConfig, TeamRole};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +35,14 @@ Options:
   --acme-staging        Use Let's Encrypt staging directory instead of production
   --acme-directory <u>  Override ACME v2 directory URL
   --acme-http-listen <a> HTTP-01 challenge listen address (default: 0.0.0.0:80)
+  --oidc-issuer <url>   Enable OIDC/SSO Bearer JWT login for this issuer URL
+  --oidc-audience <aud> Expected JWT audience claim (required with --oidc-issuer)
+  --oidc-jwks-uri <url> Optional explicit JWKS URL (auto-discovered from issuer if omitted)
+  --oidc-role-claim <c> JWT claim holding role/group names (default: groups)
+  --oidc-admin-group g  Group value granting admin role (repeatable, default: kiri-admin)
+  --oidc-operator-group g Group value granting operator role (repeatable, default: kiri-operator)
+  --oidc-viewer-group g Group value granting viewer role (repeatable, default: kiri-viewer)
+  --oidc-default-role r Optional fallback role (viewer|operator|admin) if no group matches
   -h, --help            Print this help message"
     );
 }
@@ -69,6 +78,14 @@ fn run() -> Result<(), String> {
     let mut acme_email: Option<String> = None;
     let mut acme_directory = acme::LETS_ENCRYPT_PROD_DIRECTORY.to_string();
     let mut acme_http_listen = "0.0.0.0:80".to_string();
+    let mut oidc_issuer: Option<String> = None;
+    let mut oidc_audience: Option<String> = None;
+    let mut oidc_jwks_uri: Option<String> = None;
+    let mut oidc_role_claim = "groups".to_string();
+    let mut oidc_admin_groups: Vec<String> = Vec::new();
+    let mut oidc_operator_groups: Vec<String> = Vec::new();
+    let mut oidc_viewer_groups: Vec<String> = Vec::new();
+    let mut oidc_default_role: Option<TeamRole> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -158,6 +175,45 @@ fn run() -> Result<(), String> {
                 acme_http_listen = args[i + 1].clone();
                 i += 2;
             }
+            "--oidc-issuer" if i + 1 < args.len() => {
+                oidc_issuer = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--oidc-audience" if i + 1 < args.len() => {
+                oidc_audience = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--oidc-jwks-uri" if i + 1 < args.len() => {
+                oidc_jwks_uri = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--oidc-role-claim" if i + 1 < args.len() => {
+                oidc_role_claim = args[i + 1].clone();
+                i += 2;
+            }
+            "--oidc-admin-group" if i + 1 < args.len() => {
+                oidc_admin_groups.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--oidc-operator-group" if i + 1 < args.len() => {
+                oidc_operator_groups.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--oidc-viewer-group" if i + 1 < args.len() => {
+                oidc_viewer_groups.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--oidc-default-role" if i + 1 < args.len() => {
+                oidc_default_role = Some(
+                    TeamRole::parse(&args[i + 1]).ok_or_else(|| {
+                        format!(
+                            "invalid --oidc-default-role '{}' (expected viewer|operator|admin)",
+                            args[i + 1]
+                        )
+                    })?,
+                );
+                i += 2;
+            }
             other => {
                 return Err(format!("unknown or incomplete option '{other}' (run with --help)"));
             }
@@ -179,6 +235,30 @@ fn run() -> Result<(), String> {
         format!("https://{host}:{}", bound_addr.port())
     });
 
+    let oidc_cfg = if let Some(issuer) = oidc_issuer {
+        let audience = oidc_audience
+            .ok_or_else(|| "--oidc-audience <aud> is required when --oidc-issuer is set".to_string())?;
+        let mut cfg = OidcConfig::new(issuer, audience);
+        cfg.jwks_uri = oidc_jwks_uri;
+        cfg.role_claim = oidc_role_claim;
+        if !oidc_admin_groups.is_empty() {
+            cfg.admin_groups = oidc_admin_groups;
+        }
+        if !oidc_operator_groups.is_empty() {
+            cfg.operator_groups = oidc_operator_groups;
+        }
+        if !oidc_viewer_groups.is_empty() {
+            cfg.viewer_groups = oidc_viewer_groups;
+        }
+        cfg.default_role = oidc_default_role;
+        Some(cfg)
+    } else {
+        None
+    };
+    let oidc_banner = oidc_cfg
+        .as_ref()
+        .map(|c| format!("{} (aud={})", c.issuer, c.audience));
+
     let startup = FleetStore::open(FleetStoreConfig {
         data_dir: data_dir.clone(),
         fleet_name: fleet_name.clone(),
@@ -187,6 +267,7 @@ fn run() -> Result<(), String> {
         admin_token_override,
         releases_dir: releases_dir.clone(),
         database_url,
+        oidc: oidc_cfg,
     })
     .map_err(|e| format!("failed to initialize FleetStore: {e}"))?;
 
@@ -207,6 +288,9 @@ fn run() -> Result<(), String> {
     println!("  kiri.ca_fp   : {}", startup.ca_fingerprint);
     println!("  Admin token  : {}", startup.admin_token_path.display());
     println!("  Storage      : {}", startup.storage_backend);
+    if let Some(oidc) = &oidc_banner {
+        println!("  OIDC SSO     : {oidc}");
+    }
     if let Some(dir) = &releases_dir {
         println!("  Releases dir : {}", dir.display());
     }

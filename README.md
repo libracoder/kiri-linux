@@ -152,8 +152,8 @@ See [docs/KIRI-LINUX-ARCHITECTURE-AND-BENCHMARKS.md](docs/KIRI-LINUX-ARCHITECTUR
 
 ## Production Roadmap (`v1.0`)
 
-- `dm-verity` rootfs enforcement + unified UKI image signing
-- `kiri-fleetd` OIDC/SSO login and WireGuard NAT relay fallback
+- Unified Kernel Image (UKI) signing + full `dm-verity` block-image build target
+- WireGuard NAT relay fallback for symmetric-NAT edge sites
 - Full ~400-spec CNCF Kubernetes conformance (`hydrophone`)
 - Signed hardware/GPU extensions (NVIDIA / AMD / Intel via CDI)
 

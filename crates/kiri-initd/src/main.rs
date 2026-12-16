@@ -29,6 +29,8 @@ mod seccomp;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod storage;
 mod telemetry;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod verity;
 mod x25519;
 
 use ab::AbManager;

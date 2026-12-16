@@ -2,7 +2,11 @@
 //! (`<data-dir>/fleet-state.db`) with automatic migration from legacy `fleet-state.json`
 //! and an fsynced append-only `<data-dir>/audit.log`.
 
-use crate::db::{ClusterIndexRow, FleetDb, MachineIndexRow, StateWriteBatch, TokenIndexRow, UserIndexRow};
+use crate::db::{
+    ClusterIndexRow, FleetDb, MachineIndexRow, SharedPkiRecord, StateWriteBatch, TokenIndexRow,
+    UserIndexRow,
+};
+use crate::oidc::{OidcConfig, OidcVerifier};
 use kiri_node_config::{ConfigDiff, InterfaceConfig, KubernetesWorkload, NodeConfig, NodeMeta, SCHEMA_V1};
 use kiri_node_proto::fleet::{
     AuditEvent, ClusterBackupRequest, ClusterBackupsResponse, ClusterRestoreRequest, ClusterRole,
@@ -22,6 +26,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -88,6 +93,8 @@ pub struct FleetStoreConfig {
     /// Optional database URL (`postgres://...` / `postgresql://...` / `sqlite://...`).
     /// Defaults to embedded SQLite WAL at `<data-dir>/fleet-state.db` when `None`.
     pub database_url: Option<String>,
+    /// Optional OIDC / SSO Bearer JWT verifier (Okta, GitHub Actions, Keycloak, Auth0, Google).
+    pub oidc: Option<OidcConfig>,
 }
 
 /// Result returned when opening [`FleetStore`], including startup display info.
@@ -265,10 +272,11 @@ impl FleetStateData {
     }
 }
 
-/// Thread-safe, crash-safe SQLite WAL control-plane state store for `kiri-fleetd`.
+/// Thread-safe, crash-safe SQLite WAL / PostgreSQL HA control-plane state store for `kiri-fleetd`.
 pub struct FleetStore {
     data_dir: PathBuf,
     db: FleetDb,
+    local_rev: AtomicU64,
     audit_path: PathBuf,
     controller_url: String,
     ca_cert_pem: String,
@@ -276,6 +284,7 @@ pub struct FleetStore {
     ca_fingerprint: String,
     tls_server_config: RwLock<Arc<ServerConfig>>,
     admin_token_hash: String,
+    oidc: Option<OidcVerifier>,
     releases_dir: Option<PathBuf>,
     rng: SystemRandom,
     state: Mutex<FleetStateData>,
@@ -301,6 +310,15 @@ impl FleetStore {
 
         let rng = SystemRandom::new();
 
+        // Open persistence backend early so PostgreSQL replicas can coordinate shared PKI
+        // (`kiri.ca_fp` + admin token hash) atomically via `fleet_pki` before binding TLS.
+        let db_path = cfg.data_dir.join("fleet-state.db");
+        let legacy_state_path = cfg.data_dir.join("fleet-state.json");
+        let audit_path = cfg.data_dir.join("audit.log");
+        let db = FleetDb::open_configured(db_path.clone(), cfg.database_url.as_deref())
+            .map_err(FleetStoreError::Db)?;
+        let storage_backend = db.backend_label();
+
         // Collect default + user-supplied SANs for the Fleet controller TLS cert.
         let sans = build_controller_sans(&cfg.controller_url, &cfg.extra_sans);
 
@@ -308,41 +326,6 @@ impl FleetStore {
         let ca_key_path = pki_dir.join("ca.key");
         let server_cert_path = pki_dir.join("server.crt");
         let server_key_path = pki_dir.join("server.key");
-
-        let (ca_cert_pem, ca_key_pem, server_cert_pem, server_key_pem) =
-            if ca_cert_path.exists() && ca_key_path.exists() {
-                let ca_cert = fs::read_to_string(&ca_cert_path)?;
-                let ca_key = fs::read_to_string(&ca_key_path)?;
-                let (srv_cert, srv_key) =
-                    if server_cert_path.exists() && server_key_path.exists() && cfg.extra_sans.is_empty() {
-                        (
-                            fs::read_to_string(&server_cert_path)?,
-                            fs::read_to_string(&server_key_path)?,
-                        )
-                    } else {
-                        let (cert, key) = tls::issue_node_cert(&ca_cert, &ca_key, "kiri-fleetd", &sans)?;
-                        write_atomic_bytes(&server_cert_path, cert.as_bytes(), false)?;
-                        write_atomic_bytes(&server_key_path, key.as_bytes(), true)?;
-                        (cert, key)
-                    };
-                (ca_cert, ca_key, srv_cert, srv_key)
-            } else {
-                let bundle = tls::PkiBundle::generate("kiri-fleetd", &sans)?;
-                write_atomic_bytes(&ca_cert_path, bundle.ca_cert_pem.as_bytes(), false)?;
-                write_atomic_bytes(&ca_key_path, bundle.ca_key_pem.as_bytes(), true)?;
-                write_atomic_bytes(&server_cert_path, bundle.node_cert_pem.as_bytes(), false)?;
-                write_atomic_bytes(&server_key_path, bundle.node_key_pem.as_bytes(), true)?;
-                (
-                    bundle.ca_cert_pem,
-                    bundle.ca_key_pem,
-                    bundle.node_cert_pem,
-                    bundle.node_key_pem,
-                )
-            };
-
-        let ca_fingerprint = tls::ca_fingerprint_sha256(&ca_cert_pem)?;
-        let tls_server_config =
-            tls::server_config_tls_only_from_pem(&ca_cert_pem, &server_cert_pem, &server_key_pem)?;
 
         // Admin bearer token (0600 on disk unless overridden via CLI flag).
         let admin_token_path = cfg.data_dir.join("admin.token");
@@ -362,36 +345,92 @@ impl FleetStore {
             write_atomic_bytes(&admin_token_path, format!("{generated}\n").as_bytes(), true)?;
             generated
         };
-        let admin_token_hash = sha256_hex(admin_token.as_bytes());
+        let mut admin_token_hash = sha256_hex(admin_token.as_bytes());
 
-        let db_path = cfg.data_dir.join("fleet-state.db");
-        let legacy_state_path = cfg.data_dir.join("fleet-state.json");
-        let audit_path = cfg.data_dir.join("audit.log");
-        let db = FleetDb::open_configured(db_path.clone(), cfg.database_url.as_deref())
-            .map_err(FleetStoreError::Db)?;
-        let storage_backend = db.backend_label();
+        let (ca_cert_pem, ca_key_pem, server_cert_pem, server_key_pem) = if db.is_postgres() {
+            // Prepare candidate Root CA (local if present, otherwise fresh) and atomically
+            // coordinate the authoritative Fleet Root CA + admin token hash in PostgreSQL.
+            let (cand_ca_cert, cand_ca_key) = if ca_cert_path.exists() && ca_key_path.exists() {
+                (fs::read_to_string(&ca_cert_path)?, fs::read_to_string(&ca_key_path)?)
+            } else {
+                let bundle = tls::PkiBundle::generate("kiri-fleetd", &sans)?;
+                (bundle.ca_cert_pem, bundle.ca_key_pem)
+            };
+            let shared = db
+                .load_or_init_shared_pki(&SharedPkiRecord {
+                    ca_cert_pem: cand_ca_cert,
+                    ca_key_pem: cand_ca_key,
+                    admin_token_hash: admin_token_hash.clone(),
+                })
+                .map_err(FleetStoreError::Db)?;
+            admin_token_hash = shared.admin_token_hash;
+            write_atomic_bytes(&ca_cert_path, shared.ca_cert_pem.as_bytes(), false)?;
+            write_atomic_bytes(&ca_key_path, shared.ca_key_pem.as_bytes(), true)?;
+            // Issue a replica-local server leaf cert signed by the shared Fleet Root CA.
+            let (srv_cert, srv_key) =
+                tls::issue_node_cert(&shared.ca_cert_pem, &shared.ca_key_pem, "kiri-fleetd", &sans)?;
+            write_atomic_bytes(&server_cert_path, srv_cert.as_bytes(), false)?;
+            write_atomic_bytes(&server_key_path, srv_key.as_bytes(), true)?;
+            (shared.ca_cert_pem, shared.ca_key_pem, srv_cert, srv_key)
+        } else if ca_cert_path.exists() && ca_key_path.exists() {
+            let ca_cert = fs::read_to_string(&ca_cert_path)?;
+            let ca_key = fs::read_to_string(&ca_key_path)?;
+            let (srv_cert, srv_key) =
+                if server_cert_path.exists() && server_key_path.exists() && cfg.extra_sans.is_empty() {
+                    (
+                        fs::read_to_string(&server_cert_path)?,
+                        fs::read_to_string(&server_key_path)?,
+                    )
+                } else {
+                    let (cert, key) = tls::issue_node_cert(&ca_cert, &ca_key, "kiri-fleetd", &sans)?;
+                    write_atomic_bytes(&server_cert_path, cert.as_bytes(), false)?;
+                    write_atomic_bytes(&server_key_path, key.as_bytes(), true)?;
+                    (cert, key)
+                };
+            (ca_cert, ca_key, srv_cert, srv_key)
+        } else {
+            let bundle = tls::PkiBundle::generate("kiri-fleetd", &sans)?;
+            write_atomic_bytes(&ca_cert_path, bundle.ca_cert_pem.as_bytes(), false)?;
+            write_atomic_bytes(&ca_key_path, bundle.ca_key_pem.as_bytes(), true)?;
+            write_atomic_bytes(&server_cert_path, bundle.node_cert_pem.as_bytes(), false)?;
+            write_atomic_bytes(&server_key_path, bundle.node_key_pem.as_bytes(), true)?;
+            (
+                bundle.ca_cert_pem,
+                bundle.ca_key_pem,
+                bundle.node_cert_pem,
+                bundle.node_key_pem,
+            )
+        };
 
-        let mut state_data = if let Some(raw) = db.load_snapshot_json().map_err(FleetStoreError::Db)? {
-            serde_json::from_str::<FleetStateData>(&raw)?
-        } else if db.is_postgres() && db_path.exists() {
-            // Seamlessly migrate existing local SQLite WAL state into an empty PostgreSQL backend.
-            if let Ok(local_db) = FleetDb::open(db_path)
-                && let Ok(Some(raw)) = local_db.load_snapshot_json()
-            {
-                serde_json::from_str::<FleetStateData>(&raw)?
+        let ca_fingerprint = tls::ca_fingerprint_sha256(&ca_cert_pem)?;
+        let tls_server_config =
+            tls::server_config_tls_only_from_pem(&ca_cert_pem, &server_cert_pem, &server_key_pem)?;
+
+        let (initial_rev, mut state_data, needs_initial_persist) =
+            if let Some((rev, raw)) = db.load_snapshot_with_rev().map_err(FleetStoreError::Db)? {
+                (rev, serde_json::from_str::<FleetStateData>(&raw)?, false)
+            } else if db.is_postgres() && db_path.exists() {
+                // Seamlessly migrate existing local SQLite WAL state into an empty PostgreSQL backend.
+                let data = if let Ok(local_db) = FleetDb::open(db_path)
+                    && let Ok(Some(raw)) = local_db.load_snapshot_json()
+                {
+                    serde_json::from_str::<FleetStateData>(&raw)?
+                } else if legacy_state_path.exists() {
+                    let raw = fs::read_to_string(&legacy_state_path)?;
+                    serde_json::from_str::<FleetStateData>(&raw)?
+                } else {
+                    FleetStateData::new(cfg.fleet_name.clone())
+                };
+                (0, data, true)
             } else if legacy_state_path.exists() {
                 let raw = fs::read_to_string(&legacy_state_path)?;
-                serde_json::from_str::<FleetStateData>(&raw)?
+                (0, serde_json::from_str::<FleetStateData>(&raw)?, true)
             } else {
-                FleetStateData::new(cfg.fleet_name.clone())
-            }
-        } else if legacy_state_path.exists() {
-            let raw = fs::read_to_string(&legacy_state_path)?;
-            serde_json::from_str::<FleetStateData>(&raw)?
-        } else {
-            FleetStateData::new(cfg.fleet_name.clone())
-        };
-        if !cfg.fleet_name.trim().is_empty() {
+                (0, FleetStateData::new(cfg.fleet_name.clone()), true)
+            };
+        let name_changed =
+            !cfg.fleet_name.trim().is_empty() && state_data.fleet_name != cfg.fleet_name;
+        if name_changed {
             state_data.fleet_name = cfg.fleet_name;
         }
 
@@ -411,6 +450,7 @@ impl FleetStore {
         let store = Arc::new(Self {
             data_dir: cfg.data_dir,
             db,
+            local_rev: AtomicU64::new(initial_rev),
             audit_path,
             controller_url: cfg.controller_url.trim_end_matches('/').to_string(),
             ca_cert_pem,
@@ -418,14 +458,15 @@ impl FleetStore {
             ca_fingerprint: ca_fingerprint.clone(),
             tls_server_config: RwLock::new(active_tls_config),
             admin_token_hash,
+            oidc: cfg.oidc.map(OidcVerifier::new),
             releases_dir: cfg.releases_dir,
             rng,
             state: Mutex::new(state_data),
         });
 
-        // Commit initial (or migrated legacy JSON) state into SQLite WAL immediately.
-        {
-            let guard = store.lock_state();
+        // Commit initial (or migrated legacy JSON / renamed) state immediately.
+        if needs_initial_persist || name_changed {
+            let guard = store.state.lock().unwrap_or_else(PoisonError::into_inner);
             store.persist_locked(&guard)?;
         }
 
@@ -481,8 +522,9 @@ impl FleetStore {
         ct_eq(candidate_hash.as_bytes(), self.admin_token_hash.as_bytes())
     }
 
-    /// Resolves a bearer token to a [`Principal`]: the bootstrap root admin token (`kfa_...`)
-    /// or any non-revoked Team user key (`kfu_...`) whose SHA-256 hash matches.
+    /// Resolves a bearer token to a [`Principal`]: the bootstrap root admin token (`kfa_...`),
+    /// any non-revoked Team user key (`kfu_...`) whose SHA-256 hash matches, or (when configured)
+    /// a verified OIDC/JWKS SSO Bearer JWT.
     pub fn authenticate_bearer(&self, candidate: &str) -> Option<Principal> {
         let candidate_hash = sha256_hex(candidate.as_bytes());
         if ct_eq(candidate_hash.as_bytes(), self.admin_token_hash.as_bytes()) {
@@ -491,18 +533,28 @@ impl FleetStore {
                 role: TeamRole::Admin,
             });
         }
-        let data = self.lock_state();
-        let mut found = None;
-        for user in &data.users {
-            // Compare every record so timing does not reveal which hash matched.
-            if ct_eq(candidate_hash.as_bytes(), user.token_hash.as_bytes()) && !user.revoked {
-                found = TeamRole::parse(&user.role).map(|role| Principal {
-                    name: user.name.clone(),
-                    role,
-                });
+        {
+            let data = self.lock_state();
+            let mut found = None;
+            for user in &data.users {
+                // Compare every record so timing does not reveal which hash matched.
+                if ct_eq(candidate_hash.as_bytes(), user.token_hash.as_bytes()) && !user.revoked {
+                    found = TeamRole::parse(&user.role).map(|role| Principal {
+                        name: user.name.clone(),
+                        role,
+                    });
+                }
+            }
+            if found.is_some() {
+                return found;
             }
         }
-        found
+        if let Some(ref oidc) = self.oidc
+            && candidate.bytes().filter(|&b| b == b'.').count() == 2
+        {
+            return oidc.verify_jwt(candidate).ok();
+        }
+        None
     }
 
     /// Verifies a machine credential (`machine_id` + bearer `machine_token`) without side effects.
@@ -716,7 +768,23 @@ impl FleetStore {
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, FleetStateData> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.db.is_postgres() {
+            self.sync_from_db_if_stale(&mut guard);
+        }
+        guard
+    }
+
+    fn sync_from_db_if_stale(&self, data: &mut FleetStateData) {
+        let local = self.local_rev.load(Ordering::Acquire);
+        if let Ok(remote_rev) = self.db.current_rev()
+            && remote_rev > local
+            && let Ok(Some((loaded_rev, raw))) = self.db.load_snapshot_with_rev()
+            && let Ok(fresh) = serde_json::from_str::<FleetStateData>(&raw)
+        {
+            *data = fresh;
+            self.local_rev.store(loaded_rev, Ordering::Release);
+        }
     }
 
     fn persist_locked(&self, data: &FleetStateData) -> Result<(), FleetStoreError> {
@@ -766,7 +834,8 @@ impl FleetStore {
             })
             .collect();
 
-        self.db
+        let new_rev = self
+            .db
             .save_state(&StateWriteBatch {
                 fleet_name: &data.fleet_name,
                 next_mesh_host: data.next_mesh_host,
@@ -777,6 +846,7 @@ impl FleetStore {
                 users: &users,
             })
             .map_err(FleetStoreError::Db)?;
+        self.local_rev.store(new_rev, Ordering::Release);
         Ok(())
     }
 
@@ -3377,6 +3447,7 @@ mod tests {
             releases_dir: None,
             admin_token_override: Some("kfa_test_admin_secret".into()),
             database_url: None,
+            oidc: None,
         })
         .expect("open store");
         (dir, startup)
@@ -3397,6 +3468,7 @@ mod tests {
             releases_dir: Some(releases_dir),
             admin_token_override: Some("kfa_test_admin_secret".into()),
             database_url: None,
+            oidc: None,
         })
         .expect("open store");
         (dir, startup)
@@ -4256,6 +4328,7 @@ dhcp = true
             releases_dir: None,
             admin_token_override: Some("kfa_test_admin_secret".into()),
             database_url: None,
+            oidc: None,
         })
         .expect("reopen store");
 
@@ -4648,10 +4721,265 @@ dhcp = true
             admin_token_override: Some("kfa_test_admin_secret".into()),
             releases_dir: None,
             database_url: None,
+            oidc: None,
         })
         .expect("reopen sqlite wal");
         assert_eq!(reopened.store.list_cluster_backups("prod").unwrap().snapshots.len(), 1);
         assert_eq!(reopened.store.list_clusters().len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_postgres_replicas_share_pki_and_sync_state_live() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicBool;
+
+        // If KIRI_TEST_POSTGRES_URL is set, run directly against that real live PostgreSQL server;
+        // otherwise spin up an in-process multi-connection PostgreSQL v3 wire server.
+        let external_url = std::env::var("KIRI_TEST_POSTGRES_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+
+        struct MockPgShared {
+            pki: Option<(String, String, String)>,
+            snapshot: Option<(u64, String)>,
+        }
+        let shared = Arc::new(Mutex::new(MockPgShared {
+            pki: None,
+            snapshot: None,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let (pg_url, srv_handle) = if let Some(url) = external_url {
+            (url, None)
+        } else {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let shared_c = Arc::clone(&shared);
+            let stop_c = Arc::clone(&stop);
+            let h = std::thread::spawn(move || {
+                fn write_pg(s: &mut TcpStream, tag: u8, body: &[u8]) {
+                    let len = (body.len() + 4) as u32;
+                    let _ = s.write_all(&[tag]);
+                    let _ = s.write_all(&len.to_be_bytes());
+                    let _ = s.write_all(body);
+                }
+                fn write_row(s: &mut TcpStream, cols: &[Option<&str>]) {
+                    let mut buf = Vec::new();
+                    buf.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+                    for c in cols {
+                        match c {
+                            Some(v) => {
+                                buf.extend_from_slice(&(v.len() as i32).to_be_bytes());
+                                buf.extend_from_slice(v.as_bytes());
+                            }
+                            None => buf.extend_from_slice(&(-1i32).to_be_bytes()),
+                        }
+                    }
+                    write_pg(s, b'D', &buf);
+                }
+                let mut conns = Vec::new();
+                while !stop_c.load(Ordering::Relaxed) {
+                    if let Ok((mut sock, _)) = listener.accept() {
+                        sock.set_nonblocking(false).unwrap();
+                        let sh = Arc::clone(&shared_c);
+                        conns.push(std::thread::spawn(move || {
+                            let mut lbuf = [0u8; 4];
+                            if sock.read_exact(&mut lbuf).is_err() {
+                                return;
+                            }
+                            let n = u32::from_be_bytes(lbuf) as usize;
+                            let mut st = vec![0u8; n - 4];
+                            if sock.read_exact(&mut st).is_err() {
+                                return;
+                            }
+                            write_pg(&mut sock, b'R', &0u32.to_be_bytes());
+                            write_pg(&mut sock, b'Z', b"I");
+                            let mut last_sql = String::new();
+                            let mut last_params: Vec<Option<String>> = Vec::new();
+                            loop {
+                                let mut hdr = [0u8; 5];
+                                if sock.read_exact(&mut hdr).is_err() {
+                                    break;
+                                }
+                                let blen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]])
+                                    as usize
+                                    - 4;
+                                let mut body = vec![0u8; blen];
+                                if blen > 0 && sock.read_exact(&mut body).is_err() {
+                                    break;
+                                }
+                                match hdr[0] {
+                                    b'Q' => {
+                                        write_pg(&mut sock, b'C', b"OK\0");
+                                        write_pg(&mut sock, b'Z', b"I");
+                                    }
+                                    b'P' => {
+                                        let rest = &body[1..];
+                                        let nul = rest.iter().position(|&b| b == 0).unwrap();
+                                        last_sql = String::from_utf8(rest[..nul].to_vec()).unwrap();
+                                        write_pg(&mut sock, b'1', &[]);
+                                    }
+                                    b'B' => {
+                                        let cnt = u16::from_be_bytes([body[4], body[5]]) as usize;
+                                        let mut pos = 6;
+                                        last_params.clear();
+                                        for _ in 0..cnt {
+                                            let pl = i32::from_be_bytes([
+                                                body[pos],
+                                                body[pos + 1],
+                                                body[pos + 2],
+                                                body[pos + 3],
+                                            ]);
+                                            pos += 4;
+                                            if pl < 0 {
+                                                last_params.push(None);
+                                            } else {
+                                                let l = pl as usize;
+                                                last_params.push(Some(
+                                                    String::from_utf8(body[pos..pos + l].to_vec())
+                                                        .unwrap(),
+                                                ));
+                                                pos += l;
+                                            }
+                                        }
+                                        write_pg(&mut sock, b'2', &[]);
+                                    }
+                                    b'E' => {
+                                        let mut db = sh.lock().unwrap();
+                                        if last_sql.contains("INSERT INTO fleet_pki") {
+                                            if db.pki.is_none() {
+                                                db.pki = Some((
+                                                    last_params[0].clone().unwrap_or_default(),
+                                                    last_params[1].clone().unwrap_or_default(),
+                                                    last_params[2].clone().unwrap_or_default(),
+                                                ));
+                                            }
+                                        } else if last_sql.contains("SELECT ca_cert_pem, ca_key_pem, admin_token_hash FROM fleet_pki") {
+                                            if let Some((ref c, ref k, ref h)) = db.pki {
+                                                write_row(&mut sock, &[Some(c), Some(k), Some(h)]);
+                                            }
+                                        } else if last_sql.contains("INSERT INTO fleet_snapshot") {
+                                            let nr = db.snapshot.as_ref().map(|(r, _)| r + 1).unwrap_or(1);
+                                            if let Some(json) = last_params.get(1).cloned().flatten() {
+                                                db.snapshot = Some((nr, json));
+                                            }
+                                            let s = nr.to_string();
+                                            write_row(&mut sock, &[Some(s.as_str())]);
+                                        } else if last_sql.contains("SELECT rev::text, payload_json FROM fleet_snapshot") {
+                                            if let Some((r, ref j)) = db.snapshot {
+                                                let s = r.to_string();
+                                                write_row(&mut sock, &[Some(s.as_str()), Some(j.as_str())]);
+                                            }
+                                        } else if last_sql.contains("SELECT rev::text FROM fleet_snapshot")
+                                            && let Some((r, _)) = db.snapshot
+                                        {
+                                            let s = r.to_string();
+                                            write_row(&mut sock, &[Some(s.as_str())]);
+                                        }
+                                        write_pg(&mut sock, b'C', b"OK\0");
+                                    }
+                                    b'S' => {
+                                        write_pg(&mut sock, b'Z', b"I");
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }));
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                for c in conns {
+                    let _ = c.join();
+                }
+            });
+            (
+                format!("postgres://kiri:pw@127.0.0.1:{}/fleet?sslmode=disable", addr.port()),
+                Some(h),
+            )
+        };
+
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir_a = std::env::temp_dir().join(format!("kiri-ha-a-{}-{seq}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("kiri-ha-b-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+
+        let rep_a = FleetStore::open(FleetStoreConfig {
+            data_dir: dir_a.clone(),
+            fleet_name: "HA Fleet".into(),
+            controller_url: "https://fleet.internal:8443".into(),
+            extra_sans: vec!["127.0.0.1".into()],
+            admin_token_override: Some("kfa_shared_ha_secret".into()),
+            releases_dir: None,
+            database_url: Some(pg_url.clone()),
+            oidc: None,
+        })
+        .expect("open replica A");
+
+        let rep_b = FleetStore::open(FleetStoreConfig {
+            data_dir: dir_b.clone(),
+            fleet_name: "HA Fleet".into(),
+            controller_url: "https://fleet.internal:8443".into(),
+            extra_sans: vec!["127.0.0.1".into()],
+            admin_token_override: None, // should adopt Replica A's shared PKI + admin hash from Postgres
+            releases_dir: None,
+            database_url: Some(pg_url),
+            oidc: None,
+        })
+        .expect("open replica B");
+
+        // Both replicas share the exact same Fleet Root CA fingerprint and root admin credential.
+        assert_eq!(rep_a.ca_fingerprint, rep_b.ca_fingerprint);
+        assert!(rep_b.store.verify_admin_token("kfa_shared_ha_secret"));
+
+        // Write on Replica A -> immediately visible on Replica B without restart.
+        let tok = rep_a
+            .store
+            .create_token(
+                CreateTokenRequest {
+                    label: "ha-sync".into(),
+                    labels: BTreeMap::new(),
+                    ttl_secs: 600,
+                    max_uses: 5,
+                    auto_approve: true,
+                },
+                "admin",
+            )
+            .expect("create token on A");
+        assert!(
+            rep_b.store.list_tokens().iter().any(|t| t.id == tok.summary.id),
+            "replica B must see token created on replica A via rev sync"
+        );
+
+        // Write on Replica B -> immediately visible on Replica A without restart.
+        let user = rep_b
+            .store
+            .create_user(
+                CreateUserRequest {
+                    name: "sre-b".into(),
+                    email: "sre@example.com".into(),
+                    role: "operator".into(),
+                },
+                "admin",
+            )
+            .expect("create user on B");
+        let principal = rep_a
+            .store
+            .authenticate_bearer(&user.token)
+            .expect("replica A must authenticate user created on replica B");
+        assert_eq!(principal.name, "sre-b");
+
+        drop(rep_a);
+        drop(rep_b);
+        stop.store(true, Ordering::Relaxed);
+        if let Some(h) = srv_handle {
+            let _ = h.join();
+        }
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

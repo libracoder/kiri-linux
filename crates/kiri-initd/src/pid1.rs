@@ -67,8 +67,10 @@ mod imp {
         }
         for (path, val) in [
             ("/proc/sys/fs/inotify/max_user_instances", "8192\n"),
-            ("/proc/sys/fs/inotify/max_user_watches", "524288\n"),
+            ("/proc/sys/fs/inotify/max_user_watches", "1048576\n"),
+            ("/proc/sys/fs/inotify/max_queued_events", "65536\n"),
             ("/proc/sys/fs/file-max", "2097152\n"),
+            ("/proc/sys/vm/max_map_count", "262144\n"),
             ("/proc/sys/net/core/somaxconn", "32768\n"),
             ("/proc/sys/net/netfilter/nf_conntrack_max", "262144\n"),
             ("/proc/sys/net/ipv4/neigh/default/gc_thresh1", "1024\n"),
@@ -560,14 +562,31 @@ mod imp {
                 if tpm { "present" } else { "absent" },
             );
         }
-        if let Some(hash) = verity_root {
-            let valid = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
-            eprintln!(
-                "pid1: security: dm-verity root hash {} ({}, dm_verity={})",
-                &hash[..hash.len().min(12)],
-                if valid { "well-formed SHA-256" } else { "malformed, ignored" },
-                if dm_verity { "loaded" } else { "missing" },
-            );
+        let verity_outcome =
+            crate::verity::verify_and_enforce(Path::new(BOOT_MOUNT), params);
+        match verity_outcome {
+            crate::verity::VerityOutcome::NotRequested => {}
+            crate::verity::VerityOutcome::Verified { mode, digest } => {
+                eprintln!(
+                    "pid1: security: root integrity VERIFIED via {mode} ({}..., dm_verity={})",
+                    &digest[..digest.len().min(12)],
+                    if dm_verity { "loaded" } else { "built-in" },
+                );
+            }
+            crate::verity::VerityOutcome::Failed { reason, enforced } => {
+                eprintln!(
+                    "pid1: security: root integrity FAILED (enforced={enforced}): {reason}"
+                );
+                if enforced {
+                    eprintln!("pid1: security: kiri.verity_enforce=1 active; halting boot");
+                    // SAFETY: PID 1 sync + power-off on enforced integrity failure.
+                    unsafe {
+                        libc::sync();
+                        libc::reboot(libc::RB_POWER_OFF);
+                    }
+                    std::process::exit(1);
+                }
+            }
         }
         if !want_luks && verity_root.is_none() {
             eprintln!(

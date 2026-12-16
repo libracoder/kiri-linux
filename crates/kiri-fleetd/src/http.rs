@@ -894,6 +894,7 @@ mod tests {
                 admin_token_override: Some(admin_token.clone()),
                 releases_dir,
                 database_url: None,
+                oidc: None,
             })
             .unwrap();
             let ca_fp = startup.ca_fingerprint.clone();
