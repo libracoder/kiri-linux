@@ -30,9 +30,13 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             suffix: linux-amd64
+            iso_arch: amd64
+            iso_uname: x86_64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             suffix: linux-arm64
+            iso_arch: arm64
+            iso_uname: aarch64
           - os: macos-15
             target: aarch64-apple-darwin
             suffix: darwin-arm64
@@ -48,29 +52,40 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install musl tools on Linux
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential musl-tools
       - name: Build release binaries
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           cargo build --release --locked --target ${{ matrix.target }} -p kiri-node-ctl -p kiri-fleetd
           if [ "${{ runner.os }}" = "Linux" ]; then
             cargo build --release --locked --target ${{ matrix.target }} -p kiri-initd
           fi
-      - name: Package tarballs
+      - name: Package tarballs and UEFI Secure Boot ISOs
         env:
           TAG: ${{ github.ref_name }}
           SUFFIX: ${{ matrix.suffix }}
           TARGET: ${{ matrix.target }}
+          ISO_ARCH: ${{ matrix.iso_arch }}
+          ISO_UNAME: ${{ matrix.iso_uname }}
         run: |
           mkdir -p dist-release
           tar -czf "dist-release/kirictl-${TAG}-${SUFFIX}.tar.gz" -C "target/${TARGET}/release" kirictl
           tar -czf "dist-release/kiri-fleetd-${TAG}-${SUFFIX}.tar.gz" -C "target/${TARGET}/release" kiri-fleetd
           if [ "${{ runner.os }}" = "Linux" ]; then
             tar -czf "dist-release/kiri-initd-${TAG}-${SUFFIX}.tar.gz" -C "target/${TARGET}/release" kiri-initd
+            python3 scripts/build-arm64-iso.py \
+              --arch "${ISO_ARCH}" \
+              --initd "target/${TARGET}/release/kiri-initd" \
+              --version "${TAG#v}" \
+              --out dist-release \
+              --iso-name "kiri-linux-${TAG}-${ISO_UNAME}.iso"
           fi
       - uses: actions/upload-artifact@v4
         with:
           name: binaries-${{ matrix.suffix }}
-          path: dist-release/*.tar.gz
+          path: dist-release/*
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

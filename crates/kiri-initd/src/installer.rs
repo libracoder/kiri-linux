@@ -332,7 +332,7 @@ impl InstallerState {
         let _ = writeln!(out, "schema = \"kiri.node/v1\"\n");
         let _ = writeln!(out, "[node]");
         let _ = writeln!(out, "hostname = \"{}\"", sanitize_toml(&self.hostname));
-        let _ = writeln!(out, "image = \"ghcr.io/libracoder/kiri-linux:v0.2.0-beta.3\"");
+        let _ = writeln!(out, "image = \"ghcr.io/libracoder/kiri-linux:v0.2.0-beta.4\"");
         let _ = writeln!(out, "rollback_timeout_secs = 90\n");
 
         if self.workload == WorkloadMode::Fleet && !self.fleet_url.trim().is_empty() {

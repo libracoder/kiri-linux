@@ -424,7 +424,13 @@ def ensure_secure_boot_chain(
 
 
 def build_initramfs_gz(
-    bhi, cache: Path, arch: ArchSpec, index: dict, initd_bytes: bytes, modules: list[tuple[str, bytes]]
+    bhi,
+    cache: Path,
+    arch: ArchSpec,
+    index: dict,
+    initd_bytes: bytes,
+    modules: list[tuple[str, bytes]],
+    os_version: str = "0.2.0-beta.4",
 ) -> bytes:
     bb_apk = fetch_alpine_apk(bhi, cache, arch, index, "busybox-static")
     bb_found = bhi.extract_from_apk(bb_apk, lambda n, info: info.isfile() and n.endswith("busybox.static"))
@@ -523,7 +529,7 @@ def build_initramfs_gz(
     for fname, raw in modules:
         add_entry(f"lib/modules/{fname}", file_mode, raw)
 
-    os_label = f"Kiri Linux 0.2.0 ({arch.name})"
+    os_label = f"Kiri Linux {os_version} ({arch.name})"
     add_entry("etc/kiri/os-version", file_mode, (os_label + "\n").encode("utf-8"))
     default_cfg = (
         'schema = "kiri.node/v1"\n\n'
@@ -551,6 +557,9 @@ def main() -> int:
     parser.add_argument("--arch", choices=("arm64", "amd64"), default="arm64")
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--cache-dir", type=Path, default=None)
+    parser.add_argument("--initd", type=Path, default=None, help="Pre-built static kiri-initd binary path")
+    parser.add_argument("--version", default="0.2.0-beta.4", help="OS version string baked into /etc/kiri/os-version")
+    parser.add_argument("--iso-name", default=None, help="Override output ISO filename")
     parser.add_argument("--build", action="store_true", help="Compile kiri-initd via cargo zigbuild")
     parser.add_argument("--cmdline-extra", default="")
     args = parser.parse_args()
@@ -563,10 +572,15 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    initd_path = build_initd(bhi, arch, args.build)
+    if args.initd is not None:
+        initd_path = args.initd.resolve()
+        if not initd_path.is_file():
+            raise bhi.BuildError(f"missing --initd binary: {initd_path}")
+    else:
+        initd_path = build_initd(bhi, arch, args.build)
     index = fetch_alpine_index(bhi, cache_dir, arch)
     boot_efi, extra_efi, vmlinuz, modules = ensure_secure_boot_chain(bhi, cache_dir, arch)
-    initramfs_gz = build_initramfs_gz(bhi, cache_dir, arch, index, initd_path.read_bytes(), modules)
+    initramfs_gz = build_initramfs_gz(bhi, cache_dir, arch, index, initd_path.read_bytes(), modules, os_version=args.version)
 
     iso_path = bhi.build_iso_image(
         out_dir=out_dir,
@@ -575,7 +589,7 @@ def main() -> int:
         vmlinuz=vmlinuz,
         initramfs_gz=initramfs_gz,
         efi_name=arch.efi_boot_name,
-        iso_name=arch.iso_name,
+        iso_name=args.iso_name or arch.iso_name,
         base_cmdline=arch.base_cmdline,
         arm64=arch.is_arm64,
         extra_efi_files=extra_efi,
