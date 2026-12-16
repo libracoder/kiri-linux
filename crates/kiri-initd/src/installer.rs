@@ -1027,14 +1027,15 @@ fn read_key(r: &mut dyn std::io::Read) -> Option<Key> {
         0x7f | 0x08 => Some(Key::Backspace),
         0x1b => {
             let mut seq = [0u8; 2];
-            if r.read(&mut seq[0..1]).ok().unwrap_or(0) == 1 && seq[0] == b'[' {
-                if r.read(&mut seq[1..2]).ok().unwrap_or(0) == 1 {
-                    return match seq[1] {
-                        b'A' => Some(Key::Up),
-                        b'B' => Some(Key::Down),
-                        _ => Some(Key::Esc),
-                    };
-                }
+            if r.read(&mut seq[0..1]).ok().unwrap_or(0) == 1
+                && seq[0] == b'['
+                && r.read(&mut seq[1..2]).ok().unwrap_or(0) == 1
+            {
+                return match seq[1] {
+                    b'A' => Some(Key::Up),
+                    b'B' => Some(Key::Down),
+                    _ => Some(Key::Esc),
+                };
             }
             Some(Key::Esc)
         }
