@@ -103,9 +103,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           PRE=""
           case "$TAG" in
             *-alpha*|*-beta*|*-rc*|*-preview*) PRE="--prerelease" ;;
           esac
-          gh release create "$TAG" artifacts/* --title "Kiri Linux ${TAG}" --generate-notes $PRE
+          gh release create "$TAG" artifacts/* -R "$REPO" --title "Kiri Linux ${TAG}" --generate-notes $PRE
