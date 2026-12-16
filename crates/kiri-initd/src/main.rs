@@ -26,6 +26,8 @@ mod netlink;
 mod oci;
 mod pid1;
 mod seccomp;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod storage;
 mod telemetry;
 mod x25519;
 
@@ -405,6 +407,9 @@ impl NodeEngine {
                     self.config = desired;
                     self.revision += 1;
                     self.persist_config();
+                    if self.execute_workloads && !self.config.storage.disks.is_empty() {
+                        storage::reconcile_extra_disks(&self.config.storage);
+                    }
                     self.containers.reconcile(&self.config.workloads.containers, self.execute_workloads);
                     self.k3s.reconcile_runtime_and_k3s(
                         &self.config.workloads.runtime,
@@ -579,6 +584,37 @@ impl NodeEngine {
                 self.append_audit(&format!("REBOOT cn={client_cn:?}"));
                 AbManager::trigger_reboot();
                 Response::Rebooting
+            }
+            Request::EtcdSnapshot { name } => match self.k3s.etcd_snapshot(name.as_deref(), self.execute_workloads) {
+                Ok(info) => {
+                    self.append_audit(&format!(
+                        "ETCD_SNAPSHOT cn={client_cn:?} name={:?} bytes={} sha256={}",
+                        info.name,
+                        info.size_bytes,
+                        &info.sha256[..info.sha256.len().min(12)]
+                    ));
+                    Response::EtcdSnapshot(info)
+                }
+                Err(message) => Response::Error { message },
+            },
+            Request::EtcdListSnapshots => Response::EtcdSnapshots {
+                snapshots: self.k3s.list_etcd_snapshots(),
+            },
+            Request::EtcdRestore { snapshot } => match self.k3s.etcd_restore(&snapshot, self.execute_workloads) {
+                Ok(detail) => {
+                    self.append_audit(&format!("ETCD_RESTORE cn={client_cn:?} snapshot={snapshot:?}"));
+                    Response::EtcdRestored { snapshot, detail }
+                }
+                Err(message) => Response::Error { message },
+            },
+            Request::EtcdRemoveMember { node_name } => {
+                match self.k3s.etcd_remove_member(&node_name, self.execute_workloads) {
+                    Ok(detail) => {
+                        self.append_audit(&format!("ETCD_REMOVE_MEMBER cn={client_cn:?} node={node_name:?}"));
+                        Response::EtcdMemberRemoved { node_name, detail }
+                    }
+                    Err(message) => Response::Error { message },
+                }
             }
         }
     }

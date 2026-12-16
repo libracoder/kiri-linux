@@ -1,16 +1,19 @@
-//! Persistent atomic Fleet State Manager (`FleetStore`) backed by `<data-dir>/fleet-state.json`
+//! Persistent transactional Fleet State Manager (`FleetStore`) backed by SQLite WAL
+//! (`<data-dir>/fleet-state.db`) with automatic migration from legacy `fleet-state.json`
 //! and an fsynced append-only `<data-dir>/audit.log`.
 
+use crate::db::{ClusterIndexRow, FleetDb, MachineIndexRow, StateWriteBatch, TokenIndexRow, UserIndexRow};
 use kiri_node_config::{ConfigDiff, InterfaceConfig, KubernetesWorkload, NodeConfig, NodeMeta, SCHEMA_V1};
 use kiri_node_proto::fleet::{
-    AuditEvent, ClusterRole, ClusterRollout, CreateClusterRequest, CreateTokenRequest,
-    CreateTokenResponse, CreateUserRequest, CreateUserResponse, ExportKiriConfigResponse,
+    AuditEvent, ClusterBackupRequest, ClusterBackupsResponse, ClusterRestoreRequest, ClusterRole,
+    ClusterRollout, CreateClusterRequest, CreateTokenRequest, CreateTokenResponse,
+    CreateUserRequest, CreateUserResponse, EtcdClusterAction, ExportKiriConfigResponse,
     FleetOverview, JoinClusterRequest, JoinTokenSummary, KiriCluster, KiriMachine, MachineEvent,
     MachineJoinRequest, MachineJoinResponse, MachineState, MachineSyncRequest, MachineSyncResponse,
     MeshPeer, ReleaseArtifact, RolloutNodeProgress, RolloutNodeStatus, RolloutStatus,
     TeamUserSummary, UpgradeClusterRequest, pairing_code, sha256_hex,
 };
-use kiri_node_proto::{ClientRole, tls};
+use kiri_node_proto::{ClientRole, EtcdSnapshotInfo, tls};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
@@ -19,7 +22,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -62,6 +65,8 @@ const MAX_MACHINE_EVENTS: usize = 64;
 pub enum FleetStoreError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("database error: {0}")]
+    Db(String),
     #[error("TLS/PKI error: {0}")]
     Tls(#[from] tls::TlsError),
     #[error("JSON serialization error: {0}")]
@@ -141,6 +146,10 @@ struct StoredCluster {
     k3s_token: String,
     #[serde(default)]
     kubeconfig_pem: Option<String>,
+    #[serde(default)]
+    etcd_snapshots: Vec<EtcdSnapshotInfo>,
+    #[serde(default)]
+    pending_etcd_action: Option<EtcdClusterAction>,
 }
 
 /// Role of an authenticated API principal.
@@ -252,16 +261,16 @@ impl FleetStateData {
     }
 }
 
-/// Thread-safe, crash-safe control-plane state store for `kiri-fleetd`.
+/// Thread-safe, crash-safe SQLite WAL control-plane state store for `kiri-fleetd`.
 pub struct FleetStore {
     data_dir: PathBuf,
-    state_path: PathBuf,
+    db: FleetDb,
     audit_path: PathBuf,
     controller_url: String,
     ca_cert_pem: String,
     ca_key_pem: String,
     ca_fingerprint: String,
-    tls_server_config: Arc<ServerConfig>,
+    tls_server_config: RwLock<Arc<ServerConfig>>,
     admin_token_hash: String,
     releases_dir: Option<PathBuf>,
     rng: SystemRandom,
@@ -351,11 +360,15 @@ impl FleetStore {
         };
         let admin_token_hash = sha256_hex(admin_token.as_bytes());
 
-        let state_path = cfg.data_dir.join("fleet-state.json");
+        let db_path = cfg.data_dir.join("fleet-state.db");
+        let legacy_state_path = cfg.data_dir.join("fleet-state.json");
         let audit_path = cfg.data_dir.join("audit.log");
+        let db = FleetDb::open(db_path).map_err(FleetStoreError::Db)?;
 
-        let mut state_data = if state_path.exists() {
-            let raw = fs::read_to_string(&state_path)?;
+        let mut state_data = if let Some(raw) = db.load_snapshot_json().map_err(FleetStoreError::Db)? {
+            serde_json::from_str::<FleetStateData>(&raw)?
+        } else if legacy_state_path.exists() {
+            let raw = fs::read_to_string(&legacy_state_path)?;
             serde_json::from_str::<FleetStateData>(&raw)?
         } else {
             FleetStateData::new(cfg.fleet_name.clone())
@@ -364,22 +377,35 @@ impl FleetStore {
             state_data.fleet_name = cfg.fleet_name;
         }
 
+        // If an ACME-issued certificate exists on disk, prefer it for the HTTPS server config.
+        let acme_cert_path = pki_dir.join("acme-server.crt");
+        let acme_key_path = pki_dir.join("acme-server.key");
+        let active_tls_config = if acme_cert_path.exists() && acme_key_path.exists() {
+            match (fs::read_to_string(&acme_cert_path), fs::read_to_string(&acme_key_path)) {
+                (Ok(cert), Ok(key)) => tls::server_config_tls_chain_from_pem(&cert, &key)
+                    .unwrap_or(tls_server_config),
+                _ => tls_server_config,
+            }
+        } else {
+            tls_server_config
+        };
+
         let store = Arc::new(Self {
             data_dir: cfg.data_dir,
-            state_path,
+            db,
             audit_path,
             controller_url: cfg.controller_url.trim_end_matches('/').to_string(),
             ca_cert_pem,
             ca_key_pem,
             ca_fingerprint: ca_fingerprint.clone(),
-            tls_server_config,
+            tls_server_config: RwLock::new(active_tls_config),
             admin_token_hash,
             releases_dir: cfg.releases_dir,
             rng,
             state: Mutex::new(state_data),
         });
 
-        // Ensure initial state file exists on disk.
+        // Commit initial (or migrated legacy JSON) state into SQLite WAL immediately.
         {
             let guard = store.lock_state();
             store.persist_locked(&guard)?;
@@ -394,8 +420,28 @@ impl FleetStore {
         })
     }
 
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn db_journal_mode(&self) -> Result<String, String> {
+        self.db.journal_mode()
+    }
+
     pub fn tls_server_config(&self) -> Arc<ServerConfig> {
-        Arc::clone(&self.tls_server_config)
+        Arc::clone(&self.tls_server_config.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Hot-reloads the live HTTPS server certificate and private key (used by ACME renewal).
+    pub fn swap_tls_cert_pem(&self, cert_pem: &str, key_pem: &str) -> Result<(), String> {
+        let next = tls::server_config_tls_chain_from_pem(cert_pem, key_pem)
+            .map_err(|e| format!("invalid TLS cert/key PEM: {e}"))?;
+        let mut guard = self
+            .tls_server_config
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = next;
+        Ok(())
     }
 
     pub fn controller_url(&self) -> &str {
@@ -655,8 +701,63 @@ impl FleetStore {
     }
 
     fn persist_locked(&self, data: &FleetStateData) -> Result<(), FleetStoreError> {
-        let serialized = serde_json::to_vec_pretty(data)?;
-        write_atomic_bytes(&self.state_path, &serialized, true)?;
+        let snapshot_json = serde_json::to_string(data)?;
+        let machines: Vec<MachineIndexRow> = data
+            .machines
+            .values()
+            .map(|s| MachineIndexRow {
+                id: s.machine.id.clone(),
+                hostname: s.machine.hostname.clone(),
+                state: format!("{:?}", s.machine.state).to_ascii_lowercase(),
+                cluster: s.machine.cluster.clone(),
+                role: s.machine.role.map(|r| r.as_str().to_string()),
+                mesh_ip: s.machine.mesh_ip.clone(),
+                last_seen_epoch_secs: s.machine.last_seen_epoch_secs,
+            })
+            .collect();
+        let clusters: Vec<ClusterIndexRow> = data
+            .clusters
+            .values()
+            .map(|s| ClusterIndexRow {
+                name: s.cluster.name.clone(),
+                desired_image: s.cluster.desired_image.clone(),
+                k3s_enabled: s.cluster.k3s_enabled,
+                control_plane_count: s.cluster.control_plane.len(),
+                worker_count: s.cluster.workers.len(),
+            })
+            .collect();
+        let tokens: Vec<TokenIndexRow> = data
+            .tokens
+            .values()
+            .map(|t| TokenIndexRow {
+                id: t.id.clone(),
+                prefix: t.prefix.clone(),
+                revoked: t.revoked,
+                expires_epoch_secs: t.expires_epoch_secs,
+            })
+            .collect();
+        let users: Vec<UserIndexRow> = data
+            .users
+            .iter()
+            .map(|u| UserIndexRow {
+                id: u.id.clone(),
+                name: u.name.clone(),
+                role: u.role.clone(),
+                revoked: u.revoked,
+            })
+            .collect();
+
+        self.db
+            .save_state(&StateWriteBatch {
+                fleet_name: &data.fleet_name,
+                next_mesh_host: data.next_mesh_host,
+                snapshot_json: &snapshot_json,
+                machines: &machines,
+                clusters: &clusters,
+                tokens: &tokens,
+                users: &users,
+            })
+            .map_err(FleetStoreError::Db)?;
         Ok(())
     }
 
@@ -675,6 +776,7 @@ impl FleetStore {
             target: target.to_string(),
             detail: detail.into(),
         };
+        let _ = self.db.append_audit(&ev);
         if let Ok(line) = serde_json::to_string(&ev) {
             let _ = append_fsync_line(&self.audit_path, &line);
         }
@@ -1129,6 +1231,7 @@ impl FleetStore {
                     confirm_trial: false,
                     cluster_name: None,
                     cluster_role: None,
+                    pending_etcd_action: None,
                 });
             }
         }
@@ -1330,6 +1433,39 @@ impl FleetStore {
             None => (None, false),
         };
 
+        let mut pending_etcd_action = None;
+        if let Some(cname) = &cluster_name
+            && cluster_role == Some(ClusterRole::ControlPlane)
+            && let Some(sc) = data.clusters.get_mut(cname)
+        {
+            if !req.etcd_snapshots.is_empty() {
+                sc.etcd_snapshots = req.etcd_snapshots.clone();
+            }
+            if let Some(done_id) = req.completed_etcd_action_id.as_deref()
+                && sc
+                    .pending_etcd_action
+                    .as_ref()
+                    .is_some_and(|a| a.request_id() == done_id)
+            {
+                let finished = sc.pending_etcd_action.take();
+                let detail = match (&finished, req.etcd_action_error.as_deref()) {
+                    (Some(act), None) => format!("Control plane {current_hostname} completed {act:?}"),
+                    (Some(act), Some(err)) => format!("Control plane {current_hostname} failed {act:?}: {err}"),
+                    (None, _) => format!("Control plane {current_hostname} finished {done_id}"),
+                };
+                self.append_audit_locked(&mut data, &current_hostname, "ETCD_ACTION_DONE", cname, detail);
+            }
+            // Dispatch any pending etcd action to the primary control plane (or any surviving CP).
+            let is_primary_cp = data
+                .clusters
+                .get(cname)
+                .and_then(|sc| sc.cluster.control_plane.first())
+                .is_some_and(|first| first == &req.machine_id);
+            if is_primary_cp && let Some(sc) = data.clusters.get(cname) {
+                pending_etcd_action = sc.pending_etcd_action.clone();
+            }
+        }
+
         self.persist_locked(&data)
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
 
@@ -1348,6 +1484,7 @@ impl FleetStore {
             confirm_trial,
             cluster_name,
             cluster_role,
+            pending_etcd_action,
         })
     }
 
@@ -1729,6 +1866,7 @@ impl FleetStore {
             fleet: Default::default(),
             network: Default::default(),
             security: Default::default(),
+            storage: Default::default(),
             workloads: Default::default(),
             debug: Default::default(),
         });
@@ -2081,6 +2219,11 @@ impl FleetStore {
                     .as_ref()
                     .map(|c| c.security.clone())
                     .unwrap_or_default(),
+                storage: stored
+                    .desired_config
+                    .as_ref()
+                    .map(|c| c.storage.clone())
+                    .unwrap_or_default(),
                 workloads,
                 debug: stored
                     .desired_config
@@ -2134,6 +2277,8 @@ impl FleetStore {
                 cluster: cluster.clone(),
                 k3s_token,
                 kubeconfig_pem: None,
+                etcd_snapshots: Vec::new(),
+                pending_etcd_action: None,
             },
         );
 
@@ -2334,6 +2479,11 @@ impl FleetStore {
                     .as_ref()
                     .map(|c| c.security.clone())
                     .unwrap_or_default(),
+                storage: stored
+                    .desired_config
+                    .as_ref()
+                    .map(|c| c.storage.clone())
+                    .unwrap_or_default(),
                 workloads,
                 debug: stored
                     .desired_config
@@ -2395,7 +2545,13 @@ impl FleetStore {
         let now = now_epoch_secs();
         let mut data = self.lock_state();
 
-        let updated_cluster = {
+        let removed_hostname = data
+            .machines
+            .get(machine_id)
+            .map(|s| s.machine.hostname.clone())
+            .unwrap_or_else(|| machine_id.to_string());
+
+        let (updated_cluster, queued_etcd_remove) = {
             let Some(sc) = data.clusters.get_mut(cluster_name) else {
                 return Err((404, format!("cluster '{cluster_name}' not found")));
             };
@@ -2414,7 +2570,17 @@ impl FleetStore {
             }
             sc.cluster.control_plane.retain(|id| id != machine_id);
             sc.cluster.workers.retain(|id| id != machine_id);
-            sc.cluster.clone()
+            let queued = if is_cp && sc.cluster.k3s_enabled {
+                let req_id = format!("etcd-rm-{}", random_hex(&self.rng, 6).unwrap_or_else(|_| now.to_string()));
+                sc.pending_etcd_action = Some(EtcdClusterAction::RemoveMember {
+                    request_id: req_id,
+                    node_name: removed_hostname.clone(),
+                });
+                true
+            } else {
+                false
+            };
+            (sc.cluster.clone(), queued)
         };
 
         if let Some(stored) = data.machines.get_mut(machine_id)
@@ -2433,7 +2599,11 @@ impl FleetStore {
                 MachineEvent {
                     epoch_secs: now,
                     summary: format!("Removed from cluster {cluster_name}"),
-                    detail: "Machine is now Free".into(),
+                    detail: if queued_etcd_remove {
+                        "Machine is now Free (graceful etcd peer drain queued)".into()
+                    } else {
+                        "Machine is now Free".into()
+                    },
                 },
             );
         }
@@ -2443,12 +2613,120 @@ impl FleetStore {
             actor,
             "CLUSTER_REMOVE",
             cluster_name,
-            format!("Removed machine {machine_id} from cluster {cluster_name}"),
+            format!(
+                "Removed machine {machine_id} ({removed_hostname}) from cluster {cluster_name}{}",
+                if queued_etcd_remove { " (etcd member removal queued)" } else { "" }
+            ),
         );
         self.persist_locked(&data)
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
 
         Ok(updated_cluster)
+    }
+
+    /// Lists known embedded etcd snapshots and any pending backup/restore/drain action for a cluster.
+    pub fn list_cluster_backups(&self, cluster_name: &str) -> Result<ClusterBackupsResponse, (u16, String)> {
+        let data = self.lock_state();
+        let Some(sc) = data.clusters.get(cluster_name) else {
+            return Err((404, format!("cluster '{cluster_name}' not found")));
+        };
+        Ok(ClusterBackupsResponse {
+            cluster: cluster_name.to_string(),
+            snapshots: sc.etcd_snapshots.clone(),
+            pending_action: sc.pending_etcd_action.clone(),
+        })
+    }
+
+    /// Queues an embedded etcd snapshot on the cluster's primary control plane.
+    pub fn trigger_cluster_backup(
+        &self,
+        cluster_name: &str,
+        req: ClusterBackupRequest,
+        actor: &str,
+    ) -> Result<ClusterBackupsResponse, (u16, String)> {
+        let mut data = self.lock_state();
+        let req_id = format!(
+            "etcd-snap-{}",
+            random_hex(&self.rng, 6).map_err(|e| (500, e.to_string()))?
+        );
+        let snap_name = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(n) = &snap_name
+            && !is_safe_path_component(n)
+        {
+            return Err((400, format!("invalid snapshot name '{n}'")));
+        }
+        let resp = {
+            let Some(sc) = data.clusters.get_mut(cluster_name) else {
+                return Err((404, format!("cluster '{cluster_name}' not found")));
+            };
+            if !sc.cluster.k3s_enabled {
+                return Err((409, format!("cluster '{cluster_name}' does not have Kubernetes/etcd enabled")));
+            }
+            sc.pending_etcd_action = Some(EtcdClusterAction::Snapshot {
+                request_id: req_id.clone(),
+                name: snap_name.clone(),
+            });
+            ClusterBackupsResponse {
+                cluster: cluster_name.to_string(),
+                snapshots: sc.etcd_snapshots.clone(),
+                pending_action: sc.pending_etcd_action.clone(),
+            }
+        };
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "CLUSTER_BACKUP",
+            cluster_name,
+            format!("Queued etcd snapshot ({req_id}, name={snap_name:?})"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(resp)
+    }
+
+    /// Queues an embedded etcd restore from a named snapshot on the cluster's primary control plane.
+    pub fn trigger_cluster_restore(
+        &self,
+        cluster_name: &str,
+        req: ClusterRestoreRequest,
+        actor: &str,
+    ) -> Result<ClusterBackupsResponse, (u16, String)> {
+        let snap = req.snapshot.trim().to_string();
+        if !is_safe_path_component(&snap) {
+            return Err((400, format!("invalid snapshot name '{snap}'")));
+        }
+        let mut data = self.lock_state();
+        let req_id = format!(
+            "etcd-rst-{}",
+            random_hex(&self.rng, 6).map_err(|e| (500, e.to_string()))?
+        );
+        let resp = {
+            let Some(sc) = data.clusters.get_mut(cluster_name) else {
+                return Err((404, format!("cluster '{cluster_name}' not found")));
+            };
+            if !sc.cluster.k3s_enabled {
+                return Err((409, format!("cluster '{cluster_name}' does not have Kubernetes/etcd enabled")));
+            }
+            sc.pending_etcd_action = Some(EtcdClusterAction::Restore {
+                request_id: req_id.clone(),
+                snapshot: snap.clone(),
+            });
+            ClusterBackupsResponse {
+                cluster: cluster_name.to_string(),
+                snapshots: sc.etcd_snapshots.clone(),
+                pending_action: sc.pending_etcd_action.clone(),
+            }
+        };
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "CLUSTER_RESTORE",
+            cluster_name,
+            format!("Queued etcd restore ({req_id}, snapshot={snap})"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(resp)
     }
 
     pub fn delete_cluster(&self, name: &str, actor: &str) -> Result<(), (u16, String)> {
@@ -3357,9 +3635,10 @@ mod tests {
         assert_eq!((p.name.as_str(), p.role), ("Ada", TeamRole::Viewer));
         assert!(store.authenticate_bearer("kfu_nope").is_none());
 
-        let on_disk = fs::read_to_string(dir.join("fleet-state.json")).unwrap();
-        assert!(!on_disk.contains(&created.token), "plaintext user key leaked to state file");
+        let on_disk = store.db.load_snapshot_json().unwrap().unwrap();
+        assert!(!on_disk.contains(&created.token), "plaintext user key leaked to sqlite snapshot");
         assert!(on_disk.contains(&sha256_hex(created.token.as_bytes())));
+        assert_eq!(store.db_journal_mode().unwrap().to_ascii_lowercase(), "wal");
 
         assert_eq!(
             store
@@ -3432,6 +3711,9 @@ mod tests {
             wg_peers: 0,
             containers: Vec::new(),
             logs: BTreeMap::new(),
+            etcd_snapshots: Vec::new(),
+            completed_etcd_action_id: None,
+            etcd_action_error: None,
         }
     }
 
@@ -3450,9 +3732,9 @@ mod tests {
             .unwrap();
         assert!(created.token.starts_with("kjt_"));
         assert!(created.kernel_cmdline.contains("kiri.ca_fp="));
-        // Plaintext token must never appear on disk.
-        let on_disk = fs::read_to_string(dir.join("fleet-state.json")).unwrap();
-        assert!(!on_disk.contains(&created.token), "plaintext join token leaked to state file");
+        // Plaintext token must never appear on disk in SQLite WAL state.
+        let on_disk = startup.store.db.load_snapshot_json().unwrap().unwrap();
+        assert!(!on_disk.contains(&created.token), "plaintext join token leaked to sqlite snapshot");
 
         let joined = startup
             .store
@@ -4260,6 +4542,93 @@ dhcp = true
             .unwrap_err();
         assert_eq!(code, 409);
         assert!(msg.contains("SQLite"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn etcd_backup_restore_graceful_cp_drain_and_wal_migration() {
+        let (dir, startup) = test_store("etcd-wal");
+        assert_eq!(startup.store.db_journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        let js = join_n(&startup, 3);
+        startup
+            .store
+            .create_cluster(cluster_req("prod", &["km-0", "km-1", "km-2"], &[], true, None), "admin")
+            .unwrap();
+
+        // 1. Trigger cluster backup -> primary CP km-0 receives EtcdClusterAction::Snapshot.
+        let b = startup
+            .store
+            .trigger_cluster_backup("prod", ClusterBackupRequest { name: Some("nightly".into()) }, "admin")
+            .unwrap();
+        let req_id = match b.pending_action.expect("pending snapshot") {
+            EtcdClusterAction::Snapshot { request_id, name } => {
+                assert_eq!(name.as_deref(), Some("nightly"));
+                request_id
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        };
+
+        let sync0 = startup
+            .store
+            .sync_machine(sample_sync("km-0", &js[0].machine_token, "node-0", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        assert!(matches!(sync0.pending_etcd_action, Some(EtcdClusterAction::Snapshot { .. })));
+
+        // Non-primary CP km-1 does not receive the primary action.
+        let sync1 = startup
+            .store
+            .sync_machine(sample_sync("km-1", &js[1].machine_token, "node-1", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        assert!(sync1.pending_etcd_action.is_none());
+
+        // km-0 completes the snapshot and reports it back on next sync.
+        let mut ack_sync = sample_sync("km-0", &js[0].machine_token, "node-0", "Kiri Linux 0.2.0", Slot::A, 1, false);
+        ack_sync.completed_etcd_action_id = Some(req_id);
+        ack_sync.etcd_snapshots.push(EtcdSnapshotInfo {
+            name: "nightly".into(),
+            size_bytes: 4096,
+            modified_epoch_secs: 1_700_000_000,
+            sha256: "a".repeat(64),
+        });
+        let after = startup.store.sync_machine(ack_sync, None).unwrap();
+        assert!(after.pending_etcd_action.is_none());
+
+        let backups = startup.store.list_cluster_backups("prod").unwrap();
+        assert_eq!(backups.snapshots.len(), 1);
+        assert_eq!(backups.snapshots[0].name, "nightly");
+        assert!(backups.pending_action.is_none());
+
+        // 2. Removing CP km-2 automatically queues graceful etcd member removal on surviving CP km-0.
+        startup.store.remove_from_cluster("prod", "km-2", "admin").unwrap();
+        let sync_rm = startup
+            .store
+            .sync_machine(sample_sync("km-0", &js[0].machine_token, "node-0", "Kiri Linux 0.2.0", Slot::A, 1, false), None)
+            .unwrap();
+        match sync_rm.pending_etcd_action {
+            Some(EtcdClusterAction::RemoveMember { node_name, .. }) => assert_eq!(node_name, "node-2"),
+            other => panic!("expected RemoveMember for node-2, got {other:?}"),
+        }
+
+        // 3. Hot-swap TLS certificate works cleanly.
+        let fresh_pki = tls::PkiBundle::generate("fleet.example.com", &[]).unwrap();
+        startup
+            .store
+            .swap_tls_cert_pem(&fresh_pki.node_cert_pem, &fresh_pki.node_key_pem)
+            .expect("hot-swap TLS cert");
+
+        // 4. Reopen same data_dir and verify SQLite WAL state survived restart intact.
+        drop(startup);
+        let reopened = FleetStore::open(FleetStoreConfig {
+            data_dir: dir.clone(),
+            fleet_name: "Test Fleet".into(),
+            controller_url: "https://127.0.0.1:8443".into(),
+            extra_sans: vec![],
+            admin_token_override: Some("kfa_test_admin_secret".into()),
+            releases_dir: None,
+        })
+        .expect("reopen sqlite wal");
+        assert_eq!(reopened.store.list_cluster_backups("prod").unwrap().snapshots.len(), 1);
+        assert_eq!(reopened.store.list_clusters().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

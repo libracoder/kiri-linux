@@ -3,8 +3,9 @@
 
 use crate::state::{FleetStore, Principal, TeamRole, is_safe_path_component};
 use kiri_node_proto::fleet::{
-    CreateClusterRequest, CreateTokenRequest, CreateUserRequest, JoinClusterRequest,
-    MachineJoinRequest, MachineSyncRequest, PushMachineConfigRequest, UpgradeClusterRequest,
+    ClusterBackupRequest, ClusterRestoreRequest, CreateClusterRequest, CreateTokenRequest,
+    CreateUserRequest, JoinClusterRequest, MachineJoinRequest, MachineSyncRequest,
+    PushMachineConfigRequest, UpgradeClusterRequest,
 };
 use rustls::{ServerConnection, StreamOwned};
 use serde::Serialize;
@@ -483,7 +484,7 @@ fn authorize(principal: &Principal, method: &str, segs: &[&str]) -> Result<(), H
     if matches!(segs.first(), Some(&"whoami" | &"capabilities")) && method == "GET" {
         return Ok(());
     }
-    if segs.first() == Some(&"users") {
+    if segs.first() == Some(&"users") || (method == "POST" && matches!(segs, ["clusters", _, "restore"])) {
         return if role == TeamRole::Admin {
             Ok(())
         } else {
@@ -752,6 +753,34 @@ fn dispatch_admin(
             Ok(kc) => HttpResponse::text(200, "application/yaml; charset=utf-8", kc),
             Err((s, m)) => HttpResponse::error(s, m),
         },
+        ("GET", ["clusters", name, "backups"]) => match store.list_cluster_backups(name) {
+            Ok(resp) => HttpResponse::json(200, &resp),
+            Err((s, m)) => HttpResponse::error(s, m),
+        },
+        ("POST", ["clusters", name, "backup"]) => {
+            let body: ClusterBackupRequest = if req.body.is_empty() {
+                ClusterBackupRequest::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::error(400, format!("invalid backup payload: {e}")),
+                }
+            };
+            match store.trigger_cluster_backup(name, body, actor) {
+                Ok(resp) => HttpResponse::json(202, &resp),
+                Err((s, m)) => HttpResponse::error(s, m),
+            }
+        }
+        ("POST", ["clusters", name, "restore"]) => {
+            let body: ClusterRestoreRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::error(400, format!("invalid restore payload: {e}")),
+            };
+            match store.trigger_cluster_restore(name, body, actor) {
+                Ok(resp) => HttpResponse::json(202, &resp),
+                Err((s, m)) => HttpResponse::error(s, m),
+            }
+        }
 
         _ => {
             if let Some(ext) = ext {
@@ -1031,6 +1060,9 @@ mod tests {
             wg_peers: 0,
             containers: Vec::new(),
             logs: std::collections::BTreeMap::new(),
+            etcd_snapshots: Vec::new(),
+            completed_etcd_action_id: None,
+            etcd_action_error: None,
         }
     }
 

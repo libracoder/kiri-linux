@@ -89,6 +89,7 @@ Day-2 Operations (target with -c <cluster>, -n <node>, --addr + --pki-dir, or --
   kirictl upgrade <version> [-c <cluster> | --addr ...]
   kirictl upgrade confirm | rollback | abort <cluster> | retry <cluster> <node-id>
   kirictl exec --reason <text> [--ttl 900] [--session <id>] -- <cmd...>
+  kirictl etcd snapshot [--name <n>] | ls | restore <snap> | remove-member <node>
   kirictl reboot [-c <cluster> | --addr ...]
   kirictl audit [--tail 50] [--fleet | -c <cluster> | --addr ...]
 
@@ -841,6 +842,21 @@ fn run() -> Result<(), String> {
                 other => emit_response(&other),
             }
         }
+        ["etcd", "ls"] | ["etcd", "list"] => emit_response(&send(&target, &Request::EtcdListSnapshots)?),
+        ["etcd", "snapshot"] => emit_response(&send(&target, &Request::EtcdSnapshot { name: None })?),
+        ["etcd", "snapshot", name] => emit_response(&send(&target, &Request::EtcdSnapshot { name: Some(name.to_string()) })?),
+        ["etcd", "restore", snapshot] => emit_response(&send(
+            &target,
+            &Request::EtcdRestore {
+                snapshot: snapshot.to_string(),
+            },
+        )?),
+        ["etcd", "remove-member", node_name] => emit_response(&send(
+            &target,
+            &Request::EtcdRemoveMember {
+                node_name: node_name.to_string(),
+            },
+        )?),
         _ => {
             print_usage();
             std::process::exit(2);

@@ -37,6 +37,10 @@ pub fn cluster_usage() -> &'static str {
                                 Add node(s) to an existing local or Fleet cluster
   kirictl cluster leave [name] <node...>
                                 Remove node(s) from a cluster
+  kirictl cluster backup [name] [--name <label>] [--ls] [--json]
+                                Trigger or list embedded etcd snapshots for a cluster
+  kirictl cluster restore [name] --snapshot <name> [--json]
+                                Restore a cluster's embedded etcd from a named snapshot
   kirictl cluster destroy [name]
                                 Destroy a local cluster or delete a Fleet cluster"
 }
@@ -682,10 +686,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "list" | "ls" => run_list(&args[1..]),
         "join" | "add" => run_join(&args[1..]),
         "leave" | "remove" => run_leave(&args[1..]),
+        "backup" | "backups" => {
+            let mut f = vec!["cluster".to_string(), "backup".to_string()];
+            f.extend_from_slice(&args[1..]);
+            fleet_cli::run(&f)
+        }
+        "restore" => {
+            let mut f = vec!["cluster".to_string(), "restore".to_string()];
+            f.extend_from_slice(&args[1..]);
+            fleet_cli::run(&f)
+        }
         "kubeconfig" | "kc" => run_kubeconfig(&args[1..]),
         "destroy" | "delete" | "rm" | "down" => run_destroy(&args[1..]),
         other => Err(format!(
-            "unknown `kirictl cluster` subcommand '{other}' (expected create|ls|join|leave|destroy)"
+            "unknown `kirictl cluster` subcommand '{other}' (expected create|ls|join|leave|backup|restore|destroy)"
         )),
     }
 }

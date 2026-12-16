@@ -528,6 +528,9 @@ mod imp {
                 Err(e) => eprintln!("pid1: host firewall apply failed: {e}"),
             }
         }
+        if !cfg.storage.disks.is_empty() {
+            crate::storage::reconcile_extra_disks(&cfg.storage);
+        }
         // Note: SNTP clock sync runs in a background thread from main() so boot never blocks on UDP/DNS.
 
         // `kiri.install=/dev/sdX`: install to a local disk now that the network is up.

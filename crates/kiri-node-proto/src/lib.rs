@@ -96,6 +96,14 @@ pub struct NodeStatus {
     pub workloads: Vec<WorkloadStatus>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EtcdSnapshotInfo {
+    pub name: String,
+    pub size_bytes: u64,
+    pub modified_epoch_secs: u64,
+    pub sha256: String,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -136,6 +144,17 @@ pub enum Request {
     GetKubeconfig,
     Rollback,
     Reboot,
+    EtcdSnapshot {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    EtcdListSnapshots,
+    EtcdRestore {
+        snapshot: String,
+    },
+    EtcdRemoveMember {
+        node_name: String,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -165,6 +184,18 @@ pub enum Response {
         exit_code: i32,
         stdout: String,
         stderr: String,
+    },
+    EtcdSnapshot(EtcdSnapshotInfo),
+    EtcdSnapshots {
+        snapshots: Vec<EtcdSnapshotInfo>,
+    },
+    EtcdRestored {
+        snapshot: String,
+        detail: String,
+    },
+    EtcdMemberRemoved {
+        node_name: String,
+        detail: String,
     },
     AuditLog {
         lines: Vec<String>,

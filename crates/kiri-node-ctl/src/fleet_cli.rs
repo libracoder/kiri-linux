@@ -1413,6 +1413,86 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{}", cluster_line(&format!("Retrying {mid} in"), &r.json::<KiriCluster>()?));
             Ok(())
         }
+        ["cluster", "backup"] | ["cluster", "backup", _] => {
+            let name = match pos.get(2).copied() {
+                Some(n) => n.to_string(),
+                None => {
+                    let clusters: Vec<KiriCluster> = client.get("clusters")?.json()?;
+                    match clusters.as_slice() {
+                        [only] => only.name.clone(),
+                        [] => return Err("no clusters found".into()),
+                        many => {
+                            let names: Vec<&str> = many.iter().map(|c| c.name.as_str()).collect();
+                            return Err(format!("multiple clusters exist ({}); specify one", names.join(", ")));
+                        }
+                    }
+                }
+            };
+            let list_only = a.flag("--ls") || a.flag("--list");
+            let r = if list_only {
+                client.get(&format!("clusters/{}/backups", encode_segment(&name)))?
+            } else {
+                let body = kiri_node_proto::fleet::ClusterBackupRequest {
+                    name: a.value("--name").map(str::to_string),
+                };
+                client.post(&format!("clusters/{}/backup", encode_segment(&name)), &body)?
+            };
+            if json {
+                return print_json_body(&r);
+            }
+            let info: kiri_node_proto::fleet::ClusterBackupsResponse = r.json()?;
+            if let Some(pending) = &info.pending_action {
+                println!("Cluster {}: queued etcd action {:?}", info.cluster, pending);
+            }
+            if info.snapshots.is_empty() {
+                println!("No etcd snapshots recorded yet for cluster {}.", info.cluster);
+            } else {
+                let rows: Vec<Vec<String>> = info
+                    .snapshots
+                    .iter()
+                    .map(|s| {
+                        vec![
+                            s.name.clone(),
+                            s.size_bytes.to_string(),
+                            s.modified_epoch_secs.to_string(),
+                            s.sha256.chars().take(16).collect(),
+                        ]
+                    })
+                    .collect();
+                print!("{}", render_table(&["SNAPSHOT", "SIZE", "MODIFIED", "SHA256"], &rows));
+            }
+            Ok(())
+        }
+        ["cluster", "restore"] | ["cluster", "restore", _] => {
+            let name = match pos.get(2).copied() {
+                Some(n) => n.to_string(),
+                None => {
+                    let clusters: Vec<KiriCluster> = client.get("clusters")?.json()?;
+                    match clusters.as_slice() {
+                        [only] => only.name.clone(),
+                        [] => return Err("no clusters found".into()),
+                        many => {
+                            let names: Vec<&str> = many.iter().map(|c| c.name.as_str()).collect();
+                            return Err(format!("multiple clusters exist ({}); specify one", names.join(", ")));
+                        }
+                    }
+                }
+            };
+            let snapshot = a
+                .value("--snapshot")
+                .ok_or("missing --snapshot <name> (list with `kirictl cluster backup --ls`)")?
+                .to_string();
+            let r = client.post(
+                &format!("clusters/{}/restore", encode_segment(&name)),
+                &kiri_node_proto::fleet::ClusterRestoreRequest { snapshot: snapshot.clone() },
+            )?;
+            if json {
+                return print_json_body(&r);
+            }
+            let info: kiri_node_proto::fleet::ClusterBackupsResponse = r.json()?;
+            println!("Queued etcd restore of cluster {} from snapshot '{}'", info.cluster, snapshot);
+            Ok(())
+        }
         ["cluster", "kubeconfig"] | ["cluster", "kubeconfig", _] => {
             let name = match pos.get(2).copied() {
                 Some(n) => n.to_string(),

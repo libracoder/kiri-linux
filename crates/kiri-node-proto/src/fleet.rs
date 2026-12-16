@@ -2,7 +2,7 @@
 //! CA-pinned join tokens, deterministic 6-character pairing codes, WireGuard
 //! Kiri Mesh peer tables, Kiri Cluster definitions, and canary rolling upgrades.
 
-use crate::{NodeStatus, Slot, WorkloadStatus};
+use crate::{EtcdSnapshotInfo, NodeStatus, Slot, WorkloadStatus};
 use kiri_node_config::NodeConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -252,6 +252,59 @@ pub struct MachineSyncRequest {
     pub containers: Vec<MachineContainer>,
     #[serde(default)]
     pub logs: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub etcd_snapshots: Vec<EtcdSnapshotInfo>,
+    #[serde(default)]
+    pub completed_etcd_action_id: Option<String>,
+    #[serde(default)]
+    pub etcd_action_error: Option<String>,
+}
+
+/// Fleet-dispatched embedded etcd management command executed by a cluster control plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum EtcdClusterAction {
+    Snapshot {
+        request_id: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    Restore {
+        request_id: String,
+        snapshot: String,
+    },
+    RemoveMember {
+        request_id: String,
+        node_name: String,
+    },
+}
+
+impl EtcdClusterAction {
+    pub fn request_id(&self) -> &str {
+        match self {
+            Self::Snapshot { request_id, .. }
+            | Self::Restore { request_id, .. }
+            | Self::RemoveMember { request_id, .. } => request_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClusterBackupRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterRestoreRequest {
+    pub snapshot: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterBackupsResponse {
+    pub cluster: String,
+    pub snapshots: Vec<EtcdSnapshotInfo>,
+    pub pending_action: Option<EtcdClusterAction>,
 }
 
 /// Signed/verified OS release bundle metadata served by `kiri-fleetd` for real A/B slot flashing.
@@ -292,6 +345,8 @@ pub struct MachineSyncResponse {
     pub confirm_trial: bool,
     pub cluster_name: Option<String>,
     pub cluster_role: Option<ClusterRole>,
+    #[serde(default)]
+    pub pending_etcd_action: Option<EtcdClusterAction>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +578,7 @@ mod tests {
             confirm_trial: false,
             cluster_name: Some("prod".into()),
             cluster_role: Some(ClusterRole::ControlPlane),
+            pending_etcd_action: None,
         };
         let raw = serde_json::to_string(&resp).unwrap();
         let back: MachineSyncResponse = serde_json::from_str(&raw).unwrap();

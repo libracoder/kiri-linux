@@ -321,6 +321,18 @@ pub fn server_config_tls_only_from_pem(ca_pem: &str, server_cert_pem: &str, serv
     Ok(Arc::new(cfg))
 }
 
+/// Builds a server `ServerConfig` directly from a PEM certificate chain (e.g. an ACME / Let's Encrypt
+/// fullchain) and its private key, without appending an extra local CA certificate.
+pub fn server_config_tls_chain_from_pem(cert_chain_pem: &str, server_key_pem: &str) -> Result<Arc<ServerConfig>, TlsError> {
+    let certs = parse_certs(cert_chain_pem)?;
+    let key = parse_key(server_key_pem)?;
+    let cfg = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    Ok(Arc::new(cfg))
+}
+
 #[derive(Debug)]
 struct CaFingerprintVerifier {
     expected_fp_hex: String,

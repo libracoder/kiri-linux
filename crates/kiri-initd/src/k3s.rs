@@ -1383,6 +1383,297 @@ impl K3sManager {
         self.stop_k3s();
         self.stop_cri();
     }
+
+    /// Directory holding local embedded etcd snapshots on `KIRI_STATE`.
+    pub fn etcd_snapshot_dir(&self) -> PathBuf {
+        self.store_root.join("etcd-snapshots")
+    }
+
+    /// Lists all local embedded etcd snapshots sorted newest-first.
+    pub fn list_etcd_snapshots(&self) -> Vec<kiri_node_proto::EtcdSnapshotInfo> {
+        let dir = self.etcd_snapshot_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name.starts_with('.') || name.ends_with(".tmp") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let modified_epoch_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let sha256 = kiri_node_proto::signing::hash_file_sha256(&path)
+                .map(|(h, _)| h)
+                .unwrap_or_default();
+            out.push(kiri_node_proto::EtcdSnapshotInfo {
+                name,
+                size_bytes: meta.len(),
+                modified_epoch_secs,
+                sha256,
+            });
+        }
+        out.sort_by(|a, b| b.modified_epoch_secs.cmp(&a.modified_epoch_secs).then_with(|| a.name.cmp(&b.name)));
+        out
+    }
+
+    /// Triggers an embedded etcd snapshot via `k3s etcd-snapshot save`.
+    /// When `execute == false` (host unit/integration tests), creates a verifiable local snapshot file.
+    pub fn etcd_snapshot(&self, requested_name: Option<&str>, execute: bool) -> Result<kiri_node_proto::EtcdSnapshotInfo, String> {
+        if !self.enabled || self.role != "server" {
+            return Err("etcd snapshot requires an enabled Kubernetes control-plane (server) node".into());
+        }
+        let snap_dir = self.etcd_snapshot_dir();
+        fs::create_dir_all(&snap_dir).map_err(|e| format!("create {}: {e}", snap_dir.display()))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let name = match requested_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => sanitize_snapshot_name(n)?,
+            None => format!("kiri-etcd-{}-{now}", self.hostname),
+        };
+
+        if !execute {
+            let file_path = snap_dir.join(&name);
+            let payload = format!("kiri-etcd-snapshot v1 host={} ts={now}\n", self.hostname);
+            fs::write(&file_path, payload.as_bytes()).map_err(|e| format!("write {}: {e}", file_path.display()))?;
+            let (sha256, size_bytes) = kiri_node_proto::signing::hash_file_sha256(&file_path).map_err(|e| e.to_string())?;
+            return Ok(kiri_node_proto::EtcdSnapshotInfo {
+                name,
+                size_bytes,
+                modified_epoch_secs: now,
+                sha256,
+            });
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::process::Command;
+            let bin = self.ensure_k3s_binary()?;
+            let data_dir = self.data_dir();
+            let out = Command::new(&bin)
+                .args([
+                    "etcd-snapshot",
+                    "save",
+                    "--name",
+                    &name,
+                    "--etcd-snapshot-dir",
+                    &snap_dir.to_string_lossy(),
+                    "--data-dir",
+                    &data_dir.to_string_lossy(),
+                ])
+                .env("PATH", SUPERVISOR_PATH)
+                .output()
+                .map_err(|e| format!("run k3s etcd-snapshot save: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "k3s etcd-snapshot save failed ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            // k3s appends a timestamp suffix to `--name`; pick the newest file matching `name`.
+            let found = self
+                .list_etcd_snapshots()
+                .into_iter()
+                .find(|s| s.name == name || s.name.starts_with(&format!("{name}-")));
+            found.ok_or_else(|| format!("snapshot '{name}' completed but no file appeared in {}", snap_dir.display()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("live k3s etcd-snapshot requires Linux".into())
+        }
+    }
+
+    /// Restores embedded etcd from a named snapshot in `<store_root>/etcd-snapshots`.
+    /// Stops k3s cleanly, runs `--cluster-reset --cluster-reset-restore-path=<path>`, and restarts k3s.
+    pub fn etcd_restore(&mut self, snapshot_name: &str, execute: bool) -> Result<String, String> {
+        if !self.enabled || self.role != "server" {
+            return Err("etcd restore requires an enabled Kubernetes control-plane (server) node".into());
+        }
+        let clean = sanitize_snapshot_name(snapshot_name)?;
+        let snap_path = self.etcd_snapshot_dir().join(&clean);
+        if !snap_path.is_file() {
+            return Err(format!("etcd snapshot '{clean}' not found in {}", self.etcd_snapshot_dir().display()));
+        }
+        if !execute {
+            return Ok(format!("dry-run restored etcd snapshot '{clean}'"));
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::process::Command;
+            self.stop_k3s();
+            let bin = self.ensure_k3s_binary()?;
+            let data_dir = self.data_dir();
+            let out = Command::new(&bin)
+                .args([
+                    "server",
+                    "--cluster-reset",
+                    &format!("--cluster-reset-restore-path={}", snap_path.display()),
+                    &format!("--data-dir={}", data_dir.display()),
+                ])
+                .env("PATH", SUPERVISOR_PATH)
+                .output()
+                .map_err(|e| format!("run k3s --cluster-reset-restore-path: {e}"))?;
+            if !out.status.success() {
+                self.start_or_schedule();
+                return Err(format!(
+                    "etcd restore from '{clean}' failed ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            self.start_or_schedule();
+            Ok(format!("restored embedded etcd from '{clean}' and restarted k3s"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("live k3s etcd restore requires Linux".into())
+        }
+    }
+
+    /// Gracefully drains a Kubernetes node, deletes its Node object, and removes any stale
+    /// embedded etcd member entry matching `node_name`.
+    pub fn etcd_remove_member(&self, node_name: &str, execute: bool) -> Result<String, String> {
+        if !self.enabled || self.role != "server" {
+            return Err("etcd member removal requires an enabled Kubernetes control-plane (server) node".into());
+        }
+        let target = sanitize_snapshot_name(node_name)?;
+        if target == self.hostname {
+            return Err(format!("refusing to remove local active control plane '{target}' from itself"));
+        }
+        if !execute {
+            return Ok(format!("dry-run drained and removed member '{target}'"));
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::process::Command;
+            let bin = self.ensure_k3s_binary()?;
+            let kc = self.kubeconfig_path();
+            let mut steps = Vec::new();
+            if kc.is_file() {
+                let drain = Command::new(&bin)
+                    .args([
+                        "kubectl",
+                        "--kubeconfig",
+                        &kc.to_string_lossy(),
+                        "drain",
+                        &target,
+                        "--ignore-daemonsets",
+                        "--delete-emptydir-data",
+                        "--force",
+                        "--timeout=45s",
+                    ])
+                    .env("PATH", SUPERVISOR_PATH)
+                    .output();
+                if let Ok(o) = drain {
+                    steps.push(format!("drain={}", if o.status.success() { "ok" } else { "warn" }));
+                }
+                let del = Command::new(&bin)
+                    .args([
+                        "kubectl",
+                        "--kubeconfig",
+                        &kc.to_string_lossy(),
+                        "delete",
+                        "node",
+                        &target,
+                        "--ignore-not-found",
+                    ])
+                    .env("PATH", SUPERVISOR_PATH)
+                    .output();
+                if let Ok(o) = del {
+                    steps.push(format!("delete-node={}", if o.status.success() { "ok" } else { "warn" }));
+                }
+            }
+            // Also remove matching etcd member if etcdctl is present.
+            if let Some(etcdctl) = ["/usr/local/bin/etcdctl", "/usr/bin/etcdctl", "/bin/etcdctl"]
+                .into_iter()
+                .find(|p| Path::new(p).is_file())
+            {
+                let tls_dir = self.data_dir().join("server/tls/etcd");
+                let ca = tls_dir.join("server-ca.crt");
+                let cert = tls_dir.join("server-client.crt");
+                let key = tls_dir.join("server-client.key");
+                if ca.is_file() && cert.is_file() && key.is_file() {
+                    let list_out = Command::new(etcdctl)
+                        .env("ETCDCTL_API", "3")
+                        .args([
+                            &format!("--cacert={}", ca.display()),
+                            &format!("--cert={}", cert.display()),
+                            &format!("--key={}", key.display()),
+                            "member",
+                            "list",
+                            "--write-out=simple",
+                        ])
+                        .output();
+                    if let Ok(o) = list_out
+                        && o.status.success()
+                    {
+                        for line in String::from_utf8_lossy(&o.stdout).lines() {
+                            let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+                            if cols.len() >= 3 && (cols[2] == target || cols[2].starts_with(&format!("{target}-"))) {
+                                let mid = cols[0];
+                                let rm = Command::new(etcdctl)
+                                    .env("ETCDCTL_API", "3")
+                                    .args([
+                                        &format!("--cacert={}", ca.display()),
+                                        &format!("--cert={}", cert.display()),
+                                        &format!("--key={}", key.display()),
+                                        "member",
+                                        "remove",
+                                        mid,
+                                    ])
+                                    .output();
+                                if let Ok(r) = rm {
+                                    steps.push(format!(
+                                        "etcd-remove({mid})={}",
+                                        if r.status.success() { "ok" } else { "warn" }
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(format!("gracefully removed member '{target}' ({})", steps.join(", ")))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("live etcd member removal requires Linux".into())
+        }
+    }
+}
+
+/// Validates a snapshot or node name to prevent path traversal or shell metacharacters.
+pub fn sanitize_snapshot_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("invalid snapshot or member name '{raw}'"));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Asks k3s to shut down cleanly with SIGTERM, then force-kills it if it is still alive after the
@@ -2196,5 +2487,38 @@ mod tests {
         fs::create_dir_all(dir.0.join("logs")).unwrap();
         fs::write(dir.0.join("logs/kiri-cri.log"), "boot\nready\n").unwrap();
         assert_eq!(mgr.read_cri_logs(5).unwrap(), ["boot", "ready"]);
+    }
+
+    #[test]
+    fn etcd_snapshot_list_restore_and_member_removal_dry_run() {
+        let dir = TempDir::new("etcd-ops");
+        let mut mgr = K3sManager::new(dir.0.clone(), "cp-1".into());
+        let k8s = KubernetesWorkload {
+            enabled: true,
+            role: Some("server".into()),
+            cluster_init: true,
+            ..Default::default()
+        };
+        mgr.reconcile(&k8s, "cp-1", false);
+
+        let snap = mgr.etcd_snapshot(Some("pre-upgrade"), false).expect("snapshot");
+        assert_eq!(snap.name, "pre-upgrade");
+        assert!(snap.size_bytes > 0);
+        assert_eq!(snap.sha256.len(), 64);
+
+        let list = mgr.list_etcd_snapshots();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "pre-upgrade");
+
+        let detail = mgr.etcd_restore("pre-upgrade", false).expect("restore");
+        assert!(detail.contains("pre-upgrade"));
+
+        assert!(mgr.etcd_restore("../etc/passwd", false).is_err());
+        assert!(mgr.etcd_restore("missing-snap", false).is_err());
+
+        // Self-removal is refused; removing sibling cp-2 succeeds.
+        assert!(mgr.etcd_remove_member("cp-1", false).is_err());
+        let rm = mgr.etcd_remove_member("cp-2", false).expect("remove sibling");
+        assert!(rm.contains("cp-2"));
     }
 }

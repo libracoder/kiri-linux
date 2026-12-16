@@ -13,13 +13,16 @@ path = "src/main.rs"
 flate2.workspace = true
 kiri-node-config = { path = "../kiri-node-config" }
 kiri-node-proto = { path = "../kiri-node-proto" }
+rcgen.workspace = true
 ring.workspace = true
+rusqlite.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+ureq.workspace = true
 
 [lints]
 workspace = true

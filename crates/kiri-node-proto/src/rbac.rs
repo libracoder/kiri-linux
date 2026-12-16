@@ -24,13 +24,13 @@ pub enum ClientRole {
 }
 
 /// Operations every role may run.
-const READ_OPS: &[&str] = &["get-status", "get-config", "diff-config", "get-logs", "get-audit-log"];
+const READ_OPS: &[&str] = &["get-status", "get-config", "diff-config", "get-logs", "get-audit-log", "etcd-list-snapshots"];
 /// Operations that change node configuration or software (operator and admin).
-const OPERATOR_OPS: &[&str] = &["apply-config", "confirm-transaction", "stage-upgrade"];
+const OPERATOR_OPS: &[&str] = &["apply-config", "confirm-transaction", "stage-upgrade", "etcd-snapshot"];
 /// Operations that open an emergency debug session (break-glass and admin).
 const BREAK_GLASS_OPS: &[&str] = &["open-break-glass", "exec-break-glass"];
-/// Privileged operations (admin only). Some have no `Request` variant yet.
-const ADMIN_OPS: &[&str] = &["rotate-certs", "get-kubeconfig", "reboot", "rollback"];
+/// Privileged operations (admin only).
+const ADMIN_OPS: &[&str] = &["rotate-certs", "get-kubeconfig", "reboot", "rollback", "etcd-restore", "etcd-remove-member"];
 
 impl ClientRole {
     /// Every role, in declaration order.
@@ -102,6 +102,10 @@ pub fn op_name(req: &Request) -> &'static str {
         Request::GetKubeconfig => "get-kubeconfig",
         Request::Rollback => "rollback",
         Request::Reboot => "reboot",
+        Request::EtcdSnapshot { .. } => "etcd-snapshot",
+        Request::EtcdListSnapshots => "etcd-list-snapshots",
+        Request::EtcdRestore { .. } => "etcd-restore",
+        Request::EtcdRemoveMember { .. } => "etcd-remove-member",
     }
 }
 
@@ -158,6 +162,10 @@ mod tests {
             (Request::GetKubeconfig, "get-kubeconfig"),
             (Request::Rollback, "rollback"),
             (Request::Reboot, "reboot"),
+            (Request::EtcdSnapshot { name: Some("daily".into()) }, "etcd-snapshot"),
+            (Request::EtcdListSnapshots, "etcd-list-snapshots"),
+            (Request::EtcdRestore { snapshot: "daily".into() }, "etcd-restore"),
+            (Request::EtcdRemoveMember { node_name: "cp-2".into() }, "etcd-remove-member"),
         ]
     }
 
@@ -178,6 +186,10 @@ mod tests {
             ("get-kubeconfig", [false, false, false, true]),
             ("rollback", [false, false, false, true]),
             ("reboot", [false, false, false, true]),
+            ("etcd-list-snapshots", [true, true, true, true]),
+            ("etcd-snapshot", [false, true, false, true]),
+            ("etcd-restore", [false, false, false, true]),
+            ("etcd-remove-member", [false, false, false, true]),
         ]
     }
 
@@ -205,7 +217,10 @@ mod tests {
     #[test]
     fn viewer_is_read_only() {
         for (req, op) in samples() {
-            let read = matches!(op, "get-status" | "get-config" | "diff-config" | "get-logs" | "get-audit-log");
+            let read = matches!(
+                op,
+                "get-status" | "get-config" | "diff-config" | "get-logs" | "get-audit-log" | "etcd-list-snapshots"
+            );
             assert_eq!(ClientRole::Viewer.permits(&req), read, "viewer on {op}");
         }
     }
@@ -297,8 +312,8 @@ mod tests {
     fn required_role_descriptions_match_the_grid() {
         for (req, op) in samples() {
             let expected = match op {
-                "get-status" | "get-config" | "diff-config" | "get-logs" | "get-audit-log" => "any role",
-                "apply-config" | "confirm-transaction" | "stage-upgrade" => "operator or admin",
+                "get-status" | "get-config" | "diff-config" | "get-logs" | "get-audit-log" | "etcd-list-snapshots" => "any role",
+                "apply-config" | "confirm-transaction" | "stage-upgrade" | "etcd-snapshot" => "operator or admin",
                 "open-break-glass" | "exec-break-glass" => "break-glass or admin",
                 _ => "admin",
             };

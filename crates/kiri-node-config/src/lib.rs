@@ -29,9 +29,44 @@ pub struct NodeConfig {
     #[serde(default)]
     pub security: SecurityConfig,
     #[serde(default)]
+    pub storage: StorageConfig,
+    #[serde(default)]
     pub workloads: WorkloadsConfig,
     #[serde(default)]
     pub debug: DebugConfig,
+}
+
+/// Declarative extra storage configuration (`[storage.disks]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageConfig {
+    /// Additional data disks mounted cleanly on boot and config apply.
+    #[serde(default)]
+    pub disks: BTreeMap<String, ExtraDiskConfig>,
+}
+
+/// One declarative extra data disk entry (`[storage.disks.<name>]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraDiskConfig {
+    /// Block device path (`/dev/nvme1n1`, `/dev/sdb`) or GPT/FS label (`LABEL=DATA0`).
+    pub device: String,
+    /// Absolute target mount directory (e.g. `/var/lib/longhorn`, `/mnt/nvme0`).
+    pub mount_point: String,
+    /// Filesystem type: `"ext4"` (default) or `"xfs"`.
+    #[serde(default = "default_disk_filesystem")]
+    pub filesystem: String,
+    /// Format the block device automatically when no recognized filesystem or LUKS2 header is present.
+    #[serde(default = "default_true")]
+    pub format_if_empty: bool,
+    /// Optional mount options (e.g. `"noatime,discard"`).
+    #[serde(default)]
+    pub mount_options: Option<String>,
+    /// Optional filesystem label applied when formatting an empty disk.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+fn default_disk_filesystem() -> String {
+    "ext4".to_string()
 }
 
 /// Supply-chain and at-rest security policy (`[security]`).
@@ -599,6 +634,7 @@ impl NodeConfig {
         }
         validate_firewall(&self.network.firewall, &mut errors);
         validate_security(&self.security, &mut errors);
+        validate_storage(&self.storage, &mut errors);
         for (name, c) in &self.workloads.containers {
             if c.image.trim().is_empty() {
                 errors.push(format!("workloads.containers.{name}.image must not be empty"));
@@ -733,6 +769,7 @@ impl NodeConfig {
             });
         }
 
+        diff_map(&self.storage.disks, &desired.storage.disks, "storage.disks", &mut out.items);
         diff_map(&self.workloads.containers, &desired.workloads.containers, "workloads.containers", &mut out.items);
         diff_map(&self.workloads.vms, &desired.workloads.vms, "workloads.vms", &mut out.items);
 
@@ -851,6 +888,66 @@ fn validate_security(sec: &SecurityConfig, errors: &mut Vec<String>) {
             _ => errors.push(
                 "security.state_encryption.keyfile must be an absolute path when provider = \"keyfile\"".to_string(),
             ),
+        }
+    }
+}
+
+fn validate_storage(storage: &StorageConfig, errors: &mut Vec<String>) {
+    const RESERVED_MOUNTS: &[&str] = &["/", "/proc", "/sys", "/dev", "/run", "/etc", "/tmp", "/boot/kiri", "/var/lib/kiri"];
+    let mut seen_mounts = std::collections::BTreeSet::new();
+    for (name, disk) in &storage.disks {
+        let prefix = format!("storage.disks.{name}");
+        let dev = disk.device.trim();
+        let dev_ok = if let Some(lbl) = dev.strip_prefix("LABEL=") {
+            !lbl.is_empty()
+                && lbl.len() <= 36
+                && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        } else {
+            dev.starts_with("/dev/")
+                && dev.len() > 5
+                && !dev.contains("..")
+                && dev.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+        };
+        if !dev_ok {
+            errors.push(format!("{prefix}.device '{dev}' must be a /dev/... path or LABEL=<name>"));
+        }
+
+        let mp = disk.mount_point.trim().trim_end_matches('/');
+        let mp_norm = if mp.is_empty() { "/" } else { mp };
+        let mp_ok = mp_norm.starts_with('/')
+            && !mp_norm.contains("..")
+            && !RESERVED_MOUNTS.contains(&mp_norm)
+            && mp_norm
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'));
+        if !mp_ok {
+            errors.push(format!(
+                "{prefix}.mount_point '{}' must be a clean non-reserved absolute path",
+                disk.mount_point
+            ));
+        } else if !seen_mounts.insert(mp_norm.to_string()) {
+            errors.push(format!("{prefix}.mount_point '{mp_norm}' duplicates another disk mount point"));
+        }
+
+        if !matches!(disk.filesystem.as_str(), "ext4" | "xfs") {
+            errors.push(format!(
+                "{prefix}.filesystem '{}' is invalid; expected \"ext4\" or \"xfs\"",
+                disk.filesystem
+            ));
+        }
+        if let Some(opts) = &disk.mount_options
+            && !opts
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b',' | b'=' | b'-' | b'_' | b'.'))
+        {
+            errors.push(format!("{prefix}.mount_options contains disallowed characters"));
+        }
+        if let Some(lbl) = &disk.label
+            && (lbl.is_empty()
+                || lbl.len() > 16
+                || !lbl.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        {
+            errors.push(format!("{prefix}.label must be 1..=16 ASCII alphanumeric/-/_ chars"));
         }
     }
 }
@@ -1268,5 +1365,29 @@ autostart = true
         let mut missing_keys = NodeConfig::parse_toml(SAMPLE).unwrap();
         missing_keys.security.require_signed_releases = true;
         assert!(missing_keys.validate().unwrap_err().to_string().contains("release_signing_keys is empty"));
+    }
+
+    #[test]
+    fn storage_extra_disks_validation_and_diff() {
+        let raw = format!(
+            "{SAMPLE}\n[storage.disks.nvme-data]\ndevice = \"/dev/nvme1n1\"\nmount_point = \"/var/lib/data\"\nfilesystem = \"ext4\"\nformat_if_empty = true\nmount_options = \"noatime,discard\"\nlabel = \"KIRI_DATA\"\n\n[storage.disks.archive]\ndevice = \"LABEL=ARCHIVE0\"\nmount_point = \"/mnt/archive\"\nfilesystem = \"xfs\"\n"
+        );
+        let cfg = NodeConfig::parse_toml(&raw).expect("valid storage.disks config");
+        assert_eq!(cfg.storage.disks.len(), 2);
+
+        let base = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let diff = base.diff(&cfg);
+        assert!(diff.items.iter().any(|i| i.path == "storage.disks.nvme-data"));
+        assert!(diff.items.iter().any(|i| i.path == "storage.disks.archive"));
+
+        // Reject reserved mount point, duplicate mount points, bad device, unknown fs.
+        let mut bad = cfg.clone();
+        bad.storage.disks.get_mut("nvme-data").unwrap().mount_point = "/var/lib/kiri".into();
+        bad.storage.disks.get_mut("archive").unwrap().filesystem = "ntfs".into();
+        bad.storage.disks.get_mut("archive").unwrap().device = "relative/path".into();
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(err.contains("mount_point"), "{err}");
+        assert!(err.contains("filesystem"), "{err}");
+        assert!(err.contains("device"), "{err}");
     }
 }

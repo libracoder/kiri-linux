@@ -1,5 +1,6 @@
 //! `kiri-fleetd`: Kiri Fleet control-plane daemon and embedded live Fleet Web Console.
 
+use kiri_fleetd::acme::{self, AcmeConfig};
 use kiri_fleetd::http;
 use kiri_fleetd::netboot::{self, NetbootConfig};
 use kiri_fleetd::state::{FleetStore, FleetStoreConfig};
@@ -26,6 +27,11 @@ Options:
   --netboot-ip <ipv4>   LAN IPv4 advertised in ProxyDHCP and boot.ipxe (auto-detected if omitted)
   --netboot-tftp <dir>  Optional TFTP directory containing ipxe-x86_64.efi / undionly.kpxe
   --netboot-token <tok> Optional default join token baked into /netboot/boot.ipxe
+  --acme-domain <fqdn>  Enable automatic ACME/Let's Encrypt TLS for this domain (repeatable)
+  --acme-email <email>  Contact email for ACME account registration
+  --acme-staging        Use Let's Encrypt staging directory instead of production
+  --acme-directory <u>  Override ACME v2 directory URL
+  --acme-http-listen <a> HTTP-01 challenge listen address (default: 0.0.0.0:80)
   -h, --help            Print this help message"
     );
 }
@@ -54,6 +60,10 @@ fn run() -> Result<(), String> {
     let mut netboot_ip: Option<Ipv4Addr> = None;
     let mut netboot_tftp_dir: Option<PathBuf> = None;
     let mut netboot_join_token: Option<String> = None;
+    let mut acme_domains: Vec<String> = Vec::new();
+    let mut acme_email: Option<String> = None;
+    let mut acme_directory = acme::LETS_ENCRYPT_PROD_DIRECTORY.to_string();
+    let mut acme_http_listen = "0.0.0.0:80".to_string();
 
     let mut i = 0;
     while i < args.len() {
@@ -119,6 +129,26 @@ fn run() -> Result<(), String> {
                 netboot_join_token = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--acme-domain" if i + 1 < args.len() => {
+                acme_domains.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--acme-email" if i + 1 < args.len() => {
+                acme_email = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--acme-staging" => {
+                acme_directory = acme::LETS_ENCRYPT_STAGING_DIRECTORY.to_string();
+                i += 1;
+            }
+            "--acme-directory" if i + 1 < args.len() => {
+                acme_directory = args[i + 1].clone();
+                i += 2;
+            }
+            "--acme-http-listen" if i + 1 < args.len() => {
+                acme_http_listen = args[i + 1].clone();
+                i += 2;
+            }
             other => {
                 return Err(format!("unknown or incomplete option '{other}' (run with --help)"));
             }
@@ -168,6 +198,18 @@ fn run() -> Result<(), String> {
     println!("  Admin token  : {}", startup.admin_token_path.display());
     if let Some(dir) = &releases_dir {
         println!("  Releases dir : {}", dir.display());
+    }
+    if !acme_domains.is_empty() {
+        let http01_addr = acme::spawn_acme_manager(
+            AcmeConfig {
+                domains: acme_domains.clone(),
+                email: acme_email,
+                directory_url: acme_directory,
+                http_listen: acme_http_listen,
+            },
+            Arc::clone(&startup.store),
+        )?;
+        println!("  ACME TLS     : {} (HTTP-01 on http://{http01_addr})", acme_domains.join(", "));
     }
     if enable_netboot {
         let adv_ip = netboot_ip.unwrap_or_else(netboot::detect_lan_ipv4);

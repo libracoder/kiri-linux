@@ -458,6 +458,8 @@ pub fn spawn_agent(
         let mut last_staged_upgrade: Option<String> = None;
         let mut last_flash_failure: Option<(String, Instant)> = None;
         let mut last_uncordon_try: Option<Instant> = None;
+        let mut completed_etcd_action_id: Option<String> = None;
+        let mut etcd_action_error: Option<String> = None;
         let flashed_marker = fleet_dir.join("flashed-upgrade");
         let failed_marker = fleet_dir.join("failed-upgrade");
         let drained_marker = fleet_dir.join("drained-for-upgrade");
@@ -599,11 +601,12 @@ pub fn spawn_agent(
 
             // Periodic sync loop: report telemetry, live Kiri CRI containers, WireGuard traffic, and logs.
             let mtok = machine_token.clone().unwrap_or_default();
-            let (status, rolled_back_on_boot, kubeconfig_pem, logs) = {
+            let (status, rolled_back_on_boot, kubeconfig_pem, logs, etcd_snapshots) = {
                 let mut guard = engine.lock().unwrap();
                 let st = guard.status();
                 let rb = guard.ab.as_ref().is_some_and(|ab| ab.rolled_back_on_boot());
                 let kc = guard.k3s.read_kubeconfig().ok();
+                let snaps = guard.k3s.list_etcd_snapshots();
                 let mut logs = BTreeMap::new();
                 if let Ok(lines) = guard.k3s.read_logs(80)
                     && !lines.is_empty()
@@ -615,7 +618,7 @@ pub fn spawn_agent(
                 {
                     logs.insert("kiri-cri".into(), lines);
                 }
-                (st, rb, kc, logs)
+                (st, rb, kc, logs, snaps)
             };
             let (wg_rx_bytes, wg_tx_bytes) = read_wg_traffic();
             let wg_peers = last_peers.as_ref().map_or(0, Vec::len);
@@ -636,6 +639,9 @@ pub fn spawn_agent(
                 wg_peers,
                 containers,
                 logs,
+                etcd_snapshots,
+                completed_etcd_action_id: completed_etcd_action_id.take(),
+                etcd_action_error: etcd_action_error.take(),
             };
 
             match pinned_post_json::<_, MachineSyncResponse>(
@@ -835,6 +841,40 @@ pub fn spawn_agent(
                                 Request::ConfirmTransaction,
                             );
                             eprintln!("fleet: confirmed trial slot on controller signal");
+                        }
+                    }
+
+                    // Execute controller-dispatched embedded etcd management actions (backup/restore/member drain).
+                    if resp.approved
+                        && let Some(action) = resp.pending_etcd_action
+                    {
+                        let req_id = action.request_id().to_string();
+                        let node_req = match action {
+                            kiri_node_proto::fleet::EtcdClusterAction::Snapshot { name, .. } => {
+                                Request::EtcdSnapshot { name }
+                            }
+                            kiri_node_proto::fleet::EtcdClusterAction::Restore { snapshot, .. } => {
+                                Request::EtcdRestore { snapshot }
+                            }
+                            kiri_node_proto::fleet::EtcdClusterAction::RemoveMember { node_name, .. } => {
+                                Request::EtcdRemoveMember { node_name }
+                            }
+                        };
+                        let res = {
+                            let mut guard = engine.lock().unwrap();
+                            guard.handle_as(ClientRole::Admin, "kiri-fleetd", node_req)
+                        };
+                        match res {
+                            kiri_node_proto::Response::Error { message } => {
+                                eprintln!("fleet: etcd action {req_id} failed: {message}");
+                                completed_etcd_action_id = Some(req_id);
+                                etcd_action_error = Some(message);
+                            }
+                            other => {
+                                eprintln!("fleet: etcd action {req_id} succeeded: {other:?}");
+                                completed_etcd_action_id = Some(req_id);
+                                etcd_action_error = None;
+                            }
                         }
                     }
 
