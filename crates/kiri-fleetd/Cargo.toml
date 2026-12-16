@@ -17,12 +17,14 @@ rcgen.workspace = true
 ring.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
+rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 ureq.workspace = true
+webpki-roots = "1"
 
 [lints]
 workspace = true

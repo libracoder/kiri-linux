@@ -893,6 +893,7 @@ mod tests {
                 extra_sans: vec!["127.0.0.1".into()],
                 admin_token_override: Some(admin_token.clone()),
                 releases_dir,
+                database_url: None,
             })
             .unwrap();
             let ca_fp = startup.ca_fingerprint.clone();

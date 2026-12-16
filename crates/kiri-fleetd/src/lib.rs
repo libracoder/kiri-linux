@@ -4,4 +4,5 @@ pub mod acme;
 pub mod db;
 pub mod http;
 pub mod netboot;
+pub mod pg;
 pub mod state;

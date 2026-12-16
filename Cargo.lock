@@ -298,12 +298,14 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "tar",
  "thiserror",
  "toml",
  "ureq",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

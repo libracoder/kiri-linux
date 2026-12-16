@@ -85,6 +85,9 @@ pub struct FleetStoreConfig {
     pub admin_token_override: Option<String>,
     /// Optional OS release artifact directory (`<dir>/<version>/<arch>/{manifest.json,bundle.tar.gz}`).
     pub releases_dir: Option<PathBuf>,
+    /// Optional database URL (`postgres://...` / `postgresql://...` / `sqlite://...`).
+    /// Defaults to embedded SQLite WAL at `<data-dir>/fleet-state.db` when `None`.
+    pub database_url: Option<String>,
 }
 
 /// Result returned when opening [`FleetStore`], including startup display info.
@@ -95,6 +98,7 @@ pub struct FleetStartupInfo {
     pub admin_token_path: PathBuf,
     pub ca_fingerprint: String,
     pub controller_url: String,
+    pub storage_backend: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,10 +367,24 @@ impl FleetStore {
         let db_path = cfg.data_dir.join("fleet-state.db");
         let legacy_state_path = cfg.data_dir.join("fleet-state.json");
         let audit_path = cfg.data_dir.join("audit.log");
-        let db = FleetDb::open(db_path).map_err(FleetStoreError::Db)?;
+        let db = FleetDb::open_configured(db_path.clone(), cfg.database_url.as_deref())
+            .map_err(FleetStoreError::Db)?;
+        let storage_backend = db.backend_label();
 
         let mut state_data = if let Some(raw) = db.load_snapshot_json().map_err(FleetStoreError::Db)? {
             serde_json::from_str::<FleetStateData>(&raw)?
+        } else if db.is_postgres() && db_path.exists() {
+            // Seamlessly migrate existing local SQLite WAL state into an empty PostgreSQL backend.
+            if let Ok(local_db) = FleetDb::open(db_path)
+                && let Ok(Some(raw)) = local_db.load_snapshot_json()
+            {
+                serde_json::from_str::<FleetStateData>(&raw)?
+            } else if legacy_state_path.exists() {
+                let raw = fs::read_to_string(&legacy_state_path)?;
+                serde_json::from_str::<FleetStateData>(&raw)?
+            } else {
+                FleetStateData::new(cfg.fleet_name.clone())
+            }
         } else if legacy_state_path.exists() {
             let raw = fs::read_to_string(&legacy_state_path)?;
             serde_json::from_str::<FleetStateData>(&raw)?
@@ -417,6 +435,7 @@ impl FleetStore {
             admin_token,
             admin_token_path,
             ca_fingerprint,
+            storage_backend,
         })
     }
 
@@ -3357,6 +3376,7 @@ mod tests {
             extra_sans: vec!["127.0.0.1".into()],
             releases_dir: None,
             admin_token_override: Some("kfa_test_admin_secret".into()),
+            database_url: None,
         })
         .expect("open store");
         (dir, startup)
@@ -3376,6 +3396,7 @@ mod tests {
             extra_sans: vec!["127.0.0.1".into()],
             releases_dir: Some(releases_dir),
             admin_token_override: Some("kfa_test_admin_secret".into()),
+            database_url: None,
         })
         .expect("open store");
         (dir, startup)
@@ -4234,6 +4255,7 @@ dhcp = true
             extra_sans: vec!["127.0.0.1".into()],
             releases_dir: None,
             admin_token_override: Some("kfa_test_admin_secret".into()),
+            database_url: None,
         })
         .expect("reopen store");
 
@@ -4625,6 +4647,7 @@ dhcp = true
             extra_sans: vec![],
             admin_token_override: Some("kfa_test_admin_secret".into()),
             releases_dir: None,
+            database_url: None,
         })
         .expect("reopen sqlite wal");
         assert_eq!(reopened.store.list_cluster_backups("prod").unwrap().snapshots.len(), 1);

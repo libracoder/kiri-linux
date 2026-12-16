@@ -16,6 +16,8 @@ Options:
   --listen <addr>       TLS listen address (default: 0.0.0.0:8443)
   --http-listen <addr>  Optional plain-HTTP local preview listener (disabled by default)
   --data-dir <path>     Persistent state and PKI directory (default: .kiri-fleet)
+  --database-url <url>  Optional PostgreSQL URL (postgres://...) for multi-replica HA state
+                        (default: embedded SQLite WAL in <data-dir>/fleet-state.db; env: KIRI_DATABASE_URL)
   --fleet-name <name>   Fleet display name (default: Kiri Fleet)
   --public-url <url>    Controller URL printed in join commands (default: https://<listen>)
   --san <ip-or-dns>     Additional TLS certificate SAN (repeatable)
@@ -55,6 +57,9 @@ fn run() -> Result<(), String> {
     let mut releases_dir: Option<PathBuf> = std::env::var_os("KIRI_RELEASES_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let mut database_url: Option<String> = std::env::var("KIRI_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
     let mut enable_netboot = false;
     let mut netboot_http = "0.0.0.0:8080".to_string();
     let mut netboot_ip: Option<Ipv4Addr> = None;
@@ -82,6 +87,10 @@ fn run() -> Result<(), String> {
             }
             "--data-dir" if i + 1 < args.len() => {
                 data_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--database-url" if i + 1 < args.len() => {
+                database_url = Some(args[i + 1].clone());
                 i += 2;
             }
             "--fleet-name" if i + 1 < args.len() => {
@@ -177,6 +186,7 @@ fn run() -> Result<(), String> {
         extra_sans,
         admin_token_override,
         releases_dir: releases_dir.clone(),
+        database_url,
     })
     .map_err(|e| format!("failed to initialize FleetStore: {e}"))?;
 
@@ -196,6 +206,7 @@ fn run() -> Result<(), String> {
     println!("  Public URL   : {}", startup.controller_url);
     println!("  kiri.ca_fp   : {}", startup.ca_fingerprint);
     println!("  Admin token  : {}", startup.admin_token_path.display());
+    println!("  Storage      : {}", startup.storage_backend);
     if let Some(dir) = &releases_dir {
         println!("  Releases dir : {}", dir.display());
     }
