@@ -50,9 +50,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Install musl tools on Linux
+      - name: Install musl and image tools on Linux
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential musl-tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential musl-tools e2fsprogs
       - name: Build release binaries
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
@@ -80,7 +80,10 @@ jobs:
               --initd "target/${TARGET}/release/kiri-initd" \
               --version "${TAG#v}" \
               --out dist-release \
-              --iso-name "kiri-linux-${TAG}-${ISO_UNAME}.iso"
+              --iso-name "kiri-linux-${TAG}-${ISO_UNAME}.iso" \
+              --bundle-name "kiri-linux-${TAG}-${ISO_UNAME}-bundle.tar.gz" \
+              --manifest-name "kiri-linux-${TAG}-${ISO_UNAME}-manifest.json" \
+              --cloud-raw-name "kiri-linux-${TAG}-${ISO_UNAME}-cloud.raw.gz"
           fi
       - uses: actions/upload-artifact@v4
         with:
