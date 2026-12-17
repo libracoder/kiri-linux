@@ -1,31 +1,51 @@
-# Kiri Linux
+<div align="center">
 
-**An immutable, API-driven Linux operating system written in Rust for containers, Kubernetes, and fleets. Zero SSH, zero systemd, zero configuration drift.**
+<p align="center">
+  <img src="assets/kiri-linux-logo.svg" alt="Kiri Linux" width="84">
+</p>
 
-[![Release](https://img.shields.io/github/v/release/libracoder/kiri-linux?include_prereleases&label=release)](https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.5)
-[![License](https://img.shields.io/badge/license-Apache--2.0-0D6EFD)](LICENSE)
-[![UEFI Secure Boot](https://img.shields.io/badge/UEFI%20Secure%20Boot-x86__64%20%2B%20ARM64-0D6EFD)](https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.5)
-[![Website](https://img.shields.io/badge/site-os.runkiri.com-0D6EFD)](https://os.runkiri.com)
+<h1>Kiri Linux: secure Linux for containers and Kubernetes</h1>
 
-> **Status: Public Beta (`v0.2.0-beta.5`).** Ready for staging, homelab, bare-metal labs, CI runners, and evaluation. See the [Production Roadmap](#production-roadmap-v10) before running mission-critical production workloads.
+<p>Most servers run a full general-purpose distro with SSH, a package manager, and systemd to patch and babysit. Kiri Linux is a tiny, immutable OS written in Rust. You manage servers over an encrypted mTLS API, upgrades switch atomically between A/B slots, and anything that breaks rolls itself back.</p>
+
+<p align="center">
+  <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.5"><img src="https://img.shields.io/github/v/release/libracoder/kiri-linux?include_prereleases&style=for-the-badge&label=release&color=0D6EFD" alt="Release v0.2.0-beta.5"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0D6EFD?style=for-the-badge" alt="Apache-2.0 License"></a>
+  <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.5"><img src="https://img.shields.io/badge/UEFI%20Secure%20Boot-x86__64%20%2B%20ARM64-0D6EFD?style=for-the-badge" alt="UEFI Secure Boot"></a>
+  <a href="https://os.runkiri.com"><img src="https://img.shields.io/badge/site-os.runkiri.com-0D6EFD?style=for-the-badge" alt="os.runkiri.com"></a>
+</p>
+
+<p align="center">
+  <strong>
+    <a href="#quick-start">Quickstart</a> ·
+    <a href="https://docs.runkiri.com/kiri-linux/">Docs</a> ·
+    <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.5">Releases</a> ·
+    <a href="#verified-benchmarks">Benchmarks</a> ·
+    <a href="#security">Security</a>
+  </strong>
+</p>
+
+</div>
+
+> **Status: Public Beta (`v0.2.0-beta.5`).** Ready for staging, homelabs, bare-metal labs, CI runners, and evaluation. See the [Roadmap to v1.0](#roadmap-to-v10) before running mission-critical production workloads.
 
 ---
 
-## Why Kiri Linux
+## What is Kiri Linux?
 
-Most container OSes force a trade-off: either run a full mutable distro with SSH and package drift, or lock yourself into Kubernetes just to boot a server. Kiri Linux gives you one tiny immutable OS that runs **standalone containers** (Kiri CRI + Docker Engine API, zero kubelet) or **3-node HA Kubernetes** (`k3s` + embedded etcd over encrypted WireGuard `wg0`), managed entirely over mTLS `:7443` and a built-in Fleet control plane.
+Most container operating systems force a trade-off: run a mutable Linux distro with SSH and configuration drift, or commit to Kubernetes just to boot a server. Kiri Linux gives you one small immutable OS (under 100 MB) that runs **standalone containers** (Kiri CRI + Docker Engine API, no kubelet required) or **3-node HA Kubernetes** (`k3s` + embedded etcd over an encrypted WireGuard `wg0` mesh).
 
-- **Rust PID 1 (`kiri-initd`):** RAM-backed immutable rootfs, atomic A/B boot slots (`KIRI_BOOT`), pure-Rust `rtnetlink` / DHCPv4 / WireGuard, declarative host firewall (`[network.firewall]` via atomic `nftables` with `iptables-restore` fallback), declarative extra disks (`[storage.disks]`), and a 90-second automatic rollback watchdog for OS upgrades, network, and firewall changes.
-- **Supply-Chain & At-Rest Security:** Microsoft-trusted UEFI Secure Boot ISOs (`x86_64` + `aarch64`), offline Ed25519 release bundle signing & verification (`kirictl release keygen|sign|verify` + pinned keys in `[security]` or `kiri.release_pubkey=`), and LUKS2 / TPM 2.0 `KIRI_STATE` encryption (`kiri.encrypt_state=1`, pure-Rust `/dev/tpmrm0` SRK + SHA-256 PCR sealing).
-- **Zero SSH by design:** No `sshd`, no shell logins, no mutable `/etc`. Emergency access uses audited, reason-logged `kirictl exec --reason "..."` over mTLS.
-- **Pure-Text DCUI + Bare-Metal Installer:** Boot the UEFI Secure Boot ISO on bare metal or VirtualBox/QEMU, install via the pure-text ANSI TUI on `/dev/tty0` or the LAN Web Installer (`http://<ip>:8080`), and manage local networking (`F2`) or power (`F12`) right from the console with zero framebuffer corruption.
-- **Production-Ready Fleet Control Plane (`kiri-fleetd`):** Crash-safe SQLite WAL state (`fleet-state.db`), automatic ACME / Let's Encrypt TLS (`--acme-domain`), built-in PXE / iPXE Network Boot (`--netboot`), CA-pinned zero-PKI enrollment, 6-character pairing-code approval, encrypted `wg0` full mesh, Team RBAC (`viewer`, `operator`, `admin`), automated etcd snapshot/restore + graceful control-plane drain, and canary A/B rollouts.
+- **No SSH, no package manager, no systemd:** PID 1 is `kiri-initd`, a static Rust binary. The root filesystem runs in memory from a single verified image, so a reboot always brings back a clean system.
+- **Managed over encrypted mTLS:** Every host serves a mutual-TLS API on `:7443` with role-based client certificates (`viewer`, `operator`, `break-glass`, `admin`). Emergency debugging uses audited, reason-logged `kirictl exec --reason "..."` sessions.
+- **Atomic A/B upgrades with automatic rollback:** New versions flash to the inactive slot (`KIRI_BOOT`) and verify SHA-256 and optional Ed25519 signatures before reboot. A 90-second watchdog rolls back bad OS upgrades, network changes, or firewall rules automatically.
+- **Pure-text console & bare-metal installer:** Boot the UEFI Secure Boot ISO on bare metal, VirtualBox, or QEMU, install from the `/dev/tty0` ANSI TUI or the LAN Web Installer (`http://<ip>:8080`), and adjust networking (`F2`) or power (`F12`) directly from the console.
+- **Built-in Fleet controller (`kiri-fleetd`):** Start with one server, or connect a fleet to a self-hosted controller backed by crash-safe SQLite WAL or active-active PostgreSQL HA, with OIDC/JWKS SSO, automatic ACME / Let's Encrypt TLS, PXE / iPXE `--netboot`, 6-character pairing codes, encrypted `wg0` full mesh, Team RBAC, etcd snapshots, and canary A/B rollouts.
 
 ---
 
-## Packages & Releases (`v0.2.0-beta.5`)
+## Install & Releases (`v0.2.0-beta.5`)
 
-Every release publishes SHA-256 verified artifacts on [GitHub Releases](https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.5) and multi-arch container node images on GHCR.
+Every release publishes SHA-256 verified artifacts on [GitHub Releases](https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.5) and multi-arch local cluster node images on GHCR.
 
 ### Install Tools
 
@@ -46,15 +66,15 @@ Every release publishes SHA-256 verified artifacts on [GitHub Releases](https://
 | `kiri-linux-v0.2.0-beta.5-{x86_64,aarch64}-bundle.tar.gz` | Atomic A/B OS upgrade payload (`vmlinuz` + `initramfs.cpio.gz` + `os-version`) + `-manifest.json` |
 | `kiri-linux-v0.2.0-beta.5-{x86_64,aarch64}-cloud.raw.gz` | Pre-partitioned GPT cloud disk image (`BIOS_BOOT` + FAT32 `KIRI_BOOT` A/B + ext4 `KIRI_STATE`) |
 | `kirictl-v0.2.0-beta.5-{darwin,linux}-{amd64,arm64}.tar.gz` | Unified `kirictl` CLI for local clusters, direct mTLS node ops, Ed25519 release signing, etcd backups, and Fleet management |
-| `kiri-fleetd-v0.2.0-beta.5-{darwin,linux}-{amd64,arm64}.tar.gz` | Self-hosted Fleet Controller (SQLite WAL or active-active Postgres HA + OIDC SSO + ACME TLS + PXE `--netboot` + embedded Fleet Console) |
-| `kiri-initd-v0.2.0-beta.5-linux-{amd64,arm64}.tar.gz` | Standalone static musl Rust PID 1 node daemon (`nftables`, LUKS2/TPM2, `dm-verity`, `fs.inotify` tuned) |
+| `kiri-fleetd-v0.2.0-beta.5-{darwin,linux}-{amd64,arm64}.tar.gz` | Self-hosted Fleet Controller (SQLite WAL or active-active PostgreSQL HA, OIDC/JWKS SSO, ACME TLS, PXE `--netboot`, embedded Fleet Console) |
+| `kiri-initd-v0.2.0-beta.5-linux-{amd64,arm64}.tar.gz` | Standalone static musl Rust PID 1 daemon (`rtnetlink`/DHCPv4/WireGuard, `nftables`, LUKS2/TPM2, `dm-verity`, drop-in service supervisor) |
 | `SHA256SUMS` | SHA-256 verification manifest for all release files |
 
 ---
 
 ## Quick Start
 
-### 1. Try a Local Cluster on macOS or Linux (~5 seconds cached)
+### 1. Try a local cluster on macOS or Linux (~5 seconds cached)
 
 ```sh
 brew install libracoder/kiri/kirictl
@@ -64,33 +84,35 @@ kirictl cluster create dev --runtime kiri
 kubectl get nodes
 ```
 
-### 2. Boot on Bare Metal, VirtualBox, or QEMU (UEFI Secure Boot ON)
+### 2. Boot on bare metal, VirtualBox, or QEMU (UEFI Secure Boot on)
 
 Boot `kiri-linux-v0.2.0-beta.5-x86_64.iso` (or `aarch64.iso` on Apple Silicon / ARM64) with UEFI Secure Boot enabled:
-- Pick **Install Kiri Linux to Disk** (`kiri.install=1`) to install via the pure-text ANSI TUI or open `http://<node-ip>:8080` from any browser on your LAN.
-- After reboot, use `F2` (Static IP / Network with 90s rollback watchdog) or `F12` (Reboot / Shutdown) on `/dev/tty0`.
-- Pass `kiri.encrypt_state=1` to automatically format `KIRI_STATE` with LUKS2 and seal the key to TPM 2.0 (`/dev/tpmrm0`, PCR 7).
 
-### 3. Network Boot Any PC on Your LAN (PXE / iPXE / UEFI HTTP)
+- Choose **Install Kiri Linux to Disk** (`kiri.install=1`) to install from the pure-text ANSI TUI, or open `http://<node-ip>:8080` from any browser on your LAN.
+- After reboot, press `F2` (Static IP / Network with 90s rollback watchdog) or `F12` (Reboot / Shutdown) on `/dev/tty0`.
+- Add `kiri.encrypt_state=1` to format `KIRI_STATE` with LUKS2 and seal the key in TPM 2.0 (`/dev/tpmrm0`, PCR 7).
+
+### 3. Network boot any server on your LAN (PXE / iPXE / UEFI HTTP)
 
 ```sh
 # Start Kiri Fleet with built-in ProxyDHCP (UDP 67/4011) + TFTP (UDP 69) + HTTP iPXE (:8080)
 kiri-fleetd --netboot --releases-dir ./releases
 ```
 
-Plug in any PC or server on Ethernet and select Network Boot (`F12` / PXE / UEFI HTTP). It pulls `vmlinuz` + `initramfs` over HTTP and boots straight into the pure-text Installer UI or Diskless RAM Fleet Mode with zero USB sticks.
+Plug any PC or server into Ethernet and pick Network Boot (`F12` / PXE / UEFI HTTP). It fetches `vmlinuz` and `initramfs` over HTTP and boots straight into the Installer UI or diskless RAM Fleet mode without USB sticks.
 
-### 4. Deploy a 3-Node HA Cluster with SQLite WAL, ACME TLS, Signed Upgrades, & etcd Backups
+### 4. Deploy a 3-node HA cluster
 
 ```sh
-# Start the Fleet Controller with automatic Let's Encrypt TLS and SQLite WAL persistence
+# Start the Fleet Controller with automatic Let's Encrypt TLS and SQLite WAL
+# (pass --database-url postgres://... for active-active PostgreSQL HA and --oidc-issuer for OIDC/JWKS SSO)
 kiri-fleetd --listen 0.0.0.0:8443 --public-url https://fleet.example.com:8443 \
   --acme-domain fleet.example.com --acme-email ops@example.com --releases-dir ./releases
 
 # Mint a short-lived, SHA-256 hashed join token
 kirictl token create --label prod-eu --ttl 900 --max-uses 3
 
-# Approve booted machines using the pairing code shown on /dev/tty0
+# Approve booted machines using the 6-character pairing code shown on /dev/tty0
 kirictl node ls
 kirictl node approve <machine-id>
 
@@ -111,21 +133,32 @@ kirictl cluster restore prod --snapshot pre-release
 
 ---
 
-## Core Concepts (4 Terms, 1 CLI)
+## Core Concepts
 
-| Term | What It Is |
+| Term | What it is |
 | --- | --- |
-| **Kiri Linux** | Immutable Rust PID 1 OS (`kiri-initd`) with atomic A/B slots, pure-Rust `rtnetlink`/DHCPv4/WireGuard, `nftables` host firewall, LUKS2/TPM2 state encryption, extra disks, interactive installer, and 90s rollback watchdog. |
+| **Kiri Linux** | Immutable Rust PID 1 OS (`kiri-initd`) with atomic A/B slots, pure-Rust `rtnetlink`/DHCPv4/WireGuard, `nftables` host firewall, LUKS2/TPM2 state encryption, extra disks, interactive installer, and a 90s rollback watchdog. |
 | **Kiri Machine** | Any bare-metal server, cloud VM, or local node booted from a single generic zero-PKI UEFI Secure Boot image. |
 | **Kiri Config** | Typed, validated, diffable `kiri.node/v1` TOML declaring network, firewall, WireGuard mesh, `[security]`, `[storage.disks]`, container runtime (`kiri`, `containerd`, or custom CRI), and Kubernetes. |
-| **Kiri Fleet** | Lightweight HTTPS control plane (`kiri-fleetd` + SQLite WAL + ACME TLS + PXE netboot + embedded Fleet Console UI) with CA-pinned zero-PKI join, pairing approval, `wg0` full mesh, Team RBAC, etcd backups, and canary A/B rollouts. |
-| **`kirictl`** | One CLI for local clusters, direct per-machine mTLS operations, Ed25519 release signing, etcd backups, and fleet-wide management. |
+| **Kiri Fleet** | Self-hosted HTTPS control plane (`kiri-fleetd`) with SQLite WAL or PostgreSQL HA, OIDC/JWKS SSO, ACME TLS, PXE `--netboot`, CA-pinned zero-PKI enrollment, `wg0` full mesh, Team RBAC, etcd backups, and an embedded web console. |
+| **`kirictl`** | One CLI for local clusters, direct per-machine mTLS operations, Ed25519 release signing, etcd backups, and fleet management. |
 
 ---
 
-## Verified Benchmark & Conformance Results
+## Security
 
-Verified live on Hetzner Cloud `x86_64` servers (`cx33` / `cx23`, zero QEMU) via [scripts/test-hetzner-e2e.py](scripts/test-hetzner-e2e.py), QEMU OVMF / VirtualBox UEFI Secure Boot verification (`x86_64` + `aarch64`), and 343 automated workspace tests:
+Kiri Linux removes the parts of a traditional Linux server that create drift and attack surface:
+
+- **Zero SSH and no shell login:** There is no `sshd`, no `/bin/login`, and no package manager on the host. Every change goes through the mTLS API on `:7443` with certificate-bound RBAC (`viewer`, `operator`, `break-glass`, `admin`).
+- **Verified boot and signed upgrades:** Both `x86_64` and `aarch64` ISOs boot with Microsoft-trusted UEFI Secure Boot enabled. A/B upgrade bundles verify SHA-256 and optional offline Ed25519 signatures (`kirictl release sign`, pinned via `[security]` or `kiri.release_pubkey=`).
+- **Optional at-rest encryption:** Enable `kiri.encrypt_state=1` to encrypt `KIRI_STATE` with LUKS2 and seal the key to the server's TPM 2.0 (`/dev/tpmrm0`, PCR 7).
+- **Declarative host firewall:** Define `[network.firewall]` rules in `node.toml` (applied atomically via `nftables` with `iptables-restore` fallback), protected by the same 90-second rollback watchdog as OS upgrades.
+
+---
+
+## Verified Benchmarks
+
+Measured live on Hetzner Cloud `x86_64` servers (`cx33` / `cx23`, no QEMU) via [scripts/test-hetzner-e2e.py](scripts/test-hetzner-e2e.py), QEMU OVMF / VirtualBox UEFI Secure Boot runs (`x86_64` + `aarch64`), and automated workspace tests:
 
 | Verification | Measured Result |
 | --- | --- |
@@ -133,10 +166,10 @@ Verified live on Hetzner Cloud `x86_64` servers (`cx33` / `cx23`, zero QEMU) via
 | **3-Node HA Kubernetes (`k3s` etcd) + WireGuard `wg0`** | `3/3 Ready` (`control-plane,etcd,master`) on `kiri://0.0.0`, encrypted `wg0` mesh, `coredns` + `metrics-server` Running, cross-node pod HTTP in `85.4s` |
 | **Canary A/B OS Upgrade** | SHA-256 + Ed25519 verified bundle stream, atomic `slot-b` flash, GRUB switch, drain/uncordon, native reboot into `Slot B`, `3/3 Ready` (`max_unavailable=1`) in `146.1s` |
 | **Official CNCF `critest v1.37.0` (Standalone Kiri CRI)** | **`108/108 Passed, 0 Failed`** (`142` total, `34` skipped) with zero `kubelet` + Docker Engine API `/_ping=OK, api=1.47` |
-| **Kubernetes Conformance (`hydrophone v0.8.0`)** | `14/14 Passed, 0 Failed` focused `[Conformance]` specs on upgraded 3-node HA cluster |
+| **Kubernetes Conformance (`hydrophone v0.8.0`)** | `14/14 Passed, 0 Failed` focused `[Conformance]` specs on an upgraded 3-node HA cluster |
 | **10-Node / 800-Container Scale Test** | `10/10` joined in `3.6s`, `800/800` containers Running in `79.6s` (`0` failed, `508.9 MiB` avg worker RAM) |
 
-See [docs/KIRI-LINUX-ARCHITECTURE-AND-BENCHMARKS.md](docs/KIRI-LINUX-ARCHITECTURE-AND-BENCHMARKS.md) and [DESIGN.md](DESIGN.md) for architecture internals and methodology.
+See [docs/KIRI-LINUX-ARCHITECTURE-AND-BENCHMARKS.md](docs/KIRI-LINUX-ARCHITECTURE-AND-BENCHMARKS.md) and [DESIGN.md](DESIGN.md) for architecture internals and test methodology.
 
 ---
 
@@ -145,19 +178,31 @@ See [docs/KIRI-LINUX-ARCHITECTURE-AND-BENCHMARKS.md](docs/KIRI-LINUX-ARCHITECTUR
 | Crate | Purpose |
 | --- | --- |
 | `crates/kiri-node-config` | Versioned `kiri.node/v1` schema (`[network.firewall]`, `[security]`, `[storage.disks]`, workloads), validation, semantic diff engine, and secret redaction |
-| `crates/kiri-node-proto` | Transport-agnostic mTLS/Unix control protocol, RBAC grid, offline Ed25519 release signing, and Fleet wire types |
-| `crates/kiri-initd` | Rust PID 1 daemon: hardware/disk discovery, pure-text TUI + `:8080` Web Installer, `F2`/`F12` DCUI, `rtnetlink`/DHCPv4/WireGuard, `nftables` firewall, LUKS2/TPM2 state unlock, extra disks, A/B slot flashing, Kiri CRI & HA `k3s` / etcd supervisor |
-| `crates/kiri-fleetd` | Fleet controller: SQLite WAL store, ACME / Let's Encrypt TLS, PXE/iPXE `--netboot`, CA-pinned enrollment, IPAM, WireGuard mesh sync, HA config compiler, signed release server, Team RBAC, etcd backup/restore dispatch, and embedded Fleet Console UI |
+| `crates/kiri-node-proto` | Transport-agnostic mTLS/Unix control protocol, RBAC matrix, offline Ed25519 release signing, and Fleet wire types |
+| `crates/kiri-initd` | Rust PID 1 daemon: hardware/disk discovery, pure-text TUI + `:8080` Web Installer, `F2`/`F12` DCUI, `rtnetlink`/DHCPv4/WireGuard, `nftables` firewall, LUKS2/TPM2 state unlock, extra disks, A/B slot flashing, drop-in service supervisor, Kiri CRI & HA `k3s` / etcd supervision |
+| `crates/kiri-fleetd` | Fleet controller: SQLite WAL or active-active PostgreSQL HA store, OIDC/JWKS SSO, ACME / Let's Encrypt TLS, PXE/iPXE `--netboot`, CA-pinned enrollment, IPAM, WireGuard mesh sync, HA config compiler, signed release server, Team RBAC, etcd backup/restore dispatch, and embedded Fleet Console UI |
 | `crates/kiri-node-ctl` | Unified `kirictl` CLI (and `kiri-node` alias) for local clusters, direct mTLS node ops, Ed25519 release signing, etcd ops, and Fleet management |
 
 ---
 
-## Production Roadmap (`v1.0`)
+## Documentation
 
-- Unified Kernel Image (UKI) signing + full `dm-verity` block-image build target
+- [os.runkiri.com](https://os.runkiri.com): product overview, installer guides, and security summary
+- [docs.runkiri.com/kiri-linux](https://docs.runkiri.com/kiri-linux/): step-by-step guides and CLI reference
+- [DESIGN.md](DESIGN.md): system design and protocol specification
+- [docs/KIRI-LINUX-ARCHITECTURE-AND-BENCHMARKS.md](docs/KIRI-LINUX-ARCHITECTURE-AND-BENCHMARKS.md): architecture deep dive and benchmark methodology
+- [docs/HOW-WE-BUILT-KIRI-LINUX.md](docs/HOW-WE-BUILT-KIRI-LINUX.md): engineering story behind the OS
+
+---
+
+## Roadmap to v1.0
+
+- Unified Kernel Image (UKI) signing and a full `dm-verity` block-image build target
 - WireGuard NAT relay fallback for symmetric-NAT edge sites
 - Full ~400-spec CNCF Kubernetes conformance (`hydrophone`)
-- Signed hardware/GPU extensions (NVIDIA / AMD / Intel via CDI)
+- Signed hardware and GPU extensions (NVIDIA / AMD / Intel via CDI)
+
+---
 
 ## License
 

@@ -26,6 +26,7 @@ mod netlink;
 mod oci;
 mod pid1;
 mod seccomp;
+mod services;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod storage;
 mod telemetry;
@@ -849,6 +850,51 @@ fn main() {
         None
     };
 
+    let dropin_ctx = {
+        let wg_ip = engine_inner
+            .config
+            .network
+            .wireguard
+            .address
+            .as_deref()
+            .and_then(|cidr| cidr.split('/').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                fs::read_to_string(store_root.join("fleet").join("mesh-ip"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let node_ip = console::detect_primary_ipv4()
+            .map(|ip| ip.to_string())
+            .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let node_ip = String::new();
+        let fleet_url = fleet_boot
+            .as_ref()
+            .map(|b| b.controller_url.clone())
+            .or_else(|| engine_inner.config.fleet.controller.clone())
+            .unwrap_or_default();
+        let pki_base = engine_inner
+            .pki_persist_dir
+            .clone()
+            .unwrap_or_else(|| store_root.join("pki"));
+        services::TemplateContext {
+            wg_ip,
+            node_ip,
+            hostname: hostname.clone(),
+            state_dir: store_root.to_string_lossy().into_owned(),
+            fleet_url,
+            node_cert: pki_base.join("node.crt").to_string_lossy().into_owned(),
+            node_key: pki_base.join("node.key").to_string_lossy().into_owned(),
+            ca_cert: pki_base.join("ca.crt").to_string_lossy().into_owned(),
+        }
+    };
+
     let engine = Arc::new(Mutex::new(engine_inner));
     let fleet_hud: Arc<Mutex<Option<fleet::FleetHudState>>> = Arc::new(Mutex::new(None));
     let mut handles = Vec::new();
@@ -859,6 +905,7 @@ fn main() {
 
     // Background boot worker + supervisor: syncs SNTP clock, starts workloads, then supervises every 2s.
     if is_pid1 {
+        services::spawn_dropin_services(dropin_ctx);
         let dcui_modal = Arc::new(Mutex::new(console::DcuiModal::None));
         #[cfg(target_os = "linux")]
         {

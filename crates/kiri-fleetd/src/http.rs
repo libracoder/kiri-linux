@@ -54,8 +54,42 @@ pub struct ExtensionRequest<'a> {
     pub principal: &'a Principal,
 }
 
-/// Extension hook allowing an external commercial wrapper crate to mount private
-/// routes and UI without modifying or forking the open-source `kiri-fleetd` codebase.
+/// Bidirectional stream handed to [`FleetExtension::handle_upgrade`] for WebSocket or
+/// long-lived streaming routes.
+pub trait ExtensionStream: Read + Write {
+    fn set_read_timeout(&mut self, dur: Option<Duration>);
+    fn set_write_timeout(&mut self, dur: Option<Duration>);
+}
+
+impl ExtensionStream for std::net::TcpStream {
+    fn set_read_timeout(&mut self, dur: Option<Duration>) {
+        let _ = std::net::TcpStream::set_read_timeout(self, dur);
+    }
+    fn set_write_timeout(&mut self, dur: Option<Duration>) {
+        let _ = std::net::TcpStream::set_write_timeout(self, dur);
+    }
+}
+
+impl ExtensionStream for StreamOwned<ServerConnection, std::net::TcpStream> {
+    fn set_read_timeout(&mut self, dur: Option<Duration>) {
+        let _ = self.sock.set_read_timeout(dur);
+    }
+    fn set_write_timeout(&mut self, dur: Option<Duration>) {
+        let _ = self.sock.set_write_timeout(dur);
+    }
+}
+
+/// HTTP Upgrade request metadata passed to [`FleetExtension::handle_upgrade`].
+#[derive(Debug)]
+pub struct UpgradeRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: &'a str,
+    pub headers: &'a HashMap<String, String>,
+}
+
+/// Extension hook allowing an external wrapper crate to mount additional
+/// routes, WebSocket upgrades, and UI without modifying the open-source `kiri-fleetd` codebase.
 pub trait FleetExtension: Send + Sync + 'static {
     /// Capabilities advertised via `GET /api/v1/capabilities`.
     fn capabilities(&self) -> FleetCapabilities;
@@ -73,12 +107,24 @@ pub trait FleetExtension: Send + Sync + 'static {
     ) -> Option<HttpResponse> {
         None
     }
+
+    /// Optional handler for HTTP Upgrade (e.g. WebSocket) connections on `/api/v1/*`.
+    /// Returns `true` if the extension took ownership of `stream` and wrote the response.
+    fn handle_upgrade(
+        &self,
+        _store: &FleetStore,
+        _req: &UpgradeRequest<'_>,
+        _stream: &mut dyn ExtensionStream,
+    ) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]
 struct HttpRequest {
     method: String,
     path: String,
+    query: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
@@ -191,7 +237,7 @@ pub fn serve_tls_with_extension(
                 return;
             };
             let mut tls_stream = StreamOwned::new(conn, tcp);
-            handle_connection_with_extension(&mut tls_stream, &store, remote_ip, ext.as_deref());
+            handle_stream_with_extension(&mut tls_stream, &store, remote_ip, ext.as_deref());
             tls_stream.conn.send_close_notify();
             let _ = tls_stream.conn.write_tls(&mut tls_stream.sock);
             let _ = tls_stream.sock.flush();
@@ -220,7 +266,7 @@ pub fn serve_plain_http_with_extension(
             let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
             let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
             let remote_ip = tcp.peer_addr().ok().map(|a| a.ip().to_string());
-            handle_connection_with_extension(&mut tcp, &store, remote_ip, ext.as_deref());
+            handle_stream_with_extension(&mut tcp, &store, remote_ip, ext.as_deref());
         });
     }
 }
@@ -232,6 +278,42 @@ pub fn handle_connection<S: Read + Write>(
     remote_ip: Option<String>,
 ) {
     handle_connection_with_extension(stream, store, remote_ip, None);
+}
+
+/// Handles a single HTTP/1.1 request/response or upgrade exchange on an [`ExtensionStream`].
+pub fn handle_stream_with_extension<S: ExtensionStream>(
+    stream: &mut S,
+    store: &FleetStore,
+    remote_ip: Option<String>,
+    ext: Option<&dyn FleetExtension>,
+) {
+    let req = match read_request(stream) {
+        Ok(Some(req)) => req,
+        Ok(None) => return,
+        Err((status, msg)) => {
+            let _ = HttpResponse::error(status, msg).write_to(stream);
+            return;
+        }
+    };
+    if let Some(ext_impl) = ext
+        && req
+            .headers
+            .get("upgrade")
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        && let Some(api_path) = req.path.strip_prefix("/api/v1/")
+    {
+        let up = UpgradeRequest {
+            method: &req.method,
+            path: api_path,
+            query: &req.query,
+            headers: &req.headers,
+        };
+        if ext_impl.handle_upgrade(store, &up, stream) {
+            return;
+        }
+    }
+    let response = dispatch(store, &req, remote_ip, ext);
+    let _ = response.write_to(stream);
 }
 
 /// Handles a single HTTP/1.1 request/response exchange with an optional [`FleetExtension`].
@@ -295,11 +377,9 @@ fn read_request<S: Read + Write>(stream: &mut S) -> Result<Option<HttpRequest>, 
         .next()
         .ok_or_else(|| (400, "missing HTTP version".into()))?;
 
-    let path = raw_target
-        .split_once('?')
-        .map(|(p, _)| p)
-        .unwrap_or(raw_target)
-        .to_string();
+    let (path_s, query_s) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    let path = path_s.to_string();
+    let query = query_s.to_string();
 
     let mut headers = HashMap::new();
     for line in lines {
@@ -369,6 +449,7 @@ fn read_request<S: Read + Write>(stream: &mut S) -> Result<Option<HttpRequest>, 
     Ok(Some(HttpRequest {
         method,
         path,
+        query,
         headers,
         body,
     }))
