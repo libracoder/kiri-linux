@@ -235,8 +235,8 @@ main > .hero, main > .phero {
   bottom: auto;
   height: 430px;
   opacity: .46;
-  -webkit-mask-image: linear-gradient(to right, transparent 0%, transparent 55%, #000 59%);
-  mask-image: linear-gradient(to right, transparent 0%, transparent 55%, #000 59%);
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, transparent 50%, rgba(0, 0, 0, .12) 57%, rgba(0, 0, 0, .4) 68%, rgba(0, 0, 0, .78) 82%, #000 95%);
+  mask-image: linear-gradient(to right, transparent 0%, transparent 50%, rgba(0, 0, 0, .12) 57%, rgba(0, 0, 0, .4) 68%, rgba(0, 0, 0, .78) 82%, #000 95%);
 }
 :root[data-theme="light"] .pat-wrap.art-kirilinux { opacity: .5; }
 @media (max-width: 1220px) {
@@ -244,8 +244,8 @@ main > .hero, main > .phero {
     top: 32px;
     height: 365px;
     opacity: .44;
-    -webkit-mask-image: linear-gradient(to right, transparent 0%, transparent 54%, #000 59%);
-    mask-image: linear-gradient(to right, transparent 0%, transparent 54%, #000 59%);
+    -webkit-mask-image: linear-gradient(to right, transparent 0%, transparent 50%, rgba(0, 0, 0, .12) 57%, rgba(0, 0, 0, .4) 68%, rgba(0, 0, 0, .78) 82%, #000 95%);
+    mask-image: linear-gradient(to right, transparent 0%, transparent 50%, rgba(0, 0, 0, .12) 57%, rgba(0, 0, 0, .4) 68%, rgba(0, 0, 0, .78) 82%, #000 95%);
   }
   .art-kirilinux svg { right: 16px; }
 }
