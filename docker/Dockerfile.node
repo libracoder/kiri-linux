@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
 # Multi-arch Kiri Linux OCI node image for `kirictl cluster create` (zero QEMU).
+# Built and pushed by .github/workflows/node-image.yml from published release files.
 # Bundles:
 #   - /usr/local/bin/kiri-initd  (Kiri Linux mTLS :7443 API + declarative node daemon)
 #   - /usr/local/bin/kiri        (Kiri Container Runtime / CNCF CRI v1 daemon)
@@ -13,7 +14,8 @@ ARG KIRI_LINUX_VERSION=0.2.0-beta.2
 
 LABEL org.opencontainers.image.source="https://github.com/libracoder/kiri-linux" \
       org.opencontainers.image.title="Kiri Linux Node" \
-      org.opencontainers.image.description="Immutable, zero-SSH Kiri Linux container node for kirictl cluster create (kiri-initd + Kiri CRI + Kubernetes)" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="Kiri Linux as a container node for kirictl cluster create: kiri-initd, Kiri CRI and Kubernetes in one image" \
       org.opencontainers.image.version="${KIRI_LINUX_VERSION}"
 
 COPY bin/${TARGETARCH}/kiri-initd /usr/local/bin/kiri-initd

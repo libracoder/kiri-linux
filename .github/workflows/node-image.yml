@@ -1,0 +1,127 @@
+name: Node image
+
+# Builds the multi-arch Kiri Linux node image that `kirictl cluster create`
+# runs, and pushes it to ghcr.io/libracoder/kiri-linux:<tag>.
+#
+# It runs after a tagged Release run succeeds, and can be run by hand for a
+# tag that is already released (for example to rebuild a missing image).
+# Everything it packs comes from published, checksum-pinned release files:
+#   - kiri-initd from this repo's GitHub Release for the tag
+#   - kiri + kiri-init from the pinned Kiri runtime release (kiri-lite .deb)
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Released tag to build the image for (e.g. v0.2.0-beta.5)
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: node-image-${{ github.event.inputs.tag || github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/libracoder/kiri-linux
+  # Kiri runtime that provides the `kiri` CRI daemon and the `kiri-init` shim.
+  KIRI_RUNTIME_VERSION: 0.3.3
+  KIRI_LITE_SHA256_AMD64: 9be6d6829dc00aaeb3487b289899409797b8b6987e6b82f852abfd163df29dea
+  KIRI_LITE_SHA256_ARM64: 8b14f15d7e42545b664f8ee094ab3c3272d9b33fed3c82c367922ba8c47bb0e0
+
+jobs:
+  image:
+    # Only tag pushes of this repo, never branch or pull request runs.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          RUN_TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          TAG="${INPUT_TAG:-$RUN_TAG}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "not a release tag: $TAG" >&2; exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+
+      - name: Fetch kiri-initd from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          mkdir -p rel && cd rel
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" \
+            -p "kiri-initd-${TAG}-linux-amd64.tar.gz" \
+            -p "kiri-initd-${TAG}-linux-arm64.tar.gz" \
+            -p SHA256SUMS
+          grep -E " kiri-initd-${TAG}-linux-(amd64|arm64)\.tar\.gz$" SHA256SUMS | sha256sum -c -
+          for arch in amd64 arm64; do
+            mkdir -p "../docker/bin/$arch"
+            tar -xzf "kiri-initd-${TAG}-linux-${arch}.tar.gz" -C "../docker/bin/$arch" kiri-initd
+          done
+
+      - name: Fetch the Kiri runtime (kiri, kiri-init)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p runtime && cd runtime
+          V="$KIRI_RUNTIME_VERSION"
+          gh release download "v$V" -R libracoder/kiri \
+            -p "kiri-lite_${V}_amd64.deb" -p "kiri-lite_${V}_arm64.deb"
+          echo "$KIRI_LITE_SHA256_AMD64  kiri-lite_${V}_amd64.deb" | sha256sum -c -
+          echo "$KIRI_LITE_SHA256_ARM64  kiri-lite_${V}_arm64.deb" | sha256sum -c -
+          for arch in amd64 arm64; do
+            mkdir -p "x-$arch"
+            ar p "kiri-lite_${V}_${arch}.deb" data.tar.zst | zstd -dc | tar -x -C "x-$arch" ./usr/bin/kiri ./usr/bin/kiri-init
+            cp "x-$arch/usr/bin/kiri" "x-$arch/usr/bin/kiri-init" "../docker/bin/$arch/"
+          done
+          file ../docker/bin/*/*
+
+      - name: Tags
+        id: tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          TAGS="${IMAGE}:${TAG}"
+          # `latest` follows the repo's Latest GitHub Release, never a pre-release.
+          LATEST="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
+          if [ "$LATEST" = "$TAG" ]; then TAGS="${TAGS},${IMAGE}:latest"; fi
+          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
+          echo "$TAGS"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: docker
+          file: docker/Dockerfile.node
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            KIRI_LINUX_VERSION=${{ steps.tag.outputs.version }}
+          tags: ${{ steps.tags.outputs.tags }}
+          push: true
