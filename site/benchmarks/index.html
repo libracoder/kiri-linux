@@ -21,7 +21,7 @@
       <a class="brand" href="/" aria-label="Kiri Linux home">
         <svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg>
         <span>Kiri Linux</span>
-        <span class="ver">v0.2.0-beta.4</span>
+        <span class="ver">v0.2.0-beta.5</span>
       </a>
 
       <nav class="menu" aria-label="Main">
@@ -159,12 +159,14 @@ T+79.6s  : <span class="g">800 / 800 Running (0 failed)</span></pre>
         <div>
           <p class="eyebrow"><b>Footprint</b></p>
           <h2 class="d2">Small static Rust binaries and compact OS images.</h2>
-          <p class="lead" style="margin-top:12px">Exact published sizes from GitHub Release <code>v0.2.0-beta.4</code> (plus the all-in-one A/B OS upgrade bundle built with <code>zstd -19</code> initramfs, Kiri CRI, CNI plugins, and <code>k3s</code>).</p>
+          <p class="lead" style="margin-top:12px">Exact published sizes from GitHub Release <code>v0.2.0-beta.5</code> (UEFI Secure Boot ISOs, A/B upgrade bundles, pre-partitioned GPT cloud images, and static Rust binaries).</p>
           <div class="bars" style="margin-top:20px">
-            <div class="bar-row"><span><code>kirictl</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:2.8%"></div></div><span class="bar-val">1.4 - 1.6 MiB</span></div>
-            <div class="bar-row"><span><code>kiri-initd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:4.2%"></div></div><span class="bar-val">2.2 - 2.4 MiB</span></div>
-            <div class="bar-row"><span><code>kiri-fleetd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:5.2%"></div></div><span class="bar-val">2.5 - 2.9 MiB</span></div>
+            <div class="bar-row"><span><code>kirictl</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:2.9%"></div></div><span class="bar-val">1.4 - 1.6 MiB</span></div>
+            <div class="bar-row"><span><code>kiri-initd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:4.3%"></div></div><span class="bar-val">2.2 - 2.4 MiB</span></div>
+            <div class="bar-row"><span><code>kiri-fleetd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:5.4%"></div></div><span class="bar-val">2.5 - 3.0 MiB</span></div>
+            <div class="bar-row"><span>A/B upgrade bundle (x86_64 / arm64)</span><div class="bar-track"><div class="bar-fill" style="width:36.8%"></div></div><span class="bar-val">18.2 / 20.3 MiB</span></div>
             <div class="bar-row"><span>x86_64 UEFI Secure Boot ISO</span><div class="bar-track"><div class="bar-fill" style="width:58.4%"></div></div><span class="bar-val">32.2 MiB</span></div>
+            <div class="bar-row"><span>Cloud GPT raw.gz (x86_64 / arm64)</span><div class="bar-track"><div class="bar-fill" style="width:81.7%"></div></div><span class="bar-val">40.4 / 45.1 MiB</span></div>
             <div class="bar-row"><span>aarch64 UEFI Secure Boot ISO</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-val">55.2 MiB</span></div>
           </div>
         </div>
@@ -172,16 +174,16 @@ T+79.6s  : <span class="g">800 / 800 Running (0 failed)</span></pre>
         <div>
           <p class="eyebrow"><b>Test suite</b></p>
           <h2 class="d2">Zero warnings across all 5 workspace crates.</h2>
-          <p class="lead" style="margin-top:12px"><code>310</code> tests pass on Linux <code>amd64</code> CI (<code>308</code> on macOS due to Linux-only platform-gated tests) and <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code> passes cleanly.</p>
+          <p class="lead" style="margin-top:12px"><code>352</code> workspace tests pass with zero failures and <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code> passes cleanly across all 5 crates.</p>
           <div class="tbl-wrap" style="margin-top:20px">
             <table>
               <thead><tr><th>Crate</th><th>Tests</th><th>Coverage focus</th></tr></thead>
               <tbody>
-                <tr><td><code>kiri-initd</code></td><td><code>211</code></td><td>PID 1 boot, A/B slot flashing, GRUB &amp; GPT writer, HA k3s, standalone CRI, WireGuard</td></tr>
-                <tr><td><code>kiri-node-ctl</code></td><td><code>33</code></td><td>Flat CLI routing, zero-QEMU local cluster engine, Fleet client, settings</td></tr>
-                <tr><td><code>kiri-node-proto</code></td><td><code>30</code></td><td>mTLS framing, 4-role RBAC matrix, pairing codes, CA-fp pinning</td></tr>
-                <tr><td><code>kiri-fleetd</code></td><td><code>20</code></td><td>HA config compiler, bundle streaming, Team RBAC over live TLS</td></tr>
-                <tr><td><code>kiri-node-config</code></td><td><code>16</code></td><td><code>kiri.node/v1</code> validation, runtime/HA checks, semantic diff &amp; redaction</td></tr>
+                <tr><td><code>kiri-initd</code></td><td><code>231</code></td><td>PID 1 boot, A/B slot flashing, dm-verity, LUKS2/TPM2, nftables, HA k3s, CRI, WireGuard</td></tr>
+                <tr><td><code>kiri-fleetd</code></td><td><code>36</code></td><td>SQLite WAL &amp; PostgreSQL HA, OIDC/JWKS SSO, ACME TLS, PXE netboot, Team RBAC</td></tr>
+                <tr><td><code>kiri-node-ctl</code></td><td><code>34</code></td><td>Flat CLI routing, zero-QEMU local cluster engine, Fleet client, Ed25519 release signing</td></tr>
+                <tr><td><code>kiri-node-proto</code></td><td><code>32</code></td><td>mTLS framing, 4-role RBAC matrix, pairing codes, CA-fp pinning, Ed25519 verification</td></tr>
+                <tr><td><code>kiri-node-config</code></td><td><code>19</code></td><td><code>kiri.node/v1</code> validation, firewall &amp; HA checks, semantic diff &amp; redaction</td></tr>
               </tbody>
             </table>
           </div>

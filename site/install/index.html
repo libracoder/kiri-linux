@@ -21,7 +21,7 @@
       <a class="brand" href="/" aria-label="Kiri Linux home">
         <svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg>
         <span>Kiri Linux</span>
-        <span class="ver">v0.2.0-beta.4</span>
+        <span class="ver">v0.2.0-beta.5</span>
       </a>
 
       <nav class="menu" aria-label="Main">
@@ -84,8 +84,8 @@
               <div class="kl-it-note" id="kl-note"></div>
               <pre id="kl-pre"></pre>
               <div class="kl-it-foot">
-                <span id="kl-foot-left">v0.2.0-beta.4 · SHA-256 verified · POSIX sh</span>
-                <span><a href="/install.sh">View install.sh</a> · <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.4">GitHub Release</a></span>
+                <span id="kl-foot-left">v0.2.0-beta.5 · SHA-256 verified · POSIX sh</span>
+                <span><a href="/install.sh">View install.sh</a> · <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.5">GitHub Release</a></span>
               </div>
             </div>
           </div>
@@ -113,40 +113,52 @@
             </thead>
             <tbody>
               <tr>
-                <td><code>ghcr.io/libracoder/kiri-linux:v0.2.0-beta.4</code></td>
+                <td><code>ghcr.io/libracoder/kiri-linux:v0.2.0-beta.5</code></td>
                 <td>Multi-arch OCI</td>
                 <td><code>linux/arm64</code>, <code>linux/amd64</code></td>
                 <td>Zero-QEMU local cluster nodes (<code>kiri-initd</code> + Kiri CRI + <code>k3s</code>)</td>
               </tr>
               <tr>
-                <td><code>kirictl-v0.2.0-beta.4-*.tar.gz</code></td>
+                <td><code>kirictl-v0.2.0-beta.5-*.tar.gz</code></td>
                 <td>1.4 - 1.6 MiB</td>
                 <td>macOS &amp; Linux (arm64, amd64)</td>
                 <td>Unified flat CLI for local clusters, direct mTLS nodes, and Kiri Fleet</td>
               </tr>
               <tr>
-                <td><code>kiri-fleetd-v0.2.0-beta.4-*.tar.gz</code></td>
-                <td>2.5 - 2.9 MiB</td>
+                <td><code>kiri-fleetd-v0.2.0-beta.5-*.tar.gz</code></td>
+                <td>2.5 - 3.0 MiB</td>
                 <td>macOS &amp; Linux (arm64, amd64)</td>
-                <td>Fleet control-plane daemon with SQLite WAL, ACME TLS, PXE netboot, and embedded Web Console</td>
+                <td>Fleet control plane with SQLite WAL / PostgreSQL HA, OIDC SSO, ACME TLS, PXE netboot, and Web Console</td>
               </tr>
               <tr>
-                <td><code>kiri-initd-v0.2.0-beta.4-linux-*.tar.gz</code></td>
+                <td><code>kiri-initd-v0.2.0-beta.5-linux-*.tar.gz</code></td>
                 <td>2.2 - 2.4 MiB</td>
                 <td>Linux musl (arm64, amd64)</td>
-                <td>Static Rust PID 1 node daemon with nftables firewall and LUKS2/TPM2 support</td>
+                <td>Static Rust PID 1 node daemon with nftables firewall, LUKS2/TPM2, and dm-verity enforcement</td>
               </tr>
               <tr>
-                <td><code>kiri-linux-v0.2.0-beta.4-x86_64.iso</code></td>
+                <td><code>kiri-linux-v0.2.0-beta.5-x86_64.iso</code></td>
                 <td>32.2 MiB</td>
                 <td><code>x86_64</code> (UEFI Secure Boot + BIOS)</td>
                 <td>Bootable ISO with Microsoft-signed shim, live RAM boot, text-mode installer, and NVMe/SATA disk install</td>
               </tr>
               <tr>
-                <td><code>kiri-linux-v0.2.0-beta.4-aarch64.iso</code></td>
+                <td><code>kiri-linux-v0.2.0-beta.5-aarch64.iso</code></td>
                 <td>55.2 MiB</td>
                 <td><code>aarch64</code> (UEFI Secure Boot)</td>
                 <td>Bootable ARM64 ISO with Microsoft-signed shim, live RAM boot, and VirtualBox/UTM/bare-metal support</td>
+              </tr>
+              <tr>
+                <td><code>kiri-linux-v0.2.0-beta.5-*-bundle.tar.gz</code></td>
+                <td>18.2 / 20.3 MiB</td>
+                <td><code>x86_64</code>, <code>aarch64</code></td>
+                <td>A/B atomic upgrade bundles + JSON release manifests for Fleet canary rollouts and PXE netboot</td>
+              </tr>
+              <tr>
+                <td><code>kiri-linux-v0.2.0-beta.5-*-cloud.raw.gz</code></td>
+                <td>40.4 / 45.1 MiB</td>
+                <td><code>x86_64</code>, <code>aarch64</code></td>
+                <td>Pre-partitioned GPT cloud disk images ready for AWS, GCP, Hetzner, and bare-metal raw imaging</td>
               </tr>
             </tbody>
           </table>
@@ -159,7 +171,7 @@
         <div class="head">
           <p class="eyebrow"><b>Boot flags</b></p>
           <h2 class="d2">Control first boot directly from the kernel command line.</h2>
-          <p class="lead"><code>install.sh disk /dev/sda</code> injects these flags into GRUB automatically, or you can append them at PXE/IPMI boot time on <code>v0.2.0-beta.4</code> images.</p>
+          <p class="lead"><code>install.sh disk /dev/sda</code> injects these flags into GRUB automatically, or you can append them at PXE/IPMI boot time on <code>v0.2.0-beta.5</code> images.</p>
         </div>
 
         <div class="tbl-wrap">

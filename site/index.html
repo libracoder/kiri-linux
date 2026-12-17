@@ -25,7 +25,7 @@
       <a class="brand" href="/" aria-label="Kiri Linux home">
         <svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg>
         <span>Kiri Linux</span>
-        <span class="ver">v0.2.0-beta.4</span>
+        <span class="ver">v0.2.0-beta.5</span>
       </a>
 
       <nav class="menu" aria-label="Main">
@@ -61,7 +61,7 @@
     <section class="hero" id="overview">
       <div class="wrap">
         <div class="hero-copy">
-          <a class="newtag" href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.4"><b>v0.2.0-beta.4</b>UEFI Secure Boot ISOs (x86_64 + ARM64) · Ed25519 · SQLite WAL · ACME TLS</a>
+          <a class="newtag" href="https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.5"><b>v0.2.0-beta.5</b>PostgreSQL HA · OIDC SSO · dm-verity · UEFI Secure Boot ISOs &amp; Cloud Images</a>
           <h1 class="d1">Linux for containers, Kubernetes, and fleets.</h1>
           <p class="lead">Run standalone containers or HA Kubernetes. Manage every server through an API, without SSH.</p>
           <div class="acts">
@@ -103,7 +103,7 @@
               <div class="kl-it-note" id="kl-note"></div>
               <pre id="kl-pre"></pre>
               <div class="kl-it-foot">
-                <span id="kl-foot-left">v0.2.0-beta.4 · SHA256SUMS verified · POSIX sh</span>
+                <span id="kl-foot-left">v0.2.0-beta.5 · SHA256SUMS verified · POSIX sh</span>
                 <span><a href="/install.sh">install.sh</a> · <a href="/install/">All images</a> · <a href="https://docs.runkiri.com/kiri-linux/quick-start/">Quick start</a></span>
               </div>
             </div>
@@ -249,7 +249,7 @@
                       <span class="fc-code">7K4-M9P</span>
                       <button class="fc-btn pri" type="button" id="fc-approve-btn">Approve</button>
                     </div>
-                    <div class="fc-tty"><span class="h">Kiri Linux 0.2.0-beta.4</span>  rack2-gpu-01
+                    <div class="fc-tty"><span class="h">Kiri Linux 0.2.0-beta.5</span>  rack2-gpu-01
 kiri-init (PID 1)        <span class="g">ok</span>
 network  eth0 10.4.0.21  <span class="g">ok</span>
 fleet    fleet.internal:8443
@@ -283,12 +283,12 @@ fleet    fleet.internal:8443
                         <tr><th>Machine</th><th>Status</th><th>Cluster</th><th>Kiri Linux</th><th>Copies</th><th>Size</th><th>Mesh IP</th><th>Labels</th></tr>
                       </thead>
                       <tbody id="fc-mach-rows">
-                        <tr data-status="running"><td><b>cp-eu-01</b></td><td><span class="fc-st ok">Running</span></td><td>prod-eu <span class="fc-tag ha">CP</span></td><td><code>0.2.0-beta.4</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td>4c · 8 GiB</td><td><code>100.88.0.11</code></td><td>site=fsn</td></tr>
-                        <tr data-status="running"><td><b>cp-eu-02</b></td><td><span class="fc-st ok">Running</span></td><td>prod-eu <span class="fc-tag ha">CP</span></td><td><code>0.2.0-beta.4</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td>4c · 8 GiB</td><td><code>100.88.0.12</code></td><td>site=fsn</td></tr>
-                        <tr data-status="running"><td><b>cp-eu-03</b></td><td><span class="fc-st ok">Running</span></td><td>prod-eu <span class="fc-tag ha">CP</span></td><td><code>0.2.0-beta.4</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td>4c · 8 GiB</td><td><code>100.88.0.13</code></td><td>site=nbg</td></tr>
-                        <tr data-status="running"><td><b>wk-eu-01</b></td><td><span class="fc-st ok">Running</span></td><td>prod-eu</td><td><code>0.2.0-beta.4</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td>8c · 16 GiB</td><td><code>100.88.0.14</code></td><td>site=fsn</td></tr>
-                        <tr data-status="running"><td><b>ai-host-01</b></td><td><span class="fc-st ok">Running</span></td><td>ai-infer <span class="fc-tag">CRI</span></td><td><code>0.2.0-beta.4</code></td><td><span class="fc-slots"><span>A</span><span class="run">B</span></span></td><td>16c · 64 GiB</td><td><code>100.88.0.16</code></td><td>role=infer</td></tr>
-                        <tr data-status="running"><td><b>ai-host-02</b></td><td><span class="fc-st ok">Running</span></td><td>ai-infer <span class="fc-tag">CRI</span></td><td><code>0.2.0-beta.4</code></td><td><span class="fc-slots"><span>A</span><span class="run">B</span></span></td><td>16c · 64 GiB</td><td><code>100.88.0.17</code></td><td>role=infer</td></tr>
+                        <tr data-status="running"><td><b>cp-eu-01</b></td><td><span class="fc-st ok">Running</span></td><td>prod-eu <span class="fc-tag ha">CP</span></td><td><code>0.2.0-beta.5</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td>4c · 8 GiB</td><td><code>100.88.0.11</code></td><td>site=fsn</td></tr>
+                        <tr data-status="running"><td><b>cp-eu-02</b></td><td><span class="fc-st ok">Running</span></td><td>prod-eu <span class="fc-tag ha">CP</span></td><td><code>0.2.0-beta.5</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td>4c · 8 GiB</td><td><code>100.88.0.12</code></td><td>site=fsn</td></tr>
+                        <tr data-status="running"><td><b>cp-eu-03</b></td><td><span class="fc-st ok">Running</span></td><td>prod-eu <span class="fc-tag ha">CP</span></td><td><code>0.2.0-beta.5</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td>4c · 8 GiB</td><td><code>100.88.0.13</code></td><td>site=nbg</td></tr>
+                        <tr data-status="running"><td><b>wk-eu-01</b></td><td><span class="fc-st ok">Running</span></td><td>prod-eu</td><td><code>0.2.0-beta.5</code></td><td><span class="fc-slots"><span class="run">A</span><span>B</span></span></td><td>8c · 16 GiB</td><td><code>100.88.0.14</code></td><td>site=fsn</td></tr>
+                        <tr data-status="running"><td><b>ai-host-01</b></td><td><span class="fc-st ok">Running</span></td><td>ai-infer <span class="fc-tag">CRI</span></td><td><code>0.2.0-beta.5</code></td><td><span class="fc-slots"><span>A</span><span class="run">B</span></span></td><td>16c · 64 GiB</td><td><code>100.88.0.16</code></td><td>role=infer</td></tr>
+                        <tr data-status="running"><td><b>ai-host-02</b></td><td><span class="fc-st ok">Running</span></td><td>ai-infer <span class="fc-tag">CRI</span></td><td><code>0.2.0-beta.5</code></td><td><span class="fc-slots"><span>A</span><span class="run">B</span></span></td><td>16c · 64 GiB</td><td><code>100.88.0.17</code></td><td>role=infer</td></tr>
                       </tbody>
                     </table>
                   </div>
@@ -310,7 +310,7 @@ fleet    fleet.internal:8443
                 <div class="fc-g4">
                   <div class="fc-card fc-stat"><small>Machines</small><b id="fc-home-total">7</b><i id="fc-home-sub">6 in clusters · 0 free · 1 waiting</i></div>
                   <div class="fc-card fc-stat"><small>Clusters</small><b>2</b><i>prod-eu, ai-infer</i></div>
-                  <div class="fc-card fc-stat"><small>Kiri Linux</small><b class="mono">0.2.0-beta.4</b><i>Ed25519 signed</i></div>
+                  <div class="fc-card fc-stat"><small>Kiri Linux</small><b class="mono">0.2.0-beta.5</b><i>Ed25519 signed</i></div>
                   <div class="fc-card fc-stat"><small>Rolled back</small><b>0</b><i>all nodes healthy</i></div>
                 </div>
                 <div class="fc-g2">
@@ -356,7 +356,7 @@ fleet    fleet.internal:8443
                           <td><span class="fc-st ok">Healthy</span></td>
                           <td>4 <span class="fc-tag ha">HA etcd (3 CP)</span></td>
                           <td>Kiri CRI + k3s</td>
-                          <td><code>0.2.0-beta.4</code></td>
+                          <td><code>0.2.0-beta.5</code></td>
                           <td><code>v1.31.4+k3s1</code></td>
                           <td><span class="fc-tag ha">3 snapshots</span></td>
                         </tr>
@@ -365,7 +365,7 @@ fleet    fleet.internal:8443
                           <td><span class="fc-st ok">Healthy</span></td>
                           <td>2 <span class="fc-tag">Standalone</span></td>
                           <td>Kiri CRI + Docker API</td>
-                          <td><code>0.2.0-beta.4</code></td>
+                          <td><code>0.2.0-beta.5</code></td>
                           <td>None (no kubelet)</td>
                           <td>-</td>
                         </tr>
@@ -424,8 +424,8 @@ fleet    fleet.internal:8443
                         <tr><th>Rollout</th><th>Cluster</th><th>Signature</th><th>Watchdog</th><th>Result</th></tr>
                       </thead>
                       <tbody>
-                        <tr><td><b>0.2.0-beta.3 -> 0.2.0-beta.4</b></td><td>prod-eu</td><td><span class="fc-tag ha">Ed25519 + SHA-256</span></td><td>90 s GRUB fallback</td><td><span class="fc-st ok">Completed (4/4)</span></td></tr>
-                        <tr><td><b>0.2.0-beta.3 -> 0.2.0-beta.4</b></td><td>ai-infer</td><td><span class="fc-tag ha">Ed25519 + SHA-256</span></td><td>90 s GRUB fallback</td><td><span class="fc-st ok">Completed (2/2)</span></td></tr>
+                        <tr><td><b>0.2.0-beta.3 -> 0.2.0-beta.5</b></td><td>prod-eu</td><td><span class="fc-tag ha">Ed25519 + SHA-256</span></td><td>90 s GRUB fallback</td><td><span class="fc-st ok">Completed (4/4)</span></td></tr>
+                        <tr><td><b>0.2.0-beta.3 -> 0.2.0-beta.5</b></td><td>ai-infer</td><td><span class="fc-tag ha">Ed25519 + SHA-256</span></td><td>90 s GRUB fallback</td><td><span class="fc-st ok">Completed (2/2)</span></td></tr>
                       </tbody>
                     </table>
                   </div>
@@ -467,7 +467,7 @@ fleet    fleet.internal:8443
                 </div>
                 <div class="fc-card">
                   <div class="fc-ch"><b>Recent fleet actions</b><span>4 events</span></div>
-                  <div class="fc-ev"><time>09:24:11</time><div><b>UPGRADE_SIG_VERIFIED</b> on <code>cp-eu-01</code> · verified Ed25519 key <code>7a9e10c2</code> for 0.2.0-beta.4</div></div>
+                  <div class="fc-ev"><time>09:24:11</time><div><b>UPGRADE_SIG_VERIFIED</b> on <code>cp-eu-01</code> · verified Ed25519 key <code>7a9e10c2</code> for 0.2.0-beta.5</div></div>
                   <div class="fc-ev"><time>09:18:04</time><div><b>CLUSTER_BACKUP</b> on <code>prod-eu</code> · etcd snapshot <code>pre-beta4</code> stored (sha256 verified)</div></div>
                   <div class="fc-ev"><time>09:10:42</time><div><b>FIREWALL_APPLY</b> on <code>wk-eu-01</code> · nftables <code>table inet kiri_host</code> committed</div></div>
                   <div class="fc-ev"><time>08:55:19</time><div><b>TOKEN_CREATE</b> by <code>admin</code> · minted <code>kjt_8f31...</code> (max_uses=10, SHA-256 hashed)</div></div>
@@ -483,7 +483,7 @@ fleet    fleet.internal:8443
                   </div>
                 </div>
                 <div class="fc-card">
-                  <div class="fc-ch"><b>Control plane status</b><span>kiri-fleetd 0.2.0-beta.4</span></div>
+                  <div class="fc-ch"><b>Control plane status</b><span>kiri-fleetd 0.2.0-beta.5</span></div>
                   <div class="fc-cb">
                     <dl class="fc-kv">
                       <dt>Storage</dt><dd>SQLite WAL (fleet-state.db)</dd>
