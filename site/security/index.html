@@ -3,15 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Security &amp; Atomic A/B Upgrades · Kiri Linux</title>
-  <meta name="description" content="Zero SSH login, RAM-backed image root, 4-role mTLS :7443, CA-fingerprint pinning, SHA-256 verified A/B OS streaming with GRUB fallback watchdog, and audited break-glass execution.">
+  <title>Security &amp; Upgrades · Kiri Linux</title>
+  <meta name="description" content="How Kiri Linux is secured: no SSH, access by certificate, checked upgrades that roll back if they fail, and emergency access that expires and is logged.">
   <link rel="canonical" href="https://os.runkiri.com/security/">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/site.css?v=8">
+  <link rel="stylesheet" href="/site.css?v=18">
   <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
+  <script defer src="https://replay.runkiri.cloud/r.js" data-site="8c65eb42bbd8"></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -56,8 +57,8 @@
     <section class="phero">
       <div class="wrap">
         <p class="crumb"><a href="/">Kiri Linux</a><span>/</span>Security &amp; A/B Upgrades</p>
-        <h1 class="d1">Zero SSH. Safe A/B rollback.</h1>
-        <p class="lead">Image-based RAM root, 4-role mTLS on <code>:7443</code>, CA pinning, and GRUB fallback.</p>
+        <h1 class="d1">Certificate-only access and upgrades that roll back.</h1>
+        <p class="lead">Kiri Linux runs from an image in memory and has no SSH server. You manage it over mutual TLS on <code>:7443</code>, and each server checks the fingerprint of the Fleet it joins.</p>
       </div>
     </section>
 
@@ -65,29 +66,29 @@
       <div class="wrap">
         <div class="head">
           <p class="eyebrow"><b>Hardening</b></p>
-          <h2 class="d2">What is removed, and what replaces it.</h2>
+          <h2 class="d2">Access, trust and configuration changes.</h2>
         </div>
 
         <div class="cells c4">
           <div>
-            <span class="k">01 · Zero SSH</span>
-            <h3>No sshd, no pkg manager</h3>
-            <p>There is no SSH daemon, no interactive login prompt, and no <code>apt</code>/<code>dnf</code>/<code>apk</code>. Booted servers run from a RAM-backed root (optional read-only slot at <code>/run/kiri/root-slot</code>) with persistent state isolated on <code>KIRI_STATE</code>.</p>
+            <span class="k">No SSH</span>
+            <h3>Nothing on the server to log in to</h3>
+            <p>There’s no SSH daemon, no login prompt and no <code>apt</code>, <code>dnf</code> or <code>apk</code>. The system runs from memory, with an optional read-only slot at <code>/run/kiri/root-slot</code>. Anything that has to survive a restart is kept on <code>KIRI_STATE</code>.</p>
           </div>
           <div>
-            <span class="k">02 · 4-Role mTLS</span>
-            <h3>Per-client certificates</h3>
-            <p><code>kiri-initd</code> serves port <code>7443</code> over mutual TLS with 4 distinct certificate roles: <code>viewer</code>, <code>operator</code>, <code>break-glass</code>, and <code>admin</code>.</p>
+            <span class="k">4-Role mTLS</span>
+            <h3>Every certificate has a role</h3>
+            <p><code>kiri-initd</code> listens on port <code>7443</code> over mutual TLS. A certificate is one of four roles: <code>viewer</code>, <code>operator</code>, <code>break-glass</code> or <code>admin</code>.</p>
           </div>
           <div>
-            <span class="k">03 · CA Pinning</span>
-            <h3>64-hex SHA-256 trust root</h3>
-            <p>Nodes (<code>kiri.ca_fp</code>) pin the exact Fleet CA fingerprint on boot; <code>kirictl login --ca-fp</code> saves the pin locally and enforces it on every subsequent Fleet request.</p>
+            <span class="k">CA Pinning</span>
+            <h3>Servers check which Fleet they join</h3>
+            <p>When a server boots, it checks the Fleet CA against an exact SHA-256 fingerprint (<code>kiri.ca_fp</code>). <code>kirictl login --ca-fp</code> saves the same fingerprint on your machine and checks it on every Fleet request after that.</p>
           </div>
           <div>
-            <span class="k">04 · Local Diffs</span>
-            <h3>Schema-checked changes</h3>
-            <p><code>kirictl diff current.toml desired.toml</code> compares files locally while omitting secret values. <code>apply --dry-run</code> previews changes on both direct nodes and Fleet <code>-n</code> targets without mutating state.</p>
+            <span class="k">Local Diffs</span>
+            <h3>See a change before you make it</h3>
+            <p><code>kirictl diff current.toml desired.toml</code> compares two files and leaves out secret values. <code>apply --dry-run</code> shows what would change on a server, directly or through Fleet with <code>-n</code>, without changing it.</p>
           </div>
         </div>
       </div>
@@ -97,16 +98,16 @@
       <div class="wrap two">
         <div>
           <p class="eyebrow"><b>A/B upgrades</b></p>
-          <h2 class="d2">Canary rollouts with automatic GRUB fallback and k8s draining.</h2>
-          <p class="lead" style="margin-top:12px">Upgrades replace the inactive slot on <code>KIRI_BOOT</code> instead of mutating live packages: SHA-256 verify, swap GRUB, drain Kubernetes, and reboot.</p>
+          <h2 class="d2">What happens during an A/B upgrade.</h2>
+          <p class="lead" style="margin-top:12px">Each server has two system slots on <code>KIRI_BOOT</code>. An upgrade is written to the one that isn’t in use, so the old version is still there if the new one doesn’t start.</p>
           <div class="tbl-wrap" style="margin-top:20px">
             <table>
-              <thead><tr><th>Stage</th><th>Safety invariant in <code>kiri-initd</code></th></tr></thead>
+              <thead><tr><th>Stage</th><th>What <code>kiri-initd</code> does</th></tr></thead>
               <tbody>
-                <tr><td><strong>1. Download &amp; verify</strong></td><td>Downloads <code>bundle.tar.gz</code> to staging and verifies the full 64-char SHA-256 before unpacking. Rejects path traversal, symlinks, and device nodes; requires non-empty kernel + <code>initramfs.cpio.gz</code>.</td></tr>
-                <tr><td><strong>2. Slot swap &amp; GRUB</strong></td><td>Unpacks to <code>slot-&lt;x&gt;.new</code>, swaps via <code>.old</code>, persists trial metadata in <code>boot.json</code> first, then writes <code>EFI/BOOT/grub.cfg</code> and <code>boot/grub/grub.cfg</code> with <code>set fallback="1"</code>.</td></tr>
-                <tr><td><strong>3. Canary drain</strong></td><td>Kiri Fleet advances one rollout node at a time (<code>max_unavailable = 1</code>). Before rebooting a Kubernetes node, <code>kiri-initd</code> attempts to cordon and drain pods (preserving HA etcd quorum).</td></tr>
-                <tr><td><strong>4. Watchdog &amp; recovery</strong></td><td>On boot, <code>kiri-initd</code> checks <code>kiri.slot=</code> and <code>/etc/kiri/os-version</code>. Boot-detected rollbacks restore GRUB to the committed slot and write <code>fleet/failed-upgrade</code>; confirmed nodes retry uncordon until k3s responds.</td></tr>
+                <tr><td>1. Download and check</td><td>Downloads <code>bundle.tar.gz</code> and compares its full SHA-256 before unpacking. It rejects bundles with symlinks, device nodes or paths that point outside the folder, and bundles with an empty kernel or <code>initramfs.cpio.gz</code>.</td></tr>
+                <tr><td>2. Write the new slot</td><td>Unpacks into <code>slot-&lt;x&gt;.new</code>, then swaps it into place. The slot that’s running isn’t touched. It records the trial in <code>boot.json</code> first, then updates <code>EFI/BOOT/grub.cfg</code> and <code>boot/grub/grub.cfg</code> with <code>set fallback="1"</code>.</td></tr>
+                <tr><td>3. Drain and restart</td><td>Kiri Fleet upgrades one node at a time (<code>max_unavailable = 1</code>), so etcd keeps its quorum. Before a Kubernetes node restarts, <code>kiri-initd</code> tries to cordon it and move its pods.</td></tr>
+                <tr><td>4. Confirm or roll back</td><td>After the restart, <code>kiri-initd</code> reads <code>kiri.slot=</code> and <code>/etc/kiri/os-version</code> to see which slot and version it’s running. If the server has fallen back, it sets GRUB to the old slot and writes <code>fleet/failed-upgrade</code>. If the upgrade worked, it keeps trying to uncordon the node until k3s answers.</td></tr>
               </tbody>
             </table>
           </div>
@@ -140,8 +141,8 @@ Kiri Linux 0.2.0   x86_64   93774910   f35b7d47cea46d3f
       <div class="wrap two">
         <div>
           <p class="eyebrow"><b>Break-glass</b></p>
-          <h2 class="d2">Expiring, reason-logged debug sessions. Disableable in production.</h2>
-          <p class="lead" style="margin-top:12px">Run an audited, expiring BusyBox command with an <code>admin</code> or <code>break-glass</code> cert and a mandatory <code>--reason</code>. Set <code>break_glass_enabled = false</code> under <code>[debug]</code> to disable completely.</p>
+          <h2 class="d2">Emergency commands with <code>kirictl exec</code>.</h2>
+          <p class="lead" style="margin-top:12px">An <code>admin</code> or <code>break-glass</code> certificate can run a BusyBox command on a server. You must give a <code>--reason</code>, the access expires, and the command is recorded in the audit log. To turn this off, set <code>break_glass_enabled = false</code> under <code>[debug]</code>.</p>
         </div>
 
         <figure class="term">
@@ -168,23 +169,23 @@ break_glass_enabled = false</pre>
       <div class="wrap">
         <div class="head">
           <p class="eyebrow"><b>Status</b></p>
-          <h2 class="d2">What ships in v0.2.0-beta.5 vs the v1.0 security roadmap.</h2>
+          <h2 class="d2">Which security features are in v0.2.0-beta.5.</h2>
         </div>
 
         <div class="callout">
-          <strong>Current Beta boundary:</strong> In <code>v0.2.0-beta.5</code>, active-active PostgreSQL HA, pure-Rust OIDC/JWKS SSO, <code>dm-verity</code> + A/B slot SHA-256 integrity enforcement (<code>kiri.verity_enforce=1</code>), offline Ed25519 release signing, declarative <code>nftables</code> host firewalling, dual-arch UEFI Secure Boot ISOs + cloud disk images, and LUKS2 / TPM 2.0 <code>KIRI_STATE</code> sealing (<code>kiri.encrypt_state=1</code>) are all shipped. Remaining v1.0 items are UKI image signing and WireGuard NAT relay fallback.
+          <strong>What’s left for v1.0:</strong> signed unified kernel images (UKI) and a WireGuard relay for servers behind NAT. Everything else in this table is in <code>v0.2.0-beta.5</code>. Two features are off until you set a boot flag: disk encryption (<code>kiri.encrypt_state=1</code>) and enforced image checks (<code>kiri.verity_enforce=1</code>).
         </div>
 
         <div class="tbl-wrap" style="margin-top:20px">
           <table>
             <thead><tr><th>Control</th><th>Status</th><th>Detail</th></tr></thead>
             <tbody>
-              <tr><td>Zero SSH login, RAM-backed image root, mTLS <code>:7443</code>, CA pinning, Team RBAC</td><td><span class="badge-pass">Shipped</span></td><td>Active in <code>v0.2.0-beta.5</code> and covered by 352 workspace tests + Hetzner E2E</td></tr>
-              <tr><td>Offline Ed25519 release signing + SHA-256 A/B bundle streaming + GRUB fallback</td><td><span class="badge-pass">Shipped</span></td><td><code>kirictl release keygen|sign|verify</code> + dual-arch A/B bundles &amp; manifests enforced before flashing Slot B</td></tr>
-              <tr><td>Declarative host firewall (<code>[network.firewall]</code>) + 90s rollback watchdog</td><td><span class="badge-pass">Shipped</span></td><td>Atomic <code>nftables</code> (<code>table inet kiri_host</code>) with <code>iptables-restore</code> fallback</td></tr>
-              <tr><td>LUKS2 + TPM 2.0 sealing, <code>dm-verity</code> integrity, UEFI Secure Boot ISOs</td><td><span class="badge-pass">Shipped</span></td><td>Pure-Rust <code>/dev/tpmrm0</code> SRK + PCR sealing, fail-closed <code>kiri.verity_enforce=1</code>, dual-arch Secure Boot ISOs</td></tr>
-              <tr><td>Active-active PostgreSQL HA + OIDC/JWKS SSO (ES256 &amp; RS256)</td><td><span class="badge-pass">Shipped</span></td><td>Pure-Rust PG v3 TLS+SCRAM store with shared PKI + OIDC group-to-RBAC mapping in <code>kiri-fleetd</code></td></tr>
-              <tr><td>UKI image signing + WireGuard NAT relay fallback</td><td><span class="badge-beta">v1.0 Roadmap</span></td><td>Tracked on the v1.0 production roadmap</td></tr>
+              <tr><td>No SSH, system in memory, mutual TLS on <code>:7443</code>, CA pinning and team roles</td><td><span class="badge-pass">Shipped</span></td><td>On in <code>v0.2.0-beta.5</code>. Covered by 352 tests and a run on real Hetzner servers.</td></tr>
+              <tr><td>Signed releases, checked upgrades and GRUB fallback</td><td><span class="badge-pass">Shipped</span></td><td>You sign releases offline with <code>kirictl release keygen</code>, <code>sign</code> and <code>verify</code>. The server checks the signed bundle before it writes to Slot B.</td></tr>
+              <tr><td>Host firewall (<code>[network.firewall]</code>) and 90-second rollback</td><td><span class="badge-pass">Shipped</span></td><td>Firewall rules load all at once into the <code>nftables</code> table <code>inet kiri_host</code>. If <code>nftables</code> isn’t available, it uses <code>iptables-restore</code>.</td></tr>
+              <tr><td>Disk encryption, <code>dm-verity</code> and Secure Boot</td><td><span class="badge-pass">Shipped</span></td><td>The LUKS2 key is sealed in the TPM 2.0 chip (<code>/dev/tpmrm0</code>) and tied to its PCR values. With <code>kiri.verity_enforce=1</code> and a <code>kiri.verity_root</code> hash set, a server stops booting if the image doesn’t match. Secure Boot ISOs are available for x86_64 and ARM64.</td></tr>
+              <tr><td>PostgreSQL for several Fleet servers, and OIDC sign-in</td><td><span class="badge-pass">Shipped</span></td><td>Several <code>kiri-fleetd</code> servers can run at once on one PostgreSQL database, over TLS with SCRAM. OIDC groups map to Fleet roles, with ES256 or RS256 tokens.</td></tr>
+              <tr><td>Signed unified kernel images (UKI) and a WireGuard relay for NAT</td><td><span class="badge-beta">v1.0 Roadmap</span></td><td>Planned for v1.0. Neither is in the beta.</td></tr>
             </tbody>
           </table>
         </div>
@@ -197,7 +198,7 @@ break_glass_enabled = false</pre>
       <div class="foot-in">
         <div>
           <a class="brand" href="/"><svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg><span>Kiri Linux</span></a>
-          <p>Linux for containers and Kubernetes. Fleet management included.</p>
+          <p>Secure Linux for containers and Kubernetes. Fleet management included.</p>
         </div>
         <nav aria-labelledby="f1"><h2 id="f1">Kiri Linux</h2><ul><li><a href="/install/">Install &amp; images</a></li><li><a href="/kubernetes/">Kubernetes &amp; CRI</a></li><li><a href="/fleet/">Kiri Fleet</a></li><li><a href="/security/">Security &amp; A/B</a></li><li><a href="/benchmarks/">Benchmarks</a></li></ul></nav>
         <nav aria-labelledby="f2"><h2 id="f2">Resources</h2><ul><li><a href="https://docs.runkiri.com/kiri-linux/">Documentation</a></li><li><a href="/install.sh">install.sh</a></li><li><a href="https://github.com/libracoder/kiri-linux/releases">Releases</a></li><li><a href="https://github.com/libracoder/kiri-linux">GitHub</a></li></ul></nav>
@@ -207,7 +208,7 @@ break_glass_enabled = false</pre>
     </div>
   </footer>
 
-  <script src="/art.js?v=5" defer></script>
-  <script src="/site.js?v=8" defer></script>
+  <script src="/art.js?v=6" defer></script>
+  <script src="/site.js?v=10" defer></script>
 </body>
 </html>

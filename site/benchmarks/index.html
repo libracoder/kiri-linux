@@ -4,14 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmarks &amp; Conformance · Kiri Linux</title>
-  <meta name="description" content="Measured results on real Hetzner Cloud servers: 108/108 executed critest v1.37.0 specs, 3-node HA Kubernetes over WireGuard, canary A/B OS upgrades, 10-node 800-container scale test, and 309 Linux CI tests.">
+  <meta name="description" content="Test results for Kiri Linux on real Hetzner servers: critest results, a three-node Kubernetes cluster over WireGuard, rolling upgrades and an 800-container scale test.">
   <link rel="canonical" href="https://os.runkiri.com/benchmarks/">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/site.css?v=8">
+  <link rel="stylesheet" href="/site.css?v=18">
   <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
+  <script defer src="https://replay.runkiri.cloud/r.js" data-site="8c65eb42bbd8"></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -56,8 +57,8 @@
     <section class="phero">
       <div class="wrap">
         <p class="crumb"><a href="/">Kiri Linux</a><span>/</span>Benchmarks &amp; Conformance</p>
-        <h1 class="d1">Measured on real cloud servers.</h1>
-        <p class="lead">Live Hetzner E2E, 108/108 executed <code>critest</code> specs, 800-pod scale test, and 310 CI tests.</p>
+        <h1 class="d1">critest, upgrade and scale test results.</h1>
+        <p class="lead">We tested a full cluster on real Hetzner servers and ran 800 pods on 10 nodes. Of the 142 <code>critest</code> specs, 108 ran and passed, and 34 were skipped. The code has 352 tests of its own.</p>
       </div>
     </section>
 
@@ -65,50 +66,50 @@
       <div class="wrap">
         <div class="head">
           <p class="eyebrow"><b>Hetzner E2E</b></p>
-          <h2 class="d2">Full production lifecycle verified end to end.</h2>
-          <p class="lead">Provisioned 1 Linux Fleet controller, 3 HA control planes (<code>cx33</code>), and 1 standalone CRI node (<code>cx23</code>) via Rescue Mode disk flashing, verified each lifecycle stage on <code>v0.2.0-beta.1</code>, and tore down cleanly. (Note: the harness script has not yet been updated to the flat <code>beta.2</code> CLI.)</p>
+          <h2 class="d2">A three-node cluster on Hetzner, from install to upgrade.</h2>
+          <p class="lead">We set up one Fleet controller, three control-plane servers (<code>cx33</code>) and one container host (<code>cx23</code>), and installed them from Rescue Mode. We tested each stage on <code>v0.2.0-beta.1</code>, then deleted the servers. The test script hasn’t been updated for the <code>beta.2</code> commands yet.</p>
         </div>
 
         <div class="tbl-wrap">
           <table>
             <thead>
-              <tr><th>Stage</th><th>What was tested live</th><th>Measured Result</th><th>Status</th></tr>
+              <tr><th>Stage</th><th>What we tested</th><th>Result</th><th>Status</th></tr>
             </thead>
             <tbody>
               <tr>
                 <td><strong>Fleet + RBAC</strong></td>
-                <td><code>kiri-fleetd</code> HTTPS TLS with CA-fp pinning, join tokens, <code>viewer</code> read=200 / write=403</td>
-                <td>All RBAC assertions verified over live TLS</td>
+                <td>Connected to <code>kiri-fleetd</code> with a pinned CA, used join tokens, and checked that a <code>viewer</code> can read (<code>200</code>) but not write (<code>403</code>).</td>
+                <td>Every role check passed</td>
                 <td><span class="badge-pass">PASS</span></td>
               </tr>
               <tr>
                 <td><strong>Native Cloud Boot</strong></td>
-                <td>4/4 servers flashed to <code>/dev/sda</code> (GPT + BIOS/UEFI GRUB), <code>/32</code> DHCP + on-link gateway, zero-PKI join</td>
-                <td><code>4/4</code> enrolled in <code>16.4s</code></td>
+                <td>Wrote the image to <code>/dev/sda</code> on four servers and booted them from GRUB. Each one got its <code>/32</code> address by DHCP and joined Fleet with no keys in the image.</td>
+                <td><code>4/4</code> joined in <code>16.4s</code></td>
                 <td><span class="badge-pass">PASS</span></td>
               </tr>
               <tr>
                 <td><strong>3-Node HA Kubernetes</strong></td>
-                <td>Embedded etcd (<code>--cluster-init</code> + staggered joins), <code>wg0</code> mesh, <code>kiri://0.0.0</code>, CoreDNS + metrics-server + cross-node pod HTTP</td>
-                <td><code>3/3 Ready</code> in <code>85.4s</code></td>
+                <td>Started three control-plane nodes with embedded etcd over <code>wg0</code>, using Kiri CRI. CoreDNS and metrics-server ran, and pods on different nodes reached each other over HTTP.</td>
+                <td><code>3/3</code> ready in <code>85.4s</code></td>
                 <td><span class="badge-pass">PASS</span></td>
               </tr>
               <tr>
                 <td><strong>Canary A/B Upgrade</strong></td>
-                <td><code>Kiri Linux 0.2.0 -> 0.2.1</code>: SHA-256 stream, <code>slot-b</code> flash, GRUB switch, drain/uncordon, native reboot (<code>max_unavailable=1</code>)</td>
-                <td><code>3/3</code> on Slot B (<code>0.2.1</code>) in <code>146.1s</code></td>
+                <td>Upgraded from 0.2.0 to 0.2.1, one node at a time (<code>max_unavailable=1</code>). Each node checked the SHA-256, wrote Slot B, moved its pods, restarted and rejoined.</td>
+                <td><code>3/3</code> running 0.2.1 from Slot B in <code>146.1s</code></td>
                 <td><span class="badge-pass">PASS</span></td>
               </tr>
               <tr>
                 <td><strong>CNCF critest v1.37.0</strong></td>
-                <td>Standalone Kiri Linux node (<code>kubernetes.enabled = false</code>, zero kubelet) + Docker Engine API check</td>
-                <td><code>108/108 Passed, 0 Failed</code> (142 total, 34 skipped) + <code>/_ping=OK</code> (API <code>1.47</code>)</td>
+                <td>Ran <code>critest</code> on one server with <code>kubernetes.enabled = false</code>, then checked the Docker Engine API.</td>
+                <td><code>108</code> passed, <code>0</code> failed and <code>34</code> of <code>142</code> skipped. <code>/_ping</code> answered with API version <code>1.47</code>.</td>
                 <td><span class="badge-pass">PASS</span></td>
               </tr>
               <tr>
                 <td><strong>Focused Hydrophone</strong></td>
-                <td>Official <code>hydrophone v0.8.0</code> focused <code>[Conformance]</code> specs (<code>--quick-conformance</code>) on upgraded 3-node HA <code>Kiri Linux 0.2.1</code></td>
-                <td><code>14/14 Passed, 0 Failed</code> (full ~400-spec suite not yet run)</td>
+                <td>Ran the <code>[Conformance]</code> specs in <code>hydrophone v0.8.0</code> with <code>--quick-conformance</code> on the three-node cluster after its upgrade to 0.2.1.</td>
+                <td><code>14</code> passed and <code>0</code> failed. The full suite of about 400 specs hasn’t been run yet.</td>
                 <td><span class="badge-pass">PASS</span></td>
               </tr>
             </tbody>
@@ -116,7 +117,7 @@
         </div>
 
         <div class="callout" style="margin-top:20px">
-          <strong>Honest conformance scope:</strong> Kiri CRI passed <strong>108</strong> executed <code>critest v1.37.0</code> specs (0 failed); <strong>34 of 142</strong> were skipped, including project-defined seccomp exclusions. This is not full Kubernetes conformance certification. For Kubernetes conformance, the historical beta.1 Hetzner run executed 14 focused <code>hydrophone v0.8.0</code> specs via <code>--quick-conformance</code>; the full ~400-spec suite (the harness default) has not been run yet and is listed on the v1.0 roadmap.
+          <strong>What these tests don’t cover:</strong> this isn’t full Kubernetes conformance certification. The 34 skipped <code>critest</code> specs include seccomp tests that the project excludes. For Kubernetes itself, we’ve run 14 <code>hydrophone</code> specs, on beta.1. Running the full suite of about 400 is planned for v1.0.
         </div>
       </div>
     </section>
@@ -125,13 +126,13 @@
       <div class="wrap two">
         <div>
           <p class="eyebrow"><b>Scale test</b></p>
-          <h2 class="d2">10 nodes, 45 WireGuard tunnels, 800 pods in 79.6 seconds.</h2>
-          <p class="lead" style="margin-top:12px">Executed via <code>scripts/benchmark-10node-800.py</code> on 10 QEMU ARM64 Kiri Linux VMs (1 control plane + 9 workers) wired into a 45-tunnel full-mesh WireGuard network, scheduling 800 real <code>busybox:1.36</code> pods (80 pods/node) on <code>kiri://0.0.0</code>. Phases are measured separately: <code>3.6s</code> for enrollment, <code>17.2s</code> for cluster readiness, and <code>79.6s</code> from deployment start to 800/800 Running.</p>
+          <h2 class="d2">800 pods on 10 nodes, running in 79.6 seconds.</h2>
+          <p class="lead" style="margin-top:12px">We ran <code>scripts/benchmark-10node-800.py</code> on 10 ARM64 virtual machines in QEMU: one control plane and nine workers, joined by 45 WireGuard tunnels. It started 800 <code>busybox:1.36</code> pods on Kiri CRI, 80 per node on average. We timed joining (<code>3.6s</code>), the cluster becoming ready (<code>17.2s</code>) and all 800 pods running (<code>79.6s</code>) separately.</p>
           <div class="stats" style="margin-top:22px; grid-template-columns: repeat(2, minmax(0, 1fr))">
-            <div><b>3.6s</b><span>10/10 zero-PKI cold boot &amp; Fleet join</span></div>
-            <div><b>17.2s</b><span>10/10 Ready over 45 WireGuard tunnels</span></div>
-            <div style="border-left:0; border-top:1px solid var(--line)"><b>79.6s</b><span>800/800 containers Running (10.1/sec, 0 failed)</span></div>
-            <div style="border-top:1px solid var(--line)"><b>508.9 MiB</b><span>Average worker RAM with 80 running pods</span></div>
+            <div><b>3.6s</b><span>All 10 servers booted and joined Fleet</span></div>
+            <div><b>17.2s</b><span>All 10 nodes were ready in Kubernetes</span></div>
+            <div style="border-left:0; border-top:1px solid var(--line)"><b>79.6s</b><span>All 800 pods were running, about 10 a second, and none failed</span></div>
+            <div style="border-top:1px solid var(--line)"><b>508.9 MiB</b><span>Average memory used by a worker running 80 pods</span></div>
           </div>
         </div>
 
@@ -158,8 +159,8 @@ T+79.6s  : <span class="g">800 / 800 Running (0 failed)</span></pre>
       <div class="wrap two">
         <div>
           <p class="eyebrow"><b>Footprint</b></p>
-          <h2 class="d2">Small static Rust binaries and compact OS images.</h2>
-          <p class="lead" style="margin-top:12px">Exact published sizes from GitHub Release <code>v0.2.0-beta.5</code> (UEFI Secure Boot ISOs, A/B upgrade bundles, pre-partitioned GPT cloud images, and static Rust binaries).</p>
+          <h2 class="d2">Download size of each release file.</h2>
+          <p class="lead" style="margin-top:12px">The size of each file in GitHub Release <code>v0.2.0-beta.5</code>: Secure Boot ISOs, upgrade bundles, cloud images and binaries.</p>
           <div class="bars" style="margin-top:20px">
             <div class="bar-row"><span><code>kirictl</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:2.9%"></div></div><span class="bar-val">1.4 - 1.6 MiB</span></div>
             <div class="bar-row"><span><code>kiri-initd</code> tarball</span><div class="bar-track"><div class="bar-fill moss" style="width:4.3%"></div></div><span class="bar-val">2.2 - 2.4 MiB</span></div>
@@ -173,17 +174,17 @@ T+79.6s  : <span class="g">800 / 800 Running (0 failed)</span></pre>
 
         <div>
           <p class="eyebrow"><b>Test suite</b></p>
-          <h2 class="d2">Zero warnings across all 5 workspace crates.</h2>
-          <p class="lead" style="margin-top:12px"><code>352</code> workspace tests pass with zero failures and <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code> passes cleanly across all 5 crates.</p>
+          <h2 class="d2">352 tests in the Kiri Linux codebase.</h2>
+          <p class="lead" style="margin-top:12px">All <code>352</code> pass. <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code> reports no warnings.</p>
           <div class="tbl-wrap" style="margin-top:20px">
             <table>
-              <thead><tr><th>Crate</th><th>Tests</th><th>Coverage focus</th></tr></thead>
+              <thead><tr><th>Crate</th><th>Tests</th><th>What the tests cover</th></tr></thead>
               <tbody>
-                <tr><td><code>kiri-initd</code></td><td><code>231</code></td><td>PID 1 boot, A/B slot flashing, dm-verity, LUKS2/TPM2, nftables, HA k3s, CRI, WireGuard</td></tr>
-                <tr><td><code>kiri-fleetd</code></td><td><code>36</code></td><td>SQLite WAL &amp; PostgreSQL HA, OIDC/JWKS SSO, ACME TLS, PXE netboot, Team RBAC</td></tr>
-                <tr><td><code>kiri-node-ctl</code></td><td><code>34</code></td><td>Flat CLI routing, zero-QEMU local cluster engine, Fleet client, Ed25519 release signing</td></tr>
-                <tr><td><code>kiri-node-proto</code></td><td><code>32</code></td><td>mTLS framing, 4-role RBAC matrix, pairing codes, CA-fp pinning, Ed25519 verification</td></tr>
-                <tr><td><code>kiri-node-config</code></td><td><code>19</code></td><td><code>kiri.node/v1</code> validation, firewall &amp; HA checks, semantic diff &amp; redaction</td></tr>
+                <tr><td><code>kiri-initd</code></td><td><code>231</code></td><td>Booting as PID 1, writing A/B slots, <code>dm-verity</code>, LUKS2 with TPM 2.0, <code>nftables</code>, k3s, CRI and WireGuard</td></tr>
+                <tr><td><code>kiri-fleetd</code></td><td><code>36</code></td><td>SQLite and PostgreSQL storage, OIDC sign-in, ACME certificates, PXE boot and team roles</td></tr>
+                <tr><td><code>kiri-node-ctl</code></td><td><code>34</code></td><td>Sending commands to the right target, local clusters, the Fleet client and release signing</td></tr>
+                <tr><td><code>kiri-node-proto</code></td><td><code>32</code></td><td>Mutual TLS messages, the four certificate roles, pairing codes, CA pinning and signature checks</td></tr>
+                <tr><td><code>kiri-node-config</code></td><td><code>19</code></td><td>Checking <code>kiri.node/v1</code> files, firewall and high-availability rules, and comparing files without showing secrets</td></tr>
               </tbody>
             </table>
           </div>
@@ -197,7 +198,7 @@ T+79.6s  : <span class="g">800 / 800 Running (0 failed)</span></pre>
       <div class="foot-in">
         <div>
           <a class="brand" href="/"><svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg><span>Kiri Linux</span></a>
-          <p>Linux for containers and Kubernetes. Fleet management included.</p>
+          <p>Secure Linux for containers and Kubernetes. Fleet management included.</p>
         </div>
         <nav aria-labelledby="f1"><h2 id="f1">Kiri Linux</h2><ul><li><a href="/install/">Install &amp; images</a></li><li><a href="/kubernetes/">Kubernetes &amp; CRI</a></li><li><a href="/fleet/">Kiri Fleet</a></li><li><a href="/security/">Security &amp; A/B</a></li><li><a href="/benchmarks/">Benchmarks</a></li></ul></nav>
         <nav aria-labelledby="f2"><h2 id="f2">Resources</h2><ul><li><a href="https://docs.runkiri.com/kiri-linux/">Documentation</a></li><li><a href="/install.sh">install.sh</a></li><li><a href="https://github.com/libracoder/kiri-linux/releases">Releases</a></li><li><a href="https://github.com/libracoder/kiri-linux">GitHub</a></li></ul></nav>
@@ -207,7 +208,7 @@ T+79.6s  : <span class="g">800 / 800 Running (0 failed)</span></pre>
     </div>
   </footer>
 
-  <script src="/art.js?v=5" defer></script>
-  <script src="/site.js?v=8" defer></script>
+  <script src="/art.js?v=6" defer></script>
+  <script src="/site.js?v=10" defer></script>
 </body>
 </html>

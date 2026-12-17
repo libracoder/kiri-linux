@@ -3,15 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kiri Fleet &amp; Flat CLI · Kiri Linux</title>
-  <meta name="description" content="Self-hosted Kiri Fleet control plane (kiri-fleetd), zero-PKI enrollment, WireGuard wg0 full mesh, Team RBAC, and the unified flat kirictl CLI.">
+  <title>Kiri Fleet · Kiri Linux</title>
+  <meta name="description" content="Kiri Fleet is the control plane you run yourself to manage Kiri Linux servers. Approve new servers, connect them over WireGuard, give your team roles and roll out upgrades.">
   <link rel="canonical" href="https://os.runkiri.com/fleet/">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/site.css?v=8">
+  <link rel="stylesheet" href="/site.css?v=18">
   <script>try{if(localStorage.getItem("kiri-os-theme")==="light")document.documentElement.setAttribute("data-theme","light")}catch(e){}</script>
+  <script defer src="https://replay.runkiri.cloud/r.js" data-site="8c65eb42bbd8"></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -56,8 +57,8 @@
     <section class="phero">
       <div class="wrap">
         <p class="crumb"><a href="/">Kiri Linux</a><span>/</span>Kiri Fleet</p>
-        <h1 class="d1">One control plane. One flat CLI.</h1>
-        <p class="lead">Self-hosted <code>kiri-fleetd</code> with WireGuard mesh, pairing approval, Team RBAC, and A/B rollouts.</p>
+        <h1 class="d1">Kiri Fleet is the control plane for your servers.</h1>
+        <p class="lead">You run <code>kiri-fleetd</code> on your own host, and it listens on <code>:8443</code>. It approves new servers, connects them over WireGuard, controls who can do what, and rolls out upgrades.</p>
       </div>
     </section>
 
@@ -65,24 +66,24 @@
       <div class="wrap">
         <div class="head">
           <p class="eyebrow"><b>Hierarchy</b></p>
-          <h2 class="d2">A clear hierarchy from one laptop to multi-region servers.</h2>
+          <h2 class="d2">How nodes, clusters and fleets fit together.</h2>
         </div>
 
         <div class="cells">
           <div>
-            <span class="k">01 · Node</span>
+            <span class="k">Node</span>
             <h3>One Kiri Linux machine</h3>
-            <p>On booted servers, <code>kiri-initd</code> runs as PID 1, generates WireGuard keys locally on enrollment, and receives its signed node TLS certificate and key from Kiri Fleet. Local dev nodes run privileged containers with <code>k3s</code> as PID 1 and <code>kiri-initd</code> serving mTLS alongside it.</p>
+            <p>On a server, <code>kiri-initd</code> runs as PID 1. When the server joins, it creates its own WireGuard keys and Kiri Fleet sends it a signed TLS certificate and key. On your laptop, a node is a privileged container where <code>k3s</code> is PID 1 and <code>kiri-initd</code> runs next to it.</p>
           </div>
           <div>
-            <span class="k">02 · Cluster</span>
+            <span class="k">Cluster</span>
             <h3>Nodes grouped for workloads</h3>
-            <p>1 to N nodes running Kubernetes (single CP or 3-node HA embedded etcd) or standalone Kiri CRI + Docker Engine API, wired together over encrypted <code>wg0</code>.</p>
+            <p>One or more nodes connected over the encrypted <code>wg0</code> network. They run Kubernetes, with one control plane or three for high availability, or just Kiri CRI and the Docker Engine API.</p>
           </div>
           <div>
-            <span class="k">03 · Fleet</span>
+            <span class="k">Fleet</span>
             <h3>Optional control plane</h3>
-            <p>One <code>kiri-fleetd</code> instance managing enrollment, pairing approval, WireGuard peers, SQLite WAL state, ACME TLS, PXE netboot, Team RBAC, audit logs, and Ed25519-signed A/B OS bundles across all your clusters.</p>
+            <p>One <code>kiri-fleetd</code> looks after all your clusters. It handles approvals, WireGuard peers, roles, audit logs, PXE boot and signed upgrades, and keeps its data in SQLite or PostgreSQL.</p>
           </div>
         </div>
       </div>
@@ -92,18 +93,18 @@
       <div class="wrap two">
         <div>
           <p class="eyebrow"><b>Enrollment</b></p>
-          <h2 class="d2">Boot generic hardware. Approve once. Mesh automatically.</h2>
-          <p class="lead" style="margin-top:12px">Every machine boots the same image with three kernel args (<code>kiri.fleet</code>, <code>kiri.ca_fp</code>, <code>kiri.join</code>). No baked certificates or SSH keys.</p>
+          <h2 class="d2">Check the pairing code, then approve the server.</h2>
+          <p class="lead" style="margin-top:12px">You boot every server from the same image and pass three kernel arguments: <code>kiri.fleet</code>, <code>kiri.ca_fp</code> and <code>kiri.join</code>. The image has no certificates or SSH keys in it.</p>
           <div class="cells c2" style="margin-top:20px">
             <div>
               <span class="k">Pairing verification</span>
-              <h3><code>XXX-XXX</code> manual check</h3>
-              <p>Both the VGA console HUD and Fleet Console derive the same 6-character code from the machine ID and WireGuard public key so you can verify each server before approving its exact ID.</p>
+              <h3>Compare the <code>XXX-XXX</code> code</h3>
+              <p>The server’s screen and the Fleet console each work out the same 6-character code from the machine ID and its WireGuard public key. If the two codes match, you’re approving the right server.</p>
             </div>
             <div>
               <span class="k">Kernel WireGuard</span>
-              <h3><code>100.88.0.0/16</code> mesh</h3>
-              <p>Approved cluster members reconcile WireGuard peers through controller sync approximately every 2 seconds on <code>UDP 51820</code> by default. Endpoints must be reachable (NAT relay is v1.0 roadmap work).</p>
+              <h3>Servers connect on <code>100.88.0.0/16</code></h3>
+              <p>After approval, each server gets its list of WireGuard peers from Kiri Fleet about every 2 seconds. Servers must be able to reach each other on <code>UDP 51820</code>. A relay for servers behind NAT is planned for v1.0.</p>
             </div>
           </div>
         </div>
@@ -138,15 +139,15 @@
       <div class="wrap two">
         <div>
           <p class="eyebrow"><b>RBAC</b></p>
-          <h2 class="d2">Least-privilege access for engineers and automation.</h2>
-          <p class="lead" style="margin-top:12px">Issue scoped <code>kfu_</code> keys for teammates and CI instead of sharing root tokens. Every Fleet mutation is logged with caller identity.</p>
+          <h2 class="d2">Three roles control access to the Fleet API.</h2>
+          <p class="lead" style="margin-top:12px">Give each teammate and CI job its own <code>kfu_</code> key, so nobody shares the root token. The audit log then shows who made each change.</p>
           <div class="tbl-wrap" style="margin-top:20px">
             <table>
-              <thead><tr><th>Role</th><th>Permissions on <code>kiri-fleetd :8443</code></th></tr></thead>
+              <thead><tr><th>Role</th><th>What it can do on <code>kiri-fleetd :8443</code></th></tr></thead>
               <tbody>
-                <tr><td><code>viewer</code></td><td>Read-only <code>GET</code> on fleet overview, nodes, clusters, releases, and audit logs. <code>403</code> on kubeconfig, <code>kiri-config</code> export, and all mutations.</td></tr>
-                <tr><td><code>operator</code></td><td>Approve nodes, manage clusters, export kubeconfigs and direct node-admin mTLS credentials, mint join tokens, and roll A/B upgrades. Cannot manage <code>/api/v1/users</code>.</td></tr>
-                <tr><td><code>admin</code></td><td>Full Fleet access including Team RBAC user creation and revocation. Root <code>kfa_</code> bootstrap token always maps to <code>admin</code>.</td></tr>
+                <tr><td><code>viewer</code></td><td>Can read the overview, nodes, clusters, releases and audit logs. It gets a <code>403</code> if it tries to change anything, or to export a kubeconfig or <code>kiri-config</code>.</td></tr>
+                <tr><td><code>operator</code></td><td>Can approve nodes, manage clusters, create join tokens and roll out upgrades. It can also export kubeconfigs and admin certificates for a node. It can’t manage users (<code>/api/v1/users</code>).</td></tr>
+                <tr><td><code>admin</code></td><td>Can do everything, including adding and removing users. The root <code>kfa_</code> token you get at setup is always an <code>admin</code>.</td></tr>
               </tbody>
             </table>
           </div>
@@ -178,8 +179,8 @@
       <div class="wrap">
         <div class="head">
           <p class="eyebrow"><b>CLI reference</b></p>
-          <h2 class="d2">One consistent command surface for local, direct mTLS, and Fleet.</h2>
-          <p class="lead">No duplicated <code>fleet</code> prefix. <code>kirictl</code> routes automatically based on your active context (<code>-c &lt;cluster&gt;</code>, <code>--addr</code> + <code>--pki-dir</code>, or your Fleet login).</p>
+          <h2 class="d2">kirictl commands for local clusters, servers and Fleet.</h2>
+          <p class="lead"><code>kirictl</code> uses the same commands everywhere. It picks the target from <code>-c &lt;cluster&gt;</code>, from <code>--addr</code> with <code class="nb">--pki-dir</code>, or from your Fleet login.</p>
         </div>
 
         <div class="tbl-wrap">
@@ -191,32 +192,32 @@
               <tr>
                 <td><strong>Session</strong></td>
                 <td><code>login</code> · <code>logout</code> · <code>whoami</code> · <code>use</code></td>
-                <td>Pin CA fingerprint, store credentials (<code>0600</code>), check role, set default cluster</td>
+                <td>Sign in to Fleet and save its CA fingerprint. Credentials are stored with <code>0600</code> permissions. You can also check your role and set a default cluster.</td>
               </tr>
               <tr>
                 <td><strong>Clusters</strong></td>
                 <td><code>cluster create|ls|join|leave|destroy</code> · <code>kubeconfig</code> · <code>etcd snapshot|restore</code></td>
-                <td>Auto-detect local zero-QEMU engine or orchestrate Fleet clusters, fetch kubeconfig, and run etcd snapshots or restores</td>
+                <td>Create and remove clusters on your laptop or through Fleet, download the kubeconfig, and back up or restore etcd.</td>
               </tr>
               <tr>
                 <td><strong>Nodes</strong></td>
                 <td><code>node ls|approve|reject|revoke|join-cmd|export</code></td>
-                <td>List machines, approve pairing codes, print disk flash commands, export direct mTLS bundle</td>
+                <td>List servers, approve or reject them, print the command that installs a new one, and export certificates for direct access.</td>
               </tr>
               <tr>
                 <td><strong>Declarative</strong></td>
                 <td><code>validate</code> · <code>diff</code> · <code>apply [--dry-run]</code> · <code>status</code> · <code>logs</code></td>
-                <td>Validate configuration, compare two TOML files locally, preview changes with <code>--dry-run</code> (direct or Fleet <code>-n</code>), apply desired state, and retrieve recent workload logs</td>
+                <td>Check a config file, compare two versions, see what would change with <code>--dry-run</code>, then apply it. Add <code>-n</code> to go through Fleet. You can also read recent workload logs.</td>
               </tr>
               <tr>
                 <td><strong>Lifecycle</strong></td>
                 <td><code>upgrade [confirm|rollback|abort|retry]</code> · <code>reboot</code> · <code>exec --reason</code> · <code>audit</code></td>
-                <td>Trigger canary A/B OS rollouts, confirm/rollback slots, run audited break-glass commands</td>
+                <td>Roll out an upgrade, then confirm it or roll it back. You can also reboot a server, or run an emergency command that’s recorded in the audit log.</td>
               </tr>
               <tr>
                 <td><strong>Admin &amp; PKI</strong></td>
                 <td><code>token create|ls|revoke</code> · <code>user ls|create|revoke</code> · <code>release keygen|sign|verify|ls</code> · <code>k8s</code> · <code>pki</code></td>
-                <td>Manage join tokens, Team RBAC keys, Ed25519-signed OS bundles, standalone k8s toggle, and offline PKI kits</td>
+                <td>Manage join tokens, users and their keys. You can also sign and verify releases, turn Kubernetes on or off on one server, and create certificates offline.</td>
               </tr>
             </tbody>
           </table>
@@ -230,7 +231,7 @@
       <div class="foot-in">
         <div>
           <a class="brand" href="/"><svg class="klm" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(4 0) skewX(-8)"><rect x="12" y="10" width="44" height="34" rx="10" style="fill:var(--ember)"/><rect x="22" y="20" width="24" height="13" rx="6.5" style="fill:var(--kiri-eyes)"/><circle cx="29.5" cy="26.5" r="2.8" style="fill:var(--ember)"/><circle cx="38.5" cy="26.5" r="2.8" style="fill:var(--ember)"/></g><rect x="13" y="50" width="36" height="5.5" rx="2.75" style="fill:var(--ember)"/></svg><span>Kiri Linux</span></a>
-          <p>Linux for containers and Kubernetes. Fleet management included.</p>
+          <p>Secure Linux for containers and Kubernetes. Fleet management included.</p>
         </div>
         <nav aria-labelledby="f1"><h2 id="f1">Kiri Linux</h2><ul><li><a href="/install/">Install &amp; images</a></li><li><a href="/kubernetes/">Kubernetes &amp; CRI</a></li><li><a href="/fleet/">Kiri Fleet</a></li><li><a href="/security/">Security &amp; A/B</a></li><li><a href="/benchmarks/">Benchmarks</a></li></ul></nav>
         <nav aria-labelledby="f2"><h2 id="f2">Resources</h2><ul><li><a href="https://docs.runkiri.com/kiri-linux/">Documentation</a></li><li><a href="/install.sh">install.sh</a></li><li><a href="https://github.com/libracoder/kiri-linux/releases">Releases</a></li><li><a href="https://github.com/libracoder/kiri-linux">GitHub</a></li></ul></nav>
@@ -240,7 +241,7 @@
     </div>
   </footer>
 
-  <script src="/art.js?v=5" defer></script>
-  <script src="/site.js?v=8" defer></script>
+  <script src="/art.js?v=6" defer></script>
+  <script src="/site.js?v=10" defer></script>
 </body>
 </html>
