@@ -384,66 +384,51 @@
     return o;
   }
 
-  // ---- experimental (Kiri Linux): one node drawn open. Workloads on top, kiri-init and its API, two system copies, the kernel, and the penguin ----
+  // ---- Kiri Linux: one node drawn open. Workloads on top, kiri-initd and its API, two system slots, and the kernel ----
   function kirilinux() {
-    var o = "", nx = 660, ny = 104, nw = 420, nh = 372, i;
-    o += ln(560, 82, W + 20, 82, 0.2);
-    o += tx(1182, 74, "kiri-init   api: mTLS   ssh: off", 0.34, { size: 8.5, ls: 0.3, anchor: "end" });
+    var o = "", nx = 660, ny = 104, nw = 396, nh = 354, pad = 16, i, a;
+    var T = { size: 12, ls: 0.6 }, S = { size: 10.5, ls: 0.6 };
+    function opt(base, more) { return Object.assign({}, base, more); }
     // the node
-    o += rc(nx, ny, nw, nh, mix(INK, 4), 0.32, { rx: 3 });
-    o += tx(nx + 16, ny + 22, "NODE  EDGE-01", 0.42, { size: 8.5 });
-    o += rc(nx + nw - 92, ny + 11, 78, 16, "none", 0.28, { rx: 2 }) + tx(nx + nw - 53, ny + 22.5, "IMAGE-BASED", 0.4, { size: 7.5, anchor: "middle" });
-    o += ln(nx, ny + 36, nx + nw, ny + 36, 0.18);
-    // workloads, as equals
-    var wy = ny + 54, ww = 120, wh = 108, wg = 14, wx = nx + 16;
-    o += tx(wx, wy - 4, "WORKLOADS", 0.3, { size: 7.5 });
-    for (i = 0; i < 3; i++) o += rc(wx + i * (ww + wg), wy + 4, ww, wh, mix(INK, 3), 0.28, { rx: 2 });
-    // a VM: a machine inside the box
-    var vx = wx + 22, vy = wy + 22;
-    o += rc(vx, vy, 76, 52, mix(INK, 8), 0.36, { rx: 2 }) + rc(vx + 8, vy + 8, 60, 30, "none", 0.26, { rx: 1 });
-    for (i = 0; i < 3; i++) o += ln(vx + 14, vy + 15 + i * 8, vx + 14 + [40, 28, 34][i], vy + 15 + i * 8, 0.3);
-    o += ln(vx + 26, vy + 52, vx + 50, vy + 52, 0.3) + tx(wx + ww / 2, wy + 100, "DOCKER", 0.42, { size: 8, anchor: "middle" });
-    // containers
-    var cx0 = wx + ww + wg;
-    var b = block(cx0 + 14, wy + 82, 3, 3, 28, 16, 3);
-    o += b.svg + tx(cx0 + ww / 2, wy + 100, "CONTAINERS", 0.42, { size: 8, anchor: "middle" });
-    // kubernetes: the wheel
-    var kx = wx + 2 * (ww + wg) + ww / 2, ky = wy + 46, pts = [], spk = "";
-    for (i = 0; i < 7; i++) { var a = -Math.PI / 2 + i * 2 * Math.PI / 7; pts.push(f(kx + 30 * Math.cos(a)) + " " + f(ky + 30 * Math.sin(a))); spk += ln(kx, ky, kx + 20 * Math.cos(a), ky + 20 * Math.sin(a), 0.34); }
-    o += pa("M" + pts.join(" L") + " Z", 0.36, { fill: mix(INK, 8) }) + ci(kx, ky, 20, 0.3) + spk + ci(kx, ky, 5, 0.4, { fill: mix(INK, 14) });
-    o += tx(kx, wy + 100, "KUBERNETES", 0.42, { size: 8, anchor: "middle" });
-    // kiri-init, PID 1, with its API port
-    var iy = wy + wh + 22;
-    o += rc(wx, iy, nw - 32, 26, mix(ACC, 14), 0.55, { acc: true, rx: 2 });
-    o += tx(wx + 12, iy + 16.5, "KIRI-INIT  PID 1", 0.85, { size: 8.5, acc: true }) + tx(wx + nw - 44, iy + 16.5, "API", 0.6, { size: 8, anchor: "end" });
-    for (i = 0; i < 3; i++) o += pa("M" + (wx + 8 + i * 134 + 52) + " " + (wy + wh + 4) + " V" + iy, 0.28, { dash: "2 3" });
-    // the API goes out to Kiri Deck, over mTLS
-    var ax = nx + nw, ay = iy + 13, dx = 1104, dy = 226;
-    o += pa("M" + ax + " " + ay + " H" + (ax + 20) + " Q" + (ax + 34) + " " + ay + " " + (ax + 34) + " " + (ay - 14) + " V" + (dy + 52), 0.5, { acc: true, dash: "3 4" });
-    o += rc(dx - 22, dy - 6, 96, 64, mix(INK, 6), 0.34, { rx: 3 }) + ln(dx - 22, dy + 8, dx + 74, dy + 8, 0.24);
-    for (i = 0; i < 3; i++) o += ci(dx - 14 + i * 6, dy + 1, 1.6, 0.4);
-    for (i = 0; i < 3; i++) o += rc(dx - 14, dy + 16 + i * 11, 80, 7, i === 0 ? mix(ACC, 30) : "none", i === 0 ? 0.5 : 0.24, { rx: 1, acc: i === 0 });
-    o += tx(dx + 26, dy + 76, "KIRI FLEET", 0.4, { size: 7.5, anchor: "middle" });
-    // the lock on the wire
-    var lx = ax + 34, ly = ay - 44;
-    o += rc(lx - 8, ly, 16, 12, mix(INK, 10), 0.5, { rx: 1.5 }) + pa("M" + (lx - 5) + " " + ly + " V" + (ly - 4) + " a5 5 0 0 1 10 0 V" + ly, 0.5);
-    // two copies of the system, with the way back
-    var sy = iy + 50, sw = (nw - 32 - 14) / 2;
-    o += tx(wx, sy - 6, "SYSTEM", 0.3, { size: 7.5 });
-    o += rc(wx, sy, sw, 50, mix(INK, 6), 0.34, { rx: 2 }) + tx(wx + 12, sy + 19, "COPY A", 0.46, { size: 8.5 }) + tx(wx + 12, sy + 36, "kept", 0.3, { size: 8, ls: 0.3 });
-    var bx = wx + sw + 14;
-    o += rc(bx, sy, sw, 50, mix(ACC, 12), 0.7, { acc: true, rx: 2 }) + tx(bx + 12, sy + 19, "COPY B", 0.85, { size: 8.5, acc: true }) + tx(bx + 12, sy + 36, "running", 0.5, { size: 8, ls: 0.3, acc: true });
-    // the 90 second check, and the dashed way back to A
-    var tcx = bx + sw - 26, tcy = sy + 25;
-    o += ci(tcx, tcy, 14, 0.3) + pa("M" + tcx + " " + (tcy - 14) + " A14 14 0 1 1 " + f(tcx - 13.3) + " " + f(tcy - 4.3), 0.85, { acc: true, w: 2 });
-    o += tx(tcx, tcy + 3, "90s", 0.6, { size: 7, ls: 0, anchor: "middle" });
-    o += pa("M" + (bx + 40) + " " + (sy + 50) + " C" + (bx + 30) + " " + (sy + 82) + " " + (wx + sw - 30) + " " + (sy + 82) + " " + (wx + sw - 40) + " " + (sy + 54), 0.45, { dash: "4 4" });
-    o += pa("M" + (wx + sw - 45) + " " + (sy + 60) + " L" + (wx + sw - 40) + " " + (sy + 53) + " L" + (wx + sw - 33) + " " + (sy + 58), 0.45);
-    o += tx(wx + sw + 7, sy + 86, "NO ANSWER: BACK TO A", 0.32, { size: 7, anchor: "middle" });
+    o += rc(nx, ny, nw, nh, mix(INK, 4), 0.34, { rx: 4 });
+    o += tx(nx + pad, ny + 23, "NODE EDGE-01", 0.55, T);
+    o += rc(nx + nw - pad - 92, ny + 9, 92, 19, "none", 0.28, { rx: 2 }) + tx(nx + nw - pad - 46, ny + 22, "IMAGE-BASED", 0.48, opt(S, { anchor: "middle" }));
+    o += ln(nx, ny + 36, nx + nw, ny + 36, 0.2);
+    // three kinds of workload, side by side
+    var wx = nx + pad, iw = nw - pad * 2, wg = 12, ww = (iw - wg * 2) / 3, wy = ny + 48, wh = 112, mid = [];
+    for (i = 0; i < 3; i++) { mid.push(wx + i * (ww + wg) + ww / 2); o += rc(mid[i] - ww / 2, wy, ww, wh, mix(INK, 3), 0.28, { rx: 3 }); }
+    ["DOCKER", "CONTAINERS", "KUBERNETES"].forEach(function (t, k) { o += tx(mid[k], wy + wh - 11, t, 0.55, opt(T, { anchor: "middle" })); });
+    var vx = mid[0] - 37, vy = wy + 18;
+    o += rc(vx, vy, 74, 54, mix(INK, 8), 0.38, { rx: 3 }) + ln(vx, vy + 12, vx + 74, vy + 12, 0.24);
+    for (i = 0; i < 3; i++) o += ci(vx + 7 + i * 6, vy + 6, 1.5, 0.4) + ln(vx + 9, vy + 23 + i * 10, vx + 9 + [46, 30, 38][i], vy + 23 + i * 10, 0.36);
+    o += block(mid[1] - 45, wy + 76, 3, 3, 28, 17, 3).svg;
+    var kx = mid[2], ky = wy + 46, pts = [], spk = "";
+    for (i = 0; i < 7; i++) { a = -Math.PI / 2 + i * 2 * Math.PI / 7; pts.push(f(kx + 32 * Math.cos(a)) + " " + f(ky + 32 * Math.sin(a))); spk += ln(kx, ky, kx + 21 * Math.cos(a), ky + 21 * Math.sin(a), 0.36); }
+    o += pa("M" + pts.join(" L") + " Z", 0.4, { fill: mix(INK, 8) }) + ci(kx, ky, 21, 0.32) + spk + ci(kx, ky, 5, 0.42, { fill: mix(INK, 14) });
+    // kiri-initd, PID 1, with its API port
+    var iy = wy + wh + 18, ay = iy + 15;
+    for (i = 0; i < 3; i++) o += ln(mid[i], wy + wh, mid[i], iy, 0.32, { dash: "2 3" });
+    o += rc(wx, iy, iw, 30, mix(ACC, 14), 0.65, { acc: true, rx: 3 });
+    o += tx(wx + 12, iy + 19.5, "KIRI-INITD", 0.95, opt(T, { acc: true })) + tx(wx + 98, iy + 19.5, "PID 1", 0.6, T) + tx(wx + iw - 12, iy + 19.5, "API :7443", 0.7, opt(T, { anchor: "end" }));
+    // the API goes out to Kiri Fleet, and the lock sits on that line
+    var fw = 88, fx = 1102, fy = wy + 18, fm = fx + fw / 2, lx = (nx + nw + fx) / 2;
+    o += ln(wx + iw, ay, lx - 13, ay, 0.6, { acc: true, dash: "3 4" }) + pa("M" + (lx + 13) + " " + ay + " H" + fm + " V" + (fy + 66), 0.6, { acc: true, dash: "3 4" });
+    o += tx(fm, fy - 9, "KIRI FLEET", 0.55, opt(T, { anchor: "middle" }));
+    o += rc(fx, fy, fw, 66, mix(INK, 6), 0.38, { rx: 3 }) + ln(fx, fy + 13, fx + fw, fy + 13, 0.24);
+    for (i = 0; i < 3; i++) o += ci(fx + 8 + i * 6, fy + 6.5, 1.5, 0.4) + rc(fx + 9, fy + 21 + i * 13, fw - 18, 8, i === 0 ? mix(ACC, 30) : "none", i === 0 ? 0.55 : 0.26, { rx: 1, acc: i === 0 });
+    o += rc(lx - 8, ay - 5, 16, 13, mix(INK, 12), 0.6, { rx: 2 }) + pa("M" + (lx - 5) + " " + (ay - 5) + " V" + (ay - 9) + " a5 5 0 0 1 10 0 V" + (ay - 5), 0.6);
+    // two system slots, with the way back
+    var sy = iy + 44, sg = 12, sw = (iw - sg) / 2, bx = wx + sw + sg, am = wx + sw / 2, bm = bx + sw / 2, by = sy + 74;
+    o += rc(wx, sy, sw, 52, mix(INK, 6), 0.36, { rx: 3 }) + tx(wx + 12, sy + 21, "SLOT A", 0.6, T) + tx(wx + 12, sy + 39, "kept", 0.45, S);
+    o += rc(bx, sy, sw, 52, mix(ACC, 12), 0.7, { acc: true, rx: 3 }) + tx(bx + 12, sy + 21, "SLOT B", 0.95, opt(T, { acc: true })) + tx(bx + 12, sy + 39, "running", 0.7, opt(S, { acc: true }));
+    var tcx = bx + sw - 27, tcy = sy + 26;
+    o += ci(tcx, tcy, 16, 0.28) + pa("M" + tcx + " " + (tcy - 16) + " A16 16 0 1 1 " + f(tcx - 15.2) + " " + f(tcy - 4.9), 0.9, { acc: true, w: 2 }) + tx(tcx, tcy + 3.5, "90s", 0.7, { size: 9.5, ls: 0, anchor: "middle" });
+    o += pa("M" + bm + " " + (sy + 52) + " V" + by + " H" + (nx + nw / 2 + 66), 0.5) + pa("M" + (nx + nw / 2 - 66) + " " + by + " H" + am + " V" + (sy + 57), 0.5);
+    o += pa("M" + (am - 4.5) + " " + (sy + 62) + " L" + am + " " + (sy + 55) + " L" + (am + 4.5) + " " + (sy + 62), 0.6);
+    o += tx(nx + nw / 2, by + 3.8, "FAILS: BACK TO A", 0.5, opt(S, { anchor: "middle" }));
     // the kernel under everything
-    var ky2 = ny + nh - 36;
-    o += rc(wx, ky2, nw - 32, 20, mix(INK, 10), 0.3, { rx: 1 }) + tx(nx + nw / 2, ky2 + 13.5, "LINUX KERNEL", 0.42, { size: 8, anchor: "middle" });
-    return '<g transform="translate(-196 -42) scale(1.15)">' + o + "</g>";
+    o += rc(wx, ny + nh - pad - 24, iw, 24, mix(INK, 10), 0.32, { rx: 2 }) + tx(nx + nw / 2, ny + nh - pad - 8, "LINUX KERNEL", 0.55, opt(T, { anchor: "middle" }));
+    return '<g transform="translate(-196 -58) scale(1.15)">' + o + "</g>";
   }
 
   var DRAW = { stack: stack, nest: nest, ship: ship, rails: rails, chart: chart, gauge: gauge, viaduct: viaduct, crane: crane, helm: helm, macdesk: macdesk, windesk: windesk, linuxdesk: linuxdesk, kirilinux: kirilinux };
