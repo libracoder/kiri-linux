@@ -2,12 +2,12 @@
 
 **An immutable, API-driven Linux operating system written in Rust for containers, Kubernetes, and fleets. Zero SSH, zero systemd, zero configuration drift.**
 
-[![Release](https://img.shields.io/github/v/release/libracoder/kiri-linux?include_prereleases&label=release)](https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.4)
+[![Release](https://img.shields.io/github/v/release/libracoder/kiri-linux?include_prereleases&label=release)](https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.5)
 [![License](https://img.shields.io/badge/license-Apache--2.0-0D6EFD)](LICENSE)
-[![UEFI Secure Boot](https://img.shields.io/badge/UEFI%20Secure%20Boot-x86__64%20%2B%20ARM64-0D6EFD)](https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.4)
+[![UEFI Secure Boot](https://img.shields.io/badge/UEFI%20Secure%20Boot-x86__64%20%2B%20ARM64-0D6EFD)](https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.5)
 [![Website](https://img.shields.io/badge/site-os.runkiri.com-0D6EFD)](https://os.runkiri.com)
 
-> **Status: Public Beta (`v0.2.0-beta.4`).** Ready for staging, homelab, bare-metal labs, CI runners, and evaluation. See the [Production Roadmap](#production-roadmap-v10) before running mission-critical production workloads.
+> **Status: Public Beta (`v0.2.0-beta.5`).** Ready for staging, homelab, bare-metal labs, CI runners, and evaluation. See the [Production Roadmap](#production-roadmap-v10) before running mission-critical production workloads.
 
 ---
 
@@ -23,9 +23,9 @@ Most container OSes force a trade-off: either run a full mutable distro with SSH
 
 ---
 
-## Packages & Releases (`v0.2.0-beta.4`)
+## Packages & Releases (`v0.2.0-beta.5`)
 
-Every release publishes SHA-256 verified artifacts on [GitHub Releases](https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.4) and multi-arch container node images on GHCR.
+Every release publishes SHA-256 verified artifacts on [GitHub Releases](https://github.com/libracoder/kiri-linux/releases/tag/v0.2.0-beta.5) and multi-arch container node images on GHCR.
 
 ### Install Tools
 
@@ -34,18 +34,20 @@ Every release publishes SHA-256 verified artifacts on [GitHub Releases](https://
 | **One-line installer (macOS & Linux)** | `curl -fsSL https://os.runkiri.com/install.sh \| sh` |
 | **Homebrew (macOS & Linux)** | `brew install libracoder/kiri/kirictl` |
 | **Fleet Controller (Linux systemd)** | `curl -fsSL https://os.runkiri.com/install.sh \| sh -s -- controller` |
-| **GHCR Local Cluster Node Image** | `ghcr.io/libracoder/kiri-linux:v0.2.0-beta.4` (`linux/amd64`, `linux/arm64`) |
+| **GHCR Local Cluster Node Image** | `ghcr.io/libracoder/kiri-linux:v0.2.0-beta.5` (`linux/amd64`, `linux/arm64`) |
 | **Verify Checksums** | `sha256sum -c SHA256SUMS` |
 
-### Release Artifacts (`v0.2.0-beta.4`)
+### Release Artifacts (`v0.2.0-beta.5`)
 
 | Artifact | Purpose |
 | --- | --- |
-| `kiri-linux-v0.2.0-beta.4-x86_64.iso` | Bootable `x86_64` UEFI Secure Boot ISO (~32 MiB, pure-text TUI + `:8080` Web Installer + `F2`/`F12` DCUI) |
-| `kiri-linux-v0.2.0-beta.4-aarch64.iso` | Bootable `aarch64` / ARM64 UEFI Secure Boot ISO (~55 MiB, Apple Silicon / VirtualBox / QEMU / ARM servers) |
-| `kirictl-v0.2.0-beta.4-{darwin,linux}-{amd64,arm64}.tar.gz` | Unified `kirictl` CLI for local clusters, direct mTLS node ops, Ed25519 release signing, etcd backups, and Fleet management |
-| `kiri-fleetd-v0.2.0-beta.4-{darwin,linux}-{amd64,arm64}.tar.gz` | Self-hosted Fleet Controller binary (SQLite WAL + ACME TLS + PXE `--netboot` + embedded Fleet Console) |
-| `kiri-initd-v0.2.0-beta.4-linux-{amd64,arm64}.tar.gz` | Standalone static musl Rust PID 1 node daemon |
+| `kiri-linux-v0.2.0-beta.5-x86_64.iso` | Bootable `x86_64` UEFI Secure Boot ISO (~32 MiB, pure-text TUI + `:8080` Web Installer + `F2`/`F12` DCUI) |
+| `kiri-linux-v0.2.0-beta.5-aarch64.iso` | Bootable `aarch64` / ARM64 UEFI Secure Boot ISO (~55 MiB, Apple Silicon / VirtualBox / QEMU / ARM servers) |
+| `kiri-linux-v0.2.0-beta.5-{x86_64,aarch64}-bundle.tar.gz` | Atomic A/B OS upgrade payload (`vmlinuz` + `initramfs.cpio.gz` + `os-version`) + `-manifest.json` |
+| `kiri-linux-v0.2.0-beta.5-{x86_64,aarch64}-cloud.raw.gz` | Pre-partitioned GPT cloud disk image (`BIOS_BOOT` + FAT32 `KIRI_BOOT` A/B + ext4 `KIRI_STATE`) |
+| `kirictl-v0.2.0-beta.5-{darwin,linux}-{amd64,arm64}.tar.gz` | Unified `kirictl` CLI for local clusters, direct mTLS node ops, Ed25519 release signing, etcd backups, and Fleet management |
+| `kiri-fleetd-v0.2.0-beta.5-{darwin,linux}-{amd64,arm64}.tar.gz` | Self-hosted Fleet Controller (SQLite WAL or active-active Postgres HA + OIDC SSO + ACME TLS + PXE `--netboot` + embedded Fleet Console) |
+| `kiri-initd-v0.2.0-beta.5-linux-{amd64,arm64}.tar.gz` | Standalone static musl Rust PID 1 node daemon (`nftables`, LUKS2/TPM2, `dm-verity`, `fs.inotify` tuned) |
 | `SHA256SUMS` | SHA-256 verification manifest for all release files |
 
 ---
@@ -64,7 +66,7 @@ kubectl get nodes
 
 ### 2. Boot on Bare Metal, VirtualBox, or QEMU (UEFI Secure Boot ON)
 
-Boot `kiri-linux-v0.2.0-beta.4-x86_64.iso` (or `aarch64.iso` on Apple Silicon / ARM64) with UEFI Secure Boot enabled:
+Boot `kiri-linux-v0.2.0-beta.5-x86_64.iso` (or `aarch64.iso` on Apple Silicon / ARM64) with UEFI Secure Boot enabled:
 - Pick **Install Kiri Linux to Disk** (`kiri.install=1`) to install via the pure-text ANSI TUI or open `http://<node-ip>:8080` from any browser on your LAN.
 - After reboot, use `F2` (Static IP / Network with 90s rollback watchdog) or `F12` (Reboot / Shutdown) on `/dev/tty0`.
 - Pass `kiri.encrypt_state=1` to automatically format `KIRI_STATE` with LUKS2 and seal the key to TPM 2.0 (`/dev/tpmrm0`, PCR 7).

@@ -435,7 +435,7 @@ def build_initramfs_gz(
     index: dict,
     initd_bytes: bytes,
     modules: list[tuple[str, bytes]],
-    os_version: str = "0.2.0-beta.4",
+    os_version: str = "0.2.0-beta.5",
 ) -> bytes:
     bb_apk = fetch_alpine_apk(bhi, cache, arch, index, "busybox-static")
     bb_found = bhi.extract_from_apk(bb_apk, lambda n, info: info.isfile() and n.endswith("busybox.static"))
@@ -753,7 +753,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("--initd", type=Path, default=None, help="Pre-built static kiri-initd binary path")
-    parser.add_argument("--version", default="0.2.0-beta.4", help="OS version string baked into /etc/kiri/os-version")
+    parser.add_argument("--version", default="0.2.0-beta.5", help="OS version string baked into /etc/kiri/os-version")
     parser.add_argument("--iso-name", default=None, help="Override output ISO filename")
     parser.add_argument("--bundle-name", default=None, help="Also emit an A/B OS upgrade bundle tarball with this filename")
     parser.add_argument("--manifest-name", default=None, help="Also emit a release manifest JSON alongside --bundle-name")
