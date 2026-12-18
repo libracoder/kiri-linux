@@ -11,6 +11,7 @@
 //! upgrades with monotonic anti-rollback protection.
 
 use crate::netlink::{self, WgPeerConfig};
+use crate::observe::ObserveCollector;
 #[cfg(target_os = "linux")]
 use crate::console;
 use crate::{NodeEngine, k3s, x25519};
@@ -460,6 +461,10 @@ pub fn spawn_agent(
         let mut last_uncordon_try: Option<Instant> = None;
         let mut completed_etcd_action_id: Option<String> = None;
         let mut etcd_action_error: Option<String> = None;
+        let mut observe_collector = {
+            let cfg = engine.lock().unwrap().config.observe.clone();
+            ObserveCollector::new(cfg)
+        };
         let flashed_marker = fleet_dir.join("flashed-upgrade");
         let failed_marker = fleet_dir.join("failed-upgrade");
         let drained_marker = fleet_dir.join("drained-for-upgrade");
@@ -601,12 +606,13 @@ pub fn spawn_agent(
 
             // Periodic sync loop: report telemetry, live Kiri CRI containers, WireGuard traffic, and logs.
             let mtok = machine_token.clone().unwrap_or_default();
-            let (status, rolled_back_on_boot, kubeconfig_pem, logs, etcd_snapshots) = {
+            let (status, rolled_back_on_boot, kubeconfig_pem, logs, etcd_snapshots, observe_cfg) = {
                 let mut guard = engine.lock().unwrap();
                 let st = guard.status();
                 let rb = guard.ab.as_ref().is_some_and(|ab| ab.rolled_back_on_boot());
                 let kc = guard.k3s.read_kubeconfig().ok();
                 let snaps = guard.k3s.list_etcd_snapshots();
+                let obs_cfg = guard.config.observe.clone();
                 let mut logs = BTreeMap::new();
                 if let Ok(lines) = guard.k3s.read_logs(80)
                     && !lines.is_empty()
@@ -618,11 +624,31 @@ pub fn spawn_agent(
                 {
                     logs.insert("kiri-cri".into(), lines);
                 }
-                (st, rb, kc, logs, snaps)
+                (st, rb, kc, logs, snaps, obs_cfg)
             };
             let (wg_rx_bytes, wg_tx_bytes) = read_wg_traffic();
             let wg_peers = last_peers.as_ref().map_or(0, Vec::len);
             let containers = read_kiri_cri_containers(&store_root);
+
+            observe_collector.update_config(observe_cfg);
+            let running_containers = containers.iter().filter(|c| c.state == "running").count()
+                + status
+                    .workloads
+                    .iter()
+                    .filter(|w| w.kind == "container" && w.state == "running")
+                    .count();
+            let observe = if observe_collector.config().enabled {
+                Some(observe_collector.collect(
+                    &status.hostname,
+                    &identity.machine_id,
+                    &status,
+                    wg_rx_bytes,
+                    wg_tx_bytes,
+                    running_containers,
+                ))
+            } else {
+                None
+            };
 
             let sync_req = MachineSyncRequest {
                 machine_id: identity.machine_id.clone(),
@@ -642,6 +668,7 @@ pub fn spawn_agent(
                 etcd_snapshots,
                 completed_etcd_action_id: completed_etcd_action_id.take(),
                 etcd_action_error: etcd_action_error.take(),
+                observe,
             };
 
             match pinned_post_json::<_, MachineSyncResponse>(
@@ -743,6 +770,8 @@ pub fn spawn_agent(
                                 eprintln!(
                                     "fleet: applied Kiri Config (fleet_rev={applied_fleet_rev}, node_rev={revision})"
                                 );
+                                let updated_observe = engine.lock().unwrap().config.observe.clone();
+                                observe_collector.update_config(updated_observe);
                                 // Confirm non-upgrade config transactions immediately since the fleet
                                 // agent applied them over a healthy live control-plane connection.
                                 if diff.rollback_armed && !diff.reboot_required {

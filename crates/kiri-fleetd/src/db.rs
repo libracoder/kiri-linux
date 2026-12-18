@@ -12,13 +12,56 @@
 
 use crate::pg::{PgClient, PgConfig};
 use kiri_node_proto::fleet::AuditEvent;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use kiri_node_proto::observe::{
+    AlertSeverity, FlowDirection, FlowVerdict, GpuTelemetrySample, HostMetricSample,
+    MachineGpuTelemetry, MachineMetricPoint, MachineNetworkFlow, NetworkFlow, ObserveSnapshot,
+    RuntimeSecurityAlert, SecurityAction,
+};
+use rusqlite::{
+    Connection, OptionalExtension, TransactionBehavior, params, params_from_iter,
+    types::Value as SqlValue,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "3";
 const PG_FLEET_LOCK_KEY: &str = "75474931";
+const MAX_FLOWS_PER_SYNC: usize = 256;
+const MAX_OBSERVE_METRICS_ROWS: usize = 20_000;
+const MAX_OBSERVE_FLOWS_ROWS: usize = 50_000;
+const MAX_OBSERVE_GPU_ROWS: usize = 20_000;
+const MAX_OBSERVE_ALERT_ROWS: usize = 10_000;
+
+#[derive(Debug, Clone, Copy)]
+struct ObserveRetention {
+    metrics: usize,
+    flows: usize,
+    gpus: usize,
+    alerts: usize,
+}
+
+impl ObserveRetention {
+    const DEFAULT: Self = Self {
+        metrics: MAX_OBSERVE_METRICS_ROWS,
+        flows: MAX_OBSERVE_FLOWS_ROWS,
+        gpus: MAX_OBSERVE_GPU_ROWS,
+        alerts: MAX_OBSERVE_ALERT_ROWS,
+    };
+}
+
+/// Latest per-machine observability status extracted from `observe_metrics`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestMachineObserve {
+    pub machine_id: String,
+    pub hostname: String,
+    pub epoch_secs: u64,
+    pub ebpf_active: bool,
+    pub security_mode: String,
+    pub active_flows: usize,
+    pub dropped_packets: u64,
+    pub sec_enforced_blocks: u64,
+}
 
 const PG_INIT_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -74,6 +117,90 @@ CREATE TABLE IF NOT EXISTS audit_events (
     target TEXT NOT NULL,
     detail TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS observe_metrics (
+    seq BIGSERIAL PRIMARY KEY,
+    epoch_secs BIGINT NOT NULL,
+    machine_id TEXT NOT NULL,
+    hostname TEXT NOT NULL,
+    ebpf_active BOOLEAN NOT NULL,
+    security_mode TEXT NOT NULL,
+    load_1m DOUBLE PRECISION NOT NULL,
+    load_5m DOUBLE PRECISION NOT NULL,
+    load_15m DOUBLE PRECISION NOT NULL,
+    mem_total_kib BIGINT NOT NULL,
+    mem_used_kib BIGINT NOT NULL,
+    mem_available_kib BIGINT NOT NULL,
+    rx_bytes BIGINT NOT NULL,
+    tx_bytes BIGINT NOT NULL,
+    active_flows BIGINT NOT NULL,
+    dropped_packets BIGINT NOT NULL,
+    running_containers BIGINT NOT NULL,
+    uptime_secs BIGINT NOT NULL,
+    sec_enforced_blocks BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_observe_metrics_machine_epoch ON observe_metrics (machine_id, epoch_secs);
+CREATE INDEX IF NOT EXISTS idx_observe_metrics_epoch ON observe_metrics (epoch_secs);
+CREATE TABLE IF NOT EXISTS observe_flows (
+    seq BIGSERIAL PRIMARY KEY,
+    epoch_secs BIGINT NOT NULL,
+    machine_id TEXT NOT NULL,
+    hostname TEXT NOT NULL,
+    src_ip TEXT NOT NULL,
+    src_port INTEGER NOT NULL,
+    dst_ip TEXT NOT NULL,
+    dst_port INTEGER NOT NULL,
+    proto TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    packets BIGINT NOT NULL,
+    bytes BIGINT NOT NULL,
+    dropped_packets BIGINT NOT NULL,
+    pid INTEGER NOT NULL,
+    process_name TEXT NOT NULL,
+    container_id TEXT,
+    verdict TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_observe_flows_machine_epoch ON observe_flows (machine_id, epoch_secs);
+CREATE INDEX IF NOT EXISTS idx_observe_flows_epoch ON observe_flows (epoch_secs);
+CREATE TABLE IF NOT EXISTS observe_gpu_metrics (
+    seq BIGSERIAL PRIMARY KEY,
+    epoch_secs BIGINT NOT NULL,
+    machine_id TEXT NOT NULL,
+    hostname TEXT NOT NULL,
+    bdf TEXT NOT NULL,
+    vendor TEXT NOT NULL,
+    model TEXT NOT NULL,
+    driver TEXT NOT NULL,
+    temp_celsius DOUBLE PRECISION,
+    power_watts DOUBLE PRECISION,
+    power_limit_watts DOUBLE PRECISION,
+    vram_used_mib BIGINT,
+    vram_total_mib BIGINT,
+    utilization_pct INTEGER,
+    fan_pct INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_observe_gpu_machine_bdf_epoch ON observe_gpu_metrics (machine_id, bdf, epoch_secs);
+CREATE TABLE IF NOT EXISTS observe_security_alerts (
+    id TEXT PRIMARY KEY,
+    epoch_secs BIGINT NOT NULL,
+    machine_id TEXT NOT NULL,
+    hostname TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    action TEXT NOT NULL,
+    syscall TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    ppid INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    comm TEXT NOT NULL,
+    exe TEXT NOT NULL,
+    cmdline TEXT NOT NULL,
+    container_id TEXT,
+    target_path TEXT,
+    detail TEXT NOT NULL,
+    acknowledged BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE INDEX IF NOT EXISTS idx_observe_alerts_epoch ON observe_security_alerts (epoch_secs);
+CREATE INDEX IF NOT EXISTS idx_observe_alerts_sev_ack ON observe_security_alerts (severity, acknowledged);
 ";
 
 /// Indexed row data written alongside the full JSON snapshot inside one atomic transaction.
@@ -276,7 +403,91 @@ impl FleetDb {
                  action TEXT NOT NULL,
                  target TEXT NOT NULL,
                  detail TEXT NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS observe_metrics (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 epoch_secs INTEGER NOT NULL,
+                 machine_id TEXT NOT NULL,
+                 hostname TEXT NOT NULL,
+                 ebpf_active INTEGER NOT NULL,
+                 security_mode TEXT NOT NULL,
+                 load_1m REAL NOT NULL,
+                 load_5m REAL NOT NULL,
+                 load_15m REAL NOT NULL,
+                 mem_total_kib INTEGER NOT NULL,
+                 mem_used_kib INTEGER NOT NULL,
+                 mem_available_kib INTEGER NOT NULL,
+                 rx_bytes INTEGER NOT NULL,
+                 tx_bytes INTEGER NOT NULL,
+                 active_flows INTEGER NOT NULL,
+                 dropped_packets INTEGER NOT NULL,
+                 running_containers INTEGER NOT NULL,
+                 uptime_secs INTEGER NOT NULL,
+                 sec_enforced_blocks INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_observe_metrics_machine_epoch ON observe_metrics (machine_id, epoch_secs);
+             CREATE INDEX IF NOT EXISTS idx_observe_metrics_epoch ON observe_metrics (epoch_secs);
+             CREATE TABLE IF NOT EXISTS observe_flows (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 epoch_secs INTEGER NOT NULL,
+                 machine_id TEXT NOT NULL,
+                 hostname TEXT NOT NULL,
+                 src_ip TEXT NOT NULL,
+                 src_port INTEGER NOT NULL,
+                 dst_ip TEXT NOT NULL,
+                 dst_port INTEGER NOT NULL,
+                 proto TEXT NOT NULL,
+                 direction TEXT NOT NULL,
+                 packets INTEGER NOT NULL,
+                 bytes INTEGER NOT NULL,
+                 dropped_packets INTEGER NOT NULL,
+                 pid INTEGER NOT NULL,
+                 process_name TEXT NOT NULL,
+                 container_id TEXT,
+                 verdict TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_observe_flows_machine_epoch ON observe_flows (machine_id, epoch_secs);
+             CREATE INDEX IF NOT EXISTS idx_observe_flows_epoch ON observe_flows (epoch_secs);
+             CREATE TABLE IF NOT EXISTS observe_gpu_metrics (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 epoch_secs INTEGER NOT NULL,
+                 machine_id TEXT NOT NULL,
+                 hostname TEXT NOT NULL,
+                 bdf TEXT NOT NULL,
+                 vendor TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 driver TEXT NOT NULL,
+                 temp_celsius REAL,
+                 power_watts REAL,
+                 power_limit_watts REAL,
+                 vram_used_mib INTEGER,
+                 vram_total_mib INTEGER,
+                 utilization_pct INTEGER,
+                 fan_pct INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_observe_gpu_machine_bdf_epoch ON observe_gpu_metrics (machine_id, bdf, epoch_secs);
+             CREATE TABLE IF NOT EXISTS observe_security_alerts (
+                 id TEXT PRIMARY KEY,
+                 epoch_secs INTEGER NOT NULL,
+                 machine_id TEXT NOT NULL,
+                 hostname TEXT NOT NULL,
+                 rule_id TEXT NOT NULL,
+                 severity TEXT NOT NULL,
+                 action TEXT NOT NULL,
+                 syscall TEXT NOT NULL,
+                 pid INTEGER NOT NULL,
+                 ppid INTEGER NOT NULL,
+                 uid INTEGER NOT NULL,
+                 comm TEXT NOT NULL,
+                 exe TEXT NOT NULL,
+                 cmdline TEXT NOT NULL,
+                 container_id TEXT,
+                 target_path TEXT,
+                 detail TEXT NOT NULL,
+                 acknowledged INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_observe_alerts_epoch ON observe_security_alerts (epoch_secs);
+             CREATE INDEX IF NOT EXISTS idx_observe_alerts_sev_ack ON observe_security_alerts (severity, acknowledged);",
         )
         .map_err(|e| format!("init sqlite schema {}: {e}", path.display()))?;
         // Upgrade legacy v1 SQLite databases that predate the monotonic `rev` column.
@@ -609,6 +820,1447 @@ impl FleetDb {
             }
         }
     }
+
+    /// Queries the latest `limit` audit events ordered newest-first for unified audit search.
+    pub fn list_all_audit_events(&self, limit: usize) -> Result<Vec<AuditEvent>, String> {
+        let lim = limit.clamp(1, 50_000) as i64;
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT epoch_secs, actor, action, target, detail
+                         FROM audit_events
+                         ORDER BY seq DESC
+                         LIMIT ?1",
+                    )
+                    .map_err(|e| format!("prepare list_all_audit_events: {e}"))?;
+                let rows = stmt
+                    .query_map(params![lim], |r| {
+                        Ok(AuditEvent {
+                            epoch_secs: r.get::<_, i64>(0).unwrap_or(0).max(0) as u64,
+                            actor: r.get(1)?,
+                            action: r.get(2)?,
+                            target: r.get(3)?,
+                            detail: r.get(4)?,
+                        })
+                    })
+                    .map_err(|e| format!("query list_all_audit_events: {e}"))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| format!("decode audit row: {e}"))?);
+                }
+                Ok(out)
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let lim_s = lim.to_string();
+                let rows = client.query(
+                    "SELECT epoch_secs::text, actor, action, target, detail
+                     FROM audit_events
+                     ORDER BY seq DESC
+                     LIMIT $1::bigint",
+                    &[Some(lim_s.as_str())],
+                )?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    if r.len() < 5 {
+                        return Err("malformed postgres audit_events row".to_string());
+                    }
+                    out.push(AuditEvent {
+                        epoch_secs: pg_parse_u64(r[0].as_deref()),
+                        actor: r[1].clone().unwrap_or_default(),
+                        action: r[2].clone().unwrap_or_default(),
+                        target: r[3].clone().unwrap_or_default(),
+                        detail: r[4].clone().unwrap_or_default(),
+                    });
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Returns total count of persisted Fleet control-plane audit events.
+    pub fn count_audit_events(&self) -> Result<usize, String> {
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0))
+                    .map_err(|e| format!("count sqlite audit_events: {e}"))?;
+                Ok(count.max(0) as usize)
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let rows = client.query("SELECT COUNT(*)::text FROM audit_events", &[])?;
+                Ok(rows
+                    .into_iter()
+                    .next()
+                    .and_then(|r| r.into_iter().next())
+                    .flatten()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0)
+                    .max(0) as usize)
+            }
+        }
+    }
+
+    /// Atomically ingests a machine's observability snapshot (host metrics, up to 256 network
+    /// flows, GPU samples, and deduplicated runtime security alerts) and prunes old rows so
+    /// time-series tables stay bounded.
+    pub fn ingest_observe_snapshot(
+        &self,
+        machine_id: &str,
+        hostname: &str,
+        snap: &ObserveSnapshot,
+    ) -> Result<(), String> {
+        self.ingest_observe_snapshot_with_retention(
+            machine_id,
+            hostname,
+            snap,
+            ObserveRetention::DEFAULT,
+        )
+    }
+
+    fn ingest_observe_snapshot_with_retention(
+        &self,
+        machine_id: &str,
+        hostname: &str,
+        snap: &ObserveSnapshot,
+        retention: ObserveRetention,
+    ) -> Result<(), String> {
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                ingest_observe_sqlite(conn, machine_id, hostname, snap, retention)
+            }
+            DbBackend::Postgres { client, .. } => {
+                ingest_observe_postgres(client, machine_id, hostname, snap, retention)
+            }
+        }
+    }
+
+    /// Queries time-series host metrics, returning up to `limit` latest rows in chronological order.
+    pub fn query_observe_metrics(
+        &self,
+        machine: Option<&str>,
+        since: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<MachineMetricPoint>, String> {
+        let machine = machine.map(str::trim).filter(|s| !s.is_empty());
+        let lim = limit.clamp(1, 5_000) as i64;
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut clauses: Vec<String> = Vec::new();
+                let mut binds: Vec<SqlValue> = Vec::new();
+                if let Some(m) = machine {
+                    let i1 = binds.len() + 1;
+                    let i2 = binds.len() + 2;
+                    clauses.push(format!("(machine_id = ?{i1} OR hostname = ?{i2})"));
+                    binds.push(SqlValue::Text(m.to_string()));
+                    binds.push(SqlValue::Text(m.to_string()));
+                }
+                if let Some(s) = since {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("epoch_secs >= ?{i1}"));
+                    binds.push(SqlValue::Integer(s as i64));
+                }
+                let where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", clauses.join(" AND "))
+                };
+                let lim_idx = binds.len() + 1;
+                binds.push(SqlValue::Integer(lim));
+                let sql = format!(
+                    "SELECT machine_id, hostname, ebpf_active, sec_enforced_blocks,
+                            epoch_secs, load_1m, load_5m, load_15m,
+                            mem_total_kib, mem_used_kib, mem_available_kib,
+                            rx_bytes, tx_bytes, active_flows, dropped_packets,
+                            running_containers, uptime_secs
+                     FROM (
+                         SELECT seq, machine_id, hostname, ebpf_active, sec_enforced_blocks,
+                                epoch_secs, load_1m, load_5m, load_15m,
+                                mem_total_kib, mem_used_kib, mem_available_kib,
+                                rx_bytes, tx_bytes, active_flows, dropped_packets,
+                                running_containers, uptime_secs
+                         FROM observe_metrics
+                         {where_sql}
+                         ORDER BY epoch_secs DESC, seq DESC
+                         LIMIT ?{lim_idx}
+                     )
+                     ORDER BY epoch_secs ASC, seq ASC"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("prepare query_observe_metrics: {e}"))?;
+                let rows = stmt
+                    .query_map(params_from_iter(binds), |r| {
+                        Ok(MachineMetricPoint {
+                            machine_id: r.get(0)?,
+                            hostname: r.get(1)?,
+                            ebpf_active: r.get::<_, i64>(2)? != 0,
+                            sec_enforced_blocks: r.get::<_, i64>(3)?.max(0) as u64,
+                            sample: HostMetricSample {
+                                epoch_secs: r.get::<_, i64>(4)?.max(0) as u64,
+                                load_1m: r.get::<_, f64>(5)? as f32,
+                                load_5m: r.get::<_, f64>(6)? as f32,
+                                load_15m: r.get::<_, f64>(7)? as f32,
+                                mem_total_kib: r.get::<_, i64>(8)?.max(0) as u64,
+                                mem_used_kib: r.get::<_, i64>(9)?.max(0) as u64,
+                                mem_available_kib: r.get::<_, i64>(10)?.max(0) as u64,
+                                rx_bytes: r.get::<_, i64>(11)?.max(0) as u64,
+                                tx_bytes: r.get::<_, i64>(12)?.max(0) as u64,
+                                active_flows: r.get::<_, i64>(13)?.max(0) as usize,
+                                dropped_packets: r.get::<_, i64>(14)?.max(0) as u64,
+                                running_containers: r.get::<_, i64>(15)?.max(0) as usize,
+                                uptime_secs: r.get::<_, i64>(16)?.max(0) as u64,
+                            },
+                        })
+                    })
+                    .map_err(|e| format!("query observe_metrics: {e}"))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| format!("decode observe_metrics row: {e}"))?);
+                }
+                Ok(out)
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut clauses: Vec<String> = Vec::new();
+                let mut binds: Vec<Option<String>> = Vec::new();
+                if let Some(m) = machine {
+                    let i1 = binds.len() + 1;
+                    let i2 = binds.len() + 2;
+                    clauses.push(format!("(machine_id = ${i1} OR hostname = ${i2})"));
+                    binds.push(Some(m.to_string()));
+                    binds.push(Some(m.to_string()));
+                }
+                if let Some(s) = since {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("epoch_secs >= ${i1}::bigint"));
+                    binds.push(Some((s as i64).to_string()));
+                }
+                let where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", clauses.join(" AND "))
+                };
+                let lim_idx = binds.len() + 1;
+                binds.push(Some(lim.to_string()));
+                let sql = format!(
+                    "SELECT machine_id, hostname, ebpf_active::text, sec_enforced_blocks::text,
+                            epoch_secs::text, load_1m::text, load_5m::text, load_15m::text,
+                            mem_total_kib::text, mem_used_kib::text, mem_available_kib::text,
+                            rx_bytes::text, tx_bytes::text, active_flows::text, dropped_packets::text,
+                            running_containers::text, uptime_secs::text
+                     FROM (
+                         SELECT seq, machine_id, hostname, ebpf_active, sec_enforced_blocks,
+                                epoch_secs, load_1m, load_5m, load_15m,
+                                mem_total_kib, mem_used_kib, mem_available_kib,
+                                rx_bytes, tx_bytes, active_flows, dropped_packets,
+                                running_containers, uptime_secs
+                         FROM observe_metrics
+                         {where_sql}
+                         ORDER BY epoch_secs DESC, seq DESC
+                         LIMIT ${lim_idx}::bigint
+                     ) AS sub
+                     ORDER BY epoch_secs ASC, seq ASC"
+                );
+                let refs: Vec<Option<&str>> = binds.iter().map(|v| v.as_deref()).collect();
+                let rows = client.query(&sql, &refs)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    if r.len() < 17 {
+                        return Err("malformed postgres observe_metrics row".to_string());
+                    }
+                    out.push(MachineMetricPoint {
+                        machine_id: r[0].clone().unwrap_or_default(),
+                        hostname: r[1].clone().unwrap_or_default(),
+                        ebpf_active: pg_parse_bool(r[2].as_deref()),
+                        sec_enforced_blocks: pg_parse_u64(r[3].as_deref()),
+                        sample: HostMetricSample {
+                            epoch_secs: pg_parse_u64(r[4].as_deref()),
+                            load_1m: pg_parse_f32(r[5].as_deref()),
+                            load_5m: pg_parse_f32(r[6].as_deref()),
+                            load_15m: pg_parse_f32(r[7].as_deref()),
+                            mem_total_kib: pg_parse_u64(r[8].as_deref()),
+                            mem_used_kib: pg_parse_u64(r[9].as_deref()),
+                            mem_available_kib: pg_parse_u64(r[10].as_deref()),
+                            rx_bytes: pg_parse_u64(r[11].as_deref()),
+                            tx_bytes: pg_parse_u64(r[12].as_deref()),
+                            active_flows: pg_parse_u64(r[13].as_deref()) as usize,
+                            dropped_packets: pg_parse_u64(r[14].as_deref()),
+                            running_containers: pg_parse_u64(r[15].as_deref()) as usize,
+                            uptime_secs: pg_parse_u64(r[16].as_deref()),
+                        },
+                    });
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Queries stored L4 network flows ordered newest-first.
+    pub fn query_observe_flows(
+        &self,
+        machine: Option<&str>,
+        proto: Option<&str>,
+        verdict: Option<&str>,
+        since: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<MachineNetworkFlow>, String> {
+        let machine = machine.map(str::trim).filter(|s| !s.is_empty());
+        let proto = proto.map(str::trim).filter(|s| !s.is_empty());
+        let verdict = verdict.map(str::trim).filter(|s| !s.is_empty());
+        let lim = limit.clamp(1, 5_000) as i64;
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut clauses: Vec<String> = Vec::new();
+                let mut binds: Vec<SqlValue> = Vec::new();
+                if let Some(m) = machine {
+                    let i1 = binds.len() + 1;
+                    let i2 = binds.len() + 2;
+                    clauses.push(format!("(machine_id = ?{i1} OR hostname = ?{i2})"));
+                    binds.push(SqlValue::Text(m.to_string()));
+                    binds.push(SqlValue::Text(m.to_string()));
+                }
+                if let Some(p) = proto {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("LOWER(proto) = LOWER(?{i1})"));
+                    binds.push(SqlValue::Text(p.to_string()));
+                }
+                if let Some(v) = verdict {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("LOWER(verdict) = LOWER(?{i1})"));
+                    binds.push(SqlValue::Text(v.to_string()));
+                }
+                if let Some(s) = since {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("epoch_secs >= ?{i1}"));
+                    binds.push(SqlValue::Integer(s as i64));
+                }
+                let where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", clauses.join(" AND "))
+                };
+                let lim_idx = binds.len() + 1;
+                binds.push(SqlValue::Integer(lim));
+                let sql = format!(
+                    "SELECT machine_id, hostname, src_ip, src_port, dst_ip, dst_port,
+                            proto, direction, packets, bytes, dropped_packets,
+                            pid, process_name, container_id, verdict, epoch_secs
+                     FROM observe_flows
+                     {where_sql}
+                     ORDER BY epoch_secs DESC, seq DESC
+                     LIMIT ?{lim_idx}"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("prepare query_observe_flows: {e}"))?;
+                let rows = stmt
+                    .query_map(params_from_iter(binds), |r| {
+                        let dir_s: String = r.get(7)?;
+                        let verdict_s: String = r.get(14)?;
+                        Ok(MachineNetworkFlow {
+                            machine_id: r.get(0)?,
+                            hostname: r.get(1)?,
+                            flow: NetworkFlow {
+                                src_ip: r.get(2)?,
+                                src_port: r.get::<_, i64>(3)?.clamp(0, u16::MAX as i64) as u16,
+                                dst_ip: r.get(4)?,
+                                dst_port: r.get::<_, i64>(5)?.clamp(0, u16::MAX as i64) as u16,
+                                proto: r.get(6)?,
+                                direction: parse_flow_direction(&dir_s),
+                                packets: r.get::<_, i64>(8)?.max(0) as u64,
+                                bytes: r.get::<_, i64>(9)?.max(0) as u64,
+                                dropped_packets: r.get::<_, i64>(10)?.max(0) as u64,
+                                pid: r.get::<_, i64>(11)?.clamp(0, u32::MAX as i64) as u32,
+                                process_name: r.get(12)?,
+                                container_id: r.get(13)?,
+                                verdict: parse_flow_verdict(&verdict_s),
+                                last_seen_epoch_secs: r.get::<_, i64>(15)?.max(0) as u64,
+                            },
+                        })
+                    })
+                    .map_err(|e| format!("query observe_flows: {e}"))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| format!("decode observe_flows row: {e}"))?);
+                }
+                Ok(out)
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut clauses: Vec<String> = Vec::new();
+                let mut binds: Vec<Option<String>> = Vec::new();
+                if let Some(m) = machine {
+                    let i1 = binds.len() + 1;
+                    let i2 = binds.len() + 2;
+                    clauses.push(format!("(machine_id = ${i1} OR hostname = ${i2})"));
+                    binds.push(Some(m.to_string()));
+                    binds.push(Some(m.to_string()));
+                }
+                if let Some(p) = proto {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("LOWER(proto) = LOWER(${i1})"));
+                    binds.push(Some(p.to_string()));
+                }
+                if let Some(v) = verdict {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("LOWER(verdict) = LOWER(${i1})"));
+                    binds.push(Some(v.to_string()));
+                }
+                if let Some(s) = since {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("epoch_secs >= ${i1}::bigint"));
+                    binds.push(Some((s as i64).to_string()));
+                }
+                let where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", clauses.join(" AND "))
+                };
+                let lim_idx = binds.len() + 1;
+                binds.push(Some(lim.to_string()));
+                let sql = format!(
+                    "SELECT machine_id, hostname, src_ip, src_port::text, dst_ip, dst_port::text,
+                            proto, direction, packets::text, bytes::text, dropped_packets::text,
+                            pid::text, process_name, container_id, verdict, epoch_secs::text
+                     FROM observe_flows
+                     {where_sql}
+                     ORDER BY epoch_secs DESC, seq DESC
+                     LIMIT ${lim_idx}::bigint"
+                );
+                let refs: Vec<Option<&str>> = binds.iter().map(|v| v.as_deref()).collect();
+                let rows = client.query(&sql, &refs)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    if r.len() < 16 {
+                        return Err("malformed postgres observe_flows row".to_string());
+                    }
+                    out.push(MachineNetworkFlow {
+                        machine_id: r[0].clone().unwrap_or_default(),
+                        hostname: r[1].clone().unwrap_or_default(),
+                        flow: NetworkFlow {
+                            src_ip: r[2].clone().unwrap_or_default(),
+                            src_port: pg_parse_u64(r[3].as_deref()).min(u16::MAX as u64) as u16,
+                            dst_ip: r[4].clone().unwrap_or_default(),
+                            dst_port: pg_parse_u64(r[5].as_deref()).min(u16::MAX as u64) as u16,
+                            proto: r[6].clone().unwrap_or_default(),
+                            direction: parse_flow_direction(r[7].as_deref().unwrap_or("egress")),
+                            packets: pg_parse_u64(r[8].as_deref()),
+                            bytes: pg_parse_u64(r[9].as_deref()),
+                            dropped_packets: pg_parse_u64(r[10].as_deref()),
+                            pid: pg_parse_u64(r[11].as_deref()).min(u32::MAX as u64) as u32,
+                            process_name: r[12].clone().unwrap_or_default(),
+                            container_id: r[13].clone(),
+                            verdict: parse_flow_verdict(r[14].as_deref().unwrap_or("allow")),
+                            last_seen_epoch_secs: pg_parse_u64(r[15].as_deref()),
+                        },
+                    });
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Queries GPU telemetry history ordered chronologically (up to `limit` latest rows).
+    pub fn query_observe_gpus(
+        &self,
+        machine: Option<&str>,
+        since: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<MachineGpuTelemetry>, String> {
+        let machine = machine.map(str::trim).filter(|s| !s.is_empty());
+        let lim = limit.clamp(1, 5_000) as i64;
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut clauses: Vec<String> = Vec::new();
+                let mut binds: Vec<SqlValue> = Vec::new();
+                if let Some(m) = machine {
+                    let i1 = binds.len() + 1;
+                    let i2 = binds.len() + 2;
+                    clauses.push(format!("(machine_id = ?{i1} OR hostname = ?{i2})"));
+                    binds.push(SqlValue::Text(m.to_string()));
+                    binds.push(SqlValue::Text(m.to_string()));
+                }
+                if let Some(s) = since {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("epoch_secs >= ?{i1}"));
+                    binds.push(SqlValue::Integer(s as i64));
+                }
+                let where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", clauses.join(" AND "))
+                };
+                let lim_idx = binds.len() + 1;
+                binds.push(SqlValue::Integer(lim));
+                let sql = format!(
+                    "SELECT epoch_secs, machine_id, hostname, bdf, vendor, model, driver,
+                            temp_celsius, power_watts, power_limit_watts,
+                            vram_used_mib, vram_total_mib, utilization_pct, fan_pct
+                     FROM (
+                         SELECT seq, epoch_secs, machine_id, hostname, bdf, vendor, model, driver,
+                                temp_celsius, power_watts, power_limit_watts,
+                                vram_used_mib, vram_total_mib, utilization_pct, fan_pct
+                         FROM observe_gpu_metrics
+                         {where_sql}
+                         ORDER BY epoch_secs DESC, seq DESC
+                         LIMIT ?{lim_idx}
+                     )
+                     ORDER BY epoch_secs ASC, seq ASC"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("prepare query_observe_gpus: {e}"))?;
+                let rows = stmt
+                    .query_map(params_from_iter(binds), decode_sqlite_gpu_row)
+                    .map_err(|e| format!("query observe_gpu_metrics: {e}"))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| format!("decode observe_gpu_metrics row: {e}"))?);
+                }
+                Ok(out)
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut clauses: Vec<String> = Vec::new();
+                let mut binds: Vec<Option<String>> = Vec::new();
+                if let Some(m) = machine {
+                    let i1 = binds.len() + 1;
+                    let i2 = binds.len() + 2;
+                    clauses.push(format!("(machine_id = ${i1} OR hostname = ${i2})"));
+                    binds.push(Some(m.to_string()));
+                    binds.push(Some(m.to_string()));
+                }
+                if let Some(s) = since {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("epoch_secs >= ${i1}::bigint"));
+                    binds.push(Some((s as i64).to_string()));
+                }
+                let where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", clauses.join(" AND "))
+                };
+                let lim_idx = binds.len() + 1;
+                binds.push(Some(lim.to_string()));
+                let sql = format!(
+                    "SELECT epoch_secs::text, machine_id, hostname, bdf, vendor, model, driver,
+                            temp_celsius::text, power_watts::text, power_limit_watts::text,
+                            vram_used_mib::text, vram_total_mib::text,
+                            utilization_pct::text, fan_pct::text
+                     FROM (
+                         SELECT seq, epoch_secs, machine_id, hostname, bdf, vendor, model, driver,
+                                temp_celsius, power_watts, power_limit_watts,
+                                vram_used_mib, vram_total_mib, utilization_pct, fan_pct
+                         FROM observe_gpu_metrics
+                         {where_sql}
+                         ORDER BY epoch_secs DESC, seq DESC
+                         LIMIT ${lim_idx}::bigint
+                     ) AS sub
+                     ORDER BY epoch_secs ASC, seq ASC"
+                );
+                let refs: Vec<Option<&str>> = binds.iter().map(|v| v.as_deref()).collect();
+                let rows = client.query(&sql, &refs)?;
+                rows.iter().map(|r| decode_pg_gpu_row(r)).collect()
+            }
+        }
+    }
+
+    /// Queries runtime security alerts ordered newest-first.
+    pub fn query_observe_alerts(
+        &self,
+        machine: Option<&str>,
+        severity: Option<&str>,
+        rule_id: Option<&str>,
+        unacked_only: bool,
+        limit: usize,
+    ) -> Result<Vec<RuntimeSecurityAlert>, String> {
+        let machine = machine.map(str::trim).filter(|s| !s.is_empty());
+        let severity = severity.map(str::trim).filter(|s| !s.is_empty());
+        let rule_id = rule_id.map(str::trim).filter(|s| !s.is_empty());
+        let lim = limit.clamp(1, 10_000) as i64;
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut clauses: Vec<String> = Vec::new();
+                let mut binds: Vec<SqlValue> = Vec::new();
+                if let Some(m) = machine {
+                    let i1 = binds.len() + 1;
+                    let i2 = binds.len() + 2;
+                    clauses.push(format!("(machine_id = ?{i1} OR hostname = ?{i2})"));
+                    binds.push(SqlValue::Text(m.to_string()));
+                    binds.push(SqlValue::Text(m.to_string()));
+                }
+                if let Some(sev) = severity {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("LOWER(severity) = LOWER(?{i1})"));
+                    binds.push(SqlValue::Text(sev.to_string()));
+                }
+                if let Some(rule) = rule_id {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("rule_id = ?{i1}"));
+                    binds.push(SqlValue::Text(rule.to_string()));
+                }
+                if unacked_only {
+                    clauses.push("acknowledged = 0".to_string());
+                }
+                let where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", clauses.join(" AND "))
+                };
+                let lim_idx = binds.len() + 1;
+                binds.push(SqlValue::Integer(lim));
+                let sql = format!(
+                    "SELECT id, epoch_secs, machine_id, hostname, rule_id, severity, action,
+                            syscall, pid, ppid, uid, comm, exe, cmdline,
+                            container_id, target_path, detail, acknowledged
+                     FROM observe_security_alerts
+                     {where_sql}
+                     ORDER BY epoch_secs DESC, id DESC
+                     LIMIT ?{lim_idx}"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("prepare query_observe_alerts: {e}"))?;
+                let rows = stmt
+                    .query_map(params_from_iter(binds), |r| {
+                        let sev_s: String = r.get(5)?;
+                        let act_s: String = r.get(6)?;
+                        Ok(RuntimeSecurityAlert {
+                            id: r.get(0)?,
+                            epoch_secs: r.get::<_, i64>(1)?.max(0) as u64,
+                            machine_id: r.get(2)?,
+                            hostname: r.get(3)?,
+                            rule_id: r.get(4)?,
+                            severity: AlertSeverity::parse_str(&sev_s)
+                                .unwrap_or(AlertSeverity::Medium),
+                            action: SecurityAction::parse_str(&act_s)
+                                .unwrap_or(SecurityAction::Alerted),
+                            syscall: r.get(7)?,
+                            pid: r.get::<_, i64>(8)?.clamp(0, u32::MAX as i64) as u32,
+                            ppid: r.get::<_, i64>(9)?.clamp(0, u32::MAX as i64) as u32,
+                            uid: r.get::<_, i64>(10)?.clamp(0, u32::MAX as i64) as u32,
+                            comm: r.get(11)?,
+                            exe: r.get(12)?,
+                            cmdline: r.get(13)?,
+                            container_id: r.get(14)?,
+                            target_path: r.get(15)?,
+                            detail: r.get(16)?,
+                            acknowledged: r.get::<_, i64>(17)? != 0,
+                        })
+                    })
+                    .map_err(|e| format!("query observe_security_alerts: {e}"))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| format!("decode observe_security_alerts row: {e}"))?);
+                }
+                Ok(out)
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut clauses: Vec<String> = Vec::new();
+                let mut binds: Vec<Option<String>> = Vec::new();
+                if let Some(m) = machine {
+                    let i1 = binds.len() + 1;
+                    let i2 = binds.len() + 2;
+                    clauses.push(format!("(machine_id = ${i1} OR hostname = ${i2})"));
+                    binds.push(Some(m.to_string()));
+                    binds.push(Some(m.to_string()));
+                }
+                if let Some(sev) = severity {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("LOWER(severity) = LOWER(${i1})"));
+                    binds.push(Some(sev.to_string()));
+                }
+                if let Some(rule) = rule_id {
+                    let i1 = binds.len() + 1;
+                    clauses.push(format!("rule_id = ${i1}"));
+                    binds.push(Some(rule.to_string()));
+                }
+                if unacked_only {
+                    clauses.push("acknowledged = FALSE".to_string());
+                }
+                let where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", clauses.join(" AND "))
+                };
+                let lim_idx = binds.len() + 1;
+                binds.push(Some(lim.to_string()));
+                let sql = format!(
+                    "SELECT id, epoch_secs::text, machine_id, hostname, rule_id, severity, action,
+                            syscall, pid::text, ppid::text, uid::text, comm, exe, cmdline,
+                            container_id, target_path, detail, acknowledged::text
+                     FROM observe_security_alerts
+                     {where_sql}
+                     ORDER BY epoch_secs DESC, id DESC
+                     LIMIT ${lim_idx}::bigint"
+                );
+                let refs: Vec<Option<&str>> = binds.iter().map(|v| v.as_deref()).collect();
+                let rows = client.query(&sql, &refs)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    if r.len() < 18 {
+                        return Err("malformed postgres observe_security_alerts row".to_string());
+                    }
+                    out.push(RuntimeSecurityAlert {
+                        id: r[0].clone().unwrap_or_default(),
+                        epoch_secs: pg_parse_u64(r[1].as_deref()),
+                        machine_id: r[2].clone().unwrap_or_default(),
+                        hostname: r[3].clone().unwrap_or_default(),
+                        rule_id: r[4].clone().unwrap_or_default(),
+                        severity: AlertSeverity::parse_str(r[5].as_deref().unwrap_or("medium"))
+                            .unwrap_or(AlertSeverity::Medium),
+                        action: SecurityAction::parse_str(r[6].as_deref().unwrap_or("alerted"))
+                            .unwrap_or(SecurityAction::Alerted),
+                        syscall: r[7].clone().unwrap_or_default(),
+                        pid: pg_parse_u64(r[8].as_deref()).min(u32::MAX as u64) as u32,
+                        ppid: pg_parse_u64(r[9].as_deref()).min(u32::MAX as u64) as u32,
+                        uid: pg_parse_u64(r[10].as_deref()).min(u32::MAX as u64) as u32,
+                        comm: r[11].clone().unwrap_or_default(),
+                        exe: r[12].clone().unwrap_or_default(),
+                        cmdline: r[13].clone().unwrap_or_default(),
+                        container_id: r[14].clone(),
+                        target_path: r[15].clone(),
+                        detail: r[16].clone().unwrap_or_default(),
+                        acknowledged: pg_parse_bool(r[17].as_deref()),
+                    });
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Marks a security alert as acknowledged. Returns `Ok(true)` if the alert existed, `Ok(false)` otherwise.
+    pub fn ack_observe_alert(&self, alert_id: &str) -> Result<bool, String> {
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let changed = conn
+                    .execute(
+                        "UPDATE observe_security_alerts SET acknowledged = 1 WHERE id = ?1",
+                        params![alert_id],
+                    )
+                    .map_err(|e| format!("ack sqlite alert '{alert_id}': {e}"))?;
+                Ok(changed > 0)
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let rows = client.query(
+                    "UPDATE observe_security_alerts
+                     SET acknowledged = TRUE
+                     WHERE id = $1
+                     RETURNING id",
+                    &[Some(alert_id)],
+                )?;
+                Ok(!rows.is_empty())
+            }
+        }
+    }
+
+    /// Returns the latest `observe_metrics` status row per `machine_id`.
+    pub fn latest_machine_observe_status(&self) -> Result<Vec<LatestMachineObserve>, String> {
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT m.machine_id, m.hostname, m.epoch_secs, m.ebpf_active,
+                                m.security_mode, m.active_flows, m.dropped_packets,
+                                m.sec_enforced_blocks
+                         FROM observe_metrics m
+                         INNER JOIN (
+                             SELECT machine_id, MAX(seq) AS max_seq
+                             FROM observe_metrics
+                             GROUP BY machine_id
+                         ) latest ON m.seq = latest.max_seq
+                         ORDER BY m.machine_id ASC",
+                    )
+                    .map_err(|e| format!("prepare latest_machine_observe_status: {e}"))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok(LatestMachineObserve {
+                            machine_id: r.get(0)?,
+                            hostname: r.get(1)?,
+                            epoch_secs: r.get::<_, i64>(2)?.max(0) as u64,
+                            ebpf_active: r.get::<_, i64>(3)? != 0,
+                            security_mode: r.get(4)?,
+                            active_flows: r.get::<_, i64>(5)?.max(0) as usize,
+                            dropped_packets: r.get::<_, i64>(6)?.max(0) as u64,
+                            sec_enforced_blocks: r.get::<_, i64>(7)?.max(0) as u64,
+                        })
+                    })
+                    .map_err(|e| format!("query latest_machine_observe_status: {e}"))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(
+                        row.map_err(|e| format!("decode latest_machine_observe_status: {e}"))?,
+                    );
+                }
+                Ok(out)
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let rows = client.query(
+                    "SELECT m.machine_id, m.hostname, m.epoch_secs::text, m.ebpf_active::text,
+                            m.security_mode, m.active_flows::text, m.dropped_packets::text,
+                            m.sec_enforced_blocks::text
+                     FROM observe_metrics m
+                     INNER JOIN (
+                         SELECT machine_id, MAX(seq) AS max_seq
+                         FROM observe_metrics
+                         GROUP BY machine_id
+                     ) latest ON m.seq = latest.max_seq
+                     ORDER BY m.machine_id ASC",
+                    &[],
+                )?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    if r.len() < 8 {
+                        return Err("malformed postgres latest_machine_observe_status row".into());
+                    }
+                    out.push(LatestMachineObserve {
+                        machine_id: r[0].clone().unwrap_or_default(),
+                        hostname: r[1].clone().unwrap_or_default(),
+                        epoch_secs: pg_parse_u64(r[2].as_deref()),
+                        ebpf_active: pg_parse_bool(r[3].as_deref()),
+                        security_mode: r[4].clone().unwrap_or_default(),
+                        active_flows: pg_parse_u64(r[5].as_deref()) as usize,
+                        dropped_packets: pg_parse_u64(r[6].as_deref()),
+                        sec_enforced_blocks: pg_parse_u64(r[7].as_deref()),
+                    });
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Returns the latest GPU telemetry sample per `(machine_id, bdf)`.
+    pub fn latest_observe_gpus(&self) -> Result<Vec<MachineGpuTelemetry>, String> {
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT g.epoch_secs, g.machine_id, g.hostname, g.bdf, g.vendor, g.model,
+                                g.driver, g.temp_celsius, g.power_watts, g.power_limit_watts,
+                                g.vram_used_mib, g.vram_total_mib, g.utilization_pct, g.fan_pct
+                         FROM observe_gpu_metrics g
+                         INNER JOIN (
+                             SELECT machine_id, bdf, MAX(seq) AS max_seq
+                             FROM observe_gpu_metrics
+                             GROUP BY machine_id, bdf
+                         ) latest ON g.seq = latest.max_seq
+                         ORDER BY g.machine_id ASC, g.bdf ASC",
+                    )
+                    .map_err(|e| format!("prepare latest_observe_gpus: {e}"))?;
+                let rows = stmt
+                    .query_map([], decode_sqlite_gpu_row)
+                    .map_err(|e| format!("query latest_observe_gpus: {e}"))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| format!("decode latest_observe_gpus: {e}"))?);
+                }
+                Ok(out)
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let rows = client.query(
+                    "SELECT g.epoch_secs::text, g.machine_id, g.hostname, g.bdf, g.vendor, g.model,
+                            g.driver, g.temp_celsius::text, g.power_watts::text, g.power_limit_watts::text,
+                            g.vram_used_mib::text, g.vram_total_mib::text,
+                            g.utilization_pct::text, g.fan_pct::text
+                     FROM observe_gpu_metrics g
+                     INNER JOIN (
+                         SELECT machine_id, bdf, MAX(seq) AS max_seq
+                         FROM observe_gpu_metrics
+                         GROUP BY machine_id, bdf
+                     ) latest ON g.seq = latest.max_seq
+                     ORDER BY g.machine_id ASC, g.bdf ASC",
+                    &[],
+                )?;
+                rows.iter().map(|r| decode_pg_gpu_row(r)).collect()
+            }
+        }
+    }
+}
+
+fn parse_flow_direction(raw: &str) -> FlowDirection {
+    if raw.eq_ignore_ascii_case("ingress") {
+        FlowDirection::Ingress
+    } else {
+        FlowDirection::Egress
+    }
+}
+
+fn parse_flow_verdict(raw: &str) -> FlowVerdict {
+    if raw.eq_ignore_ascii_case("drop") {
+        FlowVerdict::Drop
+    } else {
+        FlowVerdict::Allow
+    }
+}
+
+fn pg_parse_bool(val: Option<&str>) -> bool {
+    val.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "t" | "true" | "1"))
+}
+
+fn pg_parse_u64(val: Option<&str>) -> u64 {
+    val.and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0) as u64
+}
+
+fn pg_parse_opt_u64(val: Option<&str>) -> Option<u64> {
+    val.and_then(|s| s.parse::<i64>().ok())
+        .map(|v| v.max(0) as u64)
+}
+
+fn pg_parse_f32(val: Option<&str>) -> f32 {
+    val.and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) as f32
+}
+
+fn pg_parse_opt_f32(val: Option<&str>) -> Option<f32> {
+    val.and_then(|s| s.parse::<f64>().ok()).map(|v| v as f32)
+}
+
+fn pg_parse_opt_u8(val: Option<&str>) -> Option<u8> {
+    val.and_then(|s| s.parse::<i64>().ok())
+        .map(|v| v.clamp(0, u8::MAX as i64) as u8)
+}
+
+fn decode_sqlite_gpu_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MachineGpuTelemetry> {
+    Ok(MachineGpuTelemetry {
+        epoch_secs: r.get::<_, i64>(0)?.max(0) as u64,
+        machine_id: r.get(1)?,
+        hostname: r.get(2)?,
+        gpu: GpuTelemetrySample {
+            bdf: r.get(3)?,
+            vendor: r.get(4)?,
+            model: r.get(5)?,
+            driver: r.get(6)?,
+            temp_celsius: r.get::<_, Option<f64>>(7)?.map(|v| v as f32),
+            power_watts: r.get::<_, Option<f64>>(8)?.map(|v| v as f32),
+            power_limit_watts: r.get::<_, Option<f64>>(9)?.map(|v| v as f32),
+            vram_used_mib: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+            vram_total_mib: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+            utilization_pct: r
+                .get::<_, Option<i64>>(12)?
+                .map(|v| v.clamp(0, u8::MAX as i64) as u8),
+            fan_pct: r
+                .get::<_, Option<i64>>(13)?
+                .map(|v| v.clamp(0, u8::MAX as i64) as u8),
+        },
+    })
+}
+
+fn decode_pg_gpu_row(r: &[Option<String>]) -> Result<MachineGpuTelemetry, String> {
+    if r.len() < 14 {
+        return Err("malformed postgres observe_gpu_metrics row".to_string());
+    }
+    Ok(MachineGpuTelemetry {
+        epoch_secs: pg_parse_u64(r[0].as_deref()),
+        machine_id: r[1].clone().unwrap_or_default(),
+        hostname: r[2].clone().unwrap_or_default(),
+        gpu: GpuTelemetrySample {
+            bdf: r[3].clone().unwrap_or_default(),
+            vendor: r[4].clone().unwrap_or_default(),
+            model: r[5].clone().unwrap_or_default(),
+            driver: r[6].clone().unwrap_or_default(),
+            temp_celsius: pg_parse_opt_f32(r[7].as_deref()),
+            power_watts: pg_parse_opt_f32(r[8].as_deref()),
+            power_limit_watts: pg_parse_opt_f32(r[9].as_deref()),
+            vram_used_mib: pg_parse_opt_u64(r[10].as_deref()),
+            vram_total_mib: pg_parse_opt_u64(r[11].as_deref()),
+            utilization_pct: pg_parse_opt_u8(r[12].as_deref()),
+            fan_pct: pg_parse_opt_u8(r[13].as_deref()),
+        },
+    })
+}
+
+fn ingest_observe_sqlite(
+    conn_mutex: &Mutex<Connection>,
+    machine_id: &str,
+    hostname: &str,
+    snap: &ObserveSnapshot,
+    retention: ObserveRetention,
+) -> Result<(), String> {
+    let mut conn = conn_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| format!("begin sqlite observe tx: {e}"))?;
+
+    let metric_epoch = if snap.host_metrics.epoch_secs > 0 {
+        snap.host_metrics.epoch_secs
+    } else {
+        snap.collected_epoch_secs
+    };
+    let sample_epoch = if snap.collected_epoch_secs > 0 {
+        snap.collected_epoch_secs
+    } else {
+        metric_epoch
+    };
+
+    tx.execute(
+        "INSERT INTO observe_metrics (
+             epoch_secs, machine_id, hostname, ebpf_active, security_mode,
+             load_1m, load_5m, load_15m,
+             mem_total_kib, mem_used_kib, mem_available_kib,
+             rx_bytes, tx_bytes, active_flows, dropped_packets,
+             running_containers, uptime_secs, sec_enforced_blocks
+         ) VALUES (
+             ?1, ?2, ?3, ?4, ?5,
+             ?6, ?7, ?8,
+             ?9, ?10, ?11,
+             ?12, ?13, ?14, ?15,
+             ?16, ?17, ?18
+         )",
+        params![
+            metric_epoch as i64,
+            machine_id,
+            hostname,
+            i64::from(snap.ebpf_active),
+            snap.security_mode,
+            f64::from(snap.host_metrics.load_1m),
+            f64::from(snap.host_metrics.load_5m),
+            f64::from(snap.host_metrics.load_15m),
+            snap.host_metrics.mem_total_kib as i64,
+            snap.host_metrics.mem_used_kib as i64,
+            snap.host_metrics.mem_available_kib as i64,
+            snap.host_metrics.rx_bytes as i64,
+            snap.host_metrics.tx_bytes as i64,
+            snap.host_metrics.active_flows as i64,
+            snap.host_metrics.dropped_packets as i64,
+            snap.host_metrics.running_containers as i64,
+            snap.host_metrics.uptime_secs as i64,
+            snap.sec_enforced_blocks as i64,
+        ],
+    )
+    .map_err(|e| format!("insert sqlite observe_metrics: {e}"))?;
+
+    if !snap.network_flows.is_empty() {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO observe_flows (
+                     epoch_secs, machine_id, hostname, src_ip, src_port, dst_ip, dst_port,
+                     proto, direction, packets, bytes, dropped_packets,
+                     pid, process_name, container_id, verdict
+                 ) VALUES (
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                     ?8, ?9, ?10, ?11, ?12,
+                     ?13, ?14, ?15, ?16
+                 )",
+            )
+            .map_err(|e| format!("prepare sqlite observe_flows insert: {e}"))?;
+        for f in snap.network_flows.iter().take(MAX_FLOWS_PER_SYNC) {
+            let flow_epoch = if f.last_seen_epoch_secs > 0 {
+                f.last_seen_epoch_secs
+            } else {
+                sample_epoch
+            };
+            stmt.execute(params![
+                flow_epoch as i64,
+                machine_id,
+                hostname,
+                f.src_ip,
+                i64::from(f.src_port),
+                f.dst_ip,
+                i64::from(f.dst_port),
+                f.proto,
+                f.direction.as_str(),
+                f.packets as i64,
+                f.bytes as i64,
+                f.dropped_packets as i64,
+                i64::from(f.pid),
+                f.process_name,
+                f.container_id,
+                f.verdict.as_str(),
+            ])
+            .map_err(|e| format!("insert sqlite observe_flows: {e}"))?;
+        }
+    }
+
+    if !snap.gpu_metrics.is_empty() {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO observe_gpu_metrics (
+                     epoch_secs, machine_id, hostname, bdf, vendor, model, driver,
+                     temp_celsius, power_watts, power_limit_watts,
+                     vram_used_mib, vram_total_mib, utilization_pct, fan_pct
+                 ) VALUES (
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                     ?8, ?9, ?10,
+                     ?11, ?12, ?13, ?14
+                 )",
+            )
+            .map_err(|e| format!("prepare sqlite observe_gpu_metrics insert: {e}"))?;
+        for g in &snap.gpu_metrics {
+            stmt.execute(params![
+                sample_epoch as i64,
+                machine_id,
+                hostname,
+                g.bdf,
+                g.vendor,
+                g.model,
+                g.driver,
+                g.temp_celsius.map(f64::from),
+                g.power_watts.map(f64::from),
+                g.power_limit_watts.map(f64::from),
+                g.vram_used_mib.map(|v| v as i64),
+                g.vram_total_mib.map(|v| v as i64),
+                g.utilization_pct.map(i64::from),
+                g.fan_pct.map(i64::from),
+            ])
+            .map_err(|e| format!("insert sqlite observe_gpu_metrics: {e}"))?;
+        }
+    }
+
+    if !snap.security_alerts.is_empty() {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO observe_security_alerts (
+                     id, epoch_secs, machine_id, hostname, rule_id, severity, action,
+                     syscall, pid, ppid, uid, comm, exe, cmdline,
+                     container_id, target_path, detail, acknowledged
+                 ) VALUES (
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                     ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                     ?15, ?16, ?17, ?18
+                 )",
+            )
+            .map_err(|e| format!("prepare sqlite observe_security_alerts insert: {e}"))?;
+        for a in &snap.security_alerts {
+            if a.id.trim().is_empty() {
+                continue;
+            }
+            let alert_epoch = if a.epoch_secs > 0 {
+                a.epoch_secs
+            } else {
+                sample_epoch
+            };
+            stmt.execute(params![
+                a.id,
+                alert_epoch as i64,
+                machine_id,
+                hostname,
+                a.rule_id,
+                a.severity.as_str(),
+                a.action.as_str(),
+                a.syscall,
+                i64::from(a.pid),
+                i64::from(a.ppid),
+                i64::from(a.uid),
+                a.comm,
+                a.exe,
+                a.cmdline,
+                a.container_id,
+                a.target_path,
+                a.detail,
+                i64::from(a.acknowledged),
+            ])
+            .map_err(|e| format!("insert sqlite observe_security_alerts: {e}"))?;
+        }
+    }
+
+    // Prune each observe table to keep bounded disk/query usage.
+    tx.execute(
+        "DELETE FROM observe_metrics WHERE seq <= (
+             SELECT seq FROM observe_metrics ORDER BY seq DESC LIMIT 1 OFFSET ?1
+         )",
+        params![retention.metrics as i64],
+    )
+    .map_err(|e| format!("prune sqlite observe_metrics: {e}"))?;
+
+    if !snap.network_flows.is_empty() {
+        tx.execute(
+            "DELETE FROM observe_flows WHERE seq <= (
+                 SELECT seq FROM observe_flows ORDER BY seq DESC LIMIT 1 OFFSET ?1
+             )",
+            params![retention.flows as i64],
+        )
+        .map_err(|e| format!("prune sqlite observe_flows: {e}"))?;
+    }
+
+    if !snap.gpu_metrics.is_empty() {
+        tx.execute(
+            "DELETE FROM observe_gpu_metrics WHERE seq <= (
+                 SELECT seq FROM observe_gpu_metrics ORDER BY seq DESC LIMIT 1 OFFSET ?1
+             )",
+            params![retention.gpus as i64],
+        )
+        .map_err(|e| format!("prune sqlite observe_gpu_metrics: {e}"))?;
+    }
+
+    if !snap.security_alerts.is_empty() {
+        tx.execute(
+            "DELETE FROM observe_security_alerts
+             WHERE id IN (
+                 SELECT id FROM observe_security_alerts
+                 ORDER BY epoch_secs DESC, id DESC
+                 LIMIT -1 OFFSET ?1
+             )",
+            params![retention.alerts as i64],
+        )
+        .map_err(|e| format!("prune sqlite observe_security_alerts: {e}"))?;
+    }
+
+    tx.commit()
+        .map_err(|e| format!("commit sqlite observe tx: {e}"))
+}
+
+fn ingest_observe_postgres(
+    client_mutex: &Mutex<PgClient>,
+    machine_id: &str,
+    hostname: &str,
+    snap: &ObserveSnapshot,
+    retention: ObserveRetention,
+) -> Result<(), String> {
+    let mut client = client_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    let metric_epoch = if snap.host_metrics.epoch_secs > 0 {
+        snap.host_metrics.epoch_secs
+    } else {
+        snap.collected_epoch_secs
+    };
+    let sample_epoch = if snap.collected_epoch_secs > 0 {
+        snap.collected_epoch_secs
+    } else {
+        metric_epoch
+    };
+
+    client.transaction(|tx| {
+        let ep_s = (metric_epoch as i64).to_string();
+        let ebpf_s = if snap.ebpf_active { "true" } else { "false" };
+        let l1_s = f64::from(snap.host_metrics.load_1m).to_string();
+        let l5_s = f64::from(snap.host_metrics.load_5m).to_string();
+        let l15_s = f64::from(snap.host_metrics.load_15m).to_string();
+        let mt_s = (snap.host_metrics.mem_total_kib as i64).to_string();
+        let mu_s = (snap.host_metrics.mem_used_kib as i64).to_string();
+        let ma_s = (snap.host_metrics.mem_available_kib as i64).to_string();
+        let rx_s = (snap.host_metrics.rx_bytes as i64).to_string();
+        let tx_s = (snap.host_metrics.tx_bytes as i64).to_string();
+        let af_s = (snap.host_metrics.active_flows as i64).to_string();
+        let dp_s = (snap.host_metrics.dropped_packets as i64).to_string();
+        let rc_s = (snap.host_metrics.running_containers as i64).to_string();
+        let up_s = (snap.host_metrics.uptime_secs as i64).to_string();
+        let sb_s = (snap.sec_enforced_blocks as i64).to_string();
+
+        tx.execute(
+            "INSERT INTO observe_metrics (
+                 epoch_secs, machine_id, hostname, ebpf_active, security_mode,
+                 load_1m, load_5m, load_15m,
+                 mem_total_kib, mem_used_kib, mem_available_kib,
+                 rx_bytes, tx_bytes, active_flows, dropped_packets,
+                 running_containers, uptime_secs, sec_enforced_blocks
+             ) VALUES (
+                 $1::bigint, $2, $3, $4::boolean, $5,
+                 $6::double precision, $7::double precision, $8::double precision,
+                 $9::bigint, $10::bigint, $11::bigint,
+                 $12::bigint, $13::bigint, $14::bigint, $15::bigint,
+                 $16::bigint, $17::bigint, $18::bigint
+             )",
+            &[
+                Some(ep_s.as_str()),
+                Some(machine_id),
+                Some(hostname),
+                Some(ebpf_s),
+                Some(snap.security_mode.as_str()),
+                Some(l1_s.as_str()),
+                Some(l5_s.as_str()),
+                Some(l15_s.as_str()),
+                Some(mt_s.as_str()),
+                Some(mu_s.as_str()),
+                Some(ma_s.as_str()),
+                Some(rx_s.as_str()),
+                Some(tx_s.as_str()),
+                Some(af_s.as_str()),
+                Some(dp_s.as_str()),
+                Some(rc_s.as_str()),
+                Some(up_s.as_str()),
+                Some(sb_s.as_str()),
+            ],
+        )?;
+
+        for f in snap.network_flows.iter().take(MAX_FLOWS_PER_SYNC) {
+            let flow_epoch = if f.last_seen_epoch_secs > 0 {
+                f.last_seen_epoch_secs
+            } else {
+                sample_epoch
+            };
+            let f_ep = (flow_epoch as i64).to_string();
+            let sp = f.src_port.to_string();
+            let dp = f.dst_port.to_string();
+            let pkts = (f.packets as i64).to_string();
+            let bytes = (f.bytes as i64).to_string();
+            let drops = (f.dropped_packets as i64).to_string();
+            let pid = f.pid.to_string();
+            tx.execute(
+                "INSERT INTO observe_flows (
+                     epoch_secs, machine_id, hostname, src_ip, src_port, dst_ip, dst_port,
+                     proto, direction, packets, bytes, dropped_packets,
+                     pid, process_name, container_id, verdict
+                 ) VALUES (
+                     $1::bigint, $2, $3, $4, $5::integer, $6, $7::integer,
+                     $8, $9, $10::bigint, $11::bigint, $12::bigint,
+                     $13::integer, $14, $15, $16
+                 )",
+                &[
+                    Some(f_ep.as_str()),
+                    Some(machine_id),
+                    Some(hostname),
+                    Some(f.src_ip.as_str()),
+                    Some(sp.as_str()),
+                    Some(f.dst_ip.as_str()),
+                    Some(dp.as_str()),
+                    Some(f.proto.as_str()),
+                    Some(f.direction.as_str()),
+                    Some(pkts.as_str()),
+                    Some(bytes.as_str()),
+                    Some(drops.as_str()),
+                    Some(pid.as_str()),
+                    Some(f.process_name.as_str()),
+                    f.container_id.as_deref(),
+                    Some(f.verdict.as_str()),
+                ],
+            )?;
+        }
+
+        let gpu_ep = (sample_epoch as i64).to_string();
+        for g in &snap.gpu_metrics {
+            let temp = g.temp_celsius.map(|v| f64::from(v).to_string());
+            let power = g.power_watts.map(|v| f64::from(v).to_string());
+            let plim = g.power_limit_watts.map(|v| f64::from(v).to_string());
+            let vused = g.vram_used_mib.map(|v| (v as i64).to_string());
+            let vtot = g.vram_total_mib.map(|v| (v as i64).to_string());
+            let util = g.utilization_pct.map(|v| v.to_string());
+            let fan = g.fan_pct.map(|v| v.to_string());
+            tx.execute(
+                "INSERT INTO observe_gpu_metrics (
+                     epoch_secs, machine_id, hostname, bdf, vendor, model, driver,
+                     temp_celsius, power_watts, power_limit_watts,
+                     vram_used_mib, vram_total_mib, utilization_pct, fan_pct
+                 ) VALUES (
+                     $1::bigint, $2, $3, $4, $5, $6, $7,
+                     $8::double precision, $9::double precision, $10::double precision,
+                     $11::bigint, $12::bigint, $13::integer, $14::integer
+                 )",
+                &[
+                    Some(gpu_ep.as_str()),
+                    Some(machine_id),
+                    Some(hostname),
+                    Some(g.bdf.as_str()),
+                    Some(g.vendor.as_str()),
+                    Some(g.model.as_str()),
+                    Some(g.driver.as_str()),
+                    temp.as_deref(),
+                    power.as_deref(),
+                    plim.as_deref(),
+                    vused.as_deref(),
+                    vtot.as_deref(),
+                    util.as_deref(),
+                    fan.as_deref(),
+                ],
+            )?;
+        }
+
+        for a in &snap.security_alerts {
+            if a.id.trim().is_empty() {
+                continue;
+            }
+            let alert_epoch = if a.epoch_secs > 0 {
+                a.epoch_secs
+            } else {
+                sample_epoch
+            };
+            let a_ep = (alert_epoch as i64).to_string();
+            let pid = a.pid.to_string();
+            let ppid = a.ppid.to_string();
+            let uid = a.uid.to_string();
+            let ack = if a.acknowledged { "true" } else { "false" };
+            tx.execute(
+                "INSERT INTO observe_security_alerts (
+                     id, epoch_secs, machine_id, hostname, rule_id, severity, action,
+                     syscall, pid, ppid, uid, comm, exe, cmdline,
+                     container_id, target_path, detail, acknowledged
+                 ) VALUES (
+                     $1, $2::bigint, $3, $4, $5, $6, $7,
+                     $8, $9::integer, $10::integer, $11::integer, $12, $13, $14,
+                     $15, $16, $17, $18::boolean
+                 )
+                 ON CONFLICT (id) DO NOTHING",
+                &[
+                    Some(a.id.as_str()),
+                    Some(a_ep.as_str()),
+                    Some(machine_id),
+                    Some(hostname),
+                    Some(a.rule_id.as_str()),
+                    Some(a.severity.as_str()),
+                    Some(a.action.as_str()),
+                    Some(a.syscall.as_str()),
+                    Some(pid.as_str()),
+                    Some(ppid.as_str()),
+                    Some(uid.as_str()),
+                    Some(a.comm.as_str()),
+                    Some(a.exe.as_str()),
+                    Some(a.cmdline.as_str()),
+                    a.container_id.as_deref(),
+                    a.target_path.as_deref(),
+                    Some(a.detail.as_str()),
+                    Some(ack),
+                ],
+            )?;
+        }
+
+        let m_lim = (retention.metrics as i64).to_string();
+        tx.execute(
+            "DELETE FROM observe_metrics WHERE seq <= (
+                 SELECT seq FROM observe_metrics ORDER BY seq DESC LIMIT 1 OFFSET $1::bigint
+             )",
+            &[Some(m_lim.as_str())],
+        )?;
+
+        if !snap.network_flows.is_empty() {
+            let f_lim = (retention.flows as i64).to_string();
+            tx.execute(
+                "DELETE FROM observe_flows WHERE seq <= (
+                     SELECT seq FROM observe_flows ORDER BY seq DESC LIMIT 1 OFFSET $1::bigint
+                 )",
+                &[Some(f_lim.as_str())],
+            )?;
+        }
+
+        if !snap.gpu_metrics.is_empty() {
+            let g_lim = (retention.gpus as i64).to_string();
+            tx.execute(
+                "DELETE FROM observe_gpu_metrics WHERE seq <= (
+                     SELECT seq FROM observe_gpu_metrics ORDER BY seq DESC LIMIT 1 OFFSET $1::bigint
+                 )",
+                &[Some(g_lim.as_str())],
+            )?;
+        }
+
+        if !snap.security_alerts.is_empty() {
+            let a_lim = (retention.alerts as i64).to_string();
+            tx.execute(
+                "DELETE FROM observe_security_alerts
+                 WHERE id IN (
+                     SELECT id FROM observe_security_alerts
+                     ORDER BY epoch_secs DESC, id DESC
+                     OFFSET $1::bigint
+                 )",
+                &[Some(a_lim.as_str())],
+            )?;
+        }
+
+        Ok(())
+    })
 }
 
 fn save_state_sqlite(
@@ -1092,5 +2744,365 @@ mod tests {
 
         drop(db);
         srv.join().unwrap();
+    }
+
+    fn make_test_alert(id: &str, epoch: u64, sev: AlertSeverity, act: SecurityAction, rule: &str) -> RuntimeSecurityAlert {
+        RuntimeSecurityAlert {
+            id: id.into(),
+            epoch_secs: epoch,
+            machine_id: String::new(),
+            hostname: String::new(),
+            rule_id: rule.into(),
+            severity: sev,
+            action: act,
+            syscall: "execve".into(),
+            pid: 4242,
+            ppid: 1,
+            uid: 0,
+            comm: "sh".into(),
+            exe: "/bin/sh".into(),
+            cmdline: "sh -c curl evil".into(),
+            container_id: Some("ctr-web-1".into()),
+            target_path: Some("/etc/shadow".into()),
+            detail: format!("rule {rule} matched"),
+            acknowledged: false,
+        }
+    }
+
+    #[test]
+    fn sqlite_observe_ingest_filters_dedupe_and_ack_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-fleet-db-observe-rt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = FleetDb::open(dir.join("fleet-state.db")).expect("open sqlite db");
+
+        let snap1 = ObserveSnapshot {
+            collected_epoch_secs: 1_700_000_100,
+            ebpf_active: true,
+            collector_mode: "ebpf-cgroup-skb+proc-net".into(),
+            security_mode: "enforce".into(),
+            host_metrics: HostMetricSample {
+                epoch_secs: 1_700_000_100,
+                load_1m: 1.25,
+                load_5m: 0.90,
+                load_15m: 0.75,
+                mem_total_kib: 16_000_000,
+                mem_used_kib: 6_000_000,
+                mem_available_kib: 10_000_000,
+                rx_bytes: 120_000,
+                tx_bytes: 80_000,
+                active_flows: 2,
+                dropped_packets: 7,
+                running_containers: 5,
+                uptime_secs: 3600,
+            },
+            network_flows: vec![
+                NetworkFlow {
+                    src_ip: "100.88.0.10".into(),
+                    src_port: 51234,
+                    dst_ip: "100.88.0.11".into(),
+                    dst_port: 6443,
+                    proto: "tcp".into(),
+                    direction: FlowDirection::Egress,
+                    packets: 40,
+                    bytes: 32_000,
+                    dropped_packets: 0,
+                    pid: 1200,
+                    process_name: "k3s-agent".into(),
+                    container_id: None,
+                    verdict: FlowVerdict::Allow,
+                    last_seen_epoch_secs: 1_700_000_100,
+                },
+                NetworkFlow {
+                    src_ip: "10.0.0.99".into(),
+                    src_port: 44444,
+                    dst_ip: "100.88.0.10".into(),
+                    dst_port: 22,
+                    proto: "udp".into(),
+                    direction: FlowDirection::Ingress,
+                    packets: 10,
+                    bytes: 1_500,
+                    dropped_packets: 7,
+                    pid: 0,
+                    process_name: "kernel".into(),
+                    container_id: Some("ctr-net".into()),
+                    verdict: FlowVerdict::Drop,
+                    last_seen_epoch_secs: 1_700_000_101,
+                },
+            ],
+            gpu_metrics: vec![GpuTelemetrySample {
+                bdf: "0000:82:00.0".into(),
+                vendor: "NVIDIA".into(),
+                model: "H100 PCIe".into(),
+                driver: "nvidia".into(),
+                temp_celsius: Some(64.5),
+                power_watts: Some(285.0),
+                power_limit_watts: Some(350.0),
+                vram_used_mib: Some(40_960),
+                vram_total_mib: Some(81_920),
+                utilization_pct: Some(88),
+                fan_pct: Some(55),
+            }],
+            security_alerts: vec![
+                make_test_alert(
+                    "alrt-1",
+                    1_700_000_100,
+                    AlertSeverity::Critical,
+                    SecurityAction::Blocked,
+                    "KIRI-SEC-001",
+                ),
+                make_test_alert(
+                    "alrt-2",
+                    1_700_000_105,
+                    AlertSeverity::High,
+                    SecurityAction::Alerted,
+                    "KIRI-SEC-002",
+                ),
+            ],
+            sec_enforced_blocks: 3,
+        };
+
+        db.ingest_observe_snapshot("km-1", "gpu-01", &snap1)
+            .expect("ingest snap1");
+
+        // Second machine snapshot.
+        let snap2 = ObserveSnapshot {
+            collected_epoch_secs: 1_700_000_200,
+            ebpf_active: false,
+            collector_mode: "proc-net".into(),
+            security_mode: "audit".into(),
+            host_metrics: HostMetricSample {
+                epoch_secs: 1_700_000_200,
+                load_1m: 0.4,
+                active_flows: 1,
+                dropped_packets: 0,
+                ..Default::default()
+            },
+            network_flows: vec![],
+            gpu_metrics: vec![],
+            security_alerts: vec![],
+            sec_enforced_blocks: 0,
+        };
+        db.ingest_observe_snapshot("km-2", "edge-02", &snap2)
+            .expect("ingest snap2");
+
+        // Metrics queries + filters.
+        let all_m = db.query_observe_metrics(None, None, 100).unwrap();
+        assert_eq!(all_m.len(), 2);
+        assert_eq!(all_m[0].machine_id, "km-1");
+        assert!(all_m[0].ebpf_active);
+        assert_eq!(all_m[0].sec_enforced_blocks, 3);
+        assert_eq!(all_m[1].machine_id, "km-2");
+
+        let only_km1 = db.query_observe_metrics(Some("km-1"), None, 100).unwrap();
+        assert_eq!(only_km1.len(), 1);
+        let since_200 = db.query_observe_metrics(None, Some(1_700_000_200), 100).unwrap();
+        assert_eq!(since_200.len(), 1);
+        assert_eq!(since_200[0].hostname, "edge-02");
+
+        // Flow queries + filters.
+        let tcp_flows = db
+            .query_observe_flows(Some("km-1"), Some("TCP"), Some("allow"), None, 100)
+            .unwrap();
+        assert_eq!(tcp_flows.len(), 1);
+        assert_eq!(tcp_flows[0].flow.dst_port, 6443);
+
+        let drop_flows = db
+            .query_observe_flows(None, None, Some("drop"), Some(1_700_000_101), 100)
+            .unwrap();
+        assert_eq!(drop_flows.len(), 1);
+        assert_eq!(drop_flows[0].flow.verdict, FlowVerdict::Drop);
+        assert_eq!(drop_flows[0].flow.container_id.as_deref(), Some("ctr-net"));
+
+        // GPU queries.
+        let gpus = db.query_observe_gpus(Some("gpu-01"), None, 100).unwrap();
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].gpu.model, "H100 PCIe");
+        assert_eq!(gpus[0].gpu.vram_used_mib, Some(40_960));
+        assert_eq!(db.latest_observe_gpus().unwrap().len(), 1);
+
+        // Latest per-machine observe status.
+        let latest_status = db.latest_machine_observe_status().unwrap();
+        assert_eq!(latest_status.len(), 2);
+        assert_eq!(latest_status[0].security_mode, "enforce");
+        assert_eq!(latest_status[1].security_mode, "audit");
+
+        // Alert queries, ack, and dedupe preservation.
+        let crit = db
+            .query_observe_alerts(Some("km-1"), Some("critical"), Some("KIRI-SEC-001"), true, 100)
+            .unwrap();
+        assert_eq!(crit.len(), 1);
+        assert!(!crit[0].acknowledged);
+
+        assert!(!db.ack_observe_alert("alrt-nonexistent").unwrap());
+        assert!(db.ack_observe_alert("alrt-1").unwrap());
+
+        // Re-ingesting the same alert ID must NOT overwrite acknowledged=true.
+        db.ingest_observe_snapshot("km-1", "gpu-01", &snap1)
+            .expect("re-ingest snap1");
+        let unacked = db.query_observe_alerts(None, None, None, true, 100).unwrap();
+        assert_eq!(unacked.len(), 1);
+        assert_eq!(unacked[0].id, "alrt-2");
+
+        let all_alerts = db.query_observe_alerts(None, None, None, false, 100).unwrap();
+        assert_eq!(all_alerts.len(), 2);
+        let alrt1 = all_alerts.iter().find(|a| a.id == "alrt-1").unwrap();
+        assert!(alrt1.acknowledged);
+
+        // Audit list_all_audit_events + count_audit_events.
+        db.append_audit(&AuditEvent {
+            epoch_secs: 100,
+            actor: "admin".into(),
+            action: "A1".into(),
+            target: "km-1".into(),
+            detail: "first".into(),
+        })
+        .unwrap();
+        db.append_audit(&AuditEvent {
+            epoch_secs: 200,
+            actor: "admin".into(),
+            action: "A2".into(),
+            target: "km-2".into(),
+            detail: "second".into(),
+        })
+        .unwrap();
+        assert_eq!(db.count_audit_events().unwrap(), 2);
+        let listed = db.list_all_audit_events(10).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].action, "A2");
+        assert_eq!(listed[1].action, "A1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_observe_pruning_and_per_sync_flow_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-fleet-db-observe-prune-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = FleetDb::open(dir.join("fleet-state.db")).expect("open sqlite db");
+
+        // 1. Per-sync flow cap: 300 flows in one snapshot -> at most 256 stored.
+        let mut many_flows = Vec::with_capacity(300);
+        for i in 0..300u16 {
+            many_flows.push(NetworkFlow {
+                src_ip: "100.88.0.10".into(),
+                src_port: 10_000 + i,
+                dst_ip: "100.88.0.20".into(),
+                dst_port: 443,
+                proto: "tcp".into(),
+                direction: FlowDirection::Egress,
+                packets: 1,
+                bytes: 64,
+                dropped_packets: 0,
+                pid: 100,
+                process_name: "app".into(),
+                container_id: None,
+                verdict: FlowVerdict::Allow,
+                last_seen_epoch_secs: 1_700_000_000 + u64::from(i),
+            });
+        }
+        let big_snap = ObserveSnapshot {
+            collected_epoch_secs: 1_700_000_500,
+            ebpf_active: true,
+            collector_mode: "ebpf".into(),
+            security_mode: "audit".into(),
+            host_metrics: HostMetricSample {
+                epoch_secs: 1_700_000_500,
+                ..Default::default()
+            },
+            network_flows: many_flows,
+            gpu_metrics: vec![],
+            security_alerts: vec![],
+            sec_enforced_blocks: 0,
+        };
+        db.ingest_observe_snapshot("km-cap", "cap-node", &big_snap)
+            .expect("ingest capped flows");
+        let stored_flows = db.query_observe_flows(Some("km-cap"), None, None, None, 1000).unwrap();
+        assert_eq!(stored_flows.len(), MAX_FLOWS_PER_SYNC);
+
+        // 2. Bounded retention pruning across all 4 tables.
+        let limits = ObserveRetention {
+            metrics: 3,
+            flows: 4,
+            gpus: 3,
+            alerts: 2,
+        };
+        for i in 1..=6u64 {
+            let snap = ObserveSnapshot {
+                collected_epoch_secs: 1_700_001_000 + i,
+                ebpf_active: true,
+                collector_mode: "ebpf".into(),
+                security_mode: "enforce".into(),
+                host_metrics: HostMetricSample {
+                    epoch_secs: 1_700_001_000 + i,
+                    ..Default::default()
+                },
+                network_flows: vec![NetworkFlow {
+                    src_ip: "100.88.0.10".into(),
+                    src_port: 20_000 + i as u16,
+                    dst_ip: "100.88.0.30".into(),
+                    dst_port: 80,
+                    proto: "tcp".into(),
+                    direction: FlowDirection::Egress,
+                    packets: i,
+                    bytes: i * 100,
+                    dropped_packets: 0,
+                    pid: 500,
+                    process_name: "curl".into(),
+                    container_id: None,
+                    verdict: FlowVerdict::Allow,
+                    last_seen_epoch_secs: 1_700_001_000 + i,
+                }],
+                gpu_metrics: vec![GpuTelemetrySample {
+                    bdf: "0000:01:00.0".into(),
+                    vendor: "AMD".into(),
+                    model: "MI300X".into(),
+                    driver: "amdgpu".into(),
+                    temp_celsius: Some(50.0 + i as f32),
+                    power_watts: Some(300.0),
+                    power_limit_watts: Some(750.0),
+                    vram_used_mib: Some(1024 * i),
+                    vram_total_mib: Some(196_608),
+                    utilization_pct: Some(50),
+                    fan_pct: None,
+                }],
+                security_alerts: vec![make_test_alert(
+                    &format!("alrt-p-{i}"),
+                    1_700_001_000 + i,
+                    AlertSeverity::High,
+                    SecurityAction::Blocked,
+                    "KIRI-SEC-009",
+                )],
+                sec_enforced_blocks: i,
+            };
+            db.ingest_observe_snapshot_with_retention("km-p", "prune-node", &snap, limits)
+                .expect("ingest with tight limits");
+        }
+
+        let metrics = db.query_observe_metrics(None, None, 100).unwrap();
+        assert_eq!(metrics.len(), 3);
+        assert_eq!(metrics[0].sample.epoch_secs, 1_700_001_004);
+        assert_eq!(metrics[2].sample.epoch_secs, 1_700_001_006);
+
+        let flows = db.query_observe_flows(None, None, None, None, 100).unwrap();
+        assert_eq!(flows.len(), 4);
+        assert_eq!(flows[0].flow.last_seen_epoch_secs, 1_700_001_006);
+
+        let gpus = db.query_observe_gpus(None, None, 100).unwrap();
+        assert_eq!(gpus.len(), 3);
+        assert_eq!(gpus[0].epoch_secs, 1_700_001_004);
+        assert_eq!(gpus[2].epoch_secs, 1_700_001_006);
+
+        let alerts = db.query_observe_alerts(None, None, None, false, 100).unwrap();
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(alerts[0].id, "alrt-p-6");
+        assert_eq!(alerts[1].id, "alrt-p-5");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

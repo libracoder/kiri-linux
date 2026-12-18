@@ -738,6 +738,115 @@ fn dispatch_admin(
         },
         ("GET", ["audit"]) => HttpResponse::json(200, &store.list_audit()),
 
+        // Observe & Runtime Security
+        ("GET", ["observe", "overview"]) => match store.observe_overview() {
+            Ok(resp) => HttpResponse::json(200, &resp),
+            Err((s, m)) => HttpResponse::error(s, m),
+        },
+        ("GET", ["observe", "metrics"]) => {
+            let params = parse_query_params(&req.query);
+            let since = match query_u64(&params, "since") {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let limit = match query_usize(&params, "limit", 500, 5_000) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            match store.observe_metrics(query_opt(&params, "machine"), since, limit) {
+                Ok(resp) => HttpResponse::json(200, &resp),
+                Err((s, m)) => HttpResponse::error(s, m),
+            }
+        }
+        ("GET", ["observe", "flows"]) => {
+            let params = parse_query_params(&req.query);
+            let since = match query_u64(&params, "since") {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let limit = match query_usize(&params, "limit", 500, 5_000) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            match store.observe_flows(
+                query_opt(&params, "machine"),
+                query_opt(&params, "proto"),
+                query_opt(&params, "verdict"),
+                query_opt(&params, "q"),
+                since,
+                limit,
+            ) {
+                Ok(resp) => HttpResponse::json(200, &resp),
+                Err((s, m)) => HttpResponse::error(s, m),
+            }
+        }
+        ("GET", ["observe", "gpus"]) => {
+            let params = parse_query_params(&req.query);
+            let since = match query_u64(&params, "since") {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let limit = match query_usize(&params, "limit", 500, 5_000) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            match store.observe_gpus(query_opt(&params, "machine"), since, limit) {
+                Ok(resp) => HttpResponse::json(200, &resp),
+                Err((s, m)) => HttpResponse::error(s, m),
+            }
+        }
+        ("GET", ["observe", "alerts"]) => {
+            let params = parse_query_params(&req.query);
+            let limit = match query_usize(&params, "limit", 200, 5_000) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let unacked = query_bool(&params, "unacked");
+            match store.observe_alerts(
+                query_opt(&params, "machine"),
+                query_opt(&params, "severity"),
+                query_opt(&params, "rule"),
+                unacked,
+                limit,
+            ) {
+                Ok(resp) => HttpResponse::json(200, &resp),
+                Err((s, m)) => HttpResponse::error(s, m),
+            }
+        }
+        ("POST", ["observe", "alerts", id, "ack"]) => match store.ack_observe_alert(id, actor) {
+            Ok(()) => HttpResponse::json(200, &serde_json::json!({ "ok": true, "id": id })),
+            Err((s, m)) => HttpResponse::error(s, m),
+        },
+        ("GET", ["observe", "audit"]) => {
+            let params = parse_query_params(&req.query);
+            let since = match query_u64(&params, "since") {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let until = match query_u64(&params, "until") {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let limit = match query_usize(&params, "limit", 200, 5_000) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            match store.search_unified_audit(
+                query_opt(&params, "q"),
+                query_opt(&params, "source"),
+                query_opt(&params, "severity"),
+                query_opt(&params, "actor"),
+                query_opt(&params, "action"),
+                query_opt(&params, "machine"),
+                since,
+                until,
+                limit,
+            ) {
+                Ok(resp) => HttpResponse::json(200, &resp),
+                Err((s, m)) => HttpResponse::error(s, m),
+            }
+        }
+
         // Tokens
         ("GET", ["tokens"]) => HttpResponse::json(200, &store.list_tokens()),
         ("POST", ["tokens"]) => {
@@ -933,6 +1042,82 @@ fn dispatch_admin(
             HttpResponse::error(404, "unknown API endpoint")
         }
     }
+}
+
+fn parse_query_params(query: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query(raw_k);
+        if !key.is_empty() {
+            out.insert(key, percent_decode_query(raw_v));
+        }
+    }
+    out
+}
+
+fn percent_decode_query(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_opt<'a>(params: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    params
+        .get(key)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn query_u64(params: &HashMap<String, String>, key: &str) -> Result<Option<u64>, HttpResponse> {
+    let Some(raw) = query_opt(params, key) else {
+        return Ok(None);
+    };
+    raw.parse::<u64>()
+        .map(Some)
+        .map_err(|_| HttpResponse::error(400, format!("invalid integer query parameter '{key}'")))
+}
+
+fn query_usize(
+    params: &HashMap<String, String>,
+    key: &str,
+    default: usize,
+    max: usize,
+) -> Result<usize, HttpResponse> {
+    let Some(raw) = query_opt(params, key) else {
+        return Ok(default);
+    };
+    let parsed = raw
+        .parse::<usize>()
+        .map_err(|_| HttpResponse::error(400, format!("invalid integer query parameter '{key}'")))?;
+    Ok(parsed.clamp(1, max))
+}
+
+fn query_bool(params: &HashMap<String, String>, key: &str) -> bool {
+    query_opt(params, key)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 fn percent_decode(input: &str) -> String {
@@ -1201,6 +1386,7 @@ mod tests {
             etcd_snapshots: Vec::new(),
             completed_etcd_action_id: None,
             etcd_action_error: None,
+            observe: None,
         }
     }
 
@@ -1252,6 +1438,13 @@ mod tests {
             ("POST", "/api/v1/clusters/prod/rollout/abort"),
             ("POST", "/api/v1/clusters/prod/rollout/retry/km-a"),
             ("GET", "/api/v1/clusters/prod/kubeconfig"),
+            ("GET", "/api/v1/observe/overview"),
+            ("GET", "/api/v1/observe/metrics"),
+            ("GET", "/api/v1/observe/flows"),
+            ("GET", "/api/v1/observe/gpus"),
+            ("GET", "/api/v1/observe/alerts"),
+            ("POST", "/api/v1/observe/alerts/alrt-1/ack"),
+            ("GET", "/api/v1/observe/audit"),
         ];
 
         for &(method, path) in endpoints {
@@ -2243,5 +2436,344 @@ dhcp = true
         handle_stream_with_extension(&mut s5, &srv.store, Some("10.0.0.5".into()), Some(&ext));
         let out5 = String::from_utf8(s5.output).unwrap();
         assert!(out5.contains("upgraded:example/ws:none:10.0.0.5"), "{out5}");
+    }
+
+    #[test]
+    fn observe_tls_e2e_ingest_endpoints_audit_and_rbac() {
+        use kiri_node_proto::observe::{
+            AlertSeverity, FlowDirection, FlowVerdict, GpuTelemetrySample, HostMetricSample,
+            NetworkFlow, ObserveAlertsResponse, ObserveFlowsResponse, ObserveGpusResponse,
+            ObserveMetricsResponse, ObserveOverviewResponse, ObserveSnapshot, RuntimeSecurityAlert,
+            SecurityAction, UnifiedAuditSearchResponse,
+        };
+
+        let srv = TestTlsServer::start("observe-e2e");
+        let (a, fp) = (srv.addr, srv.ca_fp.as_str());
+        let admin = srv.admin_token.as_str();
+
+        // 1. Create Viewer and Operator team users to verify RBAC on observe routes.
+        let (st, body) = tls_json(
+            a,
+            fp,
+            "POST",
+            "/api/v1/users",
+            Some(admin),
+            Some(&CreateUserRequest {
+                name: "obs-viewer".into(),
+                email: "viewer@kiri.local".into(),
+                role: "viewer".into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let viewer: kiri_node_proto::fleet::CreateUserResponse =
+            serde_json::from_str(&body).unwrap();
+
+        let (st, body) = tls_json(
+            a,
+            fp,
+            "POST",
+            "/api/v1/users",
+            Some(admin),
+            Some(&CreateUserRequest {
+                name: "obs-operator".into(),
+                email: "operator@kiri.local".into(),
+                role: "operator".into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let operator: kiri_node_proto::fleet::CreateUserResponse =
+            serde_json::from_str(&body).unwrap();
+
+        // 2. Create auto-approve join token and join a machine.
+        let (st, body) = tls_json(
+            a,
+            fp,
+            "POST",
+            "/api/v1/tokens",
+            Some(admin),
+            Some(&CreateTokenRequest {
+                label: "obs-join".into(),
+                labels: BTreeMap::new(),
+                ttl_secs: 600,
+                max_uses: 2,
+                auto_approve: true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let tok: CreateTokenResponse = serde_json::from_str(&body).unwrap();
+
+        let (st, body) = tls_json(
+            a,
+            fp,
+            "POST",
+            "/v1/machines/join",
+            None,
+            Some(&sample_join_req(
+                "km-obs-1",
+                "gpu-node-01",
+                "pubKeyObs1",
+                &tok.token,
+                "192.168.77.88",
+            )),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let joined: MachineJoinResponse = serde_json::from_str(&body).unwrap();
+
+        // 3. Sync machine with ObserveSnapshot containing eBPF flows, GPU metrics, and blocked critical alert.
+        let mut sync_req = sample_sync_req(
+            "km-obs-1",
+            &joined.machine_token,
+            "gpu-node-01",
+            "Kiri Linux 0.2.0",
+            0,
+            false,
+            None,
+        );
+        sync_req.observe = Some(ObserveSnapshot {
+            collected_epoch_secs: 1_750_000_100,
+            ebpf_active: true,
+            collector_mode: "ebpf-cgroup-skb+proc-net".into(),
+            security_mode: "enforce".into(),
+            host_metrics: HostMetricSample {
+                epoch_secs: 1_750_000_100,
+                load_1m: 1.5,
+                load_5m: 1.2,
+                load_15m: 0.9,
+                mem_total_kib: 64_000_000,
+                mem_used_kib: 24_000_000,
+                mem_available_kib: 40_000_000,
+                rx_bytes: 500_000,
+                tx_bytes: 250_000,
+                active_flows: 2,
+                dropped_packets: 9,
+                running_containers: 4,
+                uptime_secs: 7200,
+            },
+            network_flows: vec![
+                NetworkFlow {
+                    src_ip: "100.88.0.10".into(),
+                    src_port: 54321,
+                    dst_ip: "100.88.0.20".into(),
+                    dst_port: 6443,
+                    proto: "tcp".into(),
+                    direction: FlowDirection::Egress,
+                    packets: 100,
+                    bytes: 64_000,
+                    dropped_packets: 0,
+                    pid: 1400,
+                    process_name: "k3s-agent".into(),
+                    container_id: None,
+                    verdict: FlowVerdict::Allow,
+                    last_seen_epoch_secs: 1_750_000_100,
+                },
+                NetworkFlow {
+                    src_ip: "100.88.0.10".into(),
+                    src_port: 54322,
+                    dst_ip: "100.88.0.20".into(),
+                    dst_port: 6443,
+                    proto: "tcp".into(),
+                    direction: FlowDirection::Egress,
+                    packets: 50,
+                    bytes: 36_000,
+                    dropped_packets: 9,
+                    pid: 1400,
+                    process_name: "k3s-agent".into(),
+                    container_id: None,
+                    verdict: FlowVerdict::Drop,
+                    last_seen_epoch_secs: 1_750_000_105,
+                },
+            ],
+            gpu_metrics: vec![GpuTelemetrySample {
+                bdf: "0000:82:00.0".into(),
+                vendor: "NVIDIA".into(),
+                model: "H100 SXM5".into(),
+                driver: "nvidia".into(),
+                temp_celsius: Some(68.0),
+                power_watts: Some(420.0),
+                power_limit_watts: Some(700.0),
+                vram_used_mib: Some(49_152),
+                vram_total_mib: Some(81_920),
+                utilization_pct: Some(92),
+                fan_pct: Some(65),
+            }],
+            security_alerts: vec![RuntimeSecurityAlert {
+                id: "alrt-crit-001".into(),
+                epoch_secs: 1_750_000_102,
+                machine_id: String::new(),
+                hostname: String::new(),
+                rule_id: "KIRI-SEC-001".into(),
+                severity: AlertSeverity::Critical,
+                action: SecurityAction::Blocked,
+                syscall: "init_module".into(),
+                pid: 9999,
+                ppid: 1,
+                uid: 0,
+                comm: "insmod".into(),
+                exe: "/sbin/insmod".into(),
+                cmdline: "insmod evil.ko".into(),
+                container_id: Some("ctr-rogue".into()),
+                target_path: Some("/tmp/evil.ko".into()),
+                detail: "Blocked unsigned kernel module load".into(),
+                acknowledged: false,
+            }],
+            sec_enforced_blocks: 1,
+        });
+
+        let (st, body) = tls_json(a, fp, "POST", "/v1/machines/sync", None, Some(&sync_req)).unwrap();
+        assert_eq!(st, 200, "sync observe snapshot: {body}");
+
+        // 4. Verify all GET observe endpoints as Viewer (read-only allowed).
+        let vtok = viewer.token.as_str();
+
+        // 4a. GET /api/v1/observe/overview
+        let (st, body) = tls_get(a, fp, "/api/v1/observe/overview", Some(vtok)).unwrap();
+        assert_eq!(st, 200, "observe overview: {body}");
+        let ov: ObserveOverviewResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(ov.total_machines, 1);
+        assert_eq!(ov.ebpf_active_machines, 1);
+        assert_eq!(ov.enforcing_machines, 1);
+        assert_eq!(ov.active_flows, 2);
+        assert_eq!(ov.dropped_packets, 9);
+        assert_eq!(ov.total_gpus, 1);
+        assert!((ov.total_gpu_power_watts - 420.0).abs() < 0.01);
+        assert!((ov.avg_gpu_temp_celsius.unwrap() - 68.0).abs() < 0.01);
+        assert_eq!(ov.total_vram_used_mib, 49_152);
+        assert_eq!(ov.total_vram_total_mib, 81_920);
+        assert_eq!(ov.open_alerts, 1);
+        assert_eq!(ov.critical_alerts, 1);
+        assert_eq!(ov.total_blocked_anomalies, 1);
+        assert!(ov.total_audit_entries >= 4);
+
+        // 4b. GET /api/v1/observe/metrics
+        let (st, body) = tls_get(
+            a,
+            fp,
+            "/api/v1/observe/metrics?machine=km-obs-1&since=1750000000&limit=10",
+            Some(vtok),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "observe metrics: {body}");
+        let metrics: ObserveMetricsResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(metrics.points.len(), 1);
+        assert_eq!(metrics.points[0].hostname, "gpu-node-01");
+        assert!(metrics.points[0].ebpf_active);
+        assert_eq!(metrics.points[0].sample.mem_used_kib, 24_000_000);
+
+        // 4c. GET /api/v1/observe/flows
+        let (st, body) = tls_get(
+            a,
+            fp,
+            "/api/v1/observe/flows?machine=km-obs-1&proto=tcp&q=k3s-agent",
+            Some(vtok),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "observe flows: {body}");
+        let flows: ObserveFlowsResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(flows.flows.len(), 2);
+        assert_eq!(flows.edges.len(), 1);
+        assert_eq!(flows.edges[0].packets, 150);
+        assert_eq!(flows.edges[0].bytes, 100_000);
+        assert_eq!(flows.edges[0].dropped_packets, 9);
+        assert_eq!(flows.edges[0].verdict, FlowVerdict::Drop);
+        assert_eq!(flows.total_dropped, 9);
+
+        // 4d. GET /api/v1/observe/gpus
+        let (st, body) = tls_get(a, fp, "/api/v1/observe/gpus?machine=gpu-node-01", Some(vtok)).unwrap();
+        assert_eq!(st, 200, "observe gpus: {body}");
+        let gpus: ObserveGpusResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(gpus.gpus.len(), 1);
+        assert_eq!(gpus.history.len(), 1);
+        assert_eq!(gpus.gpus[0].gpu.model, "H100 SXM5");
+
+        // 4e. GET /api/v1/observe/alerts
+        let (st, body) = tls_get(
+            a,
+            fp,
+            "/api/v1/observe/alerts?severity=critical&rule=KIRI-SEC-001&unacked=true",
+            Some(vtok),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "observe alerts: {body}");
+        let alerts: ObserveAlertsResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(alerts.alerts.len(), 1);
+        assert_eq!(alerts.alerts[0].id, "alrt-crit-001");
+        assert_eq!(alerts.alerts[0].machine_id, "km-obs-1");
+        assert_eq!(alerts.total_open, 1);
+        assert_eq!(alerts.total_blocked, 1);
+
+        // 5. RBAC on POST /api/v1/observe/alerts/{id}/ack: Viewer -> 403, Operator -> 404 (missing) / 200 (real).
+        let (st, _) = tls_json::<serde_json::Value>(
+            a,
+            fp,
+            "POST",
+            "/api/v1/observe/alerts/alrt-crit-001/ack",
+            Some(vtok),
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 403, "viewer must be forbidden from acking alerts");
+
+        let otok = operator.token.as_str();
+        let (st, _) = tls_json::<serde_json::Value>(
+            a,
+            fp,
+            "POST",
+            "/api/v1/observe/alerts/does-not-exist/ack",
+            Some(otok),
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 404, "unknown alert ID must return 404");
+
+        let (st, body) = tls_json::<serde_json::Value>(
+            a,
+            fp,
+            "POST",
+            "/api/v1/observe/alerts/alrt-crit-001/ack",
+            Some(otok),
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 200, "operator ack alert: {body}");
+        let ack_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(ack_json["ok"], true);
+        assert_eq!(ack_json["id"], "alrt-crit-001");
+
+        // Confirm alert is now acknowledged and open count dropped to 0.
+        let (st, body) = tls_get(a, fp, "/api/v1/observe/alerts?unacked=true", Some(vtok)).unwrap();
+        assert_eq!(st, 200);
+        let unacked_after: ObserveAlertsResponse = serde_json::from_str(&body).unwrap();
+        assert!(unacked_after.alerts.is_empty());
+        assert_eq!(unacked_after.total_open, 0);
+
+        // 6. GET /api/v1/observe/audit returns BOTH Fleet control-plane and Security alert entries.
+        let (st, body) = tls_get(a, fp, "/api/v1/observe/audit?limit=50", Some(vtok)).unwrap();
+        assert_eq!(st, 200, "observe unified audit: {body}");
+        let audit: UnifiedAuditSearchResponse = serde_json::from_str(&body).unwrap();
+        assert!(audit.entries.iter().any(|e| e.source == "security" && e.id == "alrt-crit-001"));
+        assert!(
+            audit
+                .entries
+                .iter()
+                .any(|e| e.source == "fleet" && e.action == "observe.alert.ack" && e.actor == "obs-operator")
+        );
+        assert!(audit.entries.iter().any(|e| e.source == "fleet" && e.action == "JOIN"));
+
+        // Verify URL-decoded query string (`+` and `%20`) + source/severity filters on unified audit.
+        let (st, body) = tls_get(
+            a,
+            fp,
+            "/api/v1/observe/audit?source=security&severity=critical&q=unsigned+kernel%20module",
+            Some(vtok),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "filtered unified audit: {body}");
+        let filtered_audit: UnifiedAuditSearchResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(filtered_audit.total_matched, 1);
+        assert_eq!(filtered_audit.entries[0].id, "alrt-crit-001");
     }
 }

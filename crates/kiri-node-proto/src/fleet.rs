@@ -258,6 +258,8 @@ pub struct MachineSyncRequest {
     pub completed_etcd_action_id: Option<String>,
     #[serde(default)]
     pub etcd_action_error: Option<String>,
+    #[serde(default)]
+    pub observe: Option<crate::observe::ObserveSnapshot>,
 }
 
 /// Fleet-dispatched embedded etcd management command executed by a cluster control plane.

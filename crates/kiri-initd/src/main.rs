@@ -23,6 +23,7 @@ mod k3s;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod luks;
 mod netlink;
+mod observe;
 mod oci;
 mod pid1;
 mod seccomp;

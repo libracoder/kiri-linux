@@ -23,10 +23,12 @@ use std::path::{Path, PathBuf};
 const BPF_MAP_CREATE: u32 = 0;
 const BPF_MAP_LOOKUP_ELEM: u32 = 1;
 const BPF_MAP_UPDATE_ELEM: u32 = 2;
+const BPF_MAP_GET_NEXT_KEY: u32 = 4;
 const BPF_PROG_LOAD: u32 = 5;
 const BPF_PROG_ATTACH: u32 = 8;
 const BPF_PROG_DETACH: u32 = 9;
 
+const BPF_MAP_TYPE_HASH: u32 = 1;
 const BPF_MAP_TYPE_ARRAY: u32 = 2;
 pub const BPF_PROG_TYPE_CGROUP_SKB: u32 = 8;
 pub const BPF_CGROUP_INET_INGRESS: u32 = 0;
@@ -36,6 +38,15 @@ const BPF_ANY: u64 = 0;
 
 const BPF_PSEUDO_MAP_FD: u8 = 1;
 const BPF_FUNC_MAP_LOOKUP_ELEM: i32 = 1;
+const BPF_FUNC_MAP_UPDATE_ELEM: i32 = 2;
+const BPF_FUNC_SKB_LOAD_BYTES: i32 = 26;
+
+/// Direction tag stored in [`FlowKey::direction`] for ingress packets.
+pub const FLOW_DIR_INGRESS: u8 = 0;
+/// Direction tag stored in [`FlowKey::direction`] for egress packets.
+pub const FLOW_DIR_EGRESS: u8 = 1;
+/// Maximum number of concurrent 5-tuple entries in the eBPF flow hash map.
+pub const FLOW_MAP_MAX_ENTRIES: u32 = 4096;
 
 // Instruction classes, sizes, modes and operations (linux/bpf_common.h).
 const BPF_LD: u8 = 0x00;
@@ -46,13 +57,18 @@ const BPF_JMP: u8 = 0x05;
 const BPF_ALU64: u8 = 0x07;
 
 const BPF_W: u8 = 0x00;
+const BPF_H: u8 = 0x08;
+const BPF_B: u8 = 0x10;
 const BPF_DW: u8 = 0x18;
 
 const BPF_IMM: u8 = 0x00;
 const BPF_MEM: u8 = 0x60;
 
 const BPF_ADD: u8 = 0x00;
+const BPF_AND: u8 = 0x50;
+const BPF_JA: u8 = 0x00;
 const BPF_JEQ: u8 = 0x10;
+const BPF_JNE: u8 = 0x50;
 const BPF_MOV: u8 = 0xb0;
 const BPF_CALL: u8 = 0x80;
 const BPF_EXIT: u8 = 0x90;
@@ -63,9 +79,12 @@ const BPF_X: u8 = 0x08;
 const R0: u8 = 0;
 const R1: u8 = 1;
 const R2: u8 = 2;
+const R3: u8 = 3;
+const R4: u8 = 4;
 const R6: u8 = 6;
 const R7: u8 = 7;
 const R8: u8 = 8;
+const R9: u8 = 9;
 const R10: u8 = 10;
 
 /// Size of the eBPF stack frame in bytes (the kernel limit).
@@ -137,6 +156,10 @@ fn add64_imm(dst: u8, imm: i32) -> BpfInsn {
 
 fn add64_reg(dst: u8, src: u8) -> BpfInsn {
     BpfInsn::new(BPF_ALU64 | BPF_ADD | BPF_X, dst, src, 0, 0)
+}
+
+fn and64_imm(dst: u8, imm: i32) -> BpfInsn {
+    BpfInsn::new(BPF_ALU64 | BPF_AND | BPF_K, dst, 0, 0, imm)
 }
 
 fn mov64_imm(dst: u8, imm: i32) -> BpfInsn {
@@ -222,8 +245,25 @@ impl Asm {
 
     /// Emits `if reg == 0 goto label`.
     fn jump_if_zero(&mut self, reg: u8, label: &'static str) {
+        self.jump_if_eq(reg, 0, label);
+    }
+
+    /// Emits `if reg == imm goto label`.
+    fn jump_if_eq(&mut self, reg: u8, imm: i32, label: &'static str) {
         self.fixups.push((self.insns.len(), label));
-        self.emit(BpfInsn::new(BPF_JMP | BPF_JEQ | BPF_K, reg, 0, 0, 0));
+        self.emit(BpfInsn::new(BPF_JMP | BPF_JEQ | BPF_K, reg, 0, 0, imm));
+    }
+
+    /// Emits `if reg != imm goto label`.
+    fn jump_if_ne(&mut self, reg: u8, imm: i32, label: &'static str) {
+        self.fixups.push((self.insns.len(), label));
+        self.emit(BpfInsn::new(BPF_JMP | BPF_JNE | BPF_K, reg, 0, 0, imm));
+    }
+
+    /// Emits an unconditional forward jump `goto label`.
+    fn jump_always(&mut self, label: &'static str) {
+        self.fixups.push((self.insns.len(), label));
+        self.emit(BpfInsn::new(BPF_JMP | BPF_JA, 0, 0, 0, 0));
     }
 
     /// Emits `r0 = map[slot]` followed by the mandatory null check that jumps to `on_null`.
@@ -295,6 +335,159 @@ pub fn build_cgroup_skb_prog(map_fd: i32, direction: Direction, allow_direction:
         asm.emit(mov64_imm(R0, 0)); // DROP
         asm.emit(exit());
     }
+
+    asm.finish()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Zero-instrumentation L4 cgroup flow tracker (observation-only, always returns 1 / ALLOW)
+// ---------------------------------------------------------------------------------------------
+
+/// 5-tuple + direction key shared between the eBPF flow hash map and userspace.
+///
+/// `src_ip`, `dst_ip`, `src_port`, and `dst_port` store raw packet header bytes in network byte
+/// order. Use [`FlowKey::src_ipv4`], [`FlowKey::dst_ipv4`], [`FlowKey::src_port_host`], and
+/// [`FlowKey::dst_port_host`] to read them in host form.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FlowKey {
+    pub src_ip: u32,
+    pub dst_ip: u32,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub proto: u8,
+    pub direction: u8,
+    pub _pad: u16,
+}
+
+impl FlowKey {
+    pub fn src_ipv4(self) -> std::net::Ipv4Addr {
+        std::net::Ipv4Addr::from(self.src_ip.to_ne_bytes())
+    }
+
+    pub fn dst_ipv4(self) -> std::net::Ipv4Addr {
+        std::net::Ipv4Addr::from(self.dst_ip.to_ne_bytes())
+    }
+
+    pub fn src_port_host(self) -> u16 {
+        u16::from_be(self.src_port)
+    }
+
+    pub fn dst_port_host(self) -> u16 {
+        u16::from_be(self.dst_port)
+    }
+}
+
+/// Per-flow packet and byte counters stored in the `BPF_MAP_TYPE_HASH` flow map.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlowValue {
+    pub packets: u64,
+    pub bytes: u64,
+    pub dropped: u64,
+}
+
+/// Builds a verifier-safe `BPF_PROG_TYPE_CGROUP_SKB` flow observation program for `direction`.
+///
+/// The program reads the 20-byte IPv4 header via `bpf_skb_load_bytes` (helper 26) starting at
+/// offset 0 (L3 header in `cgroup_skb`), optionally loads the 4-byte TCP/UDP port pair at offset
+/// 20 when `ihl == 5`, builds a zero-padded [`FlowKey`] on the stack, updates or inserts the
+/// corresponding [`FlowValue`] in `flow_map_fd`, and unconditionally returns `1` (ALLOW).
+///
+/// Stack frame layout (64 bytes total, well within the 512-byte kernel limit):
+/// - `[r10 - 64 .. r10 - 44)`: 20-byte IPv4 header buffer (`ver_ihl` at -64, `proto` at -55,
+///   `src_ip` at -52, `dst_ip` at -48)
+/// - `[r10 - 44 .. r10 - 40)`: 4-byte L4 ports buffer (`src_port` at -44, `dst_port` at -42)
+/// - `[r10 - 40 .. r10 - 16)`: 24-byte initial [`FlowValue`] for map insertion
+/// - `[r10 - 16 .. r10)`: 16-byte [`FlowKey`]
+pub fn build_cgroup_flow_tracker_prog(flow_map_fd: i32, direction: u8) -> Vec<BpfInsn> {
+    let mut asm = Asm::default();
+
+    // Save skb context in r6 and skb->len (u32 at offset 0 of struct __sk_buff) in r7.
+    asm.emit(mov64_reg(R6, R1));
+    asm.emit(ldx(BPF_W, R7, R6, 0));
+
+    // Read 20-byte IPv4 header: bpf_skb_load_bytes(skb, 0, r10 - 64, 20).
+    asm.emit(mov64_reg(R1, R6));
+    asm.emit(mov64_imm(R2, 0));
+    asm.emit(mov64_reg(R3, R10));
+    asm.emit(add64_imm(R3, -64));
+    asm.emit(mov64_imm(R4, 20));
+    asm.emit(call(BPF_FUNC_SKB_LOAD_BYTES));
+    asm.jump_if_ne(R0, 0, "allow");
+
+    // Verify IPv4 version nibble: (ver_ihl & 0xf0) == 0x40.
+    asm.emit(ldx(BPF_B, R8, R10, -64));
+    asm.emit(mov64_reg(R9, R8));
+    asm.emit(and64_imm(R8, 0xf0));
+    asm.jump_if_ne(R8, 0x40, "allow");
+
+    // Zero-initialize the 16-byte FlowKey at [r10 - 16 .. r10) so padding and ports start at 0.
+    asm.emit(st_imm(BPF_DW, R10, -16, 0));
+    asm.emit(st_imm(BPF_DW, R10, -8, 0));
+
+    // Populate src_ip (-16), dst_ip (-12), proto (-4), and direction (-3).
+    asm.emit(ldx(BPF_W, R1, R10, -52));
+    asm.emit(stx(BPF_W, R10, R1, -16));
+    asm.emit(ldx(BPF_W, R1, R10, -48));
+    asm.emit(stx(BPF_W, R10, R1, -12));
+    asm.emit(ldx(BPF_B, R8, R10, -55));
+    asm.emit(stx(BPF_B, R10, R8, -4));
+    asm.emit(st_imm(BPF_B, R10, -3, i32::from(direction)));
+
+    // Load TCP (6) or UDP (17) ports when standard 20-byte IPv4 header (ihl == 5).
+    asm.emit(and64_imm(R9, 0x0f));
+    asm.jump_if_ne(R9, 5, "lookup");
+    asm.jump_if_eq(R8, 6, "load_ports");
+    asm.jump_if_ne(R8, 17, "lookup");
+
+    asm.label("load_ports");
+    asm.emit(mov64_reg(R1, R6));
+    asm.emit(mov64_imm(R2, 20));
+    asm.emit(mov64_reg(R3, R10));
+    asm.emit(add64_imm(R3, -44));
+    asm.emit(mov64_imm(R4, 4));
+    asm.emit(call(BPF_FUNC_SKB_LOAD_BYTES));
+    asm.jump_if_ne(R0, 0, "lookup");
+    asm.emit(ldx(BPF_H, R1, R10, -44));
+    asm.emit(stx(BPF_H, R10, R1, -8));
+    asm.emit(ldx(BPF_H, R1, R10, -42));
+    asm.emit(stx(BPF_H, R10, R1, -6));
+
+    // Look up FlowKey in flow_map_fd.
+    asm.label("lookup");
+    asm.emit_map_fd(R1, flow_map_fd);
+    asm.emit(mov64_reg(R2, R10));
+    asm.emit(add64_imm(R2, -16));
+    asm.emit(call(BPF_FUNC_MAP_LOOKUP_ELEM));
+    asm.jump_if_zero(R0, "insert");
+
+    // Existing entry: increment packets (+1) and bytes (+skb->len) in place.
+    asm.emit(ldx(BPF_DW, R8, R0, 0));
+    asm.emit(add64_imm(R8, 1));
+    asm.emit(stx(BPF_DW, R0, R8, 0));
+    asm.emit(ldx(BPF_DW, R8, R0, 8));
+    asm.emit(add64_reg(R8, R7));
+    asm.emit(stx(BPF_DW, R0, R8, 8));
+    asm.jump_always("allow");
+
+    // Missing entry: initialize FlowValue { packets: 1, bytes: skb->len, dropped: 0 } and insert.
+    asm.label("insert");
+    asm.emit(st_imm(BPF_DW, R10, -40, 1));
+    asm.emit(stx(BPF_DW, R10, R7, -32));
+    asm.emit(st_imm(BPF_DW, R10, -24, 0));
+    asm.emit_map_fd(R1, flow_map_fd);
+    asm.emit(mov64_reg(R2, R10));
+    asm.emit(add64_imm(R2, -16));
+    asm.emit(mov64_reg(R3, R10));
+    asm.emit(add64_imm(R3, -40));
+    asm.emit(mov64_imm(R4, BPF_ANY as i32));
+    asm.emit(call(BPF_FUNC_MAP_UPDATE_ELEM));
+
+    // Observation-only: always allow packet.
+    asm.label("allow");
+    asm.emit(mov64_imm(R0, 1));
+    asm.emit(exit());
 
     asm.finish()
 }
@@ -456,6 +649,45 @@ mod sys {
         };
         let fd = bpf(BPF_MAP_CREATE, &mut attr).map_err(|e| format!("BPF_MAP_CREATE failed: {e}"))?;
         i32::try_from(fd).map_err(|_| "BPF_MAP_CREATE returned an invalid fd".to_string())
+    }
+
+    pub fn create_flow_map() -> Result<i32, String> {
+        let mut name = [0u8; 16];
+        name[..b"kiri_flow_map".len()].copy_from_slice(b"kiri_flow_map");
+        let mut attr = MapCreateAttr {
+            map_type: BPF_MAP_TYPE_HASH,
+            key_size: std::mem::size_of::<FlowKey>() as u32,
+            value_size: std::mem::size_of::<FlowValue>() as u32,
+            max_entries: FLOW_MAP_MAX_ENTRIES,
+            map_name: name,
+            ..Default::default()
+        };
+        let fd = bpf(BPF_MAP_CREATE, &mut attr).map_err(|e| format!("BPF_MAP_CREATE(flow_map) failed: {e}"))?;
+        i32::try_from(fd).map_err(|_| "BPF_MAP_CREATE(flow_map) returned an invalid fd".to_string())
+    }
+
+    pub fn flow_map_get_next_key(map_fd: i32, prev: Option<&FlowKey>) -> Option<FlowKey> {
+        let mut next = FlowKey::default();
+        let mut attr = MapElemAttr {
+            map_fd: map_fd as u32,
+            key: prev.map_or(0, |k| k as *const FlowKey as u64),
+            value: &mut next as *mut FlowKey as u64,
+            flags: 0,
+            ..Default::default()
+        };
+        bpf(BPF_MAP_GET_NEXT_KEY, &mut attr).ok().map(|_| next)
+    }
+
+    pub fn flow_map_lookup(map_fd: i32, key: &FlowKey) -> Option<FlowValue> {
+        let mut value = FlowValue::default();
+        let mut attr = MapElemAttr {
+            map_fd: map_fd as u32,
+            key: key as *const FlowKey as u64,
+            value: &mut value as *mut FlowValue as u64,
+            flags: 0,
+            ..Default::default()
+        };
+        bpf(BPF_MAP_LOOKUP_ELEM, &mut attr).ok().map(|_| value)
     }
 
     pub fn load_program(insns: &[BpfInsn], expected_attach_type: u32) -> Result<i32, String> {
@@ -658,6 +890,133 @@ impl CgroupEbpfGuard {
 
     pub fn read_stats(&self) -> ContainerNetStats {
         ContainerNetStats::default()
+    }
+
+    pub fn detach(&mut self) {}
+
+    pub fn cgroup_dir(&self) -> &Path {
+        &self.cgroup_dir
+    }
+}
+
+/// Host-wide eBPF `cgroup_skb` flow collector attached to `/sys/fs/cgroup` with `BPF_F_ALLOW_MULTI`.
+///
+/// Tracks IPv4 TCP/UDP/ICMP 5-tuples into a `BPF_MAP_TYPE_HASH` map without dropping or modifying
+/// traffic. Dropping the collector detaches both programs and closes all file descriptors.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct CgroupFlowCollector {
+    map_fd: i32,
+    ingress_prog_fd: i32,
+    egress_prog_fd: i32,
+    cgroup_fd: i32,
+    cgroup_dir: PathBuf,
+    ingress_attached: bool,
+    egress_attached: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl CgroupFlowCollector {
+    /// Attaches ingress and egress flow tracking programs to `/sys/fs/cgroup`.
+    pub fn attach_root() -> Result<Self, String> {
+        Self::attach(Path::new("/sys/fs/cgroup"))
+    }
+
+    /// Creates the flow hash map, loads ingress + egress programs, and attaches them to `cgroup_dir`.
+    pub fn attach(cgroup_dir: &Path) -> Result<Self, String> {
+        let mut collector = Self {
+            map_fd: -1,
+            ingress_prog_fd: -1,
+            egress_prog_fd: -1,
+            cgroup_fd: -1,
+            cgroup_dir: cgroup_dir.to_path_buf(),
+            ingress_attached: false,
+            egress_attached: false,
+        };
+        // Any early return drops `collector`, detaching attached programs and closing open fds.
+        collector.map_fd = sys::create_flow_map()?;
+        let ingress_insns = build_cgroup_flow_tracker_prog(collector.map_fd, FLOW_DIR_INGRESS);
+        let egress_insns = build_cgroup_flow_tracker_prog(collector.map_fd, FLOW_DIR_EGRESS);
+        collector.ingress_prog_fd = sys::load_program(&ingress_insns, BPF_CGROUP_INET_INGRESS)?;
+        collector.egress_prog_fd = sys::load_program(&egress_insns, BPF_CGROUP_INET_EGRESS)?;
+        collector.cgroup_fd = sys::open_cgroup(cgroup_dir)?;
+        sys::attach(collector.cgroup_fd, collector.ingress_prog_fd, BPF_CGROUP_INET_INGRESS)?;
+        collector.ingress_attached = true;
+        sys::attach(collector.cgroup_fd, collector.egress_prog_fd, BPF_CGROUP_INET_EGRESS)?;
+        collector.egress_attached = true;
+        Ok(collector)
+    }
+
+    /// Snapshots all active entries in the eBPF flow hash map using `BPF_MAP_GET_NEXT_KEY` +
+    /// `BPF_MAP_LOOKUP_ELEM`.
+    pub fn snapshot_flows(&self) -> Vec<(FlowKey, FlowValue)> {
+        if self.map_fd < 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut prev: Option<FlowKey> = None;
+        for _ in 0..FLOW_MAP_MAX_ENTRIES {
+            let Some(next) = sys::flow_map_get_next_key(self.map_fd, prev.as_ref()) else {
+                break;
+            };
+            if let Some(val) = sys::flow_map_lookup(self.map_fd, &next) {
+                out.push((next, val));
+            }
+            prev = Some(next);
+        }
+        out
+    }
+
+    /// Detaches both programs and closes every descriptor.
+    pub fn detach(&mut self) {
+        if self.ingress_attached {
+            let _ = sys::detach(self.cgroup_fd, self.ingress_prog_fd, BPF_CGROUP_INET_INGRESS);
+            self.ingress_attached = false;
+        }
+        if self.egress_attached {
+            let _ = sys::detach(self.cgroup_fd, self.egress_prog_fd, BPF_CGROUP_INET_EGRESS);
+            self.egress_attached = false;
+        }
+        for fd in [&mut self.ingress_prog_fd, &mut self.egress_prog_fd, &mut self.cgroup_fd, &mut self.map_fd] {
+            sys::close_fd(*fd);
+            *fd = -1;
+        }
+    }
+
+    pub fn cgroup_dir(&self) -> &Path {
+        &self.cgroup_dir
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CgroupFlowCollector {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+/// Non-Linux stand-in: eBPF flow collection is unavailable so callers fall back to `/proc/net`.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+pub struct CgroupFlowCollector {
+    cgroup_dir: PathBuf,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl CgroupFlowCollector {
+    pub fn attach_root() -> Result<Self, String> {
+        Self::attach(Path::new("/sys/fs/cgroup"))
+    }
+
+    pub fn attach(cgroup_dir: &Path) -> Result<Self, String> {
+        Err(format!(
+            "cgroup eBPF flow collector for {} requires Linux",
+            cgroup_dir.display()
+        ))
+    }
+
+    pub fn snapshot_flows(&self) -> Vec<(FlowKey, FlowValue)> {
+        Vec::new()
     }
 
     pub fn detach(&mut self) {}
@@ -1283,5 +1642,440 @@ mod tests {
         let policy = ContainerNetworkPolicy::default();
         // Fails without CAP_BPF (EPERM) or at the cgroup open; either way it must not panic or leak.
         assert!(CgroupEbpfGuard::attach(Path::new("/nonexistent/kiri-cgroup"), &policy).is_err());
+        assert!(CgroupFlowCollector::attach(Path::new("/nonexistent/kiri-cgroup")).is_err());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Flow tracker bytecode & interpreter tests
+    // -----------------------------------------------------------------------------------------
+
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+
+    struct SimFlowMap {
+        fd: i32,
+        entries: HashMap<FlowKey, FlowValue>,
+    }
+
+    impl SimFlowMap {
+        fn new(fd: i32) -> Self {
+            Self {
+                fd,
+                entries: HashMap::new(),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FlowReg {
+        Uninit,
+        Scalar(u64),
+        Ctx,
+        Stack(i64),
+        MapFd(i32),
+        MapValue(FlowKey),
+    }
+
+    fn decode_flow_key(bytes: &[u8]) -> FlowKey {
+        assert_eq!(bytes.len(), 16);
+        FlowKey {
+            src_ip: u32::from_ne_bytes(bytes[0..4].try_into().unwrap()),
+            dst_ip: u32::from_ne_bytes(bytes[4..8].try_into().unwrap()),
+            src_port: u16::from_ne_bytes(bytes[8..10].try_into().unwrap()),
+            dst_port: u16::from_ne_bytes(bytes[10..12].try_into().unwrap()),
+            proto: bytes[12],
+            direction: bytes[13],
+            _pad: u16::from_ne_bytes(bytes[14..16].try_into().unwrap()),
+        }
+    }
+
+    fn decode_flow_value(bytes: &[u8]) -> FlowValue {
+        assert_eq!(bytes.len(), 24);
+        FlowValue {
+            packets: u64::from_ne_bytes(bytes[0..8].try_into().unwrap()),
+            bytes: u64::from_ne_bytes(bytes[8..16].try_into().unwrap()),
+            dropped: u64::from_ne_bytes(bytes[16..24].try_into().unwrap()),
+        }
+    }
+
+    fn run_flow_prog(prog: &[BpfInsn], packet: &[u8], skb_len: u32, map: &mut SimFlowMap) -> Result<u64, String> {
+        let mut regs = [FlowReg::Uninit; 11];
+        regs[1] = FlowReg::Ctx;
+        regs[10] = FlowReg::Stack(STACK_LEN as i64);
+        let mut stack: [Option<u8>; STACK_LEN] = [None; STACK_LEN];
+        let mut ctx = [0u8; CTX_LEN];
+        ctx[..4].copy_from_slice(&skb_len.to_le_bytes());
+
+        let mut pc = 0usize;
+        for _ in 0..4096 {
+            let insn = *prog.get(pc).ok_or_else(|| format!("pc {pc} out of range"))?;
+            let dst = insn.dst() as usize;
+            let src = insn.src() as usize;
+            if dst > 10 || src > 10 {
+                return Err(format!("pc {pc}: invalid register"));
+            }
+            let mut next = pc + 1;
+            match insn.code {
+                c if c == BPF_LD | BPF_DW | BPF_IMM => {
+                    if insn.src() != BPF_PSEUDO_MAP_FD || insn.imm != map.fd {
+                        return Err(format!("pc {pc}: invalid map fd load"));
+                    }
+                    regs[dst] = FlowReg::MapFd(insn.imm);
+                    next = pc + 2;
+                }
+                c if c == BPF_ALU64 | BPF_MOV | BPF_X => {
+                    let val = match regs[src] {
+                        FlowReg::Uninit => return Err(format!("pc {pc}: read uninit r{src}")),
+                        v => v,
+                    };
+                    regs[dst] = val;
+                }
+                c if c == BPF_ALU64 | BPF_MOV | BPF_K => {
+                    regs[dst] = FlowReg::Scalar(insn.imm as i64 as u64);
+                }
+                c if c == BPF_ALU64 | BPF_ADD | BPF_K => {
+                    regs[dst] = match regs[dst] {
+                        FlowReg::Scalar(v) => FlowReg::Scalar((v as i64).wrapping_add(insn.imm as i64) as u64),
+                        FlowReg::Stack(addr) => FlowReg::Stack(addr + insn.imm as i64),
+                        _ => return Err(format!("pc {pc}: invalid add imm")),
+                    };
+                }
+                c if c == BPF_ALU64 | BPF_ADD | BPF_X => {
+                    let rhs = match regs[src] {
+                        FlowReg::Scalar(v) => v,
+                        _ => return Err(format!("pc {pc}: invalid add rhs")),
+                    };
+                    regs[dst] = match regs[dst] {
+                        FlowReg::Scalar(v) => FlowReg::Scalar(v.wrapping_add(rhs)),
+                        _ => return Err(format!("pc {pc}: invalid add lhs")),
+                    };
+                }
+                c if c == BPF_ALU64 | BPF_AND | BPF_K => {
+                    regs[dst] = match regs[dst] {
+                        FlowReg::Scalar(v) => FlowReg::Scalar(v & (insn.imm as i64 as u64)),
+                        _ => return Err(format!("pc {pc}: invalid and imm")),
+                    };
+                }
+                c if (c & 0x07) == BPF_LDX && (c & 0xe0) == BPF_MEM => {
+                    let size = match c & 0x18 {
+                        BPF_B => 1,
+                        BPF_H => 2,
+                        BPF_W => 4,
+                        BPF_DW => 8,
+                        _ => unreachable!(),
+                    };
+                    let bytes: Vec<u8> = match regs[src] {
+                        FlowReg::Ctx => {
+                            let start = insn.off as usize;
+                            if insn.off < 0 || start + size > CTX_LEN {
+                                return Err(format!("pc {pc}: ctx load out of bounds"));
+                            }
+                            ctx[start..start + size].to_vec()
+                        }
+                        FlowReg::Stack(addr) => read_stack(&stack, addr + insn.off as i64, size, pc)?,
+                        FlowReg::MapValue(key) => {
+                            let val = map.entries.get(&key).ok_or_else(|| format!("pc {pc}: missing map value"))?;
+                            let mut raw = [0u8; 24];
+                            raw[0..8].copy_from_slice(&val.packets.to_ne_bytes());
+                            raw[8..16].copy_from_slice(&val.bytes.to_ne_bytes());
+                            raw[16..24].copy_from_slice(&val.dropped.to_ne_bytes());
+                            let start = insn.off as usize;
+                            if insn.off < 0 || start + size > 24 {
+                                return Err(format!("pc {pc}: map value load out of bounds"));
+                            }
+                            raw[start..start + size].to_vec()
+                        }
+                        _ => return Err(format!("pc {pc}: load through non-pointer")),
+                    };
+                    let mut buf = [0u8; 8];
+                    buf[..size].copy_from_slice(&bytes);
+                    regs[dst] = FlowReg::Scalar(u64::from_le_bytes(buf));
+                }
+                c if ((c & 0x07) == BPF_STX || (c & 0x07) == BPF_ST) && (c & 0xe0) == BPF_MEM => {
+                    let size = match c & 0x18 {
+                        BPF_B => 1,
+                        BPF_H => 2,
+                        BPF_W => 4,
+                        BPF_DW => 8,
+                        _ => unreachable!(),
+                    };
+                    let val = if (c & 0x07) == BPF_STX {
+                        match regs[src] {
+                            FlowReg::Scalar(v) => v,
+                            _ => return Err(format!("pc {pc}: store non-scalar")),
+                        }
+                    } else {
+                        insn.imm as i64 as u64
+                    };
+                    let bytes = val.to_le_bytes();
+                    match regs[dst] {
+                        FlowReg::Stack(addr) => {
+                            let start = addr + insn.off as i64;
+                            if start < 0 || start as usize + size > STACK_LEN {
+                                return Err(format!("pc {pc}: stack store out of bounds"));
+                            }
+                            for (i, slot) in stack[start as usize..start as usize + size].iter_mut().enumerate() {
+                                *slot = Some(bytes[i]);
+                            }
+                        }
+                        FlowReg::MapValue(key) => {
+                            let entry = map.entries.get_mut(&key).ok_or_else(|| format!("pc {pc}: missing map entry"))?;
+                            let mut raw = [0u8; 24];
+                            raw[0..8].copy_from_slice(&entry.packets.to_ne_bytes());
+                            raw[8..16].copy_from_slice(&entry.bytes.to_ne_bytes());
+                            raw[16..24].copy_from_slice(&entry.dropped.to_ne_bytes());
+                            let start = insn.off as usize;
+                            if insn.off < 0 || start + size > 24 {
+                                return Err(format!("pc {pc}: map store out of bounds"));
+                            }
+                            raw[start..start + size].copy_from_slice(&bytes[..size]);
+                            *entry = decode_flow_value(&raw);
+                        }
+                        _ => return Err(format!("pc {pc}: store through invalid pointer")),
+                    }
+                }
+                c if c == BPF_JMP | BPF_JA => {
+                    if insn.off < 0 {
+                        return Err(format!("pc {pc}: backward jump"));
+                    }
+                    next = pc + 1 + insn.off as usize;
+                }
+                c if c == BPF_JMP | BPF_JEQ | BPF_K || c == BPF_JMP | BPF_JNE | BPF_K => {
+                    if insn.off < 0 {
+                        return Err(format!("pc {pc}: backward jump"));
+                    }
+                    let want_eq = c == BPF_JMP | BPF_JEQ | BPF_K;
+                    let is_eq = match regs[dst] {
+                        FlowReg::Scalar(v) => v == insn.imm as i64 as u64,
+                        FlowReg::MapValue(_) => false,
+                        FlowReg::Uninit => return Err(format!("pc {pc}: compare uninit r{dst}")),
+                        _ => false,
+                    };
+                    if is_eq == want_eq {
+                        next = pc + 1 + insn.off as usize;
+                    }
+                }
+                c if c == BPF_JMP | BPF_CALL => {
+                    match insn.imm {
+                        BPF_FUNC_SKB_LOAD_BYTES => {
+                            if !matches!(regs[1], FlowReg::Ctx) {
+                                return Err(format!("pc {pc}: skb_load_bytes r1 must be ctx"));
+                            }
+                            let off = match regs[2] {
+                                FlowReg::Scalar(v) => v as usize,
+                                _ => return Err(format!("pc {pc}: skb_load_bytes r2 must be scalar")),
+                            };
+                            let dst_stack = match regs[3] {
+                                FlowReg::Stack(addr) => addr,
+                                _ => return Err(format!("pc {pc}: skb_load_bytes r3 must be stack")),
+                            };
+                            let len = match regs[4] {
+                                FlowReg::Scalar(v) => v as usize,
+                                _ => return Err(format!("pc {pc}: skb_load_bytes r4 must be scalar")),
+                            };
+                            if dst_stack < 0 || dst_stack as usize + len > STACK_LEN {
+                                return Err(format!("pc {pc}: skb_load_bytes stack out of bounds"));
+                            }
+                            if off + len <= packet.len() {
+                                for (i, b) in packet[off..off + len].iter().enumerate() {
+                                    stack[dst_stack as usize + i] = Some(*b);
+                                }
+                                regs[0] = FlowReg::Scalar(0);
+                            } else {
+                                regs[0] = FlowReg::Scalar((-14i64) as u64); // -EFAULT
+                            }
+                        }
+                        BPF_FUNC_MAP_LOOKUP_ELEM => {
+                            if regs[1] != FlowReg::MapFd(map.fd) {
+                                return Err(format!("pc {pc}: lookup on unknown map"));
+                            }
+                            let key_addr = match regs[2] {
+                                FlowReg::Stack(addr) => addr,
+                                _ => return Err(format!("pc {pc}: lookup r2 must be stack")),
+                            };
+                            let key_bytes = read_stack(&stack, key_addr, 16, pc)?;
+                            let key = decode_flow_key(&key_bytes);
+                            regs[0] = if map.entries.contains_key(&key) {
+                                FlowReg::MapValue(key)
+                            } else {
+                                FlowReg::Scalar(0)
+                            };
+                        }
+                        BPF_FUNC_MAP_UPDATE_ELEM => {
+                            if regs[1] != FlowReg::MapFd(map.fd) {
+                                return Err(format!("pc {pc}: update on unknown map"));
+                            }
+                            let key_addr = match regs[2] {
+                                FlowReg::Stack(addr) => addr,
+                                _ => return Err(format!("pc {pc}: update r2 must be stack")),
+                            };
+                            let val_addr = match regs[3] {
+                                FlowReg::Stack(addr) => addr,
+                                _ => return Err(format!("pc {pc}: update r3 must be stack")),
+                            };
+                            let key = decode_flow_key(&read_stack(&stack, key_addr, 16, pc)?);
+                            let val = decode_flow_value(&read_stack(&stack, val_addr, 24, pc)?);
+                            map.entries.insert(key, val);
+                            regs[0] = FlowReg::Scalar(0);
+                        }
+                        other => return Err(format!("pc {pc}: unsupported helper {other}")),
+                    }
+                    for r in regs.iter_mut().take(6).skip(1) {
+                        *r = FlowReg::Uninit;
+                    }
+                }
+                c if c == BPF_JMP | BPF_EXIT => {
+                    return match regs[0] {
+                        FlowReg::Scalar(v) => Ok(v),
+                        _ => Err(format!("pc {pc}: r0 is not scalar at exit")),
+                    };
+                }
+                other => return Err(format!("pc {pc}: unsupported opcode {other:#04x}")),
+            }
+            pc = next;
+        }
+        Err("step limit exceeded".to_string())
+    }
+
+    fn make_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, src_port: u16, dst_port: u16) -> Vec<u8> {
+        let mut pkt = vec![0u8; 24];
+        pkt[0] = 0x45; // IPv4, IHL = 5 (20 bytes)
+        pkt[9] = proto;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        pkt
+    }
+
+    #[test]
+    fn flow_abi_structs_have_exact_kernel_layout() {
+        assert_eq!(std::mem::size_of::<FlowKey>(), 16);
+        assert_eq!(std::mem::offset_of!(FlowKey, src_ip), 0);
+        assert_eq!(std::mem::offset_of!(FlowKey, dst_ip), 4);
+        assert_eq!(std::mem::offset_of!(FlowKey, src_port), 8);
+        assert_eq!(std::mem::offset_of!(FlowKey, dst_port), 10);
+        assert_eq!(std::mem::offset_of!(FlowKey, proto), 12);
+        assert_eq!(std::mem::offset_of!(FlowKey, direction), 13);
+        assert_eq!(std::mem::offset_of!(FlowKey, _pad), 14);
+
+        assert_eq!(std::mem::size_of::<FlowValue>(), 24);
+        assert_eq!(std::mem::offset_of!(FlowValue, packets), 0);
+        assert_eq!(std::mem::offset_of!(FlowValue, bytes), 8);
+        assert_eq!(std::mem::offset_of!(FlowValue, dropped), 16);
+    }
+
+    #[test]
+    fn flow_tracker_prog_passes_structural_and_helper_checks() {
+        for dir in [FLOW_DIR_INGRESS, FLOW_DIR_EGRESS] {
+            let prog = build_cgroup_flow_tracker_prog(77, dir);
+            static_check(&prog).unwrap_or_else(|e| panic!("dir={dir}: {e}"));
+
+            // Check stack offsets stay inside [-512, 0) and helper IDs are only expected helpers.
+            let mut helpers = Vec::new();
+            for insn in &prog {
+                let class = insn.code & 0x07;
+                if (class == BPF_LDX || class == BPF_STX || class == BPF_ST)
+                    && ((class == BPF_LDX && insn.src() == R10) || (class != BPF_LDX && insn.dst() == R10))
+                {
+                    assert!(
+                        insn.off < 0 && insn.off >= -STACK_BYTES,
+                        "stack offset {} out of bounds",
+                        insn.off
+                    );
+                }
+                if insn.code == BPF_JMP | BPF_CALL {
+                    helpers.push(insn.imm);
+                }
+            }
+            assert_eq!(
+                helpers,
+                vec![
+                    BPF_FUNC_SKB_LOAD_BYTES,
+                    BPF_FUNC_SKB_LOAD_BYTES,
+                    BPF_FUNC_MAP_LOOKUP_ELEM,
+                    BPF_FUNC_MAP_UPDATE_ELEM,
+                ]
+            );
+            // Final two instructions must return 1 (ALLOW).
+            let len = prog.len();
+            assert_eq!(prog[len - 2], mov64_imm(R0, 1));
+            assert_eq!(prog[len - 1], exit());
+        }
+    }
+
+    #[test]
+    fn flow_tracker_records_tcp_udp_icmp_and_always_allows() {
+        let mut map = SimFlowMap::new(99);
+        let egress = build_cgroup_flow_tracker_prog(99, FLOW_DIR_EGRESS);
+        let ingress = build_cgroup_flow_tracker_prog(99, FLOW_DIR_INGRESS);
+
+        let tcp_pkt = make_ipv4_packet(Ipv4Addr::new(10, 42, 0, 10), Ipv4Addr::new(10, 42, 0, 20), 6, 51234, 443);
+        assert_eq!(run_flow_prog(&egress, &tcp_pkt, 128, &mut map), Ok(1));
+        assert_eq!(run_flow_prog(&egress, &tcp_pkt, 256, &mut map), Ok(1));
+
+        let udp_pkt = make_ipv4_packet(Ipv4Addr::new(10, 42, 0, 20), Ipv4Addr::new(8, 8, 8, 8), 17, 45000, 53);
+        assert_eq!(run_flow_prog(&ingress, &udp_pkt, 80, &mut map), Ok(1));
+
+        // ICMP has no TCP/UDP ports, so ports remain 0.
+        let icmp_pkt = make_ipv4_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), 1, 999, 888);
+        assert_eq!(run_flow_prog(&egress, &icmp_pkt, 64, &mut map), Ok(1));
+
+        assert_eq!(map.entries.len(), 3);
+
+        let tcp_entry = map
+            .entries
+            .iter()
+            .find(|(k, _)| k.proto == 6)
+            .expect("tcp flow recorded");
+        assert_eq!(tcp_entry.0.src_ipv4(), Ipv4Addr::new(10, 42, 0, 10));
+        assert_eq!(tcp_entry.0.dst_ipv4(), Ipv4Addr::new(10, 42, 0, 20));
+        assert_eq!(tcp_entry.0.src_port_host(), 51234);
+        assert_eq!(tcp_entry.0.dst_port_host(), 443);
+        assert_eq!(tcp_entry.0.direction, FLOW_DIR_EGRESS);
+        assert_eq!(tcp_entry.0._pad, 0);
+        assert_eq!(*tcp_entry.1, FlowValue { packets: 2, bytes: 384, dropped: 0 });
+
+        let udp_entry = map
+            .entries
+            .iter()
+            .find(|(k, _)| k.proto == 17)
+            .expect("udp flow recorded");
+        assert_eq!(udp_entry.0.dst_port_host(), 53);
+        assert_eq!(udp_entry.0.direction, FLOW_DIR_INGRESS);
+        assert_eq!(*udp_entry.1, FlowValue { packets: 1, bytes: 80, dropped: 0 });
+
+        let icmp_entry = map
+            .entries
+            .iter()
+            .find(|(k, _)| k.proto == 1)
+            .expect("icmp flow recorded");
+        assert_eq!(icmp_entry.0.src_port_host(), 0);
+        assert_eq!(icmp_entry.0.dst_port_host(), 0);
+        assert_eq!(*icmp_entry.1, FlowValue { packets: 1, bytes: 64, dropped: 0 });
+    }
+
+    #[test]
+    fn flow_tracker_ignores_ipv6_and_truncated_packets_safely() {
+        let mut map = SimFlowMap::new(99);
+        let prog = build_cgroup_flow_tracker_prog(99, FLOW_DIR_EGRESS);
+
+        // IPv6 packet (version nibble 6): skipped cleanly, still returns 1.
+        let mut ipv6 = vec![0u8; 40];
+        ipv6[0] = 0x60;
+        assert_eq!(run_flow_prog(&prog, &ipv6, 40, &mut map), Ok(1));
+
+        // Truncated packet (< 20 bytes): bpf_skb_load_bytes returns error, still returns 1.
+        let tiny = vec![0x45u8; 10];
+        assert_eq!(run_flow_prog(&prog, &tiny, 10, &mut map), Ok(1));
+
+        assert!(map.entries.is_empty());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn flow_collector_reports_linux_required_off_linux() {
+        let err = CgroupFlowCollector::attach_root().unwrap_err();
+        assert!(err.contains("requires Linux"), "{err}");
     }
 }

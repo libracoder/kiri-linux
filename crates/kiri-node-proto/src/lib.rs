@@ -2,6 +2,7 @@
 //! (`kiri-node` CLI, Kiri Deck, and Kiri Cloud). Works over Unix sockets, vsock, or mTLS/TCP.
 
 pub mod fleet;
+pub mod observe;
 pub mod rbac;
 pub mod signing;
 pub mod tls;

@@ -40,6 +40,7 @@ code,.mono{font-family:var(--f-mono);font-size:12.5px}
 .side button.on svg{color:var(--ember)}
 .side .n{margin-left:auto;font:600 10.5px/1 var(--f-mono);padding:3px 6px;border-radius:4px;background:var(--warn-wash);color:var(--warn);font-variant-numeric:tabular-nums}
 .side .n.dim{background:var(--surface);border:1px solid var(--line);color:var(--muted)}
+.side .n.bad{background:var(--bad-wash);color:var(--bad);border:1px solid #5a2c27}
 .side .foot{margin-top:auto;border-top:1px solid var(--line);padding:16px 12px 0;font-size:12.5px;color:var(--muted)}
 .side .foot b{color:var(--ink);font-weight:500;display:block}
 .chev2{width:14px;height:14px;fill:none;stroke:var(--muted);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
@@ -167,6 +168,55 @@ pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radiu
 .pg:disabled{opacity:.4;cursor:not-allowed}
 .pg.on{background:var(--ember);border-color:var(--ember);color:var(--on-ember)}
 .pg-gap{padding:0 4px;color:var(--muted);font:12px var(--f-mono)}
+.obs-tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:18px 0 14px;flex-wrap:wrap}
+.obs-tabs button{display:inline-flex;align-items:center;gap:7px;padding:9px 14px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--muted);font-size:13px;font-weight:500;margin-bottom:-1px}
+.obs-tabs button:hover{color:var(--ink)}
+.obs-tabs button.on{color:var(--ink);border-bottom-color:var(--ember)}
+.obs-tabs .cnt{font:600 10.5px/1 var(--f-mono);padding:2px 6px;border-radius:4px;background:var(--surface-2);color:var(--text-2)}
+.obs-tabs .cnt.bad{background:var(--bad-wash);color:var(--bad)}
+.obs-pane{display:none}.obs-pane.on{display:block}
+.sev{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:var(--r-s);font:600 10.5px/1 var(--f-mono);letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}
+.sev-critical{background:var(--bad-wash);color:var(--bad);border:1px solid #5a2c27}
+.sev-high{background:#2c2210;color:#F59E0B;border:1px solid #634612}
+.sev-medium{background:var(--warn-wash);color:var(--warn);border:1px solid #264875}
+.sev-low{background:var(--ok-wash);color:var(--ok);border:1px solid #1f4a39}
+.sev-info{background:var(--surface-2);color:var(--muted);border:1px solid var(--line-strong)}
+.act-pill{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:var(--r-s);font:600 10.5px/1 var(--f-mono);letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}
+.act-killed{background:var(--bad-wash);color:var(--bad);border:1px solid #5a2c27}
+.act-blocked{background:#2c2210;color:#F59E0B;border:1px solid #634612}
+.act-alerted{background:var(--warn-wash);color:var(--warn);border:1px solid #264875}
+.src-pill{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:var(--r-s);font:600 10.5px/1 var(--f-mono);text-transform:uppercase;white-space:nowrap}
+.src-fleet{background:var(--warn-wash);color:var(--warn);border:1px solid #264875}
+.src-security{background:var(--bad-wash);color:var(--bad);border:1px solid #5a2c27}
+.flow-map-wrap{background:var(--bg);border-bottom:1px solid var(--line);padding:12px 16px;overflow-x:auto}
+.flow-map-svg{display:block;width:100%;min-width:680px;height:auto}
+.flow-node{cursor:pointer}.flow-node:hover rect{stroke:var(--ember)}
+.flow-edge{cursor:pointer;transition:opacity .12s ease}.flow-edge:hover{opacity:1!important}
+.flow-detail{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:9px 16px;background:var(--surface-2);border-bottom:1px solid var(--line);font-size:12.5px}
+.flow-legend{display:flex;align-items:center;gap:14px;font-size:11.5px;color:var(--muted);flex-wrap:wrap}
+.flow-legend i{display:inline-block;width:16px;height:2px;vertical-align:middle;margin-right:5px}
+.gpu-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px}
+.gpu-card{background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--r);padding:14px 16px;display:grid;gap:10px}
+.gpu-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.gpu-head b{color:var(--ink);font-size:14px;font-weight:500;display:block}
+.gpu-head small{color:var(--muted);font:11.5px var(--f-mono);display:block;margin-top:2px}
+.therm-pill{display:inline-flex;align-items:center;gap:4px;padding:4px 8px;border-radius:var(--r-s);font:600 12px/1 var(--f-mono);white-space:nowrap}
+.therm-ok{background:var(--ok-wash);color:var(--ok);border:1px solid #1f4a39}
+.therm-warn{background:#2c2210;color:#F59E0B;border:1px solid #634612}
+.therm-bad{background:var(--bad-wash);color:var(--bad);border:1px solid #5a2c27}
+.therm-off{background:var(--surface-2);color:var(--muted);border:1px solid var(--line-strong)}
+.gpu-metric{display:grid;gap:4px;font-size:12px}
+.gpu-metric-top{display:flex;justify-content:space-between;gap:8px;color:var(--muted)}
+.gpu-metric-top span:last-child{color:var(--ink);font-family:var(--f-mono)}
+.spark-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+@media(max-width:980px){.spark-grid{grid-template-columns:1fr}}
+.spark-card{background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--r);padding:14px 16px}
+.spark-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:8px}
+.spark-head small{font-size:12px;color:var(--muted)}
+.spark-head b{font:600 18px/1 var(--f-mono);color:var(--ink)}
+.spark-svg{display:block;width:100%;height:72px}
+.spark-foot{display:flex;justify-content:space-between;margin-top:6px;font:11px var(--f-mono);color:var(--muted)}
+.cmd-cell{max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}
 </style>
 </head>
 <body>
@@ -183,6 +233,7 @@ pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radiu
   <symbol id="i-dl" viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l2.5 2.5"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v5.5c0 4.6-3 8.4-7 9.5-4-1.1-7-4.9-7-9.5V6l7-3z"/><path d="M8.5 12.2l2.3 2.3 4.7-4.7"/></symbol>
 </svg>
 
 <div id="auth-gate" style="display:none;padding:24px">
@@ -213,6 +264,7 @@ pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radiu
     <button data-go="clusters"><svg><use href="#i-clus"/></svg>Clusters<span class="n dim" id="clus-n" style="display:none">0</span></button>
     <button data-go="media"><svg><use href="#i-media"/></svg>Install images</button>
     <button data-go="upgrades"><svg><use href="#i-up"/></svg>Upgrades</button>
+    <button data-go="observe"><svg><use href="#i-shield"/></svg>Observe &amp; Security<span class="n bad" id="obs-alert-n" style="display:none">0</span></button>
     <div class="grp">Team</div>
     <button data-go="access"><svg><use href="#i-ppl"/></svg>People and access</button>
     <button data-go="audit"><svg><use href="#i-log"/></svg>Audit log</button>
@@ -380,6 +432,151 @@ pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radiu
       </div>
     </section>
 
+    <!-- OBSERVE & SECURITY -->
+    <section class="page" id="p-observe">
+      <div class="ph">
+        <div><h2>Observe &amp; Security</h2><p>Zero-instrumentation eBPF L4 network flows, runtime syscall anomaly guard, GPU telemetry, and unified audit search.</p></div>
+        <div class="acts">
+          <span class="muted mono" id="obs-sync-note" style="font-size:11.5px;align-self:center">live</span>
+          <button class="btn" type="button" id="btn-obs-refresh">Refresh</button>
+        </div>
+      </div>
+      <div class="grid g4" id="obs-kpis"></div>
+
+      <div class="obs-tabs" role="tablist" aria-label="Observe and security sections">
+        <button type="button" class="on" data-obs-tab="flows">Network Flow Map<span class="cnt" id="obs-tab-flows-n">0</span></button>
+        <button type="button" data-obs-tab="alerts">Runtime Security<span class="cnt" id="obs-tab-alerts-n">0</span></button>
+        <button type="button" data-obs-tab="gpus">GPU &amp; Host Telemetry<span class="cnt" id="obs-tab-gpus-n">0</span></button>
+        <button type="button" data-obs-tab="audit">Unified Audit Search<span class="cnt" id="obs-tab-audit-n">0</span></button>
+      </div>
+
+      <!-- SUB-TAB 1: NETWORK FLOW MAP -->
+      <div class="obs-pane on" id="obs-pane-flows">
+        <div class="card" style="margin-bottom:14px">
+          <div class="card-h">
+            <h3>L4 Network Flow Topology</h3>
+            <div class="flow-legend">
+              <span><i style="background:var(--warn)"></i>TCP allow</span>
+              <span><i style="background:var(--ok)"></i>UDP allow</span>
+              <span><i style="background:var(--bad);border-top:2px dashed var(--bad);height:0"></i>Drop</span>
+            </div>
+          </div>
+          <div id="obs-flow-detail" class="flow-detail" style="display:none"></div>
+          <div class="flow-map-wrap" id="obs-flow-map">
+            <div class="muted" style="font-size:13px;padding:12px 0">Loading eBPF network flow topology...</div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h3>Active L4 Flows</h3><span id="obs-flow-meta">0 flows</span></div>
+          <div class="toolbar">
+            <select class="sel" id="obs-flow-machine" aria-label="Filter flows by machine">
+              <option value="">All machines</option>
+            </select>
+            <select class="sel" id="obs-flow-proto" aria-label="Filter flows by protocol">
+              <option value="">All protocols</option>
+              <option value="tcp">TCP</option>
+              <option value="udp">UDP</option>
+              <option value="icmp">ICMP</option>
+            </select>
+            <select class="sel" id="obs-flow-verdict" aria-label="Filter flows by verdict">
+              <option value="">All verdicts</option>
+              <option value="allow">Allow</option>
+              <option value="drop">Drop</option>
+            </select>
+            <label class="sbox"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input id="obs-flow-q" type="search" placeholder="Filter IP, port, process, container..." autocomplete="off"><button type="button" class="clr" id="obs-flow-q-clr" aria-label="Clear flow filter">&times;</button></label>
+          </div>
+          <div style="overflow:auto">
+            <table>
+              <thead><tr><th>Machine</th><th>Proto / Dir</th><th>Source</th><th>Destination</th><th>Process / Container</th><th>Traffic</th><th>Verdict</th><th>Seen</th></tr></thead>
+              <tbody id="obs-flows-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUB-TAB 2: RUNTIME SECURITY -->
+      <div class="obs-pane" id="obs-pane-alerts">
+        <div class="card">
+          <div class="card-h"><h3>Runtime Security (Syscall Guard)</h3><span id="obs-alert-meta">0 open</span></div>
+          <div class="toolbar">
+            <select class="sel" id="obs-alert-machine" aria-label="Filter alerts by machine">
+              <option value="">All machines</option>
+            </select>
+            <select class="sel" id="obs-alert-sev" aria-label="Filter alerts by severity">
+              <option value="">All severities</option>
+              <option value="critical">Critical</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+            </select>
+            <label class="sbox" style="max-width:240px"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input id="obs-alert-rule" type="search" placeholder="Filter rule ID..." autocomplete="off"><button type="button" class="clr" id="obs-alert-rule-clr" aria-label="Clear rule filter">&times;</button></label>
+            <div class="chk"><label><input type="checkbox" id="obs-alert-unacked">Unacknowledged only</label></div>
+          </div>
+          <div style="overflow:auto">
+            <table>
+              <thead><tr><th>Severity</th><th>Action</th><th>Rule / Syscall</th><th>Machine / Container</th><th>Process</th><th>Detail</th><th>When</th><th>Ack</th></tr></thead>
+              <tbody id="obs-alerts-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUB-TAB 3: GPU & HOST TELEMETRY -->
+      <div class="obs-pane" id="obs-pane-gpus">
+        <div class="card" style="margin-bottom:14px">
+          <div class="toolbar" style="border-bottom:0">
+            <select class="sel" id="obs-gpu-machine" aria-label="Filter telemetry by machine">
+              <option value="">All machines</option>
+            </select>
+            <span class="meta" id="obs-gpu-meta">0 GPUs</span>
+          </div>
+        </div>
+        <div id="obs-gpus-wrap" style="margin-bottom:14px"></div>
+        <div class="spark-grid" id="obs-metrics-sparks" style="margin-bottom:14px"></div>
+        <div class="card">
+          <div class="card-h"><h3>Recent Host Telemetry Samples</h3><span id="obs-metrics-meta">0 samples</span></div>
+          <div style="overflow:auto">
+            <table>
+              <thead><tr><th>Time</th><th>Machine</th><th>eBPF</th><th>Load (1/5/15m)</th><th>Memory</th><th>Net RX / TX</th><th>Flows / Drops</th><th>Enforced Blocks</th></tr></thead>
+              <tbody id="obs-metrics-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUB-TAB 4: UNIFIED AUDIT SEARCH -->
+      <div class="obs-pane" id="obs-pane-audit">
+        <div class="card">
+          <div class="card-h"><h3>Unified Audit Search</h3><span id="obs-audit-meta">0 matched</span></div>
+          <div class="toolbar">
+            <label class="sbox"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input id="obs-audit-q" type="search" placeholder="Search actor, action, target, rule, detail..." autocomplete="off"><button type="button" class="clr" id="obs-audit-q-clr" aria-label="Clear audit search">&times;</button></label>
+            <select class="sel" id="obs-audit-source" aria-label="Filter audit by source">
+              <option value="all" selected>All sources</option>
+              <option value="fleet">Fleet control plane</option>
+              <option value="security">Runtime security</option>
+            </select>
+            <select class="sel" id="obs-audit-sev" aria-label="Filter audit by severity">
+              <option value="">All severities</option>
+              <option value="critical">Critical</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+              <option value="info">Info</option>
+            </select>
+            <select class="sel" id="obs-audit-machine" aria-label="Filter audit by machine">
+              <option value="">All machines</option>
+            </select>
+          </div>
+          <div style="overflow:auto">
+            <table>
+              <thead><tr><th>Time</th><th>Source</th><th>Severity</th><th>Actor</th><th>Action</th><th>Target</th><th>Machine</th><th>Detail</th></tr></thead>
+              <tbody id="obs-audit-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- ACCESS -->
     <section class="page" id="p-access">
       <div class="ph"><div><h2>People and access</h2><p>Export cluster kubeconfigs and per-machine mTLS credentials signed by the Fleet CA.</p></div></div>
@@ -517,7 +714,31 @@ const state = {
   machineQuery: "",
   machineStatus: "",
   machinePage: 1,
-  machinePageSize: 15
+  machinePageSize: 15,
+  obsTab: "flows",
+  obsOverview: null,
+  obsFlows: null,
+  obsAlerts: null,
+  obsGpus: null,
+  obsMetrics: null,
+  obsAudit: null,
+  obsSelectedEdgeIdx: null,
+  obsFlowMachine: "",
+  obsFlowProto: "",
+  obsFlowVerdict: "",
+  obsFlowQ: "",
+  obsAlertMachine: "",
+  obsAlertSev: "",
+  obsAlertRule: "",
+  obsAlertUnacked: false,
+  obsGpuMachine: "",
+  obsAuditQ: "",
+  obsAuditSource: "all",
+  obsAuditSev: "",
+  obsAuditMachine: "",
+  obsFetchSeq: 0,
+  obsDebounce: null,
+  obsLastSync: 0
 };
 
 function esc(s) {
@@ -712,7 +933,7 @@ function hideAuthGate() {
   document.getElementById("app-shell").style.display = "grid";
 }
 
-const PAGES = ["home", "media", "machines", "clusters", "create", "cluster", "machine", "upgrades", "access", "audit", "settings"];
+const PAGES = ["home", "media", "machines", "clusters", "create", "cluster", "machine", "upgrades", "observe", "access", "audit", "settings"];
 
 function go(id) {
   if (!PAGES.includes(id)) id = "home";
@@ -724,24 +945,26 @@ function go(id) {
   });
   if (location.hash !== "#" + id) history.replaceState(null, "", "#" + id);
   renderCurrent();
+  if (id === "observe" && state.token) refreshObserveTab(true);
   window.scrollTo({ top: 0 });
 }
 
 async function refreshAll(force) {
   if (!state.token) return;
   try {
-    const [overview, machines, clusters, tokens, audit, me] = await Promise.all([
+    const [overview, machines, clusters, tokens, audit, me, obsOverview] = await Promise.all([
       api("GET", "/api/v1/overview"),
       api("GET", "/api/v1/machines"),
       api("GET", "/api/v1/clusters"),
       api("GET", "/api/v1/tokens"),
       api("GET", "/api/v1/audit"),
-      api("GET", "/api/v1/whoami").catch(err => { if (err.message === "unauthorized") throw err; return { name: "admin", role: "admin" }; })
+      api("GET", "/api/v1/whoami").catch(err => { if (err.message === "unauthorized") throw err; return { name: "admin", role: "admin" }; }),
+      api("GET", "/api/v1/observe/overview").catch(err => { if (err.message === "unauthorized") throw err; return null; })
     ]);
     const users = me.role === "admin"
       ? await api("GET", "/api/v1/users").catch(err => { if (err.message === "unauthorized") throw err; return []; })
       : [];
-    const sig = JSON.stringify([overview, machines, clusters, tokens, audit, me, users]);
+    const sig = JSON.stringify([overview, machines, clusters, tokens, audit, me, users, obsOverview]);
     const changed = sig !== state.lastSig;
     state.lastSig = sig;
     state.overview = overview;
@@ -751,9 +974,11 @@ async function refreshAll(force) {
     state.audit = audit;
     state.me = me;
     state.users = users;
+    if (obsOverview) state.obsOverview = obsOverview;
     document.getElementById("global-err").style.display = "none";
     renderChrome();
     if (changed || force) renderCurrent();
+    if (state.page === "observe") refreshObserveTab(false);
   } catch (err) {
     if (err.message !== "unauthorized") {
       const ge = document.getElementById("global-err");
@@ -786,6 +1011,17 @@ function renderChrome() {
     cbadge.title = `${state.clusters.length} cluster${state.clusters.length === 1 ? "" : "s"}`;
     cbadge.style.display = "inline-block";
   }
+  const obadge = document.getElementById("obs-alert-n");
+  if (obadge) {
+    const openAlerts = state.obsOverview ? (Number(state.obsOverview.open_alerts) || 0) : 0;
+    if (openAlerts > 0) {
+      obadge.textContent = String(openAlerts);
+      obadge.title = `${openAlerts} open runtime security alert${openAlerts === 1 ? "" : "s"}`;
+      obadge.style.display = "inline-block";
+    } else {
+      obadge.style.display = "none";
+    }
+  }
 }
 
 function renderCurrent() {
@@ -799,6 +1035,7 @@ function renderCurrent() {
     case "cluster": renderClusterDetail(); break;
     case "machine": renderMachineDetail(); break;
     case "upgrades": renderUpgrades(); break;
+    case "observe": renderObserve(); break;
     case "access": renderAccess(); break;
     case "audit": renderAudit(); break;
     case "settings": renderSettings(); break;
@@ -1328,6 +1565,635 @@ function renderUpgrades() {
     : '<tr><td colspan="5" class="muted">No upgrades started yet. Open a cluster to start a canary rollout.</td></tr>';
 }
 
+function obsQueryString(params) {
+  const sp = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && String(v).trim() !== "") sp.set(k, String(v));
+  });
+  const q = sp.toString();
+  return q ? "?" + q : "";
+}
+
+function fmtVram(usedMib, totalMib) {
+  const u = Number(usedMib) || 0;
+  const t = Number(totalMib) || 0;
+  if (t <= 0) return "n/a";
+  if (t >= 2048) return (u / 1024).toFixed(1) + " / " + (t / 1024).toFixed(1) + " GiB";
+  return u + " / " + t + " MiB";
+}
+
+function sevBadge(sev) {
+  const s = String(sev || "info").toLowerCase();
+  const cls = s === "critical" ? "sev-critical" : s === "high" ? "sev-high" : s === "medium" ? "sev-medium" : s === "low" ? "sev-low" : "sev-info";
+  return `<span class="sev ${cls}">${esc(s.toUpperCase())}</span>`;
+}
+
+function actionPill(act) {
+  const a = String(act || "alerted").toLowerCase();
+  const cls = a === "killed" ? "act-killed" : a === "blocked" ? "act-blocked" : "act-alerted";
+  return `<span class="act-pill ${cls}">${esc(a.toUpperCase())}</span>`;
+}
+
+function sourceBadge(src) {
+  const s = String(src || "fleet").toLowerCase();
+  const cls = s === "security" ? "src-security" : "src-fleet";
+  return `<span class="src-pill ${cls}">${esc(s)}</span>`;
+}
+
+function syncObsMachineSelects() {
+  const map = new Map();
+  (state.machines || []).forEach(m => {
+    if (m && m.id) map.set(m.id, m.hostname || m.id);
+  });
+  const list = Array.from(map.entries()).sort((a, b) => a[1].localeCompare(b[1]));
+  const sig = list.map(([id, h]) => id + ":" + h).join("|");
+  const selects = [
+    ["obs-flow-machine", state.obsFlowMachine],
+    ["obs-alert-machine", state.obsAlertMachine],
+    ["obs-gpu-machine", state.obsGpuMachine],
+    ["obs-audit-machine", state.obsAuditMachine]
+  ];
+  selects.forEach(([elId, curVal]) => {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    if (el.dataset.sig !== sig) {
+      el.dataset.sig = sig;
+      el.innerHTML = '<option value="">All machines</option>' +
+        list.map(([id, h]) => `<option value="${esc(id)}">${esc(h)}</option>`).join("");
+      el.value = curVal || "";
+    }
+  });
+}
+
+async function refreshObserveTab(force) {
+  if (!state.token) return;
+  const seq = ++state.obsFetchSeq;
+  try {
+    const tasks = [
+      api("GET", "/api/v1/observe/overview").catch(err => { if (err.message === "unauthorized") throw err; return null; })
+    ];
+    const tab = state.obsTab;
+    if (tab === "flows") {
+      const qs = obsQueryString({
+        machine: state.obsFlowMachine,
+        proto: state.obsFlowProto,
+        verdict: state.obsFlowVerdict,
+        q: state.obsFlowQ.trim(),
+        limit: 200
+      });
+      tasks.push(api("GET", "/api/v1/observe/flows" + qs));
+    } else if (tab === "alerts") {
+      const qs = obsQueryString({
+        machine: state.obsAlertMachine,
+        severity: state.obsAlertSev,
+        rule: state.obsAlertRule.trim(),
+        unacked: state.obsAlertUnacked ? "true" : "",
+        limit: 200
+      });
+      tasks.push(api("GET", "/api/v1/observe/alerts" + qs));
+    } else if (tab === "gpus") {
+      const gqs = obsQueryString({ machine: state.obsGpuMachine, limit: 200 });
+      const mqs = obsQueryString({ machine: state.obsGpuMachine, limit: 120 });
+      tasks.push(api("GET", "/api/v1/observe/gpus" + gqs));
+      tasks.push(api("GET", "/api/v1/observe/metrics" + mqs));
+    } else if (tab === "audit") {
+      const aqs = obsQueryString({
+        q: state.obsAuditQ.trim(),
+        source: state.obsAuditSource,
+        severity: state.obsAuditSev,
+        machine: state.obsAuditMachine,
+        limit: 200
+      });
+      tasks.push(api("GET", "/api/v1/observe/audit" + aqs));
+    }
+    const res = await Promise.all(tasks);
+    if (seq !== state.obsFetchSeq) return;
+    if (res[0]) state.obsOverview = res[0];
+    if (tab === "flows") state.obsFlows = res[1];
+    else if (tab === "alerts") state.obsAlerts = res[1];
+    else if (tab === "gpus") { state.obsGpus = res[1]; state.obsMetrics = res[2]; }
+    else if (tab === "audit") state.obsAudit = res[1];
+    state.obsLastSync = Math.floor(Date.now() / 1000);
+    renderChrome();
+    renderObserve();
+  } catch (err) {
+    if (err.message !== "unauthorized" && force) {
+      toast("Observe sync error: " + err.message);
+    }
+  }
+}
+
+function renderObserve() {
+  syncObsMachineSelects();
+  const syncNote = document.getElementById("obs-sync-note");
+  if (syncNote) {
+    syncNote.textContent = state.obsLastSync ? "updated " + fmtClock(state.obsLastSync) : "live";
+  }
+  document.querySelectorAll("[data-obs-tab]").forEach(btn => {
+    btn.classList.toggle("on", btn.dataset.obsTab === state.obsTab);
+  });
+  ["flows", "alerts", "gpus", "audit"].forEach(t => {
+    const p = document.getElementById("obs-pane-" + t);
+    if (p) p.classList.toggle("on", t === state.obsTab);
+  });
+  renderObsKpis();
+  if (state.obsTab === "flows") renderObsFlows();
+  else if (state.obsTab === "alerts") renderObsAlerts();
+  else if (state.obsTab === "gpus") renderObsGpus();
+  else if (state.obsTab === "audit") renderObsAudit();
+}
+
+function renderObsKpis() {
+  const ov = state.obsOverview || {
+    total_machines: state.machines.length,
+    ebpf_active_machines: 0,
+    enforcing_machines: 0,
+    active_flows: 0,
+    dropped_packets: 0,
+    total_gpus: 0,
+    total_gpu_power_watts: 0,
+    avg_gpu_temp_celsius: null,
+    total_vram_used_mib: 0,
+    total_vram_total_mib: 0,
+    open_alerts: 0,
+    critical_alerts: 0,
+    high_alerts: 0,
+    total_blocked_anomalies: 0,
+    total_audit_entries: 0
+  };
+  const totalM = Number(ov.total_machines) || 0;
+  const ebpfM = Number(ov.ebpf_active_machines) || 0;
+  const enfM = Number(ov.enforcing_machines) || 0;
+  const flows = Number(ov.active_flows) || 0;
+  const drops = Number(ov.dropped_packets) || 0;
+  const gpus = Number(ov.total_gpus) || 0;
+  const watts = Number(ov.total_gpu_power_watts) || 0;
+  const avgTemp = ov.avg_gpu_temp_celsius != null ? Number(ov.avg_gpu_temp_celsius).toFixed(0) + " °C" : "n/a";
+  const openAl = Number(ov.open_alerts) || 0;
+  const critAl = Number(ov.critical_alerts) || 0;
+  const highAl = Number(ov.high_alerts) || 0;
+  const blocked = Number(ov.total_blocked_anomalies) || 0;
+  const auditN = Number(ov.total_audit_entries) || 0;
+
+  const kpiEl = document.getElementById("obs-kpis");
+  if (kpiEl) {
+    kpiEl.innerHTML = `
+      <div class="card stat">
+        <small>eBPF Active Nodes</small>
+        <b>${ebpfM} <span class="muted" style="font-size:15px;font-weight:400">/ ${totalM}</span></b>
+        <i>${enfM} enforcing syscall guard</i>
+      </div>
+      <div class="card stat">
+        <small>Active L4 Flows</small>
+        <b>${flows}</b>
+        <i>${drops > 0 ? `<span style="color:var(--bad)">${drops} dropped packets</span>` : "0 dropped packets"}</i>
+      </div>
+      <div class="card stat">
+        <small>Fleet GPUs</small>
+        <b>${gpus}</b>
+        <i>${gpus > 0 ? `${watts.toFixed(1)} W · avg ${esc(avgTemp)} · VRAM ${esc(fmtVram(ov.total_vram_used_mib, ov.total_vram_total_mib))}` : "no GPU devices reported"}</i>
+      </div>
+      <div class="card stat">
+        <small>Runtime Alerts</small>
+        <b style="${openAl > 0 ? "color:var(--bad)" : ""}">${openAl} open</b>
+        <i>${critAl} critical · ${highAl} high · ${blocked} blocked</i>
+      </div>
+    `;
+  }
+
+  const tf = document.getElementById("obs-tab-flows-n");
+  if (tf) tf.textContent = String(flows);
+  const ta = document.getElementById("obs-tab-alerts-n");
+  if (ta) {
+    ta.textContent = String(openAl);
+    ta.className = openAl > 0 ? "cnt bad" : "cnt";
+  }
+  const tg = document.getElementById("obs-tab-gpus-n");
+  if (tg) tg.textContent = String(gpus);
+  const tau = document.getElementById("obs-tab-audit-n");
+  if (tau) tau.textContent = String(auditN);
+}
+
+function truncLabel(s, max) {
+  const str = String(s || "");
+  return str.length > max ? str.slice(0, max - 1) + "..." : str;
+}
+
+function renderFlowMapSvg(edges) {
+  if (!edges || !edges.length) {
+    return '<div class="muted" style="font-size:13px;padding:18px 4px">No active L4 network flow edges match the current filter. Flows appear automatically as nodes sync eBPF cgroup_skb telemetry.</div>';
+  }
+  const shown = edges.slice().sort((a, b) => (Number(b.bytes) || 0) - (Number(a.bytes) || 0)).slice(0, 18);
+  const srcMap = new Map();
+  const dstMap = new Map();
+  shown.forEach(ed => {
+    const sHost = ed.hostname || ed.machine_id || "node";
+    const sProc = ed.process_name || ed.src_ip || "";
+    const sKey = sHost + "|" + sProc;
+    if (!srcMap.has(sKey)) srcMap.set(sKey, { key: sKey, title: sHost, sub: sProc, query: ed.process_name || ed.src_ip || sHost, bytes: 0, drops: 0 });
+    const sn = srcMap.get(sKey);
+    sn.bytes += Number(ed.bytes) || 0;
+    sn.drops += Number(ed.dropped_packets) || 0;
+
+    const dAddr = (ed.dst_ip || "?") + ":" + (Number(ed.dst_port) || 0);
+    const dProto = String(ed.proto || "tcp").toLowerCase();
+    const dKey = dAddr + "|" + dProto;
+    if (!dstMap.has(dKey)) dstMap.set(dKey, { key: dKey, title: dAddr, sub: dProto.toUpperCase(), query: ed.dst_ip || "", bytes: 0, drops: 0 });
+    const dn = dstMap.get(dKey);
+    dn.bytes += Number(ed.bytes) || 0;
+    dn.drops += Number(ed.dropped_packets) || 0;
+  });
+
+  const leftNodes = Array.from(srcMap.values());
+  const rightNodes = Array.from(dstMap.values());
+  const rowH = 54;
+  const padY = 26;
+  const rows = Math.max(leftNodes.length, rightNodes.length);
+  const H = Math.max(210, rows * rowH + padY * 2);
+  const W = 920;
+  const leftX = 16, boxW = 256, boxH = 40;
+  const rightX = W - 16 - boxW;
+
+  const leftPos = new Map();
+  const leftGap = leftNodes.length > 1 ? (H - padY * 2 - boxH) / (leftNodes.length - 1) : 0;
+  leftNodes.forEach((n, i) => {
+    const y = leftNodes.length === 1 ? (H - boxH) / 2 : padY + i * leftGap;
+    leftPos.set(n.key, { x: leftX, y, cy: y + boxH / 2 });
+  });
+
+  const rightPos = new Map();
+  const rightGap = rightNodes.length > 1 ? (H - padY * 2 - boxH) / (rightNodes.length - 1) : 0;
+  rightNodes.forEach((n, i) => {
+    const y = rightNodes.length === 1 ? (H - boxH) / 2 : padY + i * rightGap;
+    rightPos.set(n.key, { x: rightX, y, cy: y + boxH / 2 });
+  });
+
+  const maxBytes = Math.max(1, ...shown.map(e => Number(e.bytes) || 0));
+  const edgePaths = shown.map((ed, idx) => {
+    const sHost = ed.hostname || ed.machine_id || "node";
+    const sProc = ed.process_name || ed.src_ip || "";
+    const lp = leftPos.get(sHost + "|" + sProc);
+    const dProto = String(ed.proto || "tcp").toLowerCase();
+    const rp = rightPos.get((ed.dst_ip || "?") + ":" + (Number(ed.dst_port) || 0) + "|" + dProto);
+    if (!lp || !rp) return "";
+    const x1 = lp.x + boxW;
+    const y1 = lp.cy;
+    const x2 = rp.x;
+    const y2 = rp.cy;
+    const cx1 = x1 + (x2 - x1) * 0.42;
+    const cx2 = x2 - (x2 - x1) * 0.42;
+    const isDrop = String(ed.verdict || "").toLowerCase() === "drop" || (Number(ed.dropped_packets) || 0) > 0;
+    const stroke = isDrop ? "#F87171" : dProto === "udp" ? "#3FB68B" : "#6EA8FE";
+    const weight = 1.6 + Math.min(4.4, (Math.log10((Number(ed.bytes) || 0) + 10) / Math.log10(maxBytes + 10)) * 3.8);
+    const selected = state.obsSelectedEdgeIdx === idx;
+    const opacity = state.obsSelectedEdgeIdx == null ? 0.72 : (selected ? 1 : 0.25);
+    const dash = isDrop ? ' stroke-dasharray="6 4"' : "";
+    const mx = (x1 + x2) / 2;
+    const my = (y1 + y2) / 2;
+    const pillText = dProto.toUpperCase() + " " + fmtBytes(Number(ed.bytes) || 0) + (isDrop ? " DROP" : "");
+    const showPill = selected || shown.length <= 8;
+    const pill = showPill
+      ? `<g transform="translate(${mx.toFixed(1)},${my.toFixed(1)})"><rect x="-46" y="-9" width="92" height="18" rx="4" fill="#171D24" stroke="${stroke}" stroke-width="1"/><text x="0" y="3.5" text-anchor="middle" fill="#F2F0EB" font-family="JetBrains Mono, monospace" font-size="9.5">${esc(pillText)}</text></g>`
+      : "";
+    return `<g class="flow-edge" data-obs-edge="${idx}" opacity="${opacity}">
+      <path d="M ${x1} ${y1.toFixed(1)} C ${cx1.toFixed(1)} ${y1.toFixed(1)}, ${cx2.toFixed(1)} ${y2.toFixed(1)}, ${x2} ${y2.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${(selected ? weight + 1.2 : weight).toFixed(1)}"${dash}/>
+      <circle cx="${x2 - 2}" cy="${y2.toFixed(1)}" r="3.2" fill="${stroke}"/>
+      ${pill}
+    </g>`;
+  }).join("");
+
+  const leftBoxes = leftNodes.map(n => {
+    const p = leftPos.get(n.key);
+    const stroke = n.drops > 0 ? "#F87171" : "#36404C";
+    return `<g class="flow-node" data-obs-node-q="${esc(n.query)}" transform="translate(${p.x},${p.y.toFixed(1)})">
+      <rect width="${boxW}" height="${boxH}" rx="6" fill="#171D24" stroke="${stroke}" stroke-width="1.2"/>
+      <text x="11" y="16" fill="#F2F0EB" font-family="Instrument Sans, sans-serif" font-size="12" font-weight="600">${esc(truncLabel(n.title, 26))}</text>
+      <text x="11" y="31" fill="#98A1AC" font-family="JetBrains Mono, monospace" font-size="10.5">${esc(truncLabel(n.sub || "host", 28))}</text>
+      <text x="${boxW - 10}" y="24" text-anchor="end" fill="#6EA8FE" font-family="JetBrains Mono, monospace" font-size="10">${esc(fmtBytes(n.bytes))}</text>
+    </g>`;
+  }).join("");
+
+  const rightBoxes = rightNodes.map(n => {
+    const p = rightPos.get(n.key);
+    const stroke = n.drops > 0 ? "#F87171" : "#36404C";
+    return `<g class="flow-node" data-obs-node-q="${esc(n.query)}" transform="translate(${p.x},${p.y.toFixed(1)})">
+      <rect width="${boxW}" height="${boxH}" rx="6" fill="#171D24" stroke="${stroke}" stroke-width="1.2"/>
+      <text x="11" y="16" fill="#F2F0EB" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">${esc(truncLabel(n.title, 24))}</text>
+      <text x="11" y="31" fill="#98A1AC" font-family="JetBrains Mono, monospace" font-size="10.5">${esc(n.sub)}${n.drops > 0 ? " · " + n.drops + " drop" : ""}</text>
+      <text x="${boxW - 10}" y="24" text-anchor="end" fill="#3FB68B" font-family="JetBrains Mono, monospace" font-size="10">${esc(fmtBytes(n.bytes))}</text>
+    </g>`;
+  }).join("");
+
+  return `<svg class="flow-map-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Network flow map">
+    <text x="${leftX}" y="15" fill="#98A1AC" font-family="JetBrains Mono, monospace" font-size="10" letter-spacing="1">SOURCE NODE / PROCESS (CLICK TO FILTER)</text>
+    <text x="${rightX}" y="15" fill="#98A1AC" font-family="JetBrains Mono, monospace" font-size="10" letter-spacing="1">DESTINATION ENDPOINT</text>
+    ${edgePaths}
+    ${leftBoxes}
+    ${rightBoxes}
+  </svg>`;
+}
+
+function renderObsFlows() {
+  const data = state.obsFlows;
+  const mapEl = document.getElementById("obs-flow-map");
+  const detailEl = document.getElementById("obs-flow-detail");
+  const tbody = document.getElementById("obs-flows-tbody");
+  const meta = document.getElementById("obs-flow-meta");
+  if (!data) {
+    if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="muted">Loading L4 network flows...</td></tr>';
+    return;
+  }
+  const edges = data.edges || [];
+  const flows = data.flows || [];
+  const sortedEdges = edges.slice().sort((a, b) => (Number(b.bytes) || 0) - (Number(a.bytes) || 0)).slice(0, 18);
+  if (state.obsSelectedEdgeIdx != null && state.obsSelectedEdgeIdx >= sortedEdges.length) {
+    state.obsSelectedEdgeIdx = null;
+  }
+  if (mapEl) mapEl.innerHTML = renderFlowMapSvg(edges);
+  if (detailEl) {
+    if (state.obsSelectedEdgeIdx != null && sortedEdges[state.obsSelectedEdgeIdx]) {
+      const ed = sortedEdges[state.obsSelectedEdgeIdx];
+      const verdictCls = String(ed.verdict || "").toLowerCase() === "drop" ? "bad" : "ok";
+      detailEl.innerHTML = `
+        <b>${esc(ed.hostname || ed.machine_id)}</b>
+        <span class="mono">${esc(ed.src_ip)} &rarr; ${esc(ed.dst_ip)}:${Number(ed.dst_port) || 0}</span>
+        <span class="tag">${esc(String(ed.proto || "").toUpperCase())}</span>
+        ${ed.process_name ? `<span class="tag">${esc(ed.process_name)}</span>` : ""}
+        ${ed.container_id ? `<span class="tag mono">${esc(truncLabel(ed.container_id, 14))}</span>` : ""}
+        <span class="mono">${Number(ed.packets) || 0} pkts · ${esc(fmtBytes(Number(ed.bytes) || 0))}${Number(ed.dropped_packets) ? " · " + (Number(ed.dropped_packets) || 0) + " dropped" : ""}</span>
+        <span class="st ${verdictCls}">${esc(ed.verdict || "allow")}</span>
+        <button type="button" class="btn btn-s" id="btn-obs-clear-edge" style="margin-left:auto">Clear selection</button>
+      `;
+      detailEl.style.display = "flex";
+    } else {
+      detailEl.style.display = "none";
+    }
+  }
+  if (meta) {
+    meta.textContent = `${flows.length} flows · ${fmtBytes(Number(data.total_bytes) || 0)} · ${Number(data.total_packets) || 0} pkts · ${Number(data.total_dropped) || 0} dropped`;
+  }
+  if (!tbody) return;
+  if (!flows.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="muted">No L4 network flows recorded for the current filter.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = flows.map(f => {
+    const host = f.hostname || f.machine_id || "-";
+    const verdict = String(f.verdict || "allow").toLowerCase();
+    const vPill = verdict === "drop" ? '<span class="st bad">Drop</span>' : '<span class="st ok">Allow</span>';
+    const procLabel = f.process_name
+      ? `<b>${esc(f.process_name)}</b>${Number(f.pid) ? ` <span class="muted mono">(${Number(f.pid)})</span>` : ""}`
+      : (Number(f.pid) ? `<span class="mono">pid:${Number(f.pid)}</span>` : '<span class="muted">-</span>');
+    const ctrTag = f.container_id ? `<br><span class="muted mono" style="font-size:11px">${esc(truncLabel(f.container_id, 18))}</span>` : "";
+    const drops = Number(f.dropped_packets) || 0;
+    return `<tr>
+      <td><b>${esc(host)}</b></td>
+      <td><span class="tag">${esc(String(f.proto || "").toUpperCase())}</span><span class="muted mono" style="font-size:11px">${esc(f.direction || "")}</span></td>
+      <td class="mono">${esc(f.src_ip)}:${Number(f.src_port) || 0}</td>
+      <td class="mono">${esc(f.dst_ip)}:${Number(f.dst_port) || 0}</td>
+      <td>${procLabel}${ctrTag}</td>
+      <td class="mono">${esc(fmtBytes(Number(f.bytes) || 0))}<br><span class="muted" style="font-size:11px">${Number(f.packets) || 0} pkts${drops ? " · " + drops + " drop" : ""}</span></td>
+      <td>${vPill}</td>
+      <td class="muted">${esc(fmtAgo(Number(f.last_seen_epoch_secs) || 0))}</td>
+    </tr>`;
+  }).join("");
+}
+
+function renderObsAlerts() {
+  const data = state.obsAlerts;
+  const tbody = document.getElementById("obs-alerts-tbody");
+  const meta = document.getElementById("obs-alert-meta");
+  if (!data) {
+    if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="muted">Loading runtime security alerts...</td></tr>';
+    return;
+  }
+  const alerts = data.alerts || [];
+  const canAck = (state.me && state.me.role) !== "viewer";
+  if (meta) {
+    meta.textContent = `${Number(data.total_open) || 0} open · ${Number(data.total_blocked) || 0} blocked · ${alerts.length} shown`;
+  }
+  if (!tbody) return;
+  if (!alerts.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="muted">No runtime security alerts match the current filter. Syscall Guard is monitoring for anomalous process and kernel activity.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = alerts.map(al => {
+    const host = al.hostname || al.machine_id || "-";
+    const cmdText = al.cmdline || al.exe || "";
+    const targetNote = al.target_path ? `<br><span class="muted mono" style="font-size:11px">path: ${esc(truncLabel(al.target_path, 40))}</span>` : "";
+    let ackCell = '<span class="tag">Acked</span>';
+    if (!al.acknowledged) {
+      ackCell = canAck
+        ? `<button type="button" class="btn btn-s" data-ack-alert="${esc(al.id)}">Acknowledge</button>`
+        : '<span class="muted" style="font-size:11.5px" title="Viewer role cannot acknowledge alerts">Read-only</span>';
+    }
+    return `<tr>
+      <td>${sevBadge(al.severity)}</td>
+      <td>${actionPill(al.action)}</td>
+      <td><b class="mono">${esc(al.rule_id)}</b><br><span class="tag" style="margin-top:3px">${esc(al.syscall)}</span></td>
+      <td><b>${esc(host)}</b>${al.container_id ? `<br><span class="muted mono" style="font-size:11px">${esc(truncLabel(al.container_id, 18))}</span>` : ""}</td>
+      <td><b>${esc(al.comm || "-")}</b> <span class="muted mono" style="font-size:11px">pid ${Number(al.pid) || 0} · uid ${Number(al.uid) || 0}</span>${cmdText ? `<span class="muted mono cmd-cell" style="font-size:11px" title="${esc(cmdText)}">${esc(cmdText)}</span>` : ""}</td>
+      <td>${esc(al.detail)}${targetNote}</td>
+      <td class="muted" style="white-space:nowrap">${esc(fmtClock(Number(al.epoch_secs) || 0))}</td>
+      <td>${ackCell}</td>
+    </tr>`;
+  }).join("");
+}
+
+function renderSparklineSvg(values, color, unit) {
+  const W = 360, H = 72, pad = 6;
+  if (!values || values.length < 2) {
+    const v = values && values.length === 1 ? Number(values[0]) || 0 : 0;
+    return `<svg class="spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <line x1="${pad}" y1="${H / 2}" x2="${W - pad}" y2="${H / 2}" stroke="${color}" stroke-width="2" stroke-dasharray="4 4" opacity="0.65"/>
+      <text x="${W / 2}" y="${H / 2 - 8}" text-anchor="middle" fill="#98A1AC" font-family="JetBrains Mono, monospace" font-size="10">${values && values.length === 1 ? esc(v.toFixed(1) + (unit || "") + " (1 sample)") : "awaiting samples"}</text>
+    </svg>`;
+  }
+  const nums = values.map(v => Number(v) || 0);
+  const min = Math.min(...nums);
+  const max = Math.max(...nums);
+  const span = max - min || 1;
+  const pts = nums.map((v, i) => {
+    const x = pad + (i / (nums.length - 1)) * (W - pad * 2);
+    const y = H - pad - ((v - min) / span) * (H - pad * 2);
+    return [x, y];
+  });
+  const line = pts.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+  const area = `${pts[0][0].toFixed(1)},${H - pad} ${line} ${pts[pts.length - 1][0].toFixed(1)},${H - pad}`;
+  const last = pts[pts.length - 1];
+  return `<svg class="spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+    <polygon points="${area}" fill="${color}" opacity="0.14"/>
+    <polyline points="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="3.2" fill="${color}"/>
+  </svg>`;
+}
+
+function renderObsGpus() {
+  const gData = state.obsGpus;
+  const mData = state.obsMetrics;
+  const wrap = document.getElementById("obs-gpus-wrap");
+  const gMeta = document.getElementById("obs-gpu-meta");
+  const sparksEl = document.getElementById("obs-metrics-sparks");
+  const mMeta = document.getElementById("obs-metrics-meta");
+  const mTbody = document.getElementById("obs-metrics-tbody");
+
+  const gpus = (gData && gData.gpus) || [];
+  if (gMeta) {
+    const totalW = gpus.reduce((acc, g) => acc + (Number(g.power_watts) || 0), 0);
+    gMeta.textContent = gpus.length ? `${gpus.length} GPU${gpus.length === 1 ? "" : "s"} · ${totalW.toFixed(1)} W total` : "0 GPUs";
+  }
+
+  if (wrap) {
+    if (!gData) {
+      wrap.innerHTML = '<div class="card"><div class="card-b muted">Loading GPU telemetry...</div></div>';
+    } else if (!gpus.length) {
+      wrap.innerHTML = '<div class="card"><div class="card-h"><h3>Hardware GPUs</h3><span>none detected</span></div><div class="card-b muted" style="font-size:13px">No GPU telemetry samples reported yet. Nodes with NVIDIA, AMD, or Intel GPUs publish sysfs/hwmon/DRM power, thermal, and VRAM metrics automatically.</div></div>';
+    } else {
+      wrap.innerHTML = '<div class="gpu-grid">' + gpus.map(g => {
+        const host = g.hostname || g.machine_id || "-";
+        const temp = g.temp_celsius != null ? Number(g.temp_celsius) : null;
+        const thermCls = temp == null ? "therm-off" : temp >= 85 ? "therm-bad" : temp >= 70 ? "therm-warn" : "therm-ok";
+        const thermTxt = temp != null ? temp.toFixed(0) + " °C" : "n/a";
+        const fanTxt = g.fan_pct != null ? " · fan " + (Number(g.fan_pct) || 0) + "%" : "";
+
+        const pwr = g.power_watts != null ? Number(g.power_watts) : null;
+        const pLim = g.power_limit_watts != null ? Number(g.power_limit_watts) : null;
+        const pPct = (pwr != null && pLim && pLim > 0) ? Math.min(100, Math.round((pwr / pLim) * 100)) : 0;
+        const pBarCls = pPct >= 90 ? "bad" : pPct >= 75 ? "warn" : "ok";
+        const pTxt = pwr != null ? (pLim ? `${pwr.toFixed(1)} / ${pLim.toFixed(0)} W` : `${pwr.toFixed(1)} W`) : "n/a";
+
+        const vUsed = g.vram_used_mib != null ? Number(g.vram_used_mib) : null;
+        const vTot = g.vram_total_mib != null ? Number(g.vram_total_mib) : null;
+        const vPct = (vUsed != null && vTot && vTot > 0) ? Math.min(100, Math.round((vUsed / vTot) * 100)) : 0;
+        const vBarCls = vPct >= 90 ? "bad" : vPct >= 75 ? "warn" : "ok";
+        const vTxt = vUsed != null ? (vTot ? `${vUsed.toLocaleString()} / ${vTot.toLocaleString()} MiB` : `${vUsed.toLocaleString()} MiB`) : "n/a";
+
+        const util = g.utilization_pct != null ? Math.min(100, Math.max(0, Number(g.utilization_pct) || 0)) : null;
+        const uBarCls = util != null && util >= 90 ? "warn" : "ok";
+
+        return `<div class="gpu-card">
+          <div class="gpu-head">
+            <div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px">
+                <span class="tag">${esc(g.vendor || "GPU")}</span>
+                <span class="tag">${esc(g.driver || "unbound")}</span>
+                <span class="muted" style="font-size:12px">${esc(host)}</span>
+              </div>
+              <b>${esc(g.model || "Unknown GPU")}</b>
+              <small>${esc(g.bdf || "-")}${esc(fanTxt)}</small>
+            </div>
+            <span class="therm-pill ${thermCls}">${esc(thermTxt)}</span>
+          </div>
+          <div class="gpu-metric">
+            <div class="gpu-metric-top"><span>Power draw</span><span>${esc(pTxt)}</span></div>
+            <div class="bar ${pBarCls}"><i style="width:${pPct}%"></i></div>
+          </div>
+          <div class="gpu-metric">
+            <div class="gpu-metric-top"><span>VRAM usage</span><span>${esc(vTxt)}</span></div>
+            <div class="bar ${vBarCls}"><i style="width:${vPct}%"></i></div>
+          </div>
+          <div class="gpu-metric">
+            <div class="gpu-metric-top"><span>Compute utilization</span><span>${util != null ? util + "%" : "n/a"}</span></div>
+            <div class="bar ${uBarCls}"><i style="width:${util != null ? util : 0}%"></i></div>
+          </div>
+        </div>`;
+      }).join("") + '</div>';
+    }
+  }
+
+  const pts = ((mData && mData.points) || []).slice().sort((a, b) => (Number(a.epoch_secs) || 0) - (Number(b.epoch_secs) || 0));
+  if (sparksEl) {
+    const loads = pts.map(p => Number(p.load_1m) || 0);
+    const memPcts = pts.map(p => {
+      const tot = Number(p.mem_total_kib) || 0;
+      const used = Number(p.mem_used_kib) || 0;
+      return tot > 0 ? (used / tot) * 100 : 0;
+    });
+    const flowCounts = pts.map(p => Number(p.active_flows) || 0);
+    const dropCounts = pts.map(p => (Number(p.dropped_packets) || 0) + (Number(p.sec_enforced_blocks) || 0));
+
+    const lastLoad = loads.length ? loads[loads.length - 1].toFixed(2) : "-";
+    const lastMem = memPcts.length ? memPcts[memPcts.length - 1].toFixed(1) + "%" : "-";
+    const lastFlows = flowCounts.length ? String(flowCounts[flowCounts.length - 1]) : "-";
+    const lastDrops = dropCounts.length ? String(dropCounts[dropCounts.length - 1]) : "-";
+    const tFirst = pts.length ? fmtClock(Number(pts[0].epoch_secs) || 0) : "--:--";
+    const tLast = pts.length ? fmtClock(Number(pts[pts.length - 1].epoch_secs) || 0) : "--:--";
+
+    sparksEl.innerHTML = `
+      <div class="spark-card">
+        <div class="spark-head"><small>Host Load Average (1m)</small><b>${esc(lastLoad)}</b></div>
+        ${renderSparklineSvg(loads, "#6EA8FE", "")}
+        <div class="spark-foot"><span>${esc(tFirst)}</span><span>max ${loads.length ? Math.max(...loads).toFixed(2) : "-"}</span><span>${esc(tLast)}</span></div>
+      </div>
+      <div class="spark-card">
+        <div class="spark-head"><small>Host Memory Utilization</small><b>${esc(lastMem)}</b></div>
+        ${renderSparklineSvg(memPcts, "#3FB68B", "%")}
+        <div class="spark-foot"><span>${esc(tFirst)}</span><span>max ${memPcts.length ? Math.max(...memPcts).toFixed(1) + "%" : "-"}</span><span>${esc(tLast)}</span></div>
+      </div>
+      <div class="spark-card">
+        <div class="spark-head"><small>Active L4 Flows (per sync)</small><b>${esc(lastFlows)}</b></div>
+        ${renderSparklineSvg(flowCounts, "#0D6EFD", "")}
+        <div class="spark-foot"><span>${esc(tFirst)}</span><span>max ${flowCounts.length ? Math.max(...flowCounts) : "-"}</span><span>${esc(tLast)}</span></div>
+      </div>
+      <div class="spark-card">
+        <div class="spark-head"><small>Dropped Packets &amp; Enforced Blocks</small><b>${esc(lastDrops)}</b></div>
+        ${renderSparklineSvg(dropCounts, "#F87171", "")}
+        <div class="spark-foot"><span>${esc(tFirst)}</span><span>max ${dropCounts.length ? Math.max(...dropCounts) : "-"}</span><span>${esc(tLast)}</span></div>
+      </div>
+    `;
+  }
+
+  if (mMeta) mMeta.textContent = `${pts.length} sample${pts.length === 1 ? "" : "s"}`;
+  if (!mTbody) return;
+  if (!pts.length) {
+    mTbody.innerHTML = '<tr><td colspan="8" class="muted">No host telemetry samples ingested yet.</td></tr>';
+    return;
+  }
+  mTbody.innerHTML = pts.slice().reverse().slice(0, 40).map(p => {
+    const host = p.hostname || p.machine_id || "-";
+    return `<tr>
+      <td class="muted" style="white-space:nowrap">${esc(fmtClock(Number(p.epoch_secs) || 0))}</td>
+      <td><b>${esc(host)}</b></td>
+      <td>${p.ebpf_active ? '<span class="st ok">Active</span>' : '<span class="st off">Fallback</span>'}</td>
+      <td class="mono">${(Number(p.load_1m) || 0).toFixed(2)} / ${(Number(p.load_5m) || 0).toFixed(2)} / ${(Number(p.load_15m) || 0).toFixed(2)}</td>
+      <td class="mono">${esc(fmtMem(Number(p.mem_used_kib) || 0))} / ${esc(fmtMem(Number(p.mem_total_kib) || 0))}</td>
+      <td class="mono">${esc(fmtBytes(Number(p.rx_bytes) || 0))} / ${esc(fmtBytes(Number(p.tx_bytes) || 0))}</td>
+      <td class="mono">${Number(p.active_flows) || 0} / ${Number(p.dropped_packets) || 0}</td>
+      <td class="mono">${Number(p.sec_enforced_blocks) || 0}</td>
+    </tr>`;
+  }).join("");
+}
+
+function renderObsAudit() {
+  const data = state.obsAudit;
+  const tbody = document.getElementById("obs-audit-tbody");
+  const meta = document.getElementById("obs-audit-meta");
+  if (!data) {
+    if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="muted">Loading unified audit stream...</td></tr>';
+    return;
+  }
+  const entries = data.entries || [];
+  if (meta) meta.textContent = `${Number(data.total_matched) || 0} matched (${entries.length} shown)`;
+  if (!tbody) return;
+  if (!entries.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="muted">No unified audit entries match your search.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = entries.map(e => {
+    const mach = e.hostname || e.machine_id || "-";
+    return `<tr>
+      <td class="muted" style="white-space:nowrap">${esc(fmtClock(Number(e.epoch_secs) || 0))}</td>
+      <td>${sourceBadge(e.source)}</td>
+      <td>${sevBadge(e.severity)}</td>
+      <td><b>${esc(e.actor || "-")}</b></td>
+      <td><span class="tag">${esc(e.action || "-")}</span></td>
+      <td class="mono">${esc(e.target || "-")}</td>
+      <td>${esc(mach)}</td>
+      <td>${esc(e.detail || "")}</td>
+    </tr>`;
+  }).join("");
+}
+
 function renderAccess() {
   document.getElementById("access-clusters").innerHTML = state.clusters.length
     ? state.clusters.map(c => `<tr>
@@ -1788,8 +2654,113 @@ document.addEventListener("click", async e => {
   if (e.target.id === "btn-copy-cmdline") {
     const txt = document.getElementById("minted-cmdline").textContent;
     navigator.clipboard?.writeText(txt).then(() => toast("Copied kernel arguments")).catch(() => toast("Select and copy manually"));
+    return;
+  }
+
+  const obsTabBtn = e.target.closest("[data-obs-tab]");
+  if (obsTabBtn) {
+    state.obsTab = obsTabBtn.dataset.obsTab;
+    renderObserve();
+    refreshObserveTab(true);
+    return;
+  }
+
+  const ackBtn = e.target.closest("[data-ack-alert]");
+  if (ackBtn) {
+    const id = ackBtn.dataset.ackAlert;
+    try {
+      await api("POST", "/api/v1/observe/alerts/" + encodeURIComponent(id) + "/ack");
+      toast("Alert acknowledged");
+      await refreshObserveTab(true);
+    } catch (err) { toast("Acknowledge failed: " + err.message); }
+    return;
+  }
+
+  const obsEdge = e.target.closest("[data-obs-edge]");
+  if (obsEdge) {
+    const idx = parseInt(obsEdge.dataset.obsEdge, 10);
+    state.obsSelectedEdgeIdx = state.obsSelectedEdgeIdx === idx ? null : idx;
+    renderObsFlows();
+    return;
+  }
+
+  if (e.target.id === "btn-obs-clear-edge") {
+    state.obsSelectedEdgeIdx = null;
+    renderObsFlows();
+    return;
+  }
+
+  const obsNode = e.target.closest("[data-obs-node-q]");
+  if (obsNode) {
+    const q = obsNode.dataset.obsNodeQ || "";
+    state.obsFlowQ = q;
+    const inp = document.getElementById("obs-flow-q");
+    if (inp) inp.value = q;
+    const clr = document.getElementById("obs-flow-q-clr");
+    if (clr) clr.classList.toggle("on", !!q);
+    refreshObserveTab(true);
+    return;
   }
 });
+
+function scheduleObsRefresh() {
+  clearTimeout(state.obsDebounce);
+  state.obsDebounce = setTimeout(() => refreshObserveTab(true), 200);
+}
+
+document.getElementById("btn-obs-refresh").addEventListener("click", () => refreshObserveTab(true));
+document.getElementById("obs-flow-machine").addEventListener("change", e => { state.obsFlowMachine = e.target.value; state.obsSelectedEdgeIdx = null; refreshObserveTab(true); });
+document.getElementById("obs-flow-proto").addEventListener("change", e => { state.obsFlowProto = e.target.value; state.obsSelectedEdgeIdx = null; refreshObserveTab(true); });
+document.getElementById("obs-flow-verdict").addEventListener("change", e => { state.obsFlowVerdict = e.target.value; state.obsSelectedEdgeIdx = null; refreshObserveTab(true); });
+document.getElementById("obs-flow-q").addEventListener("input", e => {
+  state.obsFlowQ = e.target.value;
+  document.getElementById("obs-flow-q-clr").classList.toggle("on", !!state.obsFlowQ);
+  scheduleObsRefresh();
+});
+document.getElementById("obs-flow-q-clr").addEventListener("click", () => {
+  const inp = document.getElementById("obs-flow-q");
+  inp.value = "";
+  state.obsFlowQ = "";
+  document.getElementById("obs-flow-q-clr").classList.remove("on");
+  refreshObserveTab(true);
+  inp.focus();
+});
+
+document.getElementById("obs-alert-machine").addEventListener("change", e => { state.obsAlertMachine = e.target.value; refreshObserveTab(true); });
+document.getElementById("obs-alert-sev").addEventListener("change", e => { state.obsAlertSev = e.target.value; refreshObserveTab(true); });
+document.getElementById("obs-alert-rule").addEventListener("input", e => {
+  state.obsAlertRule = e.target.value;
+  document.getElementById("obs-alert-rule-clr").classList.toggle("on", !!state.obsAlertRule);
+  scheduleObsRefresh();
+});
+document.getElementById("obs-alert-rule-clr").addEventListener("click", () => {
+  const inp = document.getElementById("obs-alert-rule");
+  inp.value = "";
+  state.obsAlertRule = "";
+  document.getElementById("obs-alert-rule-clr").classList.remove("on");
+  refreshObserveTab(true);
+  inp.focus();
+});
+document.getElementById("obs-alert-unacked").addEventListener("change", e => { state.obsAlertUnacked = e.target.checked; refreshObserveTab(true); });
+
+document.getElementById("obs-gpu-machine").addEventListener("change", e => { state.obsGpuMachine = e.target.value; refreshObserveTab(true); });
+
+document.getElementById("obs-audit-q").addEventListener("input", e => {
+  state.obsAuditQ = e.target.value;
+  document.getElementById("obs-audit-q-clr").classList.toggle("on", !!state.obsAuditQ);
+  scheduleObsRefresh();
+});
+document.getElementById("obs-audit-q-clr").addEventListener("click", () => {
+  const inp = document.getElementById("obs-audit-q");
+  inp.value = "";
+  state.obsAuditQ = "";
+  document.getElementById("obs-audit-q-clr").classList.remove("on");
+  refreshObserveTab(true);
+  inp.focus();
+});
+document.getElementById("obs-audit-source").addEventListener("change", e => { state.obsAuditSource = e.target.value; refreshObserveTab(true); });
+document.getElementById("obs-audit-sev").addEventListener("change", e => { state.obsAuditSev = e.target.value; refreshObserveTab(true); });
+document.getElementById("obs-audit-machine").addEventListener("change", e => { state.obsAuditMachine = e.target.value; refreshObserveTab(true); });
 
 document.getElementById("btn-mint-token").addEventListener("click", async () => {
   const label = document.getElementById("tok-label").value.trim();
@@ -1947,6 +2918,12 @@ function signOut() {
   state.token = "";
   state.lastSig = "";
   state.overview = null;
+  state.obsOverview = null;
+  state.obsFlows = null;
+  state.obsAlerts = null;
+  state.obsGpus = null;
+  state.obsMetrics = null;
+  state.obsAudit = null;
   showAuthGate("");
 }
 

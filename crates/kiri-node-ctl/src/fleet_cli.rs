@@ -9,6 +9,11 @@ use kiri_node_proto::fleet::{
     AuditEvent, CreateTokenResponse, CreateUserResponse, ExportKiriConfigResponse, FleetOverview, JoinTokenSummary, KiriCluster,
     KiriMachine, ReleaseArtifact, TeamUserSummary,
 };
+use kiri_node_proto::observe::{
+    AlertSeverity, MachineGpuTelemetry, MachineMetricPoint, MachineNetworkFlow, ObserveAlertsResponse, ObserveFlowsResponse,
+    ObserveGpusResponse, ObserveMetricsResponse, ObserveOverviewResponse, RuntimeSecurityAlert, UnifiedAuditEntry,
+    UnifiedAuditSearchResponse,
+};
 use kiri_node_proto::tls;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -428,6 +433,23 @@ pub fn encode_segment(seg: &str) -> String {
     out
 }
 
+/// Appends non-empty percent-encoded query parameters to an API path.
+pub fn append_query(base: &str, params: &[(&str, String)]) -> String {
+    let mut out = base.to_string();
+    let mut first = !base.contains('?');
+    for (k, v) in params {
+        if v.is_empty() {
+            continue;
+        }
+        out.push(if first { '?' } else { '&' });
+        first = false;
+        out.push_str(&encode_segment(k));
+        out.push('=');
+        out.push_str(&encode_segment(v));
+    }
+    out
+}
+
 // -------------------------------------------------------------------------------------------------
 // HTTP over CA-pinned TLS
 // -------------------------------------------------------------------------------------------------
@@ -793,6 +815,243 @@ pub fn audit_table(events: &[AuditEvent]) -> String {
     render_table(&["TIME", "ACTOR", "ACTION", "TARGET", "DETAIL"], &rows)
 }
 
+fn fmt_bytes_human(b: u64) -> String {
+    if b < 1024 {
+        format!("{b}B")
+    } else if b < 1024 * 1024 {
+        format!("{:.1}KiB", b as f64 / 1024.0)
+    } else if b < 1024 * 1024 * 1024 {
+        format!("{:.1}MiB", b as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2}GiB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn fmt_kib_human(kib: u64) -> String {
+    if kib == 0 {
+        return "0MiB".into();
+    }
+    let gib = kib as f64 / (1024.0 * 1024.0);
+    if gib >= 1.0 {
+        format!("{gib:.1}GiB")
+    } else {
+        format!("{}MiB", kib / 1024)
+    }
+}
+
+pub fn observe_overview_text(o: &ObserveOverviewResponse) -> String {
+    let avg_temp = o
+        .avg_gpu_temp_celsius
+        .map(|t| format!("{t:.1} C"))
+        .unwrap_or_else(|| "n/a".into());
+    let vram = if o.total_vram_total_mib > 0 {
+        format!("{}/{} MiB", o.total_vram_used_mib, o.total_vram_total_mib)
+    } else {
+        "n/a".into()
+    };
+    let rows = [
+        (
+            "Machines",
+            format!(
+                "{} total, {} eBPF active, {} enforcing",
+                o.total_machines, o.ebpf_active_machines, o.enforcing_machines
+            ),
+        ),
+        (
+            "Network flows",
+            format!("{} active, {} dropped packets", o.active_flows, o.dropped_packets),
+        ),
+        (
+            "GPUs",
+            format!(
+                "{} total, {:.1} W, avg temp {}, VRAM {}",
+                o.total_gpus, o.total_gpu_power_watts, avg_temp, vram
+            ),
+        ),
+        (
+            "Runtime alerts",
+            format!(
+                "{} open ({} critical, {} high), {} blocked anomalies",
+                o.open_alerts, o.critical_alerts, o.high_alerts, o.total_blocked_anomalies
+            ),
+        ),
+        ("Audit entries", o.total_audit_entries.to_string()),
+    ];
+    rows.iter().map(|(k, v)| format!("{k:<16}{v}\n")).collect()
+}
+
+pub fn observe_flows_table(flows: &[MachineNetworkFlow]) -> String {
+    let rows: Vec<Vec<String>> = flows
+        .iter()
+        .map(|f| {
+            let host = if !f.hostname.is_empty() {
+                f.hostname.clone()
+            } else {
+                dash(Some(&f.machine_id))
+            };
+            let proc_str = if !f.flow.process_name.is_empty() {
+                if f.flow.pid > 0 {
+                    format!("{}({})", f.flow.process_name, f.flow.pid)
+                } else {
+                    f.flow.process_name.clone()
+                }
+            } else if f.flow.pid > 0 {
+                format!("pid:{}", f.flow.pid)
+            } else {
+                "-".into()
+            };
+            vec![
+                host,
+                f.flow.proto.clone(),
+                f.flow.direction.as_str().to_string(),
+                format!("{}:{}", f.flow.src_ip, f.flow.src_port),
+                format!("{}:{}", f.flow.dst_ip, f.flow.dst_port),
+                proc_str,
+                f.flow.packets.to_string(),
+                fmt_bytes_human(f.flow.bytes),
+                f.flow.dropped_packets.to_string(),
+                f.flow.verdict.as_str().to_string(),
+            ]
+        })
+        .collect();
+    render_table(
+        &["MACHINE", "PROTO", "DIR", "SOURCE", "DESTINATION", "PROCESS", "PACKETS", "BYTES", "DROPPED", "VERDICT"],
+        &rows,
+    )
+}
+
+pub fn observe_alerts_table(alerts: &[RuntimeSecurityAlert]) -> String {
+    let rows: Vec<Vec<String>> = alerts
+        .iter()
+        .map(|al| {
+            let host = if !al.hostname.is_empty() {
+                al.hostname.clone()
+            } else {
+                dash(Some(&al.machine_id))
+            };
+            let proc_str = if !al.comm.is_empty() {
+                format!("{}({})", al.comm, al.pid)
+            } else {
+                format!("pid:{}", al.pid)
+            };
+            vec![
+                al.id.clone(),
+                al.epoch_secs.to_string(),
+                al.severity.as_str().to_ascii_uppercase(),
+                al.action.as_str().to_ascii_uppercase(),
+                al.rule_id.clone(),
+                al.syscall.clone(),
+                host,
+                proc_str,
+                if al.acknowledged { "yes".into() } else { "no".into() },
+                al.detail.clone(),
+            ]
+        })
+        .collect();
+    render_table(
+        &["ID", "TIME", "SEVERITY", "ACTION", "RULE", "SYSCALL", "MACHINE", "PROCESS", "ACK", "DETAIL"],
+        &rows,
+    )
+}
+
+pub fn observe_gpus_table(gpus: &[MachineGpuTelemetry]) -> String {
+    let rows: Vec<Vec<String>> = gpus
+        .iter()
+        .map(|g| {
+            let host = if !g.hostname.is_empty() {
+                g.hostname.clone()
+            } else {
+                dash(Some(&g.machine_id))
+            };
+            let temp = g
+                .gpu
+                .temp_celsius
+                .map(|t| format!("{t:.0}C"))
+                .unwrap_or_else(|| "-".into());
+            let power = match (g.gpu.power_watts, g.gpu.power_limit_watts) {
+                (Some(p), Some(lim)) => format!("{p:.1}/{lim:.0}W"),
+                (Some(p), None) => format!("{p:.1}W"),
+                _ => "-".into(),
+            };
+            let vram = match (g.gpu.vram_used_mib, g.gpu.vram_total_mib) {
+                (Some(u), Some(t)) => format!("{u}/{t}MiB"),
+                (Some(u), None) => format!("{u}MiB"),
+                _ => "-".into(),
+            };
+            let util = g
+                .gpu
+                .utilization_pct
+                .map(|u| format!("{u}%"))
+                .unwrap_or_else(|| "-".into());
+            vec![
+                host,
+                g.gpu.bdf.clone(),
+                g.gpu.vendor.clone(),
+                g.gpu.model.clone(),
+                g.gpu.driver.clone(),
+                temp,
+                power,
+                vram,
+                util,
+            ]
+        })
+        .collect();
+    render_table(&["MACHINE", "BDF", "VENDOR", "MODEL", "DRIVER", "TEMP", "POWER", "VRAM", "UTIL"], &rows)
+}
+
+pub fn observe_metrics_table(points: &[MachineMetricPoint]) -> String {
+    let rows: Vec<Vec<String>> = points
+        .iter()
+        .map(|p| {
+            let host = if !p.hostname.is_empty() {
+                p.hostname.clone()
+            } else {
+                dash(Some(&p.machine_id))
+            };
+            vec![
+                p.sample.epoch_secs.to_string(),
+                host,
+                if p.ebpf_active { "yes".into() } else { "no".into() },
+                format!("{:.2}/{:.2}/{:.2}", p.sample.load_1m, p.sample.load_5m, p.sample.load_15m),
+                format!("{}/{}", fmt_kib_human(p.sample.mem_used_kib), fmt_kib_human(p.sample.mem_total_kib)),
+                format!("{}/{}", fmt_bytes_human(p.sample.rx_bytes), fmt_bytes_human(p.sample.tx_bytes)),
+                p.sample.active_flows.to_string(),
+                p.sample.dropped_packets.to_string(),
+                p.sec_enforced_blocks.to_string(),
+            ]
+        })
+        .collect();
+    render_table(
+        &["TIME", "MACHINE", "EBPF", "LOAD(1/5/15)", "MEM", "NET RX/TX", "FLOWS", "DROPPED", "BLOCKS"],
+        &rows,
+    )
+}
+
+pub fn observe_audit_table(entries: &[UnifiedAuditEntry]) -> String {
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|e| {
+            let host = e
+                .hostname
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| e.machine_id.as_deref().filter(|s| !s.is_empty()))
+                .unwrap_or("-");
+            vec![
+                e.epoch_secs.to_string(),
+                e.source.clone(),
+                e.severity.clone(),
+                e.actor.clone(),
+                e.action.clone(),
+                e.target.clone(),
+                host.to_string(),
+                e.detail.clone(),
+            ]
+        })
+        .collect();
+    render_table(&["TIME", "SOURCE", "SEVERITY", "ACTOR", "ACTION", "TARGET", "MACHINE", "DETAIL"], &rows)
+}
+
 fn overview_text(o: &FleetOverview) -> String {
     let rows = [
         ("Fleet", o.fleet_name.clone()),
@@ -848,8 +1107,20 @@ const VALUE_FLAGS: &[&str] = &[
     "--url",
     "--token",
     "-o",
+    "--machine",
+    "--proto",
+    "--verdict",
+    "--q",
+    "--limit",
+    "--severity",
+    "--rule",
+    "--since",
+    "--until",
+    "--source",
+    "--actor",
+    "--action",
 ];
-const BOOL_FLAGS: &[&str] = &["--json", "--auto-approve", "--no-k8s", "--ha", "--all"];
+const BOOL_FLAGS: &[&str] = &["--json", "--auto-approve", "--no-k8s", "--ha", "--all", "--unacked", "--help", "-h"];
 
 #[derive(Debug, Default)]
 struct FleetArgs {
@@ -956,10 +1227,143 @@ pub fn fleet_usage() -> &'static str {
   kirictl fleet users revoke <id> [--json]
   kirictl fleet releases [--json]
   kirictl fleet audit [--tail <n>] [--json]
+  kirictl fleet observe [overview|flows|alerts|ack|gpus|metrics|audit] [--help] [--json]
 
   Every fleet command takes --fleet, --ca-fp and --admin-token, which override the env vars
   KIRI_FLEET, KIRI_CA_FP and KIRI_ADMIN_TOKEN, which override the settings file
   (KIRI_CONFIG, default ~/.kiri/config.toml)."
+}
+
+pub fn observe_usage() -> &'static str {
+    "Fleet Observe & Runtime Security commands:
+  kirictl fleet observe [overview] [--json]
+  kirictl fleet observe flows [--machine <m>] [--proto tcp|udp|icmp] [--verdict allow|drop] [--q <filter>] [--since <epoch>] [--limit <n>] [--json]
+  kirictl fleet observe alerts [--machine <m>] [--severity critical|high|medium|low] [--rule <id>] [--unacked] [--limit <n>] [--json]
+  kirictl fleet observe ack <alert-id> [--json]
+  kirictl fleet observe gpus [--machine <m>] [--since <epoch>] [--limit <n>] [--json]
+  kirictl fleet observe metrics [--machine <m>] [--since <epoch>] [--limit <n>] [--json]
+  kirictl fleet observe audit [--q <query>] [--source all|fleet|security] [--severity <sev>] [--actor <a>] [--action <act>] [--machine <m>] [--since <epoch>] [--until <epoch>] [--limit <n>] [--json]"
+}
+
+fn build_observe_flows_path(a: &FleetArgs) -> Result<String, String> {
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(m) = a.value("--machine") {
+        params.push(("machine", m.to_string()));
+    }
+    if let Some(p) = a.value("--proto") {
+        let p = p.trim().to_ascii_lowercase();
+        if !matches!(p.as_str(), "tcp" | "udp" | "icmp") {
+            return Err(format!("invalid --proto '{p}' (use tcp, udp or icmp)"));
+        }
+        params.push(("proto", p));
+    }
+    if let Some(v) = a.value("--verdict") {
+        let v = v.trim().to_ascii_lowercase();
+        if !matches!(v.as_str(), "allow" | "drop") {
+            return Err(format!("invalid --verdict '{v}' (use allow or drop)"));
+        }
+        params.push(("verdict", v));
+    }
+    if let Some(q) = a.value("--q") {
+        params.push(("q", q.to_string()));
+    }
+    if let Some(s) = a.num::<u64>("--since")? {
+        params.push(("since", s.to_string()));
+    }
+    if let Some(l) = a.num::<usize>("--limit")? {
+        params.push(("limit", l.to_string()));
+    }
+    Ok(append_query("observe/flows", &params))
+}
+
+fn build_observe_alerts_path(a: &FleetArgs) -> Result<String, String> {
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(m) = a.value("--machine") {
+        params.push(("machine", m.to_string()));
+    }
+    if let Some(s) = a.value("--severity") {
+        let sev = AlertSeverity::parse_str(s)
+            .ok_or_else(|| format!("invalid --severity '{s}' (use critical, high, medium or low)"))?;
+        params.push(("severity", sev.as_str().to_string()));
+    }
+    if let Some(r) = a.value("--rule") {
+        params.push(("rule", r.to_string()));
+    }
+    if a.flag("--unacked") {
+        params.push(("unacked", "true".into()));
+    }
+    if let Some(l) = a.num::<usize>("--limit")? {
+        params.push(("limit", l.to_string()));
+    }
+    Ok(append_query("observe/alerts", &params))
+}
+
+fn build_observe_gpus_path(a: &FleetArgs) -> Result<String, String> {
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(m) = a.value("--machine") {
+        params.push(("machine", m.to_string()));
+    }
+    if let Some(s) = a.num::<u64>("--since")? {
+        params.push(("since", s.to_string()));
+    }
+    if let Some(l) = a.num::<usize>("--limit")? {
+        params.push(("limit", l.to_string()));
+    }
+    Ok(append_query("observe/gpus", &params))
+}
+
+fn build_observe_metrics_path(a: &FleetArgs) -> Result<String, String> {
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(m) = a.value("--machine") {
+        params.push(("machine", m.to_string()));
+    }
+    if let Some(s) = a.num::<u64>("--since")? {
+        params.push(("since", s.to_string()));
+    }
+    if let Some(l) = a.num::<usize>("--limit")? {
+        params.push(("limit", l.to_string()));
+    }
+    Ok(append_query("observe/metrics", &params))
+}
+
+fn build_observe_audit_path(a: &FleetArgs) -> Result<String, String> {
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(q) = a.value("--q") {
+        params.push(("q", q.to_string()));
+    }
+    if let Some(src) = a.value("--source") {
+        let src = src.trim().to_ascii_lowercase();
+        if !matches!(src.as_str(), "all" | "fleet" | "security") {
+            return Err(format!("invalid --source '{src}' (use all, fleet or security)"));
+        }
+        params.push(("source", src));
+    }
+    if let Some(sev) = a.value("--severity") {
+        let sev = sev.trim().to_ascii_lowercase();
+        if !matches!(sev.as_str(), "info" | "low" | "medium" | "high" | "critical") {
+            return Err(format!("invalid --severity '{sev}' (use info, low, medium, high or critical)"));
+        }
+        params.push(("severity", sev));
+    }
+    if let Some(actor) = a.value("--actor") {
+        params.push(("actor", actor.to_string()));
+    }
+    if let Some(act) = a.value("--action") {
+        params.push(("action", act.to_string()));
+    }
+    if let Some(m) = a.value("--machine") {
+        params.push(("machine", m.to_string()));
+    }
+    if let Some(s) = a.num::<u64>("--since")? {
+        params.push(("since", s.to_string()));
+    }
+    if let Some(u) = a.num::<u64>("--until")? {
+        params.push(("until", u.to_string()));
+    }
+    if let Some(l) = a.num::<usize>("--limit")? {
+        params.push(("limit", l.to_string()));
+    }
+    Ok(append_query("observe/audit", &params))
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -973,7 +1377,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let json = a.flag("--json");
     let env = |k: &str| std::env::var(k).ok();
 
-    if pos.is_empty() || matches!(pos[0], "help" | "-h") {
+    if pos.first().copied() == Some("observe")
+        && (a.flag("--help") || a.flag("-h") || matches!(pos.get(1).copied(), Some("help")))
+    {
+        println!("{}", observe_usage());
+        return Ok(());
+    }
+
+    if a.flag("--help") || a.flag("-h") || pos.is_empty() || pos[0] == "help" {
         println!("{}", fleet_usage());
         return Ok(());
     }
@@ -1585,6 +1996,93 @@ pub fn run(args: &[String]) -> Result<(), String> {
             print!("{}", audit_table(&events));
             Ok(())
         }
+        ["observe"] | ["observe", "overview"] => {
+            let r = client.get("observe/overview")?;
+            if json {
+                return print_json_body(&r);
+            }
+            print!("{}", observe_overview_text(&r.json::<ObserveOverviewResponse>()?));
+            Ok(())
+        }
+        ["observe", "flows"] => {
+            let path = build_observe_flows_path(&a)?;
+            let r = client.get(&path)?;
+            if json {
+                return print_json_body(&r);
+            }
+            let resp: ObserveFlowsResponse = r.json()?;
+            print!("{}", observe_flows_table(&resp.flows));
+            println!(
+                "Summary: {} flows, {} edges, {} packets, {}, {} dropped",
+                resp.flows.len(),
+                resp.edges.len(),
+                resp.total_packets,
+                fmt_bytes_human(resp.total_bytes),
+                resp.total_dropped
+            );
+            Ok(())
+        }
+        ["observe", "alerts"] => {
+            let path = build_observe_alerts_path(&a)?;
+            let r = client.get(&path)?;
+            if json {
+                return print_json_body(&r);
+            }
+            let resp: ObserveAlertsResponse = r.json()?;
+            print!("{}", observe_alerts_table(&resp.alerts));
+            println!(
+                "Summary: {} alerts shown ({} open, {} blocked anomalies)",
+                resp.alerts.len(),
+                resp.total_open,
+                resp.total_blocked
+            );
+            Ok(())
+        }
+        ["observe", "ack", id] => {
+            let r = client.post_empty(&format!("observe/alerts/{}/ack", encode_segment(id)))?;
+            if json {
+                return print_json_body(&r);
+            }
+            println!("Acknowledged alert {id}");
+            Ok(())
+        }
+        ["observe", "ack"] => Err("usage: kirictl fleet observe ack <alert-id> [--json]".into()),
+        ["observe", "gpus"] => {
+            let path = build_observe_gpus_path(&a)?;
+            let r = client.get(&path)?;
+            if json {
+                return print_json_body(&r);
+            }
+            let resp: ObserveGpusResponse = r.json()?;
+            print!("{}", observe_gpus_table(&resp.gpus));
+            Ok(())
+        }
+        ["observe", "metrics"] => {
+            let path = build_observe_metrics_path(&a)?;
+            let r = client.get(&path)?;
+            if json {
+                return print_json_body(&r);
+            }
+            let resp: ObserveMetricsResponse = r.json()?;
+            print!("{}", observe_metrics_table(&resp.points));
+            Ok(())
+        }
+        ["observe", "audit"] => {
+            let path = build_observe_audit_path(&a)?;
+            let r = client.get(&path)?;
+            if json {
+                return print_json_body(&r);
+            }
+            let resp: UnifiedAuditSearchResponse = r.json()?;
+            print!("{}", observe_audit_table(&resp.entries));
+            println!("Matched: {} entries", resp.total_matched);
+            Ok(())
+        }
+        ["observe", rest @ ..] => Err(format!(
+            "unknown observe command '{}'\n\n{}",
+            rest.join(" "),
+            observe_usage()
+        )),
         _ => Err(format!("unknown fleet command '{}'\n\n{}", a.pos.join(" "), fleet_usage())),
     }
 }
@@ -2085,5 +2583,278 @@ mod tests {
         assert_eq!(s.addr.as_deref(), Some("100.88.0.10:7443"));
         assert_eq!(s.pki_dir.as_deref(), Some(out.as_path()));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    // ---- observe CLI ----
+
+    #[test]
+    fn append_query_percent_encodes_values_and_skips_empty() {
+        let path = append_query(
+            "observe/audit",
+            &[
+                ("q", "execve /bin/sh & rm=100%".into()),
+                ("empty", String::new()),
+                ("machine", "node a/b".into()),
+            ],
+        );
+        assert_eq!(
+            path,
+            "observe/audit?q=execve%20%2Fbin%2Fsh%20%26%20rm%3D100%25&machine=node%20a%2Fb"
+        );
+        assert_eq!(append_query("observe/gpus", &[]), "observe/gpus");
+        assert_eq!(
+            append_query("observe/flows?proto=tcp", &[("verdict", "drop".into())]),
+            "observe/flows?proto=tcp&verdict=drop"
+        );
+    }
+
+    #[test]
+    fn observe_query_builders_validate_and_encode() {
+        let f = args(&[
+            "observe",
+            "flows",
+            "--machine",
+            "gpu node-1",
+            "--proto",
+            "TCP",
+            "--verdict",
+            "drop",
+            "--q",
+            "10.0.0.1:443&foo",
+            "--since",
+            "1700000000",
+            "--limit",
+            "50",
+        ]);
+        assert_eq!(
+            build_observe_flows_path(&f).unwrap(),
+            "observe/flows?machine=gpu%20node-1&proto=tcp&verdict=drop&q=10.0.0.1%3A443%26foo&since=1700000000&limit=50"
+        );
+        assert!(build_observe_flows_path(&args(&["observe", "flows", "--proto", "sctp"])).is_err());
+        assert!(build_observe_flows_path(&args(&["observe", "flows", "--verdict", "maybe"])).is_err());
+
+        let al = args(&[
+            "observe",
+            "alerts",
+            "--machine",
+            "km-1",
+            "--severity",
+            "CRITICAL",
+            "--rule",
+            "KIRI-SEC-001",
+            "--unacked",
+            "--limit",
+            "25",
+        ]);
+        assert_eq!(
+            build_observe_alerts_path(&al).unwrap(),
+            "observe/alerts?machine=km-1&severity=critical&rule=KIRI-SEC-001&unacked=true&limit=25"
+        );
+        assert!(build_observe_alerts_path(&args(&["observe", "alerts", "--severity", "extreme"])).is_err());
+
+        let g = args(&["observe", "gpus", "--machine", "gpu-01", "--since", "100", "--limit", "10"]);
+        assert_eq!(build_observe_gpus_path(&g).unwrap(), "observe/gpus?machine=gpu-01&since=100&limit=10");
+
+        let m = args(&["observe", "metrics", "--machine", "km-2", "--since", "1700000100", "--limit", "120"]);
+        assert_eq!(
+            build_observe_metrics_path(&m).unwrap(),
+            "observe/metrics?machine=km-2&since=1700000100&limit=120"
+        );
+
+        let au = args(&[
+            "observe",
+            "audit",
+            "--q",
+            "ptrace attack",
+            "--source",
+            "security",
+            "--severity",
+            "high",
+            "--actor",
+            "root@node",
+            "--action",
+            "KILLED",
+            "--machine",
+            "km-9",
+            "--since",
+            "10",
+            "--until",
+            "20",
+            "--limit",
+            "30",
+        ]);
+        assert_eq!(
+            build_observe_audit_path(&au).unwrap(),
+            "observe/audit?q=ptrace%20attack&source=security&severity=high&actor=root%40node&action=KILLED&machine=km-9&since=10&until=20&limit=30"
+        );
+        assert!(build_observe_audit_path(&args(&["observe", "audit", "--source", "other"])).is_err());
+        assert!(build_observe_audit_path(&args(&["observe", "audit", "--severity", "bogus"])).is_err());
+    }
+
+    #[test]
+    fn observe_help_works_without_fleet_credentials() {
+        assert!(fleet_usage().contains("kirictl fleet observe"));
+        assert!(observe_usage().contains("kirictl fleet observe flows"));
+        assert!(observe_usage().contains("kirictl fleet observe ack <alert-id>"));
+        assert!(run(&["observe".into(), "--help".into()]).is_ok());
+        assert!(run(&["observe".into(), "flows".into(), "--help".into()]).is_ok());
+        assert!(run(&["observe".into(), "help".into()]).is_ok());
+    }
+
+    #[test]
+    fn observe_tables_and_overview_render() {
+        use kiri_node_proto::observe::{
+            FlowDirection, FlowVerdict, GpuTelemetrySample, HostMetricSample, NetworkFlow, SecurityAction,
+        };
+
+        let ov = ObserveOverviewResponse {
+            total_machines: 4,
+            ebpf_active_machines: 3,
+            enforcing_machines: 2,
+            active_flows: 42,
+            dropped_packets: 7,
+            total_gpus: 2,
+            total_gpu_power_watts: 412.5,
+            avg_gpu_temp_celsius: Some(64.5),
+            total_vram_used_mib: 16384,
+            total_vram_total_mib: 49152,
+            open_alerts: 3,
+            critical_alerts: 1,
+            high_alerts: 2,
+            total_blocked_anomalies: 5,
+            total_audit_entries: 99,
+        };
+        let ov_text = observe_overview_text(&ov);
+        assert!(ov_text.contains("4 total, 3 eBPF active, 2 enforcing"));
+        assert!(ov_text.contains("42 active, 7 dropped packets"));
+        assert!(ov_text.contains("2 total, 412.5 W, avg temp 64.5 C, VRAM 16384/49152 MiB"));
+        assert!(ov_text.contains("3 open (1 critical, 2 high), 5 blocked anomalies"));
+
+        let flows_out = observe_flows_table(&[MachineNetworkFlow {
+            machine_id: "km-1".into(),
+            hostname: "edge-1".into(),
+            flow: NetworkFlow {
+                src_ip: "100.88.0.10".into(),
+                src_port: 51234,
+                dst_ip: "10.0.0.5".into(),
+                dst_port: 443,
+                proto: "tcp".into(),
+                direction: FlowDirection::Egress,
+                packets: 120,
+                bytes: 65536,
+                dropped_packets: 2,
+                pid: 4321,
+                process_name: "curl".into(),
+                container_id: None,
+                verdict: FlowVerdict::Drop,
+                last_seen_epoch_secs: 1700000001,
+            },
+        }]);
+        let flow_lines: Vec<&str> = flows_out.lines().collect();
+        assert_eq!(flow_lines.len(), 2);
+        assert!(flow_lines[0].starts_with("MACHINE"));
+        assert!(flow_lines[1].contains("edge-1"));
+        assert!(flow_lines[1].contains("100.88.0.10:51234"));
+        assert!(flow_lines[1].contains("curl(4321)"));
+        assert!(flow_lines[1].contains("64.0KiB"));
+        assert!(flow_lines[1].ends_with("drop"));
+
+        let alerts_out = observe_alerts_table(&[RuntimeSecurityAlert {
+            id: "sec-1".into(),
+            epoch_secs: 1700000010,
+            machine_id: "km-1".into(),
+            hostname: "edge-1".into(),
+            rule_id: "KIRI-SEC-001".into(),
+            severity: AlertSeverity::Critical,
+            action: SecurityAction::Killed,
+            syscall: "ptrace".into(),
+            pid: 999,
+            ppid: 1,
+            uid: 0,
+            comm: "evil".into(),
+            exe: "/tmp/evil".into(),
+            cmdline: "/tmp/evil --inject".into(),
+            container_id: Some("ctr-1".into()),
+            target_path: None,
+            detail: "ptrace injection attempt".into(),
+            acknowledged: false,
+        }]);
+        let alert_lines: Vec<&str> = alerts_out.lines().collect();
+        assert_eq!(alert_lines.len(), 2);
+        assert!(alert_lines[1].contains("CRITICAL"));
+        assert!(alert_lines[1].contains("KILLED"));
+        assert!(alert_lines[1].contains("evil(999)"));
+        assert!(alert_lines[1].contains("no"));
+
+        let gpus_out = observe_gpus_table(&[MachineGpuTelemetry {
+            epoch_secs: 1700000020,
+            machine_id: "km-gpu".into(),
+            hostname: "gpu-node-1".into(),
+            gpu: GpuTelemetrySample {
+                bdf: "0000:82:00.0".into(),
+                vendor: "NVIDIA".into(),
+                model: "H100 80GB".into(),
+                driver: "nvidia".into(),
+                temp_celsius: Some(62.0),
+                power_watts: Some(310.5),
+                power_limit_watts: Some(700.0),
+                vram_used_mib: Some(40960),
+                vram_total_mib: Some(81920),
+                utilization_pct: Some(88),
+                fan_pct: Some(55),
+            },
+        }]);
+        let gpu_lines: Vec<&str> = gpus_out.lines().collect();
+        assert_eq!(gpu_lines.len(), 2);
+        assert!(gpu_lines[1].contains("0000:82:00.0"));
+        assert!(gpu_lines[1].contains("62C"));
+        assert!(gpu_lines[1].contains("310.5/700W"));
+        assert!(gpu_lines[1].contains("40960/81920MiB"));
+        assert!(gpu_lines[1].ends_with("88%"));
+
+        let metrics_out = observe_metrics_table(&[MachineMetricPoint {
+            machine_id: "km-1".into(),
+            hostname: "edge-1".into(),
+            ebpf_active: true,
+            sec_enforced_blocks: 3,
+            sample: HostMetricSample {
+                epoch_secs: 1700000030,
+                load_1m: 1.25,
+                load_5m: 0.90,
+                load_15m: 0.75,
+                mem_total_kib: 16 * 1024 * 1024,
+                mem_used_kib: 4 * 1024 * 1024,
+                mem_available_kib: 12 * 1024 * 1024,
+                rx_bytes: 2048,
+                tx_bytes: 1024,
+                active_flows: 15,
+                dropped_packets: 1,
+                running_containers: 5,
+                uptime_secs: 3600,
+            },
+        }]);
+        let metric_lines: Vec<&str> = metrics_out.lines().collect();
+        assert_eq!(metric_lines.len(), 2);
+        assert!(metric_lines[1].contains("1.25/0.90/0.75"));
+        assert!(metric_lines[1].contains("4.0GiB/16.0GiB"));
+        assert!(metric_lines[1].contains("2.0KiB/1.0KiB"));
+
+        let audit_out = observe_audit_table(&[UnifiedAuditEntry {
+            id: "aud-1".into(),
+            epoch_secs: 1700000040,
+            source: "security".into(),
+            severity: "critical".into(),
+            actor: "kiri-sec".into(),
+            action: "KILLED".into(),
+            target: "pid:999".into(),
+            machine_id: Some("km-1".into()),
+            hostname: Some("edge-1".into()),
+            detail: "blocked kernel module load".into(),
+        }]);
+        let audit_lines: Vec<&str> = audit_out.lines().collect();
+        assert_eq!(audit_lines.len(), 2);
+        assert!(audit_lines[1].contains("security"));
+        assert!(audit_lines[1].contains("edge-1"));
+        assert!(audit_lines[1].ends_with("blocked kernel module load"));
     }
 }

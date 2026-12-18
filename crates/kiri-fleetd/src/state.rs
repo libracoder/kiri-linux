@@ -6,6 +6,7 @@ use crate::db::{
     ClusterIndexRow, FleetDb, MachineIndexRow, SharedPkiRecord, StateWriteBatch, TokenIndexRow,
     UserIndexRow,
 };
+use crate::observe::{self, UnifiedAuditQuery};
 use crate::oidc::{OidcConfig, OidcVerifier};
 use kiri_node_config::{ConfigDiff, InterfaceConfig, KubernetesWorkload, NodeConfig, NodeMeta, SCHEMA_V1};
 use kiri_node_proto::fleet::{
@@ -16,6 +17,10 @@ use kiri_node_proto::fleet::{
     MachineJoinRequest, MachineJoinResponse, MachineState, MachineSyncRequest, MachineSyncResponse,
     MeshPeer, ReleaseArtifact, RolloutNodeProgress, RolloutNodeStatus, RolloutStatus,
     TeamUserSummary, UpgradeClusterRequest, pairing_code, sha256_hex,
+};
+use kiri_node_proto::observe::{
+    ObserveAlertsResponse, ObserveFlowsResponse, ObserveGpusResponse, ObserveMetricsResponse,
+    ObserveOverviewResponse, SecurityAction, UnifiedAuditSearchResponse,
 };
 use kiri_node_proto::{ClientRole, EtcdSnapshotInfo, tls};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -961,6 +966,181 @@ impl FleetStore {
     }
 
     // ---------------------------------------------------------------------
+    // Observe & Runtime Security
+    // ---------------------------------------------------------------------
+
+    pub fn observe_overview(&self) -> Result<ObserveOverviewResponse, (u16, String)> {
+        let total_machines = {
+            let data = self.lock_state();
+            data.machines.len()
+        };
+        let latest_machines = self
+            .db
+            .latest_machine_observe_status()
+            .map_err(|e| (500, format!("query observe status: {e}")))?;
+        let latest_gpus = self
+            .db
+            .latest_observe_gpus()
+            .map_err(|e| (500, format!("query observe gpus: {e}")))?;
+        let alerts = self
+            .db
+            .query_observe_alerts(None, None, None, false, 10_000)
+            .map_err(|e| (500, format!("query observe alerts: {e}")))?;
+        let fleet_audit_count = self
+            .db
+            .count_audit_events()
+            .map_err(|e| (500, format!("count audit events: {e}")))?;
+        Ok(observe::build_overview(
+            total_machines,
+            &latest_machines,
+            &latest_gpus,
+            &alerts,
+            fleet_audit_count,
+        ))
+    }
+
+    pub fn observe_metrics(
+        &self,
+        machine: Option<&str>,
+        since: Option<u64>,
+        limit: usize,
+    ) -> Result<ObserveMetricsResponse, (u16, String)> {
+        let points = self
+            .db
+            .query_observe_metrics(machine, since, limit)
+            .map_err(|e| (500, format!("query observe metrics: {e}")))?;
+        Ok(ObserveMetricsResponse { points })
+    }
+
+    pub fn observe_flows(
+        &self,
+        machine: Option<&str>,
+        proto: Option<&str>,
+        verdict: Option<&str>,
+        q: Option<&str>,
+        since: Option<u64>,
+        limit: usize,
+    ) -> Result<ObserveFlowsResponse, (u16, String)> {
+        let rows = self
+            .db
+            .query_observe_flows(machine, proto, verdict, since, limit)
+            .map_err(|e| (500, format!("query observe flows: {e}")))?;
+        Ok(observe::build_flows_response(rows, q))
+    }
+
+    pub fn observe_gpus(
+        &self,
+        machine: Option<&str>,
+        since: Option<u64>,
+        limit: usize,
+    ) -> Result<ObserveGpusResponse, (u16, String)> {
+        let history = self
+            .db
+            .query_observe_gpus(machine, since, limit)
+            .map_err(|e| (500, format!("query observe gpus: {e}")))?;
+        Ok(observe::build_gpus_response(history))
+    }
+
+    pub fn observe_alerts(
+        &self,
+        machine: Option<&str>,
+        severity: Option<&str>,
+        rule_id: Option<&str>,
+        unacked_only: bool,
+        limit: usize,
+    ) -> Result<ObserveAlertsResponse, (u16, String)> {
+        let alerts = self
+            .db
+            .query_observe_alerts(machine, severity, rule_id, unacked_only, limit)
+            .map_err(|e| (500, format!("query observe alerts: {e}")))?;
+        let all_alerts = self
+            .db
+            .query_observe_alerts(None, None, None, false, 10_000)
+            .map_err(|e| (500, format!("query observe alert totals: {e}")))?;
+        let latest_machines = self
+            .db
+            .latest_machine_observe_status()
+            .map_err(|e| (500, format!("query observe status totals: {e}")))?;
+        let total_open = all_alerts.iter().filter(|a| !a.acknowledged).count();
+        let blocked_from_alerts = all_alerts
+            .iter()
+            .filter(|a| matches!(a.action, SecurityAction::Blocked | SecurityAction::Killed))
+            .count() as u64;
+        let blocked_from_machines: u64 = latest_machines
+            .iter()
+            .map(|m| m.sec_enforced_blocks)
+            .fold(0u64, u64::saturating_add);
+        Ok(ObserveAlertsResponse {
+            alerts,
+            total_open,
+            total_blocked: blocked_from_machines.max(blocked_from_alerts),
+        })
+    }
+
+    pub fn ack_observe_alert(&self, alert_id: &str, actor: &str) -> Result<(), (u16, String)> {
+        let id = alert_id.trim();
+        if id.is_empty() {
+            return Err((400, "alert id must not be empty".into()));
+        }
+        let found = self
+            .db
+            .ack_observe_alert(id)
+            .map_err(|e| (500, format!("ack observe alert: {e}")))?;
+        if !found {
+            return Err((404, format!("security alert '{id}' not found")));
+        }
+        let mut data = self.lock_state();
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "observe.alert.ack",
+            id,
+            format!("Acknowledged runtime security alert {id}"),
+        );
+        self.persist_locked(&data)
+            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_unified_audit(
+        &self,
+        q: Option<&str>,
+        source: Option<&str>,
+        severity: Option<&str>,
+        actor: Option<&str>,
+        action: Option<&str>,
+        machine: Option<&str>,
+        since: Option<u64>,
+        until: Option<u64>,
+        limit: usize,
+    ) -> Result<UnifiedAuditSearchResponse, (u16, String)> {
+        let fleet_audits = self
+            .db
+            .list_all_audit_events(5_000)
+            .map_err(|e| (500, format!("query fleet audit events: {e}")))?;
+        let sec_alerts = self
+            .db
+            .query_observe_alerts(None, None, None, false, 5_000)
+            .map_err(|e| (500, format!("query security alerts: {e}")))?;
+        Ok(observe::search_unified_audit(
+            &fleet_audits,
+            &sec_alerts,
+            &UnifiedAuditQuery {
+                q,
+                source,
+                severity,
+                actor,
+                action,
+                machine,
+                since,
+                until,
+                limit,
+            },
+        ))
+    }
+
+    // ---------------------------------------------------------------------
     // Join Tokens
     // ---------------------------------------------------------------------
 
@@ -1557,6 +1737,18 @@ impl FleetStore {
 
         self.persist_locked(&data)
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        drop(data);
+
+        if let Some(ref snap) = req.observe
+            && let Err(err) = self
+                .db
+                .ingest_observe_snapshot(&req.machine_id, &current_hostname, snap)
+        {
+            eprintln!(
+                "[kiri-fleetd] warn: failed to ingest observe snapshot for {}: {err}",
+                req.machine_id
+            );
+        }
 
         Ok(MachineSyncResponse {
             approved,
@@ -1957,6 +2149,7 @@ impl FleetStore {
             security: Default::default(),
             storage: Default::default(),
             workloads: Default::default(),
+            observe: Default::default(),
             debug: Default::default(),
         });
         let diff = baseline.diff(&desired);
@@ -2314,6 +2507,11 @@ impl FleetStore {
                     .map(|c| c.storage.clone())
                     .unwrap_or_default(),
                 workloads,
+                observe: stored
+                    .desired_config
+                    .as_ref()
+                    .map(|c| c.observe.clone())
+                    .unwrap_or_default(),
                 debug: stored
                     .desired_config
                     .as_ref()
@@ -2574,6 +2772,11 @@ impl FleetStore {
                     .map(|c| c.storage.clone())
                     .unwrap_or_default(),
                 workloads,
+                observe: stored
+                    .desired_config
+                    .as_ref()
+                    .map(|c| c.observe.clone())
+                    .unwrap_or_default(),
                 debug: stored
                     .desired_config
                     .as_ref()
@@ -3807,6 +4010,7 @@ mod tests {
             etcd_snapshots: Vec::new(),
             completed_etcd_action_id: None,
             etcd_action_error: None,
+            observe: None,
         }
     }
 

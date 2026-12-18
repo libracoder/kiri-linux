@@ -92,6 +92,7 @@ Day-2 Operations (target with -c <cluster>, -n <node>, --addr + --pki-dir, or --
   kirictl etcd snapshot [--name <n>] | ls | restore <snap> | remove-member <node>
   kirictl reboot [-c <cluster> | --addr ...]
   kirictl audit [--tail 50] [--fleet | -c <cluster> | --addr ...]
+  kirictl observe [overview|flows|alerts|ack|gpus|metrics|audit] [args...]
 
 Admin (when logged into Kiri Fleet):
   kirictl token create|ls|revoke [args...]              (alias: tokens)
@@ -425,6 +426,8 @@ fn run() -> Result<(), String> {
         "token" | "tokens" => return run_token(&args[1..]),
         "user" | "users" => return run_user(&args[1..]),
         "release" | "releases" => return run_release(&args[1..]),
+        "observe" => return fleet_cli::run(&args),
+        "fleet" => return fleet_cli::run(&args[1..]),
         "k8s" => return k8s_cli::run(&args[1..]),
         "kubeconfig" => {
             let rest = &args[1..];
