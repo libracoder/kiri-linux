@@ -22,7 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_NODE_IMAGE: &str = "ghcr.io/libracoder/kiri-linux:v0.2.0-beta.5";
-const KIRI_LINUX_RELEASE: &str = "v0.2.0-beta.5";
+const KIRI_LINUX_RELEASE: &str = "v0.3.0-alpha.1";
 const CDN_BASE: &str = "https://download.runkiri.com/kiri-linux";
 const GH_BASE: &str = "https://github.com/libracoder/kiri-linux/releases/download";
 const LABEL_KEY: &str = "kiri.linux.cluster";

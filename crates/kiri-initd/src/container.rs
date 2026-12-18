@@ -404,8 +404,9 @@ fn spawn_linux_container(store_root: &Path, name: &str, spec: &ContainerWorkload
     };
 
     // Attach cgroup_skb eBPF firewall and live traffic telemetry before releasing the container init.
+    // Pass the shared host flow map fd when Observe is active so denied flows report `drop`.
     let ebpf_guard = if let Some(dir) = &cgroup_dir {
-        match ebpf::CgroupEbpfGuard::attach(dir, &spec.network) {
+        match ebpf::CgroupEbpfGuard::attach_with_flow_map(dir, &spec.network, ebpf::active_flow_map_fd()) {
             Ok(guard) => Some(guard),
             Err(e) => {
                 if !spec.network.allow_ingress || !spec.network.allow_egress {

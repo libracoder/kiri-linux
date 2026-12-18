@@ -366,8 +366,10 @@ pub fn build_cgroup_skb_prog_with_flow_map(
             asm.jump_always("deny");
 
             asm.label("flow_drop_insert");
-            asm.emit(st_imm(BPF_DW, R10, -40, 1));
-            asm.emit(stx(BPF_DW, R10, R7, -32));
+            // Leave packets/bytes at 0 here so the root cgroup flow tracker and container
+            // deny guard do not double-count traffic on the first dropped packet.
+            asm.emit(st_imm(BPF_DW, R10, -40, 0));
+            asm.emit(st_imm(BPF_DW, R10, -32, 0));
             asm.emit(st_imm(BPF_DW, R10, -24, 1));
             asm.emit_map_fd(R1, fmap_fd);
             asm.emit(mov64_reg(R2, R10));
@@ -1096,6 +1098,24 @@ impl CgroupEbpfGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
+static ACTIVE_FLOW_MAP_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Returns the active root [`CgroupFlowCollector`] LRU hash map fd, if Observe eBPF flow
+/// collection is currently attached on this node. Container [`CgroupEbpfGuard`]s share this fd
+/// so dropped packets are attributed directly in `FlowValue.dropped`.
+pub fn active_flow_map_fd() -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let fd = ACTIVE_FLOW_MAP_FD.load(std::sync::atomic::Ordering::Acquire);
+        (fd >= 0).then_some(fd)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Host-wide eBPF `cgroup_skb` flow collector attached to `/sys/fs/cgroup` via `BPF_LINK_CREATE`.
 ///
 /// Tracks IPv4 TCP/UDP/ICMP 5-tuples into a `BPF_MAP_TYPE_LRU_HASH` map without dropping or
@@ -1150,6 +1170,7 @@ impl CgroupFlowCollector {
             Some(link_fd) => collector.egress_link_fd = link_fd,
             None => collector.egress_legacy_attached = true,
         }
+        ACTIVE_FLOW_MAP_FD.store(collector.map_fd, std::sync::atomic::Ordering::Release);
         Ok(collector)
     }
 
@@ -1188,6 +1209,14 @@ impl CgroupFlowCollector {
 
     /// Detaches both programs and closes every descriptor.
     pub fn detach(&mut self) {
+        if self.map_fd >= 0 {
+            let _ = ACTIVE_FLOW_MAP_FD.compare_exchange(
+                self.map_fd,
+                -1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            );
+        }
         if self.ingress_legacy_attached {
             let _ = sys::detach(self.cgroup_fd, self.ingress_prog_fd, BPF_CGROUP_INET_INGRESS);
             self.ingress_legacy_attached = false;
@@ -2327,6 +2356,15 @@ mod tests {
         assert!(
             prog.iter().any(|i| i.code == (BPF_STX | BPF_DW | BPF_ATOMIC) && i.off == 16 && i.imm == 0),
             "deny branch with flow_map_fd must atomically increment FlowValue.dropped at offset 16"
+        );
+        // Verify initial deny insert zeroes packets (-40) and bytes (-32) and sets dropped (-24) = 1.
+        assert!(
+            prog.windows(3).any(|w| {
+                w[0] == st_imm(BPF_DW, R10, -40, 0)
+                    && w[1] == st_imm(BPF_DW, R10, -32, 0)
+                    && w[2] == st_imm(BPF_DW, R10, -24, 1)
+            }),
+            "flow_drop_insert must initialize packets=0, bytes=0, dropped=1 to avoid double-counting"
         );
         let len = prog.len();
         assert_eq!(prog[len - 2], mov64_imm(R0, 0));

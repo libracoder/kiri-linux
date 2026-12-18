@@ -139,6 +139,7 @@ fn keep_mask() -> u64 {
 ///
 /// Layout: LD arch; JEQ arch (skip kill); RET KILL; LD nr; [JGE x32]; JEQ each denied nr;
 /// RET ALLOW; RET ERRNO(EPERM). Every jump that matches goes to the final RET ERRNO.
+#[cfg(test)]
 pub fn build_filter(audit_arch: u32, denied: &[i64]) -> Result<Vec<Insn>, String> {
     let mut prog = Vec::with_capacity(denied.len() + 8);
     let mut to_errno: Vec<usize> = Vec::with_capacity(denied.len() + 1);

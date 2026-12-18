@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Released tag to build the image for (e.g. v0.2.0-beta.5)
+        description: Released tag to build the image for (e.g. v0.3.0-alpha.1)
         required: true
 
 permissions:
