@@ -9,8 +9,9 @@
 //!   cgroup with `BPF_F_ALLOW_MULTI`.
 //!
 //! The programs stay inside the verifier-friendly subset of eBPF: every map lookup is followed by
-//! a null check, each counter is a plain 64-bit load, add, store, jumps only go forward, and all
-//! stack accesses fall inside the 512-byte frame.
+//! a null check, every 64-bit counter update uses RFC 9669 atomic fetch-less add (`BPF_ATOMIC`),
+//! jumps only go forward, and all stack accesses fall inside the 512-byte frame with full
+//! initialization of struct padding bytes.
 #![allow(dead_code)]
 
 use kiri_node_config::ContainerNetworkPolicy;
@@ -23,18 +24,22 @@ use std::path::{Path, PathBuf};
 const BPF_MAP_CREATE: u32 = 0;
 const BPF_MAP_LOOKUP_ELEM: u32 = 1;
 const BPF_MAP_UPDATE_ELEM: u32 = 2;
+const BPF_MAP_DELETE_ELEM: u32 = 3;
 const BPF_MAP_GET_NEXT_KEY: u32 = 4;
 const BPF_PROG_LOAD: u32 = 5;
 const BPF_PROG_ATTACH: u32 = 8;
 const BPF_PROG_DETACH: u32 = 9;
+const BPF_MAP_LOOKUP_AND_DELETE_ELEM: u32 = 21;
+const BPF_LINK_CREATE: u32 = 28;
 
-const BPF_MAP_TYPE_HASH: u32 = 1;
 const BPF_MAP_TYPE_ARRAY: u32 = 2;
+const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 pub const BPF_PROG_TYPE_CGROUP_SKB: u32 = 8;
 pub const BPF_CGROUP_INET_INGRESS: u32 = 0;
 pub const BPF_CGROUP_INET_EGRESS: u32 = 1;
 pub const BPF_F_ALLOW_MULTI: u32 = 2;
 const BPF_ANY: u64 = 0;
+const BPF_NOEXIST: u64 = 1;
 
 const BPF_PSEUDO_MAP_FD: u8 = 1;
 const BPF_FUNC_MAP_LOOKUP_ELEM: i32 = 1;
@@ -63,6 +68,7 @@ const BPF_DW: u8 = 0x18;
 
 const BPF_IMM: u8 = 0x00;
 const BPF_MEM: u8 = 0x60;
+const BPF_ATOMIC: u8 = 0xc0;
 
 const BPF_ADD: u8 = 0x00;
 const BPF_AND: u8 = 0x50;
@@ -181,6 +187,11 @@ fn st_imm(size: u8, dst: u8, off: i16, imm: i32) -> BpfInsn {
     BpfInsn::new(BPF_ST | size | BPF_MEM, dst, 0, off, imm)
 }
 
+/// RFC 9669 atomic 64-bit add: `lock *(u64 *)(dst + off) += src` (`BPF_STX | BPF_DW | BPF_ATOMIC`, opcode `0xdb`, `imm = BPF_ADD`).
+fn atomic_add64(dst: u8, src: u8, off: i16) -> BpfInsn {
+    BpfInsn::new(BPF_STX | BPF_DW | BPF_ATOMIC, dst, src, off, i32::from(BPF_ADD))
+}
+
 fn call(helper: i32) -> BpfInsn {
     BpfInsn::new(BPF_JMP | BPF_CALL, 0, 0, 0, helper)
 }
@@ -295,30 +306,37 @@ impl Asm {
 
 /// Builds one `BPF_PROG_TYPE_CGROUP_SKB` program for `direction`.
 ///
-/// The program counts the packet and its `skb->len` into the direction's slots, then applies the
-/// verdict: `1` (allow) or `0` (drop). A drop also increments `SLOT_DROPPED`. A null map lookup
-/// never changes the verdict; it only skips that counter update, so telemetry cannot break traffic
-/// and the enforced policy still applies.
-///
-/// Register use: `r6` keeps the context, `r7` keeps `skb->len` across helper calls, and `r8` is a
-/// scratch register for the 64-bit read-modify-write.
+/// The program atomically counts the packet and its `skb->len` into the direction's slots (using
+/// RFC 9669 `BPF_ATOMIC` 64-bit add so concurrent CPUs never lose counts), then applies the
+/// verdict: `1` (allow) or `0` (drop). A drop also atomically increments `SLOT_DROPPED` (and when
+/// `flow_map_fd` is supplied, atomically increments `FlowValue.dropped` in the shared flow map).
+/// A null map lookup never changes the verdict, so telemetry cannot break traffic.
 pub fn build_cgroup_skb_prog(map_fd: i32, direction: Direction, allow_direction: bool) -> Vec<BpfInsn> {
+    build_cgroup_skb_prog_with_flow_map(map_fd, None, direction, allow_direction)
+}
+
+/// Variant of [`build_cgroup_skb_prog`] that also records denied packets into a shared L4
+/// `BPF_MAP_TYPE_LRU_HASH` flow map (`FlowValue.dropped` at offset 16) so Observe reports accurate
+/// `drop` verdicts for blocked container flows.
+pub fn build_cgroup_skb_prog_with_flow_map(
+    map_fd: i32,
+    flow_map_fd: Option<i32>,
+    direction: Direction,
+    allow_direction: bool,
+) -> Vec<BpfInsn> {
     let mut asm = Asm::default();
 
     asm.emit(mov64_reg(R6, R1)); // r6 = skb
     asm.emit(ldx(BPF_W, R7, R6, 0)); // r7 = skb->len (u32 at offset 0)
 
-    // Packet counter: *(u64 *)map[packet_slot] += 1
+    // Packet counter: lock *(u64 *)map[packet_slot] += 1
     asm.lookup_slot(map_fd, direction.packet_slot(), "policy");
-    asm.emit(ldx(BPF_DW, R8, R0, 0));
-    asm.emit(add64_imm(R8, 1));
-    asm.emit(stx(BPF_DW, R0, R8, 0));
+    asm.emit(mov64_imm(R8, 1));
+    asm.emit(atomic_add64(R0, R8, 0));
 
-    // Byte counter: *(u64 *)map[bytes_slot] += skb->len
+    // Byte counter: lock *(u64 *)map[bytes_slot] += skb->len
     asm.lookup_slot(map_fd, direction.bytes_slot(), "policy");
-    asm.emit(ldx(BPF_DW, R8, R0, 0));
-    asm.emit(add64_reg(R8, R7));
-    asm.emit(stx(BPF_DW, R0, R8, 0));
+    asm.emit(atomic_add64(R0, R7, 0));
 
     // Verdict.
     asm.label("policy");
@@ -326,17 +344,115 @@ pub fn build_cgroup_skb_prog(map_fd: i32, direction: Direction, allow_direction:
         asm.emit(mov64_imm(R0, 1)); // ALLOW
         asm.emit(exit());
     } else {
-        // Drop counter: *(u64 *)map[SLOT_DROPPED] += 1
-        asm.lookup_slot(map_fd, SLOT_DROPPED, "deny");
-        asm.emit(ldx(BPF_DW, R8, R0, 0));
-        asm.emit(add64_imm(R8, 1));
-        asm.emit(stx(BPF_DW, R0, R8, 0));
+        // Drop counter: lock *(u64 *)map[SLOT_DROPPED] += 1
+        asm.lookup_slot(map_fd, SLOT_DROPPED, "flow_drop");
+        asm.emit(mov64_imm(R8, 1));
+        asm.emit(atomic_add64(R0, R8, 0));
+
+        asm.label("flow_drop");
+        if let Some(fmap_fd) = flow_map_fd {
+            let flow_dir = match direction {
+                Direction::Ingress => FLOW_DIR_INGRESS,
+                Direction::Egress => FLOW_DIR_EGRESS,
+            };
+            emit_ipv4_flow_key_on_stack(&mut asm, flow_dir, "deny");
+            asm.emit_map_fd(R1, fmap_fd);
+            asm.emit(mov64_reg(R2, R10));
+            asm.emit(add64_imm(R2, -16));
+            asm.emit(call(BPF_FUNC_MAP_LOOKUP_ELEM));
+            asm.jump_if_zero(R0, "flow_drop_insert");
+            asm.emit(mov64_imm(R8, 1));
+            asm.emit(atomic_add64(R0, R8, 16)); // FlowValue.dropped += 1
+            asm.jump_always("deny");
+
+            asm.label("flow_drop_insert");
+            asm.emit(st_imm(BPF_DW, R10, -40, 1));
+            asm.emit(stx(BPF_DW, R10, R7, -32));
+            asm.emit(st_imm(BPF_DW, R10, -24, 1));
+            asm.emit_map_fd(R1, fmap_fd);
+            asm.emit(mov64_reg(R2, R10));
+            asm.emit(add64_imm(R2, -16));
+            asm.emit(mov64_reg(R3, R10));
+            asm.emit(add64_imm(R3, -40));
+            asm.emit(mov64_imm(R4, BPF_NOEXIST as i32));
+            asm.emit(call(BPF_FUNC_MAP_UPDATE_ELEM));
+            asm.jump_if_zero(R0, "deny");
+            // Race: another CPU inserted first; look up and atomically increment dropped.
+            asm.emit_map_fd(R1, fmap_fd);
+            asm.emit(mov64_reg(R2, R10));
+            asm.emit(add64_imm(R2, -16));
+            asm.emit(call(BPF_FUNC_MAP_LOOKUP_ELEM));
+            asm.jump_if_zero(R0, "deny");
+            asm.emit(mov64_imm(R8, 1));
+            asm.emit(atomic_add64(R0, R8, 16));
+        }
+
         asm.label("deny");
         asm.emit(mov64_imm(R0, 0)); // DROP
         asm.emit(exit());
     }
 
     asm.finish()
+}
+
+/// Emits verifier-safe IPv4 header + L4 port parsing into a fully zero-initialized 16-byte
+/// [`FlowKey`] at `[r10 - 16 .. r10)`. Expects `r6 = skb`. Jumps to `skip_label` if the packet
+/// is shorter than 20 bytes or is not IPv4. Skips L4 port loading on non-initial IPv4 fragments
+/// (`frag_off & 0x1fff != 0`) and headers with IP options (`ihl != 5`).
+fn emit_ipv4_flow_key_on_stack(asm: &mut Asm, direction: u8, skip_label: &'static str) {
+    // Read 20-byte IPv4 header: bpf_skb_load_bytes(skb, 0, r10 - 64, 20).
+    asm.emit(mov64_reg(R1, R6));
+    asm.emit(mov64_imm(R2, 0));
+    asm.emit(mov64_reg(R3, R10));
+    asm.emit(add64_imm(R3, -64));
+    asm.emit(mov64_imm(R4, 20));
+    asm.emit(call(BPF_FUNC_SKB_LOAD_BYTES));
+    asm.jump_if_ne(R0, 0, skip_label);
+
+    // Verify IPv4 version nibble: (ver_ihl & 0xf0) == 0x40.
+    asm.emit(ldx(BPF_B, R8, R10, -64));
+    asm.emit(mov64_reg(R9, R8));
+    asm.emit(and64_imm(R8, 0xf0));
+    asm.jump_if_ne(R8, 0x40, skip_label);
+
+    // Zero-initialize the 16-byte FlowKey at [r10 - 16 .. r10) so _pad and ports start at 0.
+    asm.emit(st_imm(BPF_DW, R10, -16, 0));
+    asm.emit(st_imm(BPF_DW, R10, -8, 0));
+
+    // Populate src_ip (-16), dst_ip (-12), proto (-4), and direction (-3).
+    asm.emit(ldx(BPF_W, R1, R10, -52));
+    asm.emit(stx(BPF_W, R10, R1, -16));
+    asm.emit(ldx(BPF_W, R1, R10, -48));
+    asm.emit(stx(BPF_W, R10, R1, -12));
+    asm.emit(ldx(BPF_B, R8, R10, -55));
+    asm.emit(stx(BPF_B, R10, R8, -4));
+    asm.emit(st_imm(BPF_B, R10, -3, i32::from(direction)));
+
+    // Skip L4 ports for IPv4 options (ihl != 5) or non-initial fragments (frag_off & 0x1fff != 0).
+    // IPv4 flags+frag_off is big-endian at byte offset 6 (r10 - 58); on little-endian, the
+    // 13-bit fragment offset mask in raw loaded u16 is 0xff1f.
+    asm.emit(and64_imm(R9, 0x0f));
+    asm.jump_if_ne(R9, 5, "key_ready");
+    asm.emit(ldx(BPF_H, R1, R10, -58));
+    asm.emit(and64_imm(R1, 0xff1f));
+    asm.jump_if_ne(R1, 0, "key_ready");
+    asm.jump_if_eq(R8, 6, "load_ports");
+    asm.jump_if_ne(R8, 17, "key_ready");
+
+    asm.label("load_ports");
+    asm.emit(mov64_reg(R1, R6));
+    asm.emit(mov64_imm(R2, 20));
+    asm.emit(mov64_reg(R3, R10));
+    asm.emit(add64_imm(R3, -44));
+    asm.emit(mov64_imm(R4, 4));
+    asm.emit(call(BPF_FUNC_SKB_LOAD_BYTES));
+    asm.jump_if_ne(R0, 0, "key_ready");
+    asm.emit(ldx(BPF_H, R1, R10, -44));
+    asm.emit(stx(BPF_H, R10, R1, -8));
+    asm.emit(ldx(BPF_H, R1, R10, -42));
+    asm.emit(stx(BPF_H, R10, R1, -6));
+
+    asm.label("key_ready");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -390,16 +506,10 @@ pub struct FlowValue {
 /// Builds a verifier-safe `BPF_PROG_TYPE_CGROUP_SKB` flow observation program for `direction`.
 ///
 /// The program reads the 20-byte IPv4 header via `bpf_skb_load_bytes` (helper 26) starting at
-/// offset 0 (L3 header in `cgroup_skb`), optionally loads the 4-byte TCP/UDP port pair at offset
-/// 20 when `ihl == 5`, builds a zero-padded [`FlowKey`] on the stack, updates or inserts the
-/// corresponding [`FlowValue`] in `flow_map_fd`, and unconditionally returns `1` (ALLOW).
-///
-/// Stack frame layout (64 bytes total, well within the 512-byte kernel limit):
-/// - `[r10 - 64 .. r10 - 44)`: 20-byte IPv4 header buffer (`ver_ihl` at -64, `proto` at -55,
-///   `src_ip` at -52, `dst_ip` at -48)
-/// - `[r10 - 44 .. r10 - 40)`: 4-byte L4 ports buffer (`src_port` at -44, `dst_port` at -42)
-/// - `[r10 - 40 .. r10 - 16)`: 24-byte initial [`FlowValue`] for map insertion
-/// - `[r10 - 16 .. r10)`: 16-byte [`FlowKey`]
+/// offset 0 (L3 header in `cgroup_skb`), skips L4 port reads for IPv4 options or non-initial
+/// fragments (`frag_off & 0x1fff != 0`), builds a zero-padded [`FlowKey`] on the stack,
+/// atomically updates (`BPF_ATOMIC` add) or inserts (`BPF_NOEXIST` with race-retry atomic add)
+/// the corresponding [`FlowValue`] in `flow_map_fd`, and unconditionally returns `1` (ALLOW).
 pub fn build_cgroup_flow_tracker_prog(flow_map_fd: i32, direction: u8) -> Vec<BpfInsn> {
     let mut asm = Asm::default();
 
@@ -407,71 +517,23 @@ pub fn build_cgroup_flow_tracker_prog(flow_map_fd: i32, direction: u8) -> Vec<Bp
     asm.emit(mov64_reg(R6, R1));
     asm.emit(ldx(BPF_W, R7, R6, 0));
 
-    // Read 20-byte IPv4 header: bpf_skb_load_bytes(skb, 0, r10 - 64, 20).
-    asm.emit(mov64_reg(R1, R6));
-    asm.emit(mov64_imm(R2, 0));
-    asm.emit(mov64_reg(R3, R10));
-    asm.emit(add64_imm(R3, -64));
-    asm.emit(mov64_imm(R4, 20));
-    asm.emit(call(BPF_FUNC_SKB_LOAD_BYTES));
-    asm.jump_if_ne(R0, 0, "allow");
-
-    // Verify IPv4 version nibble: (ver_ihl & 0xf0) == 0x40.
-    asm.emit(ldx(BPF_B, R8, R10, -64));
-    asm.emit(mov64_reg(R9, R8));
-    asm.emit(and64_imm(R8, 0xf0));
-    asm.jump_if_ne(R8, 0x40, "allow");
-
-    // Zero-initialize the 16-byte FlowKey at [r10 - 16 .. r10) so padding and ports start at 0.
-    asm.emit(st_imm(BPF_DW, R10, -16, 0));
-    asm.emit(st_imm(BPF_DW, R10, -8, 0));
-
-    // Populate src_ip (-16), dst_ip (-12), proto (-4), and direction (-3).
-    asm.emit(ldx(BPF_W, R1, R10, -52));
-    asm.emit(stx(BPF_W, R10, R1, -16));
-    asm.emit(ldx(BPF_W, R1, R10, -48));
-    asm.emit(stx(BPF_W, R10, R1, -12));
-    asm.emit(ldx(BPF_B, R8, R10, -55));
-    asm.emit(stx(BPF_B, R10, R8, -4));
-    asm.emit(st_imm(BPF_B, R10, -3, i32::from(direction)));
-
-    // Load TCP (6) or UDP (17) ports when standard 20-byte IPv4 header (ihl == 5).
-    asm.emit(and64_imm(R9, 0x0f));
-    asm.jump_if_ne(R9, 5, "lookup");
-    asm.jump_if_eq(R8, 6, "load_ports");
-    asm.jump_if_ne(R8, 17, "lookup");
-
-    asm.label("load_ports");
-    asm.emit(mov64_reg(R1, R6));
-    asm.emit(mov64_imm(R2, 20));
-    asm.emit(mov64_reg(R3, R10));
-    asm.emit(add64_imm(R3, -44));
-    asm.emit(mov64_imm(R4, 4));
-    asm.emit(call(BPF_FUNC_SKB_LOAD_BYTES));
-    asm.jump_if_ne(R0, 0, "lookup");
-    asm.emit(ldx(BPF_H, R1, R10, -44));
-    asm.emit(stx(BPF_H, R10, R1, -8));
-    asm.emit(ldx(BPF_H, R1, R10, -42));
-    asm.emit(stx(BPF_H, R10, R1, -6));
+    emit_ipv4_flow_key_on_stack(&mut asm, direction, "allow");
 
     // Look up FlowKey in flow_map_fd.
-    asm.label("lookup");
     asm.emit_map_fd(R1, flow_map_fd);
     asm.emit(mov64_reg(R2, R10));
     asm.emit(add64_imm(R2, -16));
     asm.emit(call(BPF_FUNC_MAP_LOOKUP_ELEM));
     asm.jump_if_zero(R0, "insert");
 
-    // Existing entry: increment packets (+1) and bytes (+skb->len) in place.
-    asm.emit(ldx(BPF_DW, R8, R0, 0));
-    asm.emit(add64_imm(R8, 1));
-    asm.emit(stx(BPF_DW, R0, R8, 0));
-    asm.emit(ldx(BPF_DW, R8, R0, 8));
-    asm.emit(add64_reg(R8, R7));
-    asm.emit(stx(BPF_DW, R0, R8, 8));
+    // Existing entry: atomically increment packets (+1) and bytes (+skb->len) in place.
+    asm.emit(mov64_imm(R8, 1));
+    asm.emit(atomic_add64(R0, R8, 0));
+    asm.emit(atomic_add64(R0, R7, 8));
     asm.jump_always("allow");
 
-    // Missing entry: initialize FlowValue { packets: 1, bytes: skb->len, dropped: 0 } and insert.
+    // Missing entry: insert FlowValue { packets: 1, bytes: skb->len, dropped: 0 } with BPF_NOEXIST
+    // so two CPUs racing on the first packet never overwrite each other.
     asm.label("insert");
     asm.emit(st_imm(BPF_DW, R10, -40, 1));
     asm.emit(stx(BPF_DW, R10, R7, -32));
@@ -481,8 +543,19 @@ pub fn build_cgroup_flow_tracker_prog(flow_map_fd: i32, direction: u8) -> Vec<Bp
     asm.emit(add64_imm(R2, -16));
     asm.emit(mov64_reg(R3, R10));
     asm.emit(add64_imm(R3, -40));
-    asm.emit(mov64_imm(R4, BPF_ANY as i32));
+    asm.emit(mov64_imm(R4, BPF_NOEXIST as i32));
     asm.emit(call(BPF_FUNC_MAP_UPDATE_ELEM));
+    asm.jump_if_zero(R0, "allow");
+
+    // Another CPU inserted the entry first (EEXIST): look it up and add atomically.
+    asm.emit_map_fd(R1, flow_map_fd);
+    asm.emit(mov64_reg(R2, R10));
+    asm.emit(add64_imm(R2, -16));
+    asm.emit(call(BPF_FUNC_MAP_LOOKUP_ELEM));
+    asm.jump_if_zero(R0, "allow");
+    asm.emit(mov64_imm(R8, 1));
+    asm.emit(atomic_add64(R0, R8, 0));
+    asm.emit(atomic_add64(R0, R7, 8));
 
     // Observation-only: always allow packet.
     asm.label("allow");
@@ -602,6 +675,23 @@ struct ProgAttachAttr {
     replace_bpf_fd: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct LinkCreateAttr {
+    prog_fd: u32,
+    target_fd: u32,
+    attach_type: u32,
+    flags: u32,
+}
+
+fn encode_bpf_name(label: &str) -> [u8; 16] {
+    let mut name = [0u8; 16];
+    let bytes = label.as_bytes();
+    let n = bytes.len().min(15);
+    name[..n].copy_from_slice(&bytes[..n]);
+    name
+}
+
 // ---------------------------------------------------------------------------------------------
 // Linux: bpf(2) syscall wrappers and the cgroup guard
 // ---------------------------------------------------------------------------------------------
@@ -652,14 +742,12 @@ mod sys {
     }
 
     pub fn create_flow_map() -> Result<i32, String> {
-        let mut name = [0u8; 16];
-        name[..b"kiri_flow_map".len()].copy_from_slice(b"kiri_flow_map");
         let mut attr = MapCreateAttr {
-            map_type: BPF_MAP_TYPE_HASH,
+            map_type: BPF_MAP_TYPE_LRU_HASH,
             key_size: std::mem::size_of::<FlowKey>() as u32,
             value_size: std::mem::size_of::<FlowValue>() as u32,
             max_entries: FLOW_MAP_MAX_ENTRIES,
-            map_name: name,
+            map_name: encode_bpf_name("kiri_flow_map"),
             ..Default::default()
         };
         let fd = bpf(BPF_MAP_CREATE, &mut attr).map_err(|e| format!("BPF_MAP_CREATE(flow_map) failed: {e}"))?;
@@ -690,15 +778,51 @@ mod sys {
         bpf(BPF_MAP_LOOKUP_ELEM, &mut attr).ok().map(|_| value)
     }
 
-    pub fn load_program(insns: &[BpfInsn], expected_attach_type: u32) -> Result<i32, String> {
+    pub fn flow_map_delete(map_fd: i32, key: &FlowKey) {
+        let mut attr = MapElemAttr {
+            map_fd: map_fd as u32,
+            key: key as *const FlowKey as u64,
+            value: 0,
+            flags: 0,
+            ..Default::default()
+        };
+        let _ = bpf(BPF_MAP_DELETE_ELEM, &mut attr);
+    }
+
+    /// Atomically reads and removes `key` from the LRU hash flow map using
+    /// `BPF_MAP_LOOKUP_AND_DELETE_ELEM` (cmd 21), falling back to `LOOKUP` + `DELETE` on older
+    /// kernels that do not support lookup-and-delete for LRU hash maps.
+    pub fn flow_map_lookup_and_delete(map_fd: i32, key: &FlowKey) -> Option<FlowValue> {
+        let mut value = FlowValue::default();
+        let mut attr = MapElemAttr {
+            map_fd: map_fd as u32,
+            key: key as *const FlowKey as u64,
+            value: &mut value as *mut FlowValue as u64,
+            flags: 0,
+            ..Default::default()
+        };
+        match bpf(BPF_MAP_LOOKUP_AND_DELETE_ELEM, &mut attr) {
+            Ok(_) => Some(value),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)) => {
+                let v = flow_map_lookup(map_fd, key)?;
+                flow_map_delete(map_fd, key);
+                Some(v)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn load_program(insns: &[BpfInsn], expected_attach_type: u32, prog_name: &str) -> Result<i32, String> {
         let license = b"GPL\0";
         let insn_cnt = u32::try_from(insns.len()).map_err(|_| "program too large".to_string())?;
+        let encoded_name = encode_bpf_name(prog_name);
         // Fast path: load with log_level = 0 (no verifier log allocation on success).
         let mut fast_attr = ProgLoadAttr {
             prog_type: BPF_PROG_TYPE_CGROUP_SKB,
             insn_cnt,
             insns: insns.as_ptr() as u64,
             license: license.as_ptr() as u64,
+            prog_name: encoded_name,
             expected_attach_type,
             ..Default::default()
         };
@@ -716,6 +840,7 @@ mod sys {
             log_level: 1,
             log_size: LOG_BUF_BYTES as u32,
             log_buf: log.as_mut_ptr() as u64,
+            prog_name: encoded_name,
             expected_attach_type,
             ..Default::default()
         };
@@ -769,7 +894,26 @@ mod sys {
         }
     }
 
-    pub fn attach(cgroup_fd: i32, prog_fd: i32, attach_type: u32) -> Result<(), String> {
+    /// Attaches `prog_fd` to `cgroup_fd` using `BPF_LINK_CREATE` (cmd 28) so the kernel
+    /// automatically detaches the program when the link fd is closed or the process exits/crashes.
+    /// Falls back to legacy `BPF_PROG_ATTACH` (`BPF_F_ALLOW_MULTI`) only if `BPF_LINK_CREATE` is
+    /// unsupported (`EINVAL` / `ENOSYS`), returning `Ok(None)` in legacy mode or `Ok(Some(link_fd))`.
+    pub fn attach_cgroup(cgroup_fd: i32, prog_fd: i32, attach_type: u32) -> Result<Option<i32>, String> {
+        let mut link_attr = LinkCreateAttr {
+            prog_fd: prog_fd as u32,
+            target_fd: cgroup_fd as u32,
+            attach_type,
+            flags: 0,
+        };
+        match bpf(BPF_LINK_CREATE, &mut link_attr) {
+            Ok(fd) => {
+                let link_fd = i32::try_from(fd)
+                    .map_err(|_| "BPF_LINK_CREATE returned an invalid fd".to_string())?;
+                return Ok(Some(link_fd));
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => {}
+            Err(e) => return Err(format!("BPF_LINK_CREATE failed: {e}")),
+        }
         let mut attr = ProgAttachAttr {
             target_fd: cgroup_fd as u32,
             attach_bpf_fd: prog_fd as u32,
@@ -777,7 +921,9 @@ mod sys {
             attach_flags: BPF_F_ALLOW_MULTI,
             replace_bpf_fd: 0,
         };
-        bpf(BPF_PROG_ATTACH, &mut attr).map(|_| ()).map_err(|e| format!("BPF_PROG_ATTACH failed: {e}"))
+        bpf(BPF_PROG_ATTACH, &mut attr)
+            .map(|_| None)
+            .map_err(|e| format!("BPF_PROG_ATTACH failed: {e}"))
     }
 
     pub fn detach(cgroup_fd: i32, prog_fd: i32, attach_type: u32) -> Result<(), String> {
@@ -791,44 +937,80 @@ mod sys {
     }
 }
 
-/// Owns one container's eBPF firewall: the statistics map, both programs, and their cgroup
-/// attachments. Dropping the guard detaches the programs and closes every descriptor.
+/// Owns one container's eBPF firewall: the statistics map, both programs, and their `bpf_link`
+/// cgroup attachments (so programs automatically detach even if the daemon crashes).
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct CgroupEbpfGuard {
     map_fd: i32,
     ingress_prog_fd: i32,
     egress_prog_fd: i32,
+    ingress_link_fd: i32,
+    egress_link_fd: i32,
     cgroup_fd: i32,
     cgroup_dir: PathBuf,
-    ingress_attached: bool,
-    egress_attached: bool,
+    ingress_legacy_attached: bool,
+    egress_legacy_attached: bool,
 }
 
 #[cfg(target_os = "linux")]
 impl CgroupEbpfGuard {
     /// Creates the statistics map, loads and attaches the ingress and egress programs for `policy`.
     pub fn attach(cgroup_dir: &Path, policy: &ContainerNetworkPolicy) -> Result<Self, String> {
+        Self::attach_with_flow_map(cgroup_dir, policy, None)
+    }
+
+    /// Creates the statistics map and attaches ingress/egress programs, optionally updating
+    /// `FlowValue.dropped` in `flow_map_fd` when packets are denied.
+    pub fn attach_with_flow_map(
+        cgroup_dir: &Path,
+        policy: &ContainerNetworkPolicy,
+        flow_map_fd: Option<i32>,
+    ) -> Result<Self, String> {
         check_supported_policy(policy)?;
         let mut guard = Self {
             map_fd: -1,
             ingress_prog_fd: -1,
             egress_prog_fd: -1,
+            ingress_link_fd: -1,
+            egress_link_fd: -1,
             cgroup_fd: -1,
             cgroup_dir: cgroup_dir.to_path_buf(),
-            ingress_attached: false,
-            egress_attached: false,
+            ingress_legacy_attached: false,
+            egress_legacy_attached: false,
         };
         // Any early return drops `guard`, which detaches what was attached and closes the rest.
         guard.map_fd = sys::create_stats_map()?;
         sys::map_update(guard.map_fd, SLOT_POLICY_FLAGS, policy_flags(policy))?;
-        guard.ingress_prog_fd = sys::load_program(&build_cgroup_skb_prog(guard.map_fd, Direction::Ingress, policy.allow_ingress), Direction::Ingress.attach_type())?;
-        guard.egress_prog_fd = sys::load_program(&build_cgroup_skb_prog(guard.map_fd, Direction::Egress, policy.allow_egress), Direction::Egress.attach_type())?;
+        guard.ingress_prog_fd = sys::load_program(
+            &build_cgroup_skb_prog_with_flow_map(
+                guard.map_fd,
+                flow_map_fd,
+                Direction::Ingress,
+                policy.allow_ingress,
+            ),
+            Direction::Ingress.attach_type(),
+            "kiri_cg_in",
+        )?;
+        guard.egress_prog_fd = sys::load_program(
+            &build_cgroup_skb_prog_with_flow_map(
+                guard.map_fd,
+                flow_map_fd,
+                Direction::Egress,
+                policy.allow_egress,
+            ),
+            Direction::Egress.attach_type(),
+            "kiri_cg_out",
+        )?;
         guard.cgroup_fd = sys::open_cgroup(cgroup_dir)?;
-        sys::attach(guard.cgroup_fd, guard.ingress_prog_fd, Direction::Ingress.attach_type())?;
-        guard.ingress_attached = true;
-        sys::attach(guard.cgroup_fd, guard.egress_prog_fd, Direction::Egress.attach_type())?;
-        guard.egress_attached = true;
+        match sys::attach_cgroup(guard.cgroup_fd, guard.ingress_prog_fd, Direction::Ingress.attach_type())? {
+            Some(link_fd) => guard.ingress_link_fd = link_fd,
+            None => guard.ingress_legacy_attached = true,
+        }
+        match sys::attach_cgroup(guard.cgroup_fd, guard.egress_prog_fd, Direction::Egress.attach_type())? {
+            Some(link_fd) => guard.egress_link_fd = link_fd,
+            None => guard.egress_legacy_attached = true,
+        }
         Ok(guard)
     }
 
@@ -844,15 +1026,22 @@ impl CgroupEbpfGuard {
     /// Detaches both programs and closes every descriptor. Best effort: errors are ignored because
     /// this also runs from `Drop`, where nothing can report them.
     pub fn detach(&mut self) {
-        if self.ingress_attached {
+        if self.ingress_legacy_attached {
             let _ = sys::detach(self.cgroup_fd, self.ingress_prog_fd, Direction::Ingress.attach_type());
-            self.ingress_attached = false;
+            self.ingress_legacy_attached = false;
         }
-        if self.egress_attached {
+        if self.egress_legacy_attached {
             let _ = sys::detach(self.cgroup_fd, self.egress_prog_fd, Direction::Egress.attach_type());
-            self.egress_attached = false;
+            self.egress_legacy_attached = false;
         }
-        for fd in [&mut self.ingress_prog_fd, &mut self.egress_prog_fd, &mut self.cgroup_fd, &mut self.map_fd] {
+        for fd in [
+            &mut self.ingress_link_fd,
+            &mut self.egress_link_fd,
+            &mut self.ingress_prog_fd,
+            &mut self.egress_prog_fd,
+            &mut self.cgroup_fd,
+            &mut self.map_fd,
+        ] {
             sys::close_fd(*fd);
             *fd = -1;
         }
@@ -881,6 +1070,14 @@ pub struct CgroupEbpfGuard {
 #[cfg(not(target_os = "linux"))]
 impl CgroupEbpfGuard {
     pub fn attach(cgroup_dir: &Path, policy: &ContainerNetworkPolicy) -> Result<Self, String> {
+        Self::attach_with_flow_map(cgroup_dir, policy, None)
+    }
+
+    pub fn attach_with_flow_map(
+        cgroup_dir: &Path,
+        policy: &ContainerNetworkPolicy,
+        _flow_map_fd: Option<i32>,
+    ) -> Result<Self, String> {
         check_supported_policy(policy)?;
         Err(format!(
             "cgroup eBPF firewall for {} requires Linux (cgroup_skb programs are loaded by the Linux kernel)",
@@ -899,20 +1096,23 @@ impl CgroupEbpfGuard {
     }
 }
 
-/// Host-wide eBPF `cgroup_skb` flow collector attached to `/sys/fs/cgroup` with `BPF_F_ALLOW_MULTI`.
+/// Host-wide eBPF `cgroup_skb` flow collector attached to `/sys/fs/cgroup` via `BPF_LINK_CREATE`.
 ///
-/// Tracks IPv4 TCP/UDP/ICMP 5-tuples into a `BPF_MAP_TYPE_HASH` map without dropping or modifying
-/// traffic. Dropping the collector detaches both programs and closes all file descriptors.
+/// Tracks IPv4 TCP/UDP/ICMP 5-tuples into a `BPF_MAP_TYPE_LRU_HASH` map without dropping or
+/// modifying traffic. Closing the link fds on drop (or process crash/exit) automatically detaches
+/// both programs from the kernel.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct CgroupFlowCollector {
     map_fd: i32,
     ingress_prog_fd: i32,
     egress_prog_fd: i32,
+    ingress_link_fd: i32,
+    egress_link_fd: i32,
     cgroup_fd: i32,
     cgroup_dir: PathBuf,
-    ingress_attached: bool,
-    egress_attached: bool,
+    ingress_legacy_attached: bool,
+    egress_legacy_attached: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -922,62 +1122,88 @@ impl CgroupFlowCollector {
         Self::attach(Path::new("/sys/fs/cgroup"))
     }
 
-    /// Creates the flow hash map, loads ingress + egress programs, and attaches them to `cgroup_dir`.
+    /// Creates the LRU flow hash map, loads ingress + egress programs, and attaches them via `bpf_link`.
     pub fn attach(cgroup_dir: &Path) -> Result<Self, String> {
         let mut collector = Self {
             map_fd: -1,
             ingress_prog_fd: -1,
             egress_prog_fd: -1,
+            ingress_link_fd: -1,
+            egress_link_fd: -1,
             cgroup_fd: -1,
             cgroup_dir: cgroup_dir.to_path_buf(),
-            ingress_attached: false,
-            egress_attached: false,
+            ingress_legacy_attached: false,
+            egress_legacy_attached: false,
         };
         // Any early return drops `collector`, detaching attached programs and closing open fds.
         collector.map_fd = sys::create_flow_map()?;
         let ingress_insns = build_cgroup_flow_tracker_prog(collector.map_fd, FLOW_DIR_INGRESS);
         let egress_insns = build_cgroup_flow_tracker_prog(collector.map_fd, FLOW_DIR_EGRESS);
-        collector.ingress_prog_fd = sys::load_program(&ingress_insns, BPF_CGROUP_INET_INGRESS)?;
-        collector.egress_prog_fd = sys::load_program(&egress_insns, BPF_CGROUP_INET_EGRESS)?;
+        collector.ingress_prog_fd = sys::load_program(&ingress_insns, BPF_CGROUP_INET_INGRESS, "kiri_flow_in")?;
+        collector.egress_prog_fd = sys::load_program(&egress_insns, BPF_CGROUP_INET_EGRESS, "kiri_flow_out")?;
         collector.cgroup_fd = sys::open_cgroup(cgroup_dir)?;
-        sys::attach(collector.cgroup_fd, collector.ingress_prog_fd, BPF_CGROUP_INET_INGRESS)?;
-        collector.ingress_attached = true;
-        sys::attach(collector.cgroup_fd, collector.egress_prog_fd, BPF_CGROUP_INET_EGRESS)?;
-        collector.egress_attached = true;
+        match sys::attach_cgroup(collector.cgroup_fd, collector.ingress_prog_fd, BPF_CGROUP_INET_INGRESS)? {
+            Some(link_fd) => collector.ingress_link_fd = link_fd,
+            None => collector.ingress_legacy_attached = true,
+        }
+        match sys::attach_cgroup(collector.cgroup_fd, collector.egress_prog_fd, BPF_CGROUP_INET_EGRESS)? {
+            Some(link_fd) => collector.egress_link_fd = link_fd,
+            None => collector.egress_legacy_attached = true,
+        }
         Ok(collector)
     }
 
-    /// Snapshots all active entries in the eBPF flow hash map using `BPF_MAP_GET_NEXT_KEY` +
-    /// `BPF_MAP_LOOKUP_ELEM`.
+    /// Returns the underlying LRU hash flow map fd so container guards can record drop counts.
+    pub fn map_fd(&self) -> Option<i32> {
+        (self.map_fd >= 0).then_some(self.map_fd)
+    }
+
+    /// Drains and returns active per-interval flow counters from the LRU hash map using
+    /// `BPF_MAP_GET_NEXT_KEY` + `BPF_MAP_LOOKUP_AND_DELETE_ELEM`, preventing stale flows from
+    /// lingering indefinitely and keeping map capacity free for new ephemeral flows.
     pub fn snapshot_flows(&self) -> Vec<(FlowKey, FlowValue)> {
         if self.map_fd < 0 {
             return Vec::new();
         }
-        let mut out = Vec::new();
+        let mut keys = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut prev: Option<FlowKey> = None;
         for _ in 0..FLOW_MAP_MAX_ENTRIES {
             let Some(next) = sys::flow_map_get_next_key(self.map_fd, prev.as_ref()) else {
                 break;
             };
-            if let Some(val) = sys::flow_map_lookup(self.map_fd, &next) {
-                out.push((next, val));
+            if seen.insert(next) {
+                keys.push(next);
             }
             prev = Some(next);
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(val) = sys::flow_map_lookup_and_delete(self.map_fd, &key) {
+                out.push((key, val));
+            }
         }
         out
     }
 
     /// Detaches both programs and closes every descriptor.
     pub fn detach(&mut self) {
-        if self.ingress_attached {
+        if self.ingress_legacy_attached {
             let _ = sys::detach(self.cgroup_fd, self.ingress_prog_fd, BPF_CGROUP_INET_INGRESS);
-            self.ingress_attached = false;
+            self.ingress_legacy_attached = false;
         }
-        if self.egress_attached {
+        if self.egress_legacy_attached {
             let _ = sys::detach(self.cgroup_fd, self.egress_prog_fd, BPF_CGROUP_INET_EGRESS);
-            self.egress_attached = false;
+            self.egress_legacy_attached = false;
         }
-        for fd in [&mut self.ingress_prog_fd, &mut self.egress_prog_fd, &mut self.cgroup_fd, &mut self.map_fd] {
+        for fd in [
+            &mut self.ingress_link_fd,
+            &mut self.egress_link_fd,
+            &mut self.ingress_prog_fd,
+            &mut self.egress_prog_fd,
+            &mut self.cgroup_fd,
+            &mut self.map_fd,
+        ] {
             sys::close_fd(*fd);
             *fd = -1;
         }
@@ -1013,6 +1239,10 @@ impl CgroupFlowCollector {
             "cgroup eBPF flow collector for {} requires Linux",
             cgroup_dir.display()
         ))
+    }
+
+    pub fn map_fd(&self) -> Option<i32> {
+        None
     }
 
     pub fn snapshot_flows(&self) -> Vec<(FlowKey, FlowValue)> {
@@ -1134,6 +1364,24 @@ mod tests {
                         _ => return Err(format!("pc {pc}: storing a pointer is not modelled")),
                     };
                     store(&regs, &mut stack, &mut map.values, insn.off, size, dst, value, pc)?;
+                }
+                c if c == BPF_STX | BPF_DW | BPF_ATOMIC => {
+                    if insn.imm != i32::from(BPF_ADD) {
+                        return Err(format!("pc {pc}: unsupported atomic op {}", insn.imm));
+                    }
+                    let delta = match read_reg(&regs, src, pc)? {
+                        Reg::Scalar(v) => v,
+                        _ => return Err(format!("pc {pc}: atomic add rhs must be scalar")),
+                    };
+                    match read_reg(&regs, dst, pc)? {
+                        Reg::MapValue { slot } => {
+                            if insn.off != 0 {
+                                return Err(format!("pc {pc}: atomic map slot offset {} out of bounds", insn.off));
+                            }
+                            map.values[slot] = map.values[slot].wrapping_add(delta);
+                        }
+                        _ => return Err(format!("pc {pc}: atomic add target must be a map value")),
+                    }
                 }
                 c if c == BPF_ST | BPF_W | BPF_MEM => {
                     store(&regs, &mut stack, &mut map.values, insn.off, 4, dst, insn.imm as i64 as u64, pc)?;
@@ -1834,6 +2082,27 @@ mod tests {
                         _ => return Err(format!("pc {pc}: store through invalid pointer")),
                     }
                 }
+                c if c == BPF_STX | BPF_DW | BPF_ATOMIC => {
+                    if insn.imm != i32::from(BPF_ADD) {
+                        return Err(format!("pc {pc}: unsupported atomic op {}", insn.imm));
+                    }
+                    let delta = match regs[src] {
+                        FlowReg::Scalar(v) => v,
+                        _ => return Err(format!("pc {pc}: atomic add rhs must be scalar")),
+                    };
+                    match regs[dst] {
+                        FlowReg::MapValue(key) => {
+                            let entry = map.entries.get_mut(&key).ok_or_else(|| format!("pc {pc}: missing map entry"))?;
+                            match insn.off {
+                                0 => entry.packets = entry.packets.wrapping_add(delta),
+                                8 => entry.bytes = entry.bytes.wrapping_add(delta),
+                                16 => entry.dropped = entry.dropped.wrapping_add(delta),
+                                off => return Err(format!("pc {pc}: atomic flow value offset {off} out of bounds")),
+                            }
+                        }
+                        _ => return Err(format!("pc {pc}: atomic add through invalid pointer")),
+                    }
+                }
                 c if c == BPF_JMP | BPF_JA => {
                     if insn.off < 0 {
                         return Err(format!("pc {pc}: backward jump"));
@@ -1913,10 +2182,18 @@ mod tests {
                                 FlowReg::Stack(addr) => addr,
                                 _ => return Err(format!("pc {pc}: update r3 must be stack")),
                             };
+                            let flags = match regs[4] {
+                                FlowReg::Scalar(v) => v,
+                                _ => return Err(format!("pc {pc}: update r4 flags must be scalar")),
+                            };
                             let key = decode_flow_key(&read_stack(&stack, key_addr, 16, pc)?);
                             let val = decode_flow_value(&read_stack(&stack, val_addr, 24, pc)?);
-                            map.entries.insert(key, val);
-                            regs[0] = FlowReg::Scalar(0);
+                            if flags == BPF_NOEXIST && map.entries.contains_key(&key) {
+                                regs[0] = FlowReg::Scalar((-17i64) as u64); // -EEXIST
+                            } else {
+                                map.entries.insert(key, val);
+                                regs[0] = FlowReg::Scalar(0);
+                            }
                         }
                         other => return Err(format!("pc {pc}: unsupported helper {other}")),
                     }
@@ -1995,13 +2272,81 @@ mod tests {
                     BPF_FUNC_SKB_LOAD_BYTES,
                     BPF_FUNC_MAP_LOOKUP_ELEM,
                     BPF_FUNC_MAP_UPDATE_ELEM,
+                    BPF_FUNC_MAP_LOOKUP_ELEM,
                 ]
+            );
+            // Verify RFC 9669 atomic 64-bit add (0xdb) is used for counter updates.
+            assert!(
+                prog.iter().any(|i| i.code == (BPF_STX | BPF_DW | BPF_ATOMIC) && i.imm == 0),
+                "flow tracker must use atomic 64-bit add (0xdb)"
             );
             // Final two instructions must return 1 (ALLOW).
             let len = prog.len();
             assert_eq!(prog[len - 2], mov64_imm(R0, 1));
             assert_eq!(prog[len - 1], exit());
         }
+    }
+
+    #[test]
+    fn flow_tracker_skips_ports_on_non_initial_ipv4_fragments_and_keeps_df_and_first_fragment() {
+        let mut map = SimFlowMap::new(99);
+        let prog = build_cgroup_flow_tracker_prog(99, FLOW_DIR_EGRESS);
+
+        // 1. Standard packet with DF=1 (flags+frag_off = 0x4000): must keep TCP ports.
+        let mut df_pkt = make_ipv4_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), 6, 40000, 443);
+        df_pkt[6] = 0x40;
+        df_pkt[7] = 0x00;
+        assert_eq!(run_flow_prog(&prog, &df_pkt, 100, &mut map), Ok(1));
+
+        // 2. First fragment with MF=1, frag_off=0 (0x2000): still has L4 header, must keep ports.
+        let mut first_frag = make_ipv4_packet(Ipv4Addr::new(10, 0, 0, 3), Ipv4Addr::new(10, 0, 0, 4), 17, 50000, 53);
+        first_frag[6] = 0x20;
+        first_frag[7] = 0x00;
+        assert_eq!(run_flow_prog(&prog, &first_frag, 100, &mut map), Ok(1));
+
+        // 3. Non-initial fragment with frag_off=1 (8 bytes, 0x0001): bytes 20..24 are payload, NOT ports!
+        let mut tail_frag = make_ipv4_packet(Ipv4Addr::new(10, 0, 0, 5), Ipv4Addr::new(10, 0, 0, 6), 17, 9999, 8888);
+        tail_frag[6] = 0x00;
+        tail_frag[7] = 0x01;
+        assert_eq!(run_flow_prog(&prog, &tail_frag, 100, &mut map), Ok(1));
+
+        let df_k = map.entries.keys().find(|k| k.src_ipv4() == Ipv4Addr::new(10, 0, 0, 1)).unwrap();
+        assert_eq!((df_k.src_port_host(), df_k.dst_port_host(), df_k._pad), (40000, 443, 0));
+
+        let first_k = map.entries.keys().find(|k| k.src_ipv4() == Ipv4Addr::new(10, 0, 0, 3)).unwrap();
+        assert_eq!((first_k.src_port_host(), first_k.dst_port_host(), first_k._pad), (50000, 53, 0));
+
+        let tail_k = map.entries.keys().find(|k| k.src_ipv4() == Ipv4Addr::new(10, 0, 0, 5)).unwrap();
+        assert_eq!((tail_k.src_port_host(), tail_k.dst_port_host(), tail_k._pad), (0, 0, 0));
+    }
+
+    #[test]
+    fn cgroup_skb_deny_with_flow_map_passes_static_checks_and_uses_atomics() {
+        let prog = build_cgroup_skb_prog_with_flow_map(42, Some(77), Direction::Egress, false);
+        static_check(&prog).unwrap();
+        assert!(
+            prog.iter().any(|i| i.code == (BPF_STX | BPF_DW | BPF_ATOMIC) && i.off == 16 && i.imm == 0),
+            "deny branch with flow_map_fd must atomically increment FlowValue.dropped at offset 16"
+        );
+        let len = prog.len();
+        assert_eq!(prog[len - 2], mov64_imm(R0, 0));
+        assert_eq!(prog[len - 1], exit());
+    }
+
+    #[test]
+    fn interpreter_rejects_uninitialized_flow_key_padding_bytes() {
+        // Mirror reduced-capability Linux 6.6 verifier: reading uninitialized _pad bytes fails.
+        let mut map = SimFlowMap::new(99);
+        let mut prog = build_cgroup_flow_tracker_prog(99, FLOW_DIR_EGRESS);
+        // Replace the second 8-byte zero-fill (`st_imm(BPF_DW, R10, -8, 0)`) with a no-op mov.
+        let pos = prog
+            .iter()
+            .position(|i| *i == st_imm(BPF_DW, R10, -8, 0))
+            .expect("second FlowKey zero-fill present");
+        prog[pos] = mov64_reg(R8, R8);
+        let pkt = make_ipv4_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), 6, 1234, 80);
+        let err = run_flow_prog(&prog, &pkt, 64, &mut map).unwrap_err();
+        assert!(err.contains("uninitialised stack"), "expected uninit stack error, got: {err}");
     }
 
     #[test]

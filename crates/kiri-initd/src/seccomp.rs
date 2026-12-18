@@ -55,17 +55,42 @@ const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
 const SECCOMP_DATA_NR: u32 = 0;
 const SECCOMP_DATA_ARCH: u32 = 4;
+const SECCOMP_DATA_ARGS0_LO: u32 = 16;
 
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JEQ_K: u16 = 0x15;
 #[cfg(target_arch = "x86_64")]
 const BPF_JGE_K: u16 = 0x35;
+const BPF_JSET_K: u16 = 0x45;
 const BPF_RET_K: u16 = 0x06;
 
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const EPERM: u32 = 1;
+const ENOSYS: u32 = 38;
+
+/// Bitmask covering all Linux `CLONE_NEW*` namespace creation flags passed to `clone(2)`:
+/// `CLONE_NEWTIME` (0x80), `CLONE_NEWNS` (0x0002_0000), `CLONE_NEWCGROUP` (0x0200_0000),
+/// `CLONE_NEWUTS` (0x0400_0000), `CLONE_NEWIPC` (0x0800_0000), `CLONE_NEWUSER` (0x1000_0000),
+/// `CLONE_NEWPID` (0x2000_0000), and `CLONE_NEWNET` (0x4000_0000).
+pub const CLONE_NEW_NAMESPACE_MASK: u32 = 0x7E02_0080;
+
+/// Architecture-independent Linux syscall numbers (Linux 5.1+ unified numbering).
+const SYS_IO_URING_SETUP: i64 = 425;
+const SYS_OPEN_TREE: i64 = 428;
+const SYS_MOVE_MOUNT: i64 = 429;
+const SYS_FSOPEN: i64 = 430;
+const SYS_FSCONFIG: i64 = 431;
+const SYS_FSMOUNT: i64 = 432;
+const SYS_FSPICK: i64 = 433;
+const SYS_CLONE3: i64 = 435;
+const SYS_MOUNT_SETATTR: i64 = 442;
+
+#[cfg(target_arch = "aarch64")]
+const SYS_CLONE_NR: u32 = 220;
+#[cfg(target_arch = "x86_64")]
+const SYS_CLONE_NR: u32 = 56;
 
 #[cfg(target_os = "linux")]
 const PR_SET_SECCOMP: libc::c_int = 22;
@@ -146,6 +171,73 @@ pub fn build_filter(audit_arch: u32, denied: &[i64]) -> Result<Vec<Insn>, String
     Ok(prog)
 }
 
+/// Builds the full hardened container seccomp filter:
+/// - Kills on unexpected `audit_arch`.
+/// - Returns `EPERM` on x32 syscalls (`x86_64` only).
+/// - Returns `ENOSYS` on `clone3` (435) so runtimes fall back cleanly to `clone(2)`.
+/// - Inspects `clone(2)` `args[0]` low 32-bit flags word with `BPF_JSET_K` and returns `EPERM`
+///   whenever any `CLONE_NEW*` namespace bit (`CLONE_NEW_NAMESPACE_MASK`) is set, closing the
+///   user-namespace escape bypass around `unshare`/`mount`.
+/// - Returns `EPERM` for every syscall in `denied`, and allows everything else.
+pub fn build_container_filter(
+    audit_arch: u32,
+    denied: &[i64],
+    clone_nr: u32,
+    clone3_nr: u32,
+) -> Result<Vec<Insn>, String> {
+    let mut prog = Vec::with_capacity(denied.len() + 14);
+    let mut to_eperm: Vec<usize> = Vec::with_capacity(denied.len() + 2);
+    let mut to_enosys: Vec<usize> = Vec::with_capacity(1);
+    let mut to_allow: Vec<usize> = Vec::with_capacity(1);
+
+    prog.push(stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH));
+    prog.push(jump(BPF_JEQ_K, audit_arch, 1, 0));
+    prog.push(stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
+    prog.push(stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR));
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        to_eperm.push(prog.len());
+        prog.push(jump(BPF_JGE_K, X32_SYSCALL_BIT, 0, 0));
+    }
+
+    // clone3 -> ENOSYS so libc/goroutines fall back to clone(2) where flags are filtered.
+    to_enosys.push(prog.len());
+    prog.push(jump(BPF_JEQ_K, clone3_nr, 0, 0));
+
+    // If nr == clone, load args[0] low word and reject any CLONE_NEW* namespace bit with EPERM.
+    prog.push(jump(BPF_JEQ_K, clone_nr, 0, 3));
+    prog.push(stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARGS0_LO));
+    to_eperm.push(prog.len());
+    prog.push(jump(BPF_JSET_K, CLONE_NEW_NAMESPACE_MASK, 0, 0));
+    to_allow.push(prog.len());
+    prog.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+
+    for nr in denied {
+        let nr = u32::try_from(*nr).map_err(|_| format!("syscall number {nr} does not fit a BPF immediate"))?;
+        to_eperm.push(prog.len());
+        prog.push(jump(BPF_JEQ_K, nr, 0, 0));
+    }
+
+    let _allow_index = prog.len();
+    prog.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    let enosys_index = prog.len();
+    prog.push(stmt(BPF_RET_K, SECCOMP_RET_ERRNO | ENOSYS));
+    let eperm_index = prog.len();
+    prog.push(stmt(BPF_RET_K, SECCOMP_RET_ERRNO | EPERM));
+
+    for index in to_enosys {
+        let offset = enosys_index - index - 1;
+        prog[index].jt = u8::try_from(offset).map_err(|_| format!("enosys jump of {offset} instructions is too long"))?;
+    }
+    for index in to_eperm {
+        let offset = eperm_index - index - 1;
+        prog[index].jt = u8::try_from(offset).map_err(|_| format!("eperm jump of {offset} instructions is too long"))?;
+    }
+    let _ = to_allow;
+    Ok(prog)
+}
+
 /// `kexec_file_load` is absent from some libc builds, so its number is set per architecture.
 #[cfg(target_arch = "aarch64")]
 const SYS_KEXEC_FILE_LOAD: i64 = 294;
@@ -178,6 +270,17 @@ fn denied_syscalls() -> Vec<i64> {
         libc::SYS_open_by_handle_at,
         libc::SYS_unshare,
         libc::SYS_setns,
+        // Modern mount API & high-risk kernel attack surface syscalls.
+        SYS_OPEN_TREE,
+        SYS_MOVE_MOUNT,
+        SYS_FSOPEN,
+        SYS_FSCONFIG,
+        SYS_FSMOUNT,
+        SYS_FSPICK,
+        SYS_MOUNT_SETATTR,
+        SYS_IO_URING_SETUP,
+        libc::SYS_perf_event_open,
+        libc::SYS_userfaultfd,
     ]
     .to_vec()
 }
@@ -225,7 +328,7 @@ pub fn apply_default_seccomp() -> Result<(), String> {
         return Err(format!("PR_SET_NO_NEW_PRIVS failed: {}", std::io::Error::last_os_error()));
     }
 
-    let prog = build_filter(AUDIT_ARCH, &denied_syscalls())?;
+    let prog = build_container_filter(AUDIT_ARCH, &denied_syscalls(), SYS_CLONE_NR, SYS_CLONE3 as u32)?;
     let filters: Vec<libc::sock_filter> = prog.iter().map(|i| libc::sock_filter { code: i.code, jt: i.jt, jf: i.jf, k: i.k }).collect();
     let len = u16::try_from(filters.len()).map_err(|_| "seccomp program is too long".to_string())?;
     let fprog = libc::sock_fprog { len, filter: filters.as_ptr() as *mut libc::sock_filter };
@@ -253,8 +356,8 @@ pub fn apply_default_seccomp() -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Runs the filter the way the kernel does for one syscall and returns the action value.
-    fn run(prog: &[Insn], arch: u32, nr: u32) -> u32 {
+    /// Runs the filter the way the kernel does for one syscall + `args[0]` low word and returns the action value.
+    fn run_with_arg0(prog: &[Insn], arch: u32, nr: u32, arg0_lo: u32) -> u32 {
         let mut acc = 0u32;
         let mut pc = 0usize;
         loop {
@@ -264,6 +367,7 @@ mod tests {
                     acc = match insn.k {
                         SECCOMP_DATA_NR => nr,
                         SECCOMP_DATA_ARCH => arch,
+                        SECCOMP_DATA_ARGS0_LO => arg0_lo,
                         other => panic!("unexpected load offset {other}"),
                     };
                     pc += 1;
@@ -277,10 +381,18 @@ mod tests {
                     let taken = if acc >= insn.k { insn.jt } else { insn.jf };
                     pc += 1 + usize::from(taken);
                 }
+                BPF_JSET_K => {
+                    let taken = if (acc & insn.k) != 0 { insn.jt } else { insn.jf };
+                    pc += 1 + usize::from(taken);
+                }
                 BPF_RET_K => return insn.k,
                 other => panic!("unexpected opcode {other:#x}"),
             }
         }
+    }
+
+    fn run(prog: &[Insn], arch: u32, nr: u32) -> u32 {
+        run_with_arg0(prog, arch, nr, 0)
     }
 
     const FAKE_DENIED: [i64; 3] = [101, 202, 303];
@@ -375,14 +487,47 @@ mod tests {
         assert_eq!(keep.count_ones() as usize, KEEP_CAPS.len());
     }
 
+    #[test]
+    fn container_filter_blocks_clone_namespaces_clone3_and_modern_mount_syscalls() {
+        let denied = [
+            SYS_OPEN_TREE,
+            SYS_MOVE_MOUNT,
+            SYS_FSOPEN,
+            SYS_FSCONFIG,
+            SYS_FSMOUNT,
+            SYS_FSPICK,
+            SYS_MOUNT_SETATTR,
+            SYS_IO_URING_SETUP,
+        ];
+        let prog = build_container_filter(AUDIT_ARCH, &denied, SYS_CLONE_NR, SYS_CLONE3 as u32).unwrap();
+        let errno_enosys = SECCOMP_RET_ERRNO | ENOSYS;
+        // clone3 must return ENOSYS so runtimes fall back to clone(2).
+        assert_eq!(run_with_arg0(&prog, AUDIT_ARCH, SYS_CLONE3 as u32, 0), errno_enosys);
+        // clone(CLONE_NEWUSER | CLONE_NEWNS) must be blocked with EPERM.
+        assert_eq!(run_with_arg0(&prog, AUDIT_ARCH, SYS_CLONE_NR, 0x1002_0000), ERRNO_EPERM);
+        assert_eq!(run_with_arg0(&prog, AUDIT_ARCH, SYS_CLONE_NR, 0x0000_0080), ERRNO_EPERM); // CLONE_NEWTIME
+        // Normal thread / fork clone flags must still be allowed.
+        let thread_flags = 0x003D_0F00; // CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|PARENT_SETTID|CHILD_CLEARTID
+        assert_eq!(run_with_arg0(&prog, AUDIT_ARCH, SYS_CLONE_NR, thread_flags), SECCOMP_RET_ALLOW);
+        assert_eq!(run_with_arg0(&prog, AUDIT_ARCH, SYS_CLONE_NR, 17), SECCOMP_RET_ALLOW); // SIGCHLD fork
+        // Modern mount + io_uring syscalls must return EPERM.
+        for nr in denied {
+            assert_eq!(run(&prog, AUDIT_ARCH, nr as u32), ERRNO_EPERM, "nr {nr}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn real_denied_list_fits_jump_range_and_has_expected_size() {
         let denied = denied_syscalls();
-        assert_eq!(denied.len(), 22);
-        let prog = build_filter(AUDIT_ARCH, &denied).unwrap();
+        assert_eq!(denied.len(), 32);
+        let prog = build_container_filter(AUDIT_ARCH, &denied, SYS_CLONE_NR, SYS_CLONE3 as u32).unwrap();
         assert_eq!(run(&prog, AUDIT_ARCH, libc::SYS_bpf as u32), ERRNO_EPERM);
         assert_eq!(run(&prog, AUDIT_ARCH, libc::SYS_unshare as u32), ERRNO_EPERM);
+        assert_eq!(run(&prog, AUDIT_ARCH, SYS_FSOPEN as u32), ERRNO_EPERM);
+        assert_eq!(run(&prog, AUDIT_ARCH, SYS_IO_URING_SETUP as u32), ERRNO_EPERM);
+        assert_eq!(run_with_arg0(&prog, AUDIT_ARCH, SYS_CLONE_NR, 0x1002_0000), ERRNO_EPERM);
+        assert_eq!(run_with_arg0(&prog, AUDIT_ARCH, SYS_CLONE3 as u32, 0), SECCOMP_RET_ERRNO | ENOSYS);
         assert_eq!(run(&prog, AUDIT_ARCH, libc::SYS_read as u32), SECCOMP_RET_ALLOW);
         assert_eq!(run(&prog, AUDIT_ARCH, libc::SYS_write as u32), SECCOMP_RET_ALLOW);
     }
