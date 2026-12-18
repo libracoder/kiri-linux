@@ -17,6 +17,30 @@ mod imp {
     const STATE_MOUNT: &str = "/var/lib/kiri";
     const MODULES_DIR: &str = "/lib/modules";
     const ROOT_SWITCH_MARKER: &str = "/.kiri-root-switched";
+
+    static REAPER_REGISTRY: std::sync::OnceLock<std::sync::Mutex<super::ReaperRegistry>> =
+        std::sync::OnceLock::new();
+
+    fn reaper_registry() -> &'static std::sync::Mutex<super::ReaperRegistry> {
+        REAPER_REGISTRY.get_or_init(|| std::sync::Mutex::new(super::ReaperRegistry::default()))
+    }
+
+    /// Registers a supervised child PID so PID 1's background zombie reaper forwards its
+    /// raw wait status if it reaps the child before the supervisor's `waitpid` call.
+    pub fn register_supervised_pid(pid: libc::pid_t) -> std::sync::mpsc::Receiver<libc::c_int> {
+        reaper_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register(pid)
+    }
+
+    /// Removes a previously registered supervised child PID after its exit has been handled.
+    pub fn unregister_supervised_pid(pid: libc::pid_t) {
+        reaper_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unregister(pid);
+    }
     const RAMFS_MAGIC: u64 = 0x8584_58f6;
     const TMPFS_MAGIC: u64 = 0x0102_1994;
     /// Wait for the kernel and loaded storage drivers (including external USB SSDs) to publish GPT
@@ -427,7 +451,12 @@ mod imp {
             let mut status: libc::c_int = 0;
             // SAFETY: reaping any orphaned child processes as PID 1.
             let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-            if pid <= 0 {
+            if pid > 0 {
+                reaper_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .notify(pid, status);
+            } else {
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
         });
@@ -732,6 +761,52 @@ mod imp {
 
 pub use imp::{apply_network_and_hostname, bootstrap_early, sync_clock_sntp};
 
+#[cfg(target_os = "linux")]
+pub use imp::{register_supervised_pid, unregister_supervised_pid};
+
+#[cfg(any(target_os = "linux", test))]
+const MAX_RECENTLY_REAPED: usize = 64;
+
+/// Coordinates exit status delivery between PID 1's background zombie reaper and
+/// per-service supervisor threads so a reaped child never causes spurious `ECHILD` errors.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct ReaperRegistry {
+    waiters: std::collections::HashMap<i32, std::sync::mpsc::Sender<i32>>,
+    recently_reaped: std::collections::VecDeque<(i32, i32)>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ReaperRegistry {
+    fn register(&mut self, pid: i32) -> std::sync::mpsc::Receiver<i32> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(pos) = self.recently_reaped.iter().position(|(p, _)| *p == pid)
+            && let Some((_, status)) = self.recently_reaped.remove(pos)
+        {
+            let _ = tx.send(status);
+            return rx;
+        }
+        self.waiters.insert(pid, tx);
+        rx
+    }
+
+    fn unregister(&mut self, pid: i32) {
+        self.waiters.remove(&pid);
+        self.recently_reaped.retain(|(p, _)| *p != pid);
+    }
+
+    fn notify(&mut self, pid: i32, status: i32) {
+        if let Some(tx) = self.waiters.remove(&pid) {
+            let _ = tx.send(status);
+            return;
+        }
+        if self.recently_reaped.len() >= MAX_RECENTLY_REAPED {
+            self.recently_reaped.pop_front();
+        }
+        self.recently_reaped.push_back((pid, status));
+    }
+}
+
 /// `/etc/os-release` for a pretty name such as `Kiri Linux 0.2.1`.
 #[cfg(any(target_os = "linux", test))]
 fn os_release_text(pretty: &str) -> String {
@@ -794,5 +869,26 @@ mod tests {
         assert!(raw.contains("-----BEGIN CERTIFICATE-----"));
         assert!(dir.join("cert.pem").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reaper_registry_delivers_status_both_before_and_after_register() {
+        let mut reg = ReaperRegistry::default();
+
+        // Register before reaper runs.
+        let rx1 = reg.register(42);
+        reg.notify(42, 0x0100);
+        assert_eq!(rx1.try_recv().unwrap(), 0x0100);
+
+        // Reaper runs before supervisor registers.
+        reg.notify(99, 0x0200);
+        let rx2 = reg.register(99);
+        assert_eq!(rx2.try_recv().unwrap(), 0x0200);
+
+        // Unregister removes waiting channel cleanly.
+        let rx3 = reg.register(123);
+        reg.unregister(123);
+        reg.notify(123, 0);
+        assert!(rx3.try_recv().is_err());
     }
 }

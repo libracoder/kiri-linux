@@ -21,6 +21,7 @@ const WAIT_FOR_FILES_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_FOR_FILES_POLL: Duration = Duration::from_millis(500);
 const MAX_RESTART_DELAY_SECS: u64 = 60;
 const HEALTHY_UPTIME_SECS: u64 = 30;
+const MAX_SERVICE_LOG_BYTES: u64 = 4 * 1024 * 1024;
 const MODULES_DIR: &str = "/lib/modules";
 
 fn default_enabled() -> bool {
@@ -44,6 +45,8 @@ pub struct ServiceSpec {
     pub modules: Vec<String>,
     #[serde(default)]
     pub wait_for_files: Vec<String>,
+    #[serde(default)]
+    pub wait_for_vars: Vec<String>,
     #[serde(default = "default_restart_delay_secs")]
     pub restart_delay_secs: u64,
     #[serde(default = "default_enabled")]
@@ -85,6 +88,79 @@ pub fn is_valid_service_name(name: &str) -> bool {
     !trimmed.chars().any(|c| c == '/' || c == '\\' || c == '\0' || c.is_control())
 }
 
+/// Returns `true` when a drop-in spec file in a writable state directory has safe
+/// ownership and permissions (not group- or world-writable, and owned by root when
+/// `require_root` is `true`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub fn is_safe_writable_spec_mode(uid: u32, mode: u32, require_root: bool) -> bool {
+    if require_root && uid != 0 {
+        return false;
+    }
+    (mode & 0o022) == 0
+}
+
+#[cfg(target_os = "linux")]
+fn check_writable_spec_metadata(dir: &Path, path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if dir.starts_with("/etc") {
+        return Ok(());
+    }
+    let meta = fs::metadata(path).map_err(|e| format!("stat failed: {e}"))?;
+    let require_root = !cfg!(test);
+    if !is_safe_writable_spec_mode(meta.uid(), meta.mode(), require_root) {
+        return Err(format!(
+            "unsafe ownership/permissions (uid={}, mode={:04o}) in writable dir {}",
+            meta.uid(),
+            meta.mode() & 0o7777,
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `spec` references `${<var>}` in its `args` or `env` values.
+pub fn uses_template_var(spec: &ServiceSpec, var: &str) -> bool {
+    let needle = format!("${{{var}}}");
+    spec.args.iter().any(|a| a.contains(&needle))
+        || spec.env.values().any(|v| v.contains(&needle))
+}
+
+fn template_var_value<'a>(ctx: &'a TemplateContext, var: &str) -> Option<&'a str> {
+    match var {
+        "WG_IP" => Some(ctx.wg_ip.as_str()),
+        "NODE_IP" => Some(ctx.node_ip.as_str()),
+        "HOSTNAME" => Some(ctx.hostname.as_str()),
+        "STATE_DIR" => Some(ctx.state_dir.as_str()),
+        "FLEET_URL" => Some(ctx.fleet_url.as_str()),
+        "NODE_CERT" => Some(ctx.node_cert.as_str()),
+        "NODE_KEY" => Some(ctx.node_key.as_str()),
+        "CA_CERT" => Some(ctx.ca_cert.as_str()),
+        _ => None,
+    }
+}
+
+/// Returns the names of required template variables that currently resolve to empty.
+///
+/// Automatically includes `"WG_IP"` whenever the spec references `${WG_IP}` so a
+/// service never spawns with an empty or `0.0.0.0` bind address.
+pub fn missing_required_vars(spec: &ServiceSpec, ctx: &TemplateContext) -> Vec<String> {
+    let mut required: Vec<&str> = Vec::new();
+    for raw in &spec.wait_for_vars {
+        let name = raw.trim().trim_start_matches("${").trim_end_matches('}');
+        if !name.is_empty() && !required.contains(&name) {
+            required.push(name);
+        }
+    }
+    if uses_template_var(spec, "WG_IP") && !required.contains(&"WG_IP") {
+        required.push("WG_IP");
+    }
+    required
+        .into_iter()
+        .filter(|var| template_var_value(ctx, var).is_none_or(str::is_empty))
+        .map(String::from)
+        .collect()
+}
+
 /// Loads all valid, enabled `*.json` service specs from `dirs`, sorted by filename.
 ///
 /// Later directories override earlier ones when two files share the same filename.
@@ -103,6 +179,11 @@ pub fn load_service_specs(dirs: &[&Path]) -> Vec<ServiceSpec> {
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             if !file_name.ends_with(".json") {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if let Err(reason) = check_writable_spec_metadata(dir, &path) {
+                eprintln!("services: skipping {} ({reason})", path.display());
                 continue;
             }
             by_filename.insert(file_name, path);
@@ -157,17 +238,7 @@ pub fn expand_template(input: &str, ctx: &TemplateContext) -> String {
             return out;
         };
         let key = &after_open[..end];
-        let replacement = match key {
-            "WG_IP" => Some(ctx.wg_ip.as_str()),
-            "NODE_IP" => Some(ctx.node_ip.as_str()),
-            "HOSTNAME" => Some(ctx.hostname.as_str()),
-            "STATE_DIR" => Some(ctx.state_dir.as_str()),
-            "FLEET_URL" => Some(ctx.fleet_url.as_str()),
-            "NODE_CERT" => Some(ctx.node_cert.as_str()),
-            "NODE_KEY" => Some(ctx.node_key.as_str()),
-            "CA_CERT" => Some(ctx.ca_cert.as_str()),
-            _ => None,
-        };
+        let replacement = template_var_value(ctx, key);
         if let Some(val) = replacement {
             out.push_str(val);
         } else {
@@ -202,6 +273,9 @@ pub fn wait_for_files(paths: &[String], timeout: Duration, poll_interval: Durati
 
 /// Refreshes runtime network fields (`wg_ip`, `node_ip`) from live host state right
 /// before spawning a service, picking up addresses assigned asynchronously after boot.
+///
+/// Leaves `wg_ip` empty when neither config nor `<state_dir>/fleet/mesh-ip` provides an
+/// address (never falls back to `0.0.0.0`).
 fn refresh_runtime_context(base: &TemplateContext) -> TemplateContext {
     let mut ctx = base.clone();
     if !ctx.state_dir.is_empty() {
@@ -213,9 +287,6 @@ fn refresh_runtime_context(base: &TemplateContext) -> TemplateContext {
             }
         }
     }
-    if ctx.wg_ip.is_empty() {
-        ctx.wg_ip = "0.0.0.0".to_string();
-    }
     #[cfg(target_os = "linux")]
     if ctx.node_ip.is_empty()
         && let Some(ip) = crate::console::detect_primary_ipv4()
@@ -223,6 +294,31 @@ fn refresh_runtime_context(base: &TemplateContext) -> TemplateContext {
         ctx.node_ip = ip.to_string();
     }
     ctx
+}
+
+/// Rotates `log_path` to `<log_path>.1` and truncates it when its size reaches `max_bytes`.
+fn rotate_log_if_oversized(log_path: &Path, max_bytes: u64) {
+    let Ok(meta) = fs::metadata(log_path) else {
+        return;
+    };
+    if meta.len() < max_bytes {
+        return;
+    }
+    let mut rotated = log_path.as_os_str().to_os_string();
+    rotated.push(".1");
+    let rotated_path = PathBuf::from(rotated);
+    if let Err(e) = fs::rename(log_path, &rotated_path) {
+        eprintln!(
+            "services: failed to rotate {} -> {}: {e}; truncating in place",
+            log_path.display(),
+            rotated_path.display()
+        );
+    }
+    let _ = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(log_path);
 }
 
 fn spawn_service_command(
@@ -244,14 +340,53 @@ fn spawn_service_command(
     if let Some(lp) = log_path
         && let Some(parent) = lp.parent()
         && fs::create_dir_all(parent).is_ok()
-        && let Ok(out_file) = OpenOptions::new().create(true).append(true).open(lp)
-        && let Ok(err_file) = out_file.try_clone()
     {
-        cmd.stdout(Stdio::from(out_file));
-        cmd.stderr(Stdio::from(err_file));
+        rotate_log_if_oversized(lp, MAX_SERVICE_LOG_BYTES);
+        if let Ok(out_file) = OpenOptions::new().create(true).append(true).open(lp)
+            && let Ok(err_file) = out_file.try_clone()
+        {
+            cmd.stdout(Stdio::from(out_file));
+            cmd.stderr(Stdio::from(err_file));
+        }
     }
     cmd.spawn()
         .map_err(|e| format!("spawn {} ({}): {e}", spec.name, spec.exec))
+}
+
+fn wait_supervised_child(child: &mut std::process::Child) -> std::io::Result<ExitStatus> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let pid = child.id() as libc::pid_t;
+        let rx = crate::pid1::register_supervised_pid(pid);
+        match child.wait() {
+            Ok(status) => {
+                crate::pid1::unregister_supervised_pid(pid);
+                Ok(status)
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                let wait_dur = if std::process::id() == 1 {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_millis(50)
+                };
+                let res = rx.recv_timeout(wait_dur);
+                crate::pid1::unregister_supervised_pid(pid);
+                match res {
+                    Ok(raw) => Ok(ExitStatus::from_raw(raw)),
+                    Err(_) => Err(e),
+                }
+            }
+            Err(e) => {
+                crate::pid1::unregister_supervised_pid(pid);
+                Err(e)
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        child.wait()
+    }
 }
 
 /// Runs a single service spec once with template expansion and waits for it to exit.
@@ -283,11 +418,12 @@ fn supervise_service(spec: ServiceSpec, base_ctx: TemplateContext) {
     };
 
     loop {
+        let mut run_ctx = refresh_runtime_context(&base_ctx);
         if !spec.wait_for_files.is_empty() {
             let expanded_files: Vec<String> = spec
                 .wait_for_files
                 .iter()
-                .map(|p| expand_template(p, &base_ctx))
+                .map(|p| expand_template(p, &run_ctx))
                 .collect();
             if !wait_for_files(&expanded_files, WAIT_FOR_FILES_TIMEOUT, WAIT_FOR_FILES_POLL) {
                 let missing: Vec<&str> = expanded_files
@@ -303,14 +439,25 @@ fn supervise_service(spec: ServiceSpec, base_ctx: TemplateContext) {
                 delay_secs = (delay_secs.saturating_mul(2)).min(MAX_RESTART_DELAY_SECS);
                 continue;
             }
+            run_ctx = refresh_runtime_context(&base_ctx);
         }
 
-        let run_ctx = refresh_runtime_context(&base_ctx);
+        let missing_vars = missing_required_vars(&spec, &run_ctx);
+        if !missing_vars.is_empty() {
+            eprintln!(
+                "services: [{}] waiting for template var(s) {:?}; retrying after {}s",
+                spec.name, missing_vars, delay_secs
+            );
+            std::thread::sleep(Duration::from_secs(delay_secs));
+            delay_secs = (delay_secs.saturating_mul(2)).min(MAX_RESTART_DELAY_SECS);
+            continue;
+        }
+
         let started = Instant::now();
         match spawn_service_command(&spec, &run_ctx, log_path.as_deref()) {
             Ok(mut child) => {
                 eprintln!("services: [{}] started {} (pid={})", spec.name, spec.exec, child.id());
-                match child.wait() {
+                match wait_supervised_child(&mut child) {
                     Ok(status) => {
                         eprintln!("services: [{}] exited with {status}", spec.name);
                     }
@@ -569,6 +716,80 @@ mod tests {
             written,
             format!("100.88.0.25:7444|{}|https://fleet.local:8443", dir.display())
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wg_ip_stays_empty_without_fallback_and_uses_template_var_detects_vars() {
+        let dir = make_temp_dir("wg-ip-empty");
+        let base = TemplateContext {
+            state_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let refreshed = refresh_runtime_context(&base);
+        assert!(
+            refreshed.wg_ip.is_empty(),
+            "wg_ip must remain empty (never fall back to 0.0.0.0), got {:?}",
+            refreshed.wg_ip
+        );
+
+        let spec: ServiceSpec = serde_json::from_str(
+            r#"{
+                "name": "mesh-svc",
+                "exec": "/usr/local/bin/mesh-svc",
+                "args": ["--listen", "${WG_IP}:7444"],
+                "env": { "FLEET": "${FLEET_URL}" },
+                "wait_for_vars": ["FLEET_URL"]
+            }"#,
+        )
+        .unwrap();
+        assert!(uses_template_var(&spec, "WG_IP"));
+        assert!(uses_template_var(&spec, "FLEET_URL"));
+        assert!(!uses_template_var(&spec, "NODE_IP"));
+
+        let missing = missing_required_vars(&spec, &refreshed);
+        assert_eq!(missing, vec!["FLEET_URL", "WG_IP"]);
+
+        // Once mesh-ip and fleet_url exist, no required vars remain missing.
+        fs::create_dir_all(dir.join("fleet")).unwrap();
+        fs::write(dir.join("fleet").join("mesh-ip"), "100.88.0.42\n").unwrap();
+        let mut ready_base = base.clone();
+        ready_base.fleet_url = "https://fleet.example.com:8443".into();
+        let ready_ctx = refresh_runtime_context(&ready_base);
+        assert_eq!(ready_ctx.wg_ip, "100.88.0.42");
+        assert!(missing_required_vars(&spec, &ready_ctx).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writable_spec_mode_checks_ownership_and_write_bits() {
+        assert!(is_safe_writable_spec_mode(0, 0o100644, true));
+        assert!(is_safe_writable_spec_mode(0, 0o100600, true));
+        assert!(!is_safe_writable_spec_mode(1000, 0o100644, true));
+        assert!(is_safe_writable_spec_mode(1000, 0o100644, false));
+        assert!(!is_safe_writable_spec_mode(0, 0o100664, true));
+        assert!(!is_safe_writable_spec_mode(0, 0o100646, true));
+        assert!(!is_safe_writable_spec_mode(0, 0o100666, false));
+    }
+
+    #[test]
+    fn rotates_oversized_service_log_at_cap() {
+        let dir = make_temp_dir("log-rotate");
+        let log_path = dir.join("svc.log");
+        let rotated_path = dir.join("svc.log.1");
+
+        fs::write(&log_path, vec![b'a'; 128]).unwrap();
+        rotate_log_if_oversized(&log_path, 256);
+        assert!(!rotated_path.exists());
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 128);
+
+        fs::write(&log_path, vec![b'b'; 256]).unwrap();
+        rotate_log_if_oversized(&log_path, 256);
+        assert!(rotated_path.exists());
+        assert_eq!(fs::metadata(&rotated_path).unwrap().len(), 256);
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

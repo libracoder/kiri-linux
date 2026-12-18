@@ -86,6 +86,8 @@ pub struct UpgradeRequest<'a> {
     pub path: &'a str,
     pub query: &'a str,
     pub headers: &'a HashMap<String, String>,
+    pub principal: Option<&'a Principal>,
+    pub remote_ip: Option<&'a str>,
 }
 
 /// Extension hook allowing an external wrapper crate to mount additional
@@ -296,17 +298,17 @@ pub fn handle_stream_with_extension<S: ExtensionStream>(
         }
     };
     if let Some(ext_impl) = ext
-        && req
-            .headers
-            .get("upgrade")
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        && is_websocket_upgrade(&req)
         && let Some(api_path) = req.path.strip_prefix("/api/v1/")
     {
+        let principal = authenticate_upgrade(store, &req);
         let up = UpgradeRequest {
             method: &req.method,
             path: api_path,
             query: &req.query,
             headers: &req.headers,
+            principal: principal.as_ref(),
+            remote_ip: remote_ip.as_deref(),
         };
         if ext_impl.handle_upgrade(store, &up, stream) {
             return;
@@ -479,6 +481,15 @@ fn dispatch(
             .replace("__KIRI_CONTROLLER_URL__", &controller_json)
             .replace("__KIRI_CA_FINGERPRINT__", &ca_fp_json);
         let mut resp = HttpResponse::text(200, "text/html; charset=utf-8", html);
+        resp.extra_headers.extend_from_slice(&[
+            ("X-Frame-Options", "DENY"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"),
+            (
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'",
+            ),
+        ]);
         if req.method == "HEAD" {
             resp.body.clear();
         }
@@ -537,6 +548,43 @@ fn dispatch(
     HttpResponse::error(404, "not found")
 }
 
+fn is_websocket_upgrade(req: &HttpRequest) -> bool {
+    let has_ws_upgrade = req
+        .headers
+        .get("upgrade")
+        .is_some_and(|v| v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("websocket")));
+    let has_conn_upgrade = req
+        .headers
+        .get("connection")
+        .is_some_and(|v| v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade")));
+    has_ws_upgrade && has_conn_upgrade && req.body.is_empty()
+}
+
+fn ws_protocol_bearer_token(req: &HttpRequest) -> Option<&str> {
+    let header = req.headers.get("sec-websocket-protocol")?;
+    let mut prev_bearer_marker = false;
+    for raw in header.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if prev_bearer_marker {
+            return Some(part);
+        }
+        if part.eq_ignore_ascii_case("bearer") {
+            prev_bearer_marker = true;
+            continue;
+        }
+        if let Some((prefix, tok)) = part.split_once('.')
+            && prefix.eq_ignore_ascii_case("bearer")
+            && !tok.is_empty()
+        {
+            return Some(tok);
+        }
+    }
+    None
+}
+
 fn bearer_token(req: &HttpRequest) -> Option<&str> {
     let auth = req.headers.get("authorization")?;
     let (scheme, token) = auth.split_once(' ')?;
@@ -550,6 +598,13 @@ fn bearer_token(req: &HttpRequest) -> Option<&str> {
 /// Resolves the request's bearer token to the root admin or a Team RBAC user.
 fn authenticate(store: &FleetStore, req: &HttpRequest) -> Option<Principal> {
     store.authenticate_bearer(bearer_token(req)?)
+}
+
+/// Resolves an optional principal for WebSocket upgrade requests from either
+/// `Authorization: Bearer <token>` or a `Sec-WebSocket-Protocol` bearer token.
+fn authenticate_upgrade(store: &FleetStore, req: &HttpRequest) -> Option<Principal> {
+    let token = bearer_token(req).or_else(|| ws_protocol_bearer_token(req))?;
+    store.authenticate_bearer(token)
 }
 
 fn forbidden(role: TeamRole, needed: &str) -> HttpResponse {
@@ -2051,26 +2106,26 @@ dhcp = true
         assert!(caps.modules.is_empty());
         assert!(caps.license_status.is_none());
 
-        // Custom FleetExtension mounts custom UI, capabilities, and /api/v1/enterprise/* routes.
+        // Custom FleetExtension mounts custom UI, capabilities, and /api/v1/example/* routes.
         struct DummyExt;
         impl FleetExtension for DummyExt {
             fn capabilities(&self) -> FleetCapabilities {
                 FleetCapabilities {
-                    edition: "enterprise".into(),
+                    edition: "example".into(),
                     version: "0.2.0".into(),
                     modules: vec!["hypervisor".into(), "gpu".into()],
                     license_status: Some("active".into()),
                 }
             }
             fn console_html(&self) -> Option<&str> {
-                Some("<html>ENT_CONSOLE __KIRI_CONTROLLER_URL__</html>")
+                Some("<html>CUSTOM_CONSOLE __KIRI_CONTROLLER_URL__</html>")
             }
             fn handle_admin_api(
                 &self,
                 _store: &FleetStore,
                 req: &ExtensionRequest<'_>,
             ) -> Option<HttpResponse> {
-                if req.method == "GET" && req.path == "enterprise/ping" {
+                if req.method == "GET" && req.path == "example/ping" {
                     return Some(HttpResponse::json(
                         200,
                         &serde_json::json!({ "ok": true, "actor": req.principal.name }),
@@ -2086,18 +2141,107 @@ dhcp = true
         let ext: Arc<dyn FleetExtension> = Arc::new(DummyExt);
         std::thread::spawn(move || serve_tls_with_extension(listener, store, Some(ext)));
 
-        let (st, html) = tls_get(addr, &srv.ca_fp, "/", None).unwrap();
+        let (st, head, html) = tls_request_full(addr, &srv.ca_fp, "GET", "/", None, &[], None).unwrap();
         assert_eq!(st, 200);
-        assert!(html.contains("ENT_CONSOLE"));
+        assert!(html.contains("CUSTOM_CONSOLE"));
+        assert!(head.contains("X-Frame-Options: DENY"), "{head}");
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert!(head.contains("Referrer-Policy: no-referrer"), "{head}");
+        assert!(
+            head.contains("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'"),
+            "{head}"
+        );
 
         let (st, body) = tls_get(addr, &srv.ca_fp, "/api/v1/capabilities", Some(&srv.admin_token)).unwrap();
         assert_eq!(st, 200);
-        let ent_caps: FleetCapabilities = serde_json::from_str(&body).unwrap();
-        assert_eq!(ent_caps.edition, "enterprise");
-        assert_eq!(ent_caps.modules, vec!["hypervisor", "gpu"]);
+        let ext_caps: FleetCapabilities = serde_json::from_str(&body).unwrap();
+        assert_eq!(ext_caps.edition, "example");
+        assert_eq!(ext_caps.modules, vec!["hypervisor", "gpu"]);
 
-        let (st, body) = tls_get(addr, &srv.ca_fp, "/api/v1/enterprise/ping", Some(&srv.admin_token)).unwrap();
+        let (st, body) = tls_get(addr, &srv.ca_fp, "/api/v1/example/ping", Some(&srv.admin_token)).unwrap();
         assert_eq!(st, 200);
         assert!(body.contains("\"ok\":true"));
+    }
+
+    impl ExtensionStream for TrickleStream {
+        fn set_read_timeout(&mut self, _dur: Option<Duration>) {}
+        fn set_write_timeout(&mut self, _dur: Option<Duration>) {}
+    }
+
+    #[test]
+    fn websocket_upgrade_requires_connection_upgrade_empty_body_and_passes_auth_context() {
+        let srv = TestTlsServer::start("ws-upgrade");
+
+        struct UpgradeProbeExt;
+        impl FleetExtension for UpgradeProbeExt {
+            fn capabilities(&self) -> FleetCapabilities {
+                FleetCapabilities::oss()
+            }
+            fn handle_upgrade(
+                &self,
+                _store: &FleetStore,
+                req: &UpgradeRequest<'_>,
+                stream: &mut dyn ExtensionStream,
+            ) -> bool {
+                let actor = req.principal.map(|p| p.name.as_str()).unwrap_or("none");
+                let ip = req.remote_ip.unwrap_or("none");
+                let body = format!("upgraded:{}:{actor}:{ip}", req.path);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                true
+            }
+        }
+
+        let ext = UpgradeProbeExt;
+
+        // 1. Missing Connection: Upgrade must NOT trigger handle_upgrade (falls through to 401).
+        let raw_no_conn = b"GET /api/v1/example/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n".to_vec();
+        let mut s1 = TrickleStream::new(raw_no_conn, 64);
+        handle_stream_with_extension(&mut s1, &srv.store, Some("10.0.0.1".into()), Some(&ext));
+        let out1 = String::from_utf8(s1.output).unwrap();
+        assert!(out1.starts_with("HTTP/1.1 401 "), "{out1}");
+
+        // 2. Non-empty request body must NOT trigger handle_upgrade.
+        let raw_with_body = format!(
+            "GET /api/v1/example/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nAuthorization: Bearer {}\r\nContent-Length: 4\r\n\r\nbody",
+            srv.admin_token
+        )
+        .into_bytes();
+        let mut s2 = TrickleStream::new(raw_with_body, 64);
+        handle_stream_with_extension(&mut s2, &srv.store, Some("10.0.0.2".into()), Some(&ext));
+        let out2 = String::from_utf8(s2.output).unwrap();
+        assert!(out2.starts_with("HTTP/1.1 404 "), "{out2}");
+
+        // 3. Valid upgrade with Authorization: Bearer passes principal and remote_ip.
+        let raw_bearer = format!(
+            "GET /api/v1/example/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nAuthorization: Bearer {}\r\n\r\n",
+            srv.admin_token
+        )
+        .into_bytes();
+        let mut s3 = TrickleStream::new(raw_bearer, 64);
+        handle_stream_with_extension(&mut s3, &srv.store, Some("10.0.0.3".into()), Some(&ext));
+        let out3 = String::from_utf8(s3.output).unwrap();
+        assert!(out3.contains("upgraded:example/ws:admin:10.0.0.3"), "{out3}");
+
+        // 4. Valid upgrade with Sec-WebSocket-Protocol bearer token passes principal.
+        let raw_proto = format!(
+            "GET /api/v1/example/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: bearer.{}\r\n\r\n",
+            srv.admin_token
+        )
+        .into_bytes();
+        let mut s4 = TrickleStream::new(raw_proto, 64);
+        handle_stream_with_extension(&mut s4, &srv.store, Some("10.0.0.4".into()), Some(&ext));
+        let out4 = String::from_utf8(s4.output).unwrap();
+        assert!(out4.contains("upgraded:example/ws:admin:10.0.0.4"), "{out4}");
+
+        // 5. Valid upgrade without bearer token passes principal=None so extensions can inspect it.
+        let raw_anon = b"GET /api/v1/example/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n".to_vec();
+        let mut s5 = TrickleStream::new(raw_anon, 64);
+        handle_stream_with_extension(&mut s5, &srv.store, Some("10.0.0.5".into()), Some(&ext));
+        let out5 = String::from_utf8(s5.output).unwrap();
+        assert!(out5.contains("upgraded:example/ws:none:10.0.0.5"), "{out5}");
     }
 }
