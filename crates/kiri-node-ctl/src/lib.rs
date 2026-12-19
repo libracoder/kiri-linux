@@ -1,6 +1,7 @@
 //! `kirictl` (also installed as `kiri-node`): unified CLI for Kiri Linux clusters, nodes, and fleets.
 
 mod cluster_cli;
+mod deploy_cli;
 mod fleet_cli;
 mod k8s_cli;
 
@@ -72,6 +73,11 @@ Clusters:
   kirictl cluster leave [name] <node...>
   kirictl cluster destroy [name]
   kirictl kubeconfig [cluster] [-o <path>]
+
+Cloud & Bare-Metal Deploy:
+  kirictl deploy providers                              (hetzner, aws, gcp, digitalocean, azure, proxmox, bare-metal)
+  kirictl deploy <provider> [--name prod] [--nodes 3] [--format shell|terraform]
+  kirictl deploy userdata [--fleet <url>] [--ca-fp <sha256>] [--join <kjt_...>] [--format kv|toml|base64]
 
 Nodes:
   kirictl node ls [--json]                              (alias: kirictl nodes)
@@ -422,6 +428,7 @@ fn run() -> Result<(), String> {
         "whoami" => return fleet_cli::run_whoami(&args[1..]),
         "use" => return fleet_cli::run_use(&args[1..]),
         "cluster" => return cluster_cli::run(&args[1..]),
+        "deploy" => return deploy_cli::run(&args[1..]),
         "node" | "nodes" => return run_node(&args[1..]),
         "token" | "tokens" => return run_token(&args[1..]),
         "user" | "users" => return run_user(&args[1..]),

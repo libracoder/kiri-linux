@@ -105,14 +105,368 @@ pub fn parse_labels(raw: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// Resolves Fleet bootstrap config from `/proc/cmdline` merged over `cfg.fleet`.
+/// Timeout for probing cloud metadata (`169.254.169.254:80`).
+const CLOUD_IMDS_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
+const CLOUD_IMDS_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const CLOUD_USERDATA_MAX_BYTES: usize = 64 * 1024;
+const CLOUD_IMDS_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(169, 254, 169, 254), 80);
+
+/// Local files checked for NoCloud / Proxmox / config-drive user-data before querying IMDS.
+const LOCAL_USERDATA_PATHS: &[&str] = &[
+    "/var/lib/kiri/user-data",
+    "/boot/kiri/user-data",
+    "/run/kiri-cidata/user-data",
+];
+
+/// Parses `kiri.*` bootstrap parameters from cloud user-data.
+///
+/// Accepts three intuitive formats:
+/// 1. One `kiri.<key>=<value>` pair per line (`#` comments and `#cloud-config` headers ignored).
+/// 2. Kernel-cmdline style space-separated `kiri.<key>=<value>` tokens.
+/// 3. Minimal TOML `[fleet]` section (`controller`, `ca_fingerprint`, `join_token`, `endpoint`, `mesh_port`).
+pub fn parse_userdata_params(raw: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut in_fleet_section = false;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_fleet_section = line.eq_ignore_ascii_case("[fleet]");
+            continue;
+        }
+
+        // Single-line cmdline style with multiple `kiri.*=...` tokens.
+        if line.contains("kiri.") && line.split_whitespace().count() > 1 {
+            let mut matched_any = false;
+            for tok in line.split_whitespace() {
+                if let Some((k, v)) = tok.split_once('=')
+                    && k.starts_with("kiri.")
+                {
+                    let val = strip_quotes(v);
+                    if !val.is_empty() {
+                        out.insert(k.to_string(), val);
+                        matched_any = true;
+                    }
+                }
+            }
+            if matched_any {
+                continue;
+            }
+        }
+
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = strip_inline_comment_and_quotes(v);
+            if val.is_empty() {
+                continue;
+            }
+            if key.starts_with("kiri.") {
+                out.insert(key.to_string(), val);
+            } else if in_fleet_section {
+                let mapped = match key {
+                    "controller" | "fleet" => Some("kiri.fleet"),
+                    "ca_fingerprint" | "ca_fp" => Some("kiri.ca_fp"),
+                    "join_token" | "join" | "token" => Some("kiri.join"),
+                    "labels" => Some("kiri.labels"),
+                    "hostname" => Some("kiri.hostname"),
+                    "endpoint" => Some("kiri.endpoint"),
+                    "mesh_port" => Some("kiri.mesh_port"),
+                    "lan_iface" => Some("kiri.lan_iface"),
+                    "lan_ip" => Some("kiri.lan_ip"),
+                    _ => None,
+                };
+                if let Some(m) = mapped {
+                    out.insert(m.to_string(), val);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn strip_quotes(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn strip_inline_comment_and_quotes(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_string();
+        }
+        return rest.to_string();
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        if let Some(end) = rest.find('\'') {
+            return rest[..end].to_string();
+        }
+        return rest.to_string();
+    }
+    s.split('#').next().unwrap_or("").trim().to_string()
+}
+
+/// Minimal standard Base64 decoder (used for Azure IMDS `userData`).
+fn decode_base64_str(input: &str) -> Option<String> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            vals[i] = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' if i >= 2 => {
+                    pad += 1;
+                    0
+                }
+                _ => return None,
+            };
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad == 0 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn imds_http_request(
+    addr: SocketAddrV4,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Option<String> {
+    let mut stream = TcpStream::connect_timeout(&addr.into(), CLOUD_IMDS_CONNECT_TIMEOUT).ok()?;
+    let _ = stream.set_read_timeout(Some(CLOUD_IMDS_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLOUD_IMDS_IO_TIMEOUT));
+
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 169.254.169.254\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(k);
+        req.push_str(": ");
+        req.push_str(v);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(CLOUD_USERDATA_MAX_BYTES.saturating_sub(raw.len()));
+                raw.extend_from_slice(&buf[..take]);
+                if raw.len() >= CLOUD_USERDATA_MAX_BYTES {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8(raw).ok()?;
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status_line = head.lines().next()?;
+    let status_code = status_line.split_whitespace().nth(1)?;
+    if status_code != "200" {
+        return None;
+    }
+    let body = if head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"))
+    {
+        decode_http_chunked(body)?
+    } else {
+        body.to_string()
+    };
+    if body.trim().is_empty() {
+        return None;
+    }
+    Some(body)
+}
+
+fn decode_http_chunked(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = raw;
+    loop {
+        let (len_line, after) = rest.split_once("\r\n")?;
+        let hex = len_line.split(';').next()?.trim();
+        let len = usize::from_str_radix(hex, 16).ok()?;
+        if len == 0 {
+            break;
+        }
+        if after.len() < len {
+            return None;
+        }
+        out.push_str(&after[..len]);
+        rest = after[len..].strip_prefix("\r\n")?;
+    }
+    Some(out)
+}
+
+/// Probes cloud metadata services at `addr` (AWS IMDSv2, Hetzner Cloud, GCP, DigitalOcean/Vultr,
+/// and Azure IMDS) for user-data containing Kiri Fleet parameters.
+fn fetch_cloud_imds_userdata(addr: SocketAddrV4) -> Option<(&'static str, String)> {
+    // Fast single connect probe so bare-metal hosts without IMDS never wait multiple timeouts.
+    let probe = TcpStream::connect_timeout(&addr.into(), CLOUD_IMDS_CONNECT_TIMEOUT).ok()?;
+    drop(probe);
+
+    // 1. AWS EC2 IMDSv2
+    if let Some(token) = imds_http_request(
+        addr,
+        "PUT",
+        "/latest/api/token",
+        &[("X-aws-ec2-metadata-token-ttl-seconds", "60")],
+    ) && let Some(body) = imds_http_request(
+        addr,
+        "GET",
+        "/latest/user-data",
+        &[("X-aws-ec2-metadata-token", token.trim())],
+    ) {
+        return Some(("aws-imds", body));
+    }
+
+    // 2. Hetzner Cloud
+    if let Some(body) = imds_http_request(addr, "GET", "/hetzner/v1/userdata", &[]) {
+        return Some(("hetzner-imds", body));
+    }
+
+    // 3. Google Cloud Compute Engine
+    if let Some(body) = imds_http_request(
+        addr,
+        "GET",
+        "/computeMetadata/v1/instance/attributes/user-data",
+        &[("Metadata-Flavor", "Google")],
+    ) {
+        return Some(("gcp-imds", body));
+    }
+
+    // 4. DigitalOcean / Vultr
+    if let Some(body) = imds_http_request(addr, "GET", "/metadata/v1/user-data", &[]) {
+        return Some(("do-imds", body));
+    }
+
+    // 5. Azure IMDS (Base64-encoded userData)
+    if let Some(b64) = imds_http_request(
+        addr,
+        "GET",
+        "/metadata/instance/compute/userData?api-version=2021-02-01&format=text",
+        &[("Metadata", "true")],
+    ) && let Some(decoded) = decode_base64_str(&b64)
+    {
+        return Some(("azure-imds", decoded));
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn try_mount_nocloud_cidata() {
+    use std::ffi::CString;
+
+    let mount_dir = Path::new("/run/kiri-cidata");
+    if mount_dir.join("user-data").is_file() {
+        return;
+    }
+    let candidates = [
+        "/dev/disk/by-label/cidata",
+        "/dev/disk/by-label/CIDATA",
+        "/dev/disk/by-label/config-2",
+    ];
+    let Some(dev) = candidates.iter().find(|p| Path::new(p).exists()) else {
+        return;
+    };
+    let _ = fs::create_dir_all(mount_dir);
+    let Ok(c_src) = CString::new(*dev) else {
+        return;
+    };
+    let Ok(c_dst) = CString::new("/run/kiri-cidata") else {
+        return;
+    };
+    for fs_type in ["iso9660", "vfat", "ext4"] {
+        let Ok(c_fs) = CString::new(fs_type) else {
+            continue;
+        };
+        // SAFETY: Valid NUL-terminated strings; read-only mount of local cidata volume.
+        let rc = unsafe {
+            libc::mount(
+                c_src.as_ptr(),
+                c_dst.as_ptr(),
+                c_fs.as_ptr(),
+                libc::MS_RDONLY,
+                std::ptr::null(),
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+}
+
+fn read_cloud_userdata() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    try_mount_nocloud_cidata();
+
+    for path in LOCAL_USERDATA_PATHS {
+        if let Ok(raw) = fs::read_to_string(path)
+            && !raw.trim().is_empty()
+        {
+            eprintln!("fleet: loaded bootstrap user-data from {path}");
+            return Some(raw);
+        }
+    }
+    if let Some((provider, raw)) = fetch_cloud_imds_userdata(CLOUD_IMDS_ADDR) {
+        eprintln!("fleet: loaded bootstrap user-data from {provider}");
+        return Some(raw);
+    }
+    None
+}
+
+/// Resolves Fleet bootstrap config from `/proc/cmdline`, cloud user-data (NoCloud `cidata`,
+/// AWS IMDSv2, Hetzner, GCP, DigitalOcean, Azure), and `[fleet]` in `node.toml`.
 pub fn detect_bootstrap(cfg: &NodeConfig) -> Option<FleetBootstrap> {
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    detect_bootstrap_from(&cmdline, cfg)
+    if let Some(boot) = detect_bootstrap_from(&cmdline, cfg) {
+        return Some(boot);
+    }
+    let userdata = read_cloud_userdata()?;
+    detect_bootstrap_with_userdata(&cmdline, Some(&userdata), cfg)
 }
 
 pub fn detect_bootstrap_from(cmdline: &str, cfg: &NodeConfig) -> Option<FleetBootstrap> {
-    let params = parse_cmdline_params(cmdline);
+    detect_bootstrap_with_userdata(cmdline, None, cfg)
+}
+
+pub fn detect_bootstrap_with_userdata(
+    cmdline: &str,
+    userdata: Option<&str>,
+    cfg: &NodeConfig,
+) -> Option<FleetBootstrap> {
+    let mut params = userdata.map(parse_userdata_params).unwrap_or_default();
+    // Kernel `/proc/cmdline` always takes precedence over cloud user-data.
+    params.extend(parse_cmdline_params(cmdline));
+
     let controller_url = params
         .get("kiri.fleet")
         .or_else(|| params.get("kiri.controller"))
@@ -1633,5 +1987,98 @@ mod tests {
         assert!(enforce_artifact_signature(&keys, true, &bundle_path, &wrong_img).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_cloud_userdata_formats_and_precedence() {
+        let cfg = NodeConfig::parse_toml(
+            "schema = \"kiri.node/v1\"\n[node]\nhostname = \"generic\"\nimage = \"Kiri Linux 0.3.0\"\n",
+        )
+        .unwrap();
+
+        // 1. Key=value cloud-init lines with comments.
+        let kv_ud = "\
+#kiri-linux
+# AWS / Hetzner / GCP / Proxmox user-data
+kiri.fleet=https://fleet.example.com:8443
+kiri.ca_fp=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+kiri.join=kjt_cloud123
+kiri.labels=cloud=aws,region=eu-central-1
+kiri.hostname=aws-cp-01
+";
+        let boot = detect_bootstrap_with_userdata("console=ttyS0", Some(kv_ud), &cfg).unwrap();
+        assert_eq!(boot.controller_url, "https://fleet.example.com:8443");
+        assert_eq!(boot.join_token.as_deref(), Some("kjt_cloud123"));
+        assert_eq!(boot.labels.get("cloud").map(String::as_str), Some("aws"));
+        assert_eq!(boot.hostname_override.as_deref(), Some("aws-cp-01"));
+
+        // 2. Cmdline overrides cloud user-data.
+        let boot_override = detect_bootstrap_with_userdata(
+            "console=ttyS0 kiri.hostname=cmdline-wins kiri.join=kjt_override",
+            Some(kv_ud),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(boot_override.hostname_override.as_deref(), Some("cmdline-wins"));
+        assert_eq!(boot_override.join_token.as_deref(), Some("kjt_override"));
+        assert_eq!(boot_override.controller_url, "https://fleet.example.com:8443");
+
+        // 3. Minimal TOML [fleet] section in user-data.
+        let toml_ud = "\
+[fleet]
+controller = \"https://fleet.internal:8443\"
+ca_fingerprint = \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"
+join_token = \"kjt_toml99\"
+mesh_port = 51821
+";
+        let boot_toml = detect_bootstrap_with_userdata("", Some(toml_ud), &cfg).unwrap();
+        assert_eq!(boot_toml.controller_url, "https://fleet.internal:8443");
+        assert_eq!(boot_toml.join_token.as_deref(), Some("kjt_toml99"));
+        assert_eq!(boot_toml.mesh_port, 51821);
+
+        // 4. Azure IMDS Base64 decoding.
+        let b64 = "a2lyaS5mbGVldD1odHRwczovL2ZsZWV0LmV4YW1wbGUuY29tOjg0NDMKa2lyaS5qb2luPWtqdF9henVyZQo=";
+        let decoded = decode_base64_str(b64).unwrap();
+        let p = parse_userdata_params(&decoded);
+        assert_eq!(p.get("kiri.fleet").map(String::as_str), Some("https://fleet.example.com:8443"));
+        assert_eq!(p.get("kiri.join").map(String::as_str), Some("kjt_azure"));
+    }
+
+    #[test]
+    fn fetches_userdata_from_mock_aws_imdsv2_and_hetzner_imds() {
+        use std::net::TcpListener;
+
+        // Mock AWS IMDSv2 server
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = match listener.local_addr().unwrap() {
+            std::net::SocketAddr::V4(v4) => v4,
+            _ => unreachable!(),
+        };
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("PUT /latest/api/token ") {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nimds-tok1");
+                } else if req.starts_with("GET /latest/user-data ") && req.contains("imds-tok1") {
+                    let body = "kiri.fleet=https://aws-fleet:8443\nkiri.join=kjt_aws1\n";
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+        });
+
+        let (provider, body) = fetch_cloud_imds_userdata(addr).expect("aws imds userdata");
+        assert_eq!(provider, "aws-imds");
+        let params = parse_userdata_params(&body);
+        assert_eq!(params.get("kiri.fleet").map(String::as_str), Some("https://aws-fleet:8443"));
+        assert_eq!(params.get("kiri.join").map(String::as_str), Some("kjt_aws1"));
+        let _ = handle.join();
     }
 }

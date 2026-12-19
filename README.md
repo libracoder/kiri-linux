@@ -18,6 +18,7 @@
 <p align="center">
   <strong>
     <a href="#quick-start">Quickstart</a> ·
+    <a href="https://docs.runkiri.com/kiri-linux/deploy/">Deploy (Hetzner / AWS / GCP / Proxmox)</a> ·
     <a href="https://docs.runkiri.com/kiri-linux/">Docs</a> ·
     <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.3.0-alpha.1">Releases</a> ·
     <a href="#verified-benchmarks">Benchmarks</a> ·
@@ -130,6 +131,22 @@ kirictl cluster backup prod --name pre-release
 kirictl cluster backup prod --ls
 kirictl cluster restore prod --snapshot pre-release
 ```
+
+### 5. Deploy to Hetzner, AWS, GCP, DigitalOcean, Azure, or Proxmox
+
+`kiri-initd` reads standard cloud user-data automatically on boot (AWS EC2 IMDSv2, Hetzner Cloud, GCP Metadata, DigitalOcean, Azure IMDS Base64, and Proxmox/KVM NoCloud `cidata`). Generate exact shell scripts, Terraform/OpenTofu HCL, or user-data with `kirictl deploy`:
+
+```sh
+# List supported cloud & bare-metal targets
+kirictl deploy providers
+
+# Generate a 3-node Hetzner, AWS, GCP, DigitalOcean, Azure, or Proxmox plan
+kirictl deploy hetzner --name prod --nodes 3 --format shell
+kirictl deploy aws --name prod --nodes 3 --format terraform --out main.tf
+kirictl deploy userdata --fleet https://fleet.example.com:8443 --ca-fp <sha256> --join kjt_...
+```
+
+See the full provider guides: [Hetzner](https://docs.runkiri.com/kiri-linux/deploy/#hetzner), [AWS](https://docs.runkiri.com/kiri-linux/deploy/#aws), [GCP](https://docs.runkiri.com/kiri-linux/deploy/#gcp), [DigitalOcean](https://docs.runkiri.com/kiri-linux/deploy/#digitalocean), [Azure](https://docs.runkiri.com/kiri-linux/deploy/#azure), [Proxmox](https://docs.runkiri.com/kiri-linux/deploy/#proxmox), and [Bare Metal](https://docs.runkiri.com/kiri-linux/deploy/#bare-metal).
 
 ---
 
