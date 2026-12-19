@@ -146,7 +146,7 @@ kirictl deploy aws --name prod --nodes 3 --format terraform --out main.tf
 kirictl deploy userdata --fleet https://fleet.example.com:8443 --ca-fp <sha256> --join kjt_...
 ```
 
-See the full provider guides: [Hetzner](https://docs.runkiri.com/kiri-linux/deploy/#hetzner), [AWS](https://docs.runkiri.com/kiri-linux/deploy/#aws), [GCP](https://docs.runkiri.com/kiri-linux/deploy/#gcp), [DigitalOcean](https://docs.runkiri.com/kiri-linux/deploy/#digitalocean), [Azure](https://docs.runkiri.com/kiri-linux/deploy/#azure), [Proxmox](https://docs.runkiri.com/kiri-linux/deploy/#proxmox), and [Bare Metal](https://docs.runkiri.com/kiri-linux/deploy/#bare-metal).
+See the full provider guides: [Hetzner](https://docs.runkiri.com/kiri-linux/deploy/hetzner/), [AWS](https://docs.runkiri.com/kiri-linux/deploy/aws/), [GCP](https://docs.runkiri.com/kiri-linux/deploy/gcp/), [DigitalOcean](https://docs.runkiri.com/kiri-linux/deploy/digitalocean/), [Azure](https://docs.runkiri.com/kiri-linux/deploy/azure/), [Proxmox](https://docs.runkiri.com/kiri-linux/deploy/proxmox/), and [Bare Metal](https://docs.runkiri.com/kiri-linux/deploy/bare-metal/).
 
 ---
 

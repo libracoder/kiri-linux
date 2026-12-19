@@ -303,7 +303,7 @@ fn render_shell_plan(opts: &DeployOptions) -> String {
         Provider::Hetzner => format!(
             r#"#!/usr/bin/env bash
 # Deploy {nodes}-node Kiri Linux ({ver}, {arch}) cluster '{cluster}' on Hetzner Cloud ({region})
-# Docs: {DOCS_DEPLOY_BASE}#hetzner
+# Docs: {DOCS_DEPLOY_BASE}hetzner/
 set -euo pipefail
 
 CLUSTER="{cluster}"
@@ -358,7 +358,7 @@ NEXT
             format!(
                 r#"#!/usr/bin/env bash
 # Deploy {nodes}-node Kiri Linux ({ver}, {arch}) cluster '{cluster}' on AWS EC2 ({region})
-# Docs: {DOCS_DEPLOY_BASE}#aws
+# Docs: {DOCS_DEPLOY_BASE}aws/
 set -euo pipefail
 
 export AWS_REGION="{region}"
@@ -413,7 +413,7 @@ aws ec2 run-instances \
         Provider::Gcp => format!(
             r#"#!/usr/bin/env bash
 # Deploy {nodes}-node Kiri Linux ({ver}, {arch}) cluster '{cluster}' on Google Cloud ({region})
-# Docs: {DOCS_DEPLOY_BASE}#gcp
+# Docs: {DOCS_DEPLOY_BASE}gcp/
 set -euo pipefail
 
 PROJECT="${{GCP_PROJECT:?Set GCP_PROJECT}}"
@@ -458,7 +458,7 @@ done
         Provider::DigitalOcean => format!(
             r#"#!/usr/bin/env bash
 # Deploy {nodes}-node Kiri Linux ({ver}, {arch}) cluster '{cluster}' on DigitalOcean ({region})
-# Docs: {DOCS_DEPLOY_BASE}#digitalocean
+# Docs: {DOCS_DEPLOY_BASE}digitalocean/
 set -euo pipefail
 
 CLUSTER="{cluster}"
@@ -493,7 +493,7 @@ done
         Provider::Azure => format!(
             r#"#!/usr/bin/env bash
 # Deploy {nodes}-node Kiri Linux ({ver}, {arch}) cluster '{cluster}' on Microsoft Azure ({region})
-# Docs: {DOCS_DEPLOY_BASE}#azure
+# Docs: {DOCS_DEPLOY_BASE}azure/
 set -euo pipefail
 
 RG="${{AZURE_RG:-{cluster}-kiri-rg}}"
@@ -529,7 +529,7 @@ done
         Provider::Proxmox => format!(
             r#"#!/usr/bin/env bash
 # Deploy {nodes}-node Kiri Linux ({ver}, {arch}) cluster '{cluster}' on Proxmox VE ({region})
-# Docs: {DOCS_DEPLOY_BASE}#proxmox
+# Docs: {DOCS_DEPLOY_BASE}proxmox/
 set -euo pipefail
 
 STORAGE="${{PVE_STORAGE:-local-lvm}}"
@@ -567,7 +567,7 @@ done
         Provider::BareMetal => format!(
             r#"#!/usr/bin/env bash
 # Deploy {nodes}-node Kiri Linux ({ver}, {arch}) cluster '{cluster}' on Bare Metal (UEFI ISO or PXE)
-# Docs: {DOCS_DEPLOY_BASE}#bare-metal
+# Docs: {DOCS_DEPLOY_BASE}bare-metal/
 set -euo pipefail
 
 # Option A: UEFI Secure Boot ISO (USB or IPMI/iDRAC/iLO Virtual Media)
@@ -617,7 +617,7 @@ fn render_terraform_plan(opts: &DeployOptions) -> String {
     match opts.provider {
         Provider::Hetzner => format!(
             r#"# OpenTofu / Terraform for Kiri Linux ({ver}, {arch}) on Hetzner Cloud
-# Docs: {DOCS_DEPLOY_BASE}#hetzner
+# Docs: {DOCS_DEPLOY_BASE}hetzner/
 # Pre-create a Kiri Linux Hetzner Snapshot (see docs) and pass its ID as var.kiri_snapshot_id.
 
 terraform {{
@@ -684,7 +684,7 @@ resource "hcloud_server" "kiri_node" {{
         ),
         Provider::Aws => format!(
             r#"# OpenTofu / Terraform for Kiri Linux ({ver}, {arch}) on AWS EC2
-# Docs: {DOCS_DEPLOY_BASE}#aws
+# Docs: {DOCS_DEPLOY_BASE}aws/
 
 terraform {{
   required_providers {{
@@ -757,7 +757,7 @@ resource "aws_instance" "kiri_node" {{
         ),
         Provider::Gcp => format!(
             r#"# OpenTofu / Terraform for Kiri Linux ({ver}, {arch}) on Google Cloud (GCP)
-# Docs: {DOCS_DEPLOY_BASE}#gcp
+# Docs: {DOCS_DEPLOY_BASE}gcp/
 
 terraform {{
   required_providers {{
@@ -810,7 +810,7 @@ resource "google_compute_instance" "kiri_node" {{
         ),
         Provider::DigitalOcean => format!(
             r#"# OpenTofu / Terraform for Kiri Linux ({ver}, {arch}) on DigitalOcean
-# Docs: {DOCS_DEPLOY_BASE}#digitalocean
+# Docs: {DOCS_DEPLOY_BASE}digitalocean/
 
 terraform {{
   required_providers {{
@@ -840,7 +840,7 @@ resource "digitalocean_droplet" "kiri_node" {{
         ),
         Provider::Azure => format!(
             r#"# OpenTofu / Terraform for Kiri Linux ({ver}, {arch}) on Microsoft Azure
-# Docs: {DOCS_DEPLOY_BASE}#azure
+# Docs: {DOCS_DEPLOY_BASE}azure/
 # Upload the fixed VHD as a Gen2 Managed Image and set var.kiri_image_id.
 
 variable "kiri_image_id" {{
@@ -857,7 +857,7 @@ locals {{
         ),
         Provider::Proxmox => format!(
             r#"# OpenTofu / Terraform for Kiri Linux ({ver}, {arch}) on Proxmox VE (bpg/proxmox)
-# Docs: {DOCS_DEPLOY_BASE}#proxmox
+# Docs: {DOCS_DEPLOY_BASE}proxmox/
 # Uses NoCloud user-data snippet; kiri-initd reads /run/kiri-cidata/user-data automatically.
 
 # Example snippet resource:
@@ -875,7 +875,7 @@ locals {{
 "#
         ),
         Provider::BareMetal => format!(
-            "# Bare-metal deployments use UEFI Secure Boot ISO or `kiri-fleetd --netboot` PXE.\n# Run `kirictl deploy bare-metal --format shell` for exact commands.\n# Docs: {DOCS_DEPLOY_BASE}#bare-metal\n"
+            "# Bare-metal deployments use UEFI Secure Boot ISO or `kiri-fleetd --netboot` PXE.\n# Run `kirictl deploy bare-metal --format shell` for exact commands.\n# Docs: {DOCS_DEPLOY_BASE}bare-metal/\n"
         ),
     }
 }
@@ -891,7 +891,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{:<14} {:<24} {:<48} DOCS", "PROVIDER", "NAME", "BOOTSTRAP");
             for &p in Provider::all() {
                 println!(
-                    "{:<14} {:<24} {:<48} {}#{}",
+                    "{:<14} {:<24} {:<48} {}{}/",
                     p.slug(),
                     p.display_name(),
                     p.bootstrap_method(),
