@@ -50,6 +50,7 @@ impl FleetCapabilities {
 pub struct ExtensionRequest<'a> {
     pub method: &'a str,
     pub path: &'a str,
+    pub query: &'a str,
     pub body: &'a [u8],
     pub principal: &'a Principal,
 }
@@ -1032,6 +1033,7 @@ fn dispatch_admin(
                 let ext_req = ExtensionRequest {
                     method: req.method.as_str(),
                     path: rest,
+                    query: req.query.as_str(),
                     body: &req.body,
                     principal,
                 };
