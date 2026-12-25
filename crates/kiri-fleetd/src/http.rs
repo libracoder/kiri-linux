@@ -3873,6 +3873,40 @@ dhcp = true
     }
 
     #[test]
+    fn retries_certificate_result_without_resending_the_request() {
+        let srv = TestTlsServer::start("cert-result-retry");
+        let id = "km-cert";
+        let joined = srv.join(id, true);
+        let (port, seen) = fake_node_api(&joined);
+        srv.store.node_api_port.store(port, Ordering::Relaxed);
+        assert_eq!(srv.api("POST", "certificates/cert-node-km-cert/rotate", Value::Null).0, 202);
+        let db = srv.store.db();
+        db.with_sqlite(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_result BEFORE UPDATE ON fleet_snapshot
+                 WHEN EXISTS (SELECT 1 FROM audit_events WHERE action = 'COMMAND_RESULT')
+                 BEGIN SELECT RAISE(ABORT, 'forced completion failure'); END;",
+            ).map_err(|e| e.to_string())
+        }).unwrap();
+        srv.sync(id, &joined.machine_token, 500, Value::Null);
+        wait_for("certificate delivery", || !seen.lock().unwrap().is_empty());
+        // SQLite counts even rolled-back audit inserts. Wait for a failed save after delivery.
+        let changes = || db.with_sqlite(|conn| Ok(conn.total_changes())).unwrap();
+        let before = changes();
+        wait_for("a failed completion write", || changes() > before);
+        let status = || srv.store.commands_for(id, CommandKind::CertRenew)[0].status.as_str();
+        assert_eq!(status(), "running");
+        db.with_sqlite(|conn| conn.execute_batch("DROP TRIGGER fail_result").map_err(|e| e.to_string())).unwrap();
+        wait_for("certificate result persistence", || status() == "completed");
+        let seen = seen.lock().unwrap();
+        let [Request::RotateCerts { node_cert_pem, .. }] = seen.as_slice() else {
+            panic!("expected exactly one rotation");
+        };
+        assert!(srv.store.lock_state().machines[id].node_cert_pem.as_ref() == Some(node_cert_pem));
+        assert_eq!(db.recent_audit(20).unwrap().iter().filter(|a| a.action == "COMMAND_RESULT").count(), 1);
+    }
+
+    #[test]
     fn queued_commands_survive_a_restart() {
         let srv = TestTlsServer::start("cmd-restart");
         srv.join("km-r", true);
@@ -4565,6 +4599,14 @@ password = "{secret}"
             .as_str()
             .unwrap()
             .to_string();
+        let dry_run = |text: &str| {
+            let (status, body) = srv.api("POST", "machines/km-history/config/diff", json!({ "configYaml": text }));
+            assert_eq!(status, 200);
+            assert!(!body.to_string().contains(&secret));
+            body["valid"].as_bool().unwrap()
+        };
+        assert!(dry_run(&shown));
+        assert!(!dry_run(&shown.replace("puller", "other")));
         assert_eq!(put(&shown.replace("puller", "other")), 400);
         assert_eq!(put(&shown), 202);
         let sync = srv.sync("km-history", &joined.machine_token, 5, Value::Null);

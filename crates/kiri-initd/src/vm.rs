@@ -2970,7 +2970,8 @@ pub(crate) mod tests {
         for (id, ip, expected) in [
             ("vm_default", "10.0.0.5", "10.0.0.5/24"),
             ("vm_prefix", "10.0.0.6/27", "10.0.0.6/27"),
-            ("vm_ipv6", "2001:db8::1/64", "2001:db8::1/64"),
+            ("vm_ipv6", "2001:db8::1", "2001:db8::1/64"),
+            ("vm_ipv6_prefix", "2001:db8::2/80", "2001:db8::2/80"),
         ] {
             let vm = VmCommandSpec {
                 ip_address: ip.into(),

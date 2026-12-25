@@ -13,6 +13,8 @@ export interface RegistryForm {
   mirror?: string;
   mirrorUrl?: string;
   ociMirror?: string;
+  /** The answer to "allow unencrypted HTTP". Left out until someone clicks, and again once an address changes. */
+  allowInsecureHttp?: boolean;
   host: string;
   account: string;
   region: string;
@@ -30,11 +32,8 @@ const REGION = /^[a-z]{2}(-[a-z]+)+-\d$/, HOST = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])
 const IMAGE = /^[a-z0-9][a-z0-9._/-]*(:\w[\w.-]{0,127})?(@sha256:[0-9a-f]{64})?$/;
 const bare = (u: string): string => u.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
 const cleanUrl = (u: string): string => u.trim().replace(/\/+$/, "").replace(/^https?(?=:)/i, (s) => s.toLowerCase());
-/** An http:// address on another machine. The node only uses one when its registry entry allows it. */
-export function isInsecure(u: string): boolean {
-  if (!/^http:\/\//i.test(u.trim())) return false;
-  try { return !["localhost", "127.0.0.1", "[::1]"].includes(new URL(u.trim()).hostname); } catch { return true; }
-}
+/** An http:// address on another machine. The node only uses one when its registry entry allows it, and knows itself by these three names only. */
+export const isInsecure = (u: string): boolean => /^http:\/\//i.test(u.trim()) && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(u.trim());
 /** The registry named at the front of an image, when there is one. */
 const namedHost = (image: string): string => { const i = image.indexOf("/"), first = i < 0 ? "" : image.slice(0, i); return /[.:]/.test(first) || first === "localhost" ? first : ""; };
 export const regionOk = (r: string): boolean => REGION.test(r.trim());
@@ -45,14 +44,18 @@ export function readEcr(v: string): { account: string; region: string; otherRegi
   return m ? { account: m[1]!, region: m[2]!, otherRegion: !REGIONS.includes(m[2]!), repo: m[3] ?? "" } : null;
 }
 
-export interface Resolved { host: string; image: string; label: string; error: string; edit?: RegistryEdit; saved?: Registry; mirror: string; mirrorUrl: string; user: string; login: boolean }
+export interface Resolved { host: string; image: string; label: string; error: string; edit?: RegistryEdit; saved?: Registry; mirror: string; mirrorUrl: string; user: string; login: boolean;
+  /** The plain HTTP addresses on other machines this would use, and whether someone agreed to that. */
+  insecure: string[]; allowInsecure: boolean;
+  /** `keep`: the saved password still counts. `again`: it was saved for other addresses, so it has to be typed once more. */
+  keep: boolean; again: boolean }
 export function resolve(f: RegistryForm, all: Registry[]): Resolved {
   const typed = f.image[f.at].trim().replace(/^https?:\/\//i, ""), named = namedHost(typed), region = f.region.trim(), scheme = /^https?(?=:\/\/)/i.exec(f.host.trim())?.[0].toLowerCase();
   const ownHost = bare(f.host.trim()).toLowerCase() || named.toLowerCase();
   const host = { hub: "docker.io", ghcr: "ghcr.io", ecr: `${f.account}.dkr.ecr.${region}.amazonaws.com${region.startsWith("cn-") ? ".cn" : ""}`, oci: ownHost }[f.at];
   const path = named && sameRegistry(named, host) ? typed.slice(named.length + 1) : typed, image = !path ? "" : f.at === "hub" ? path : f.at === "ecr" && !f.account ? "" : host ? `${host}/${path}` : path;
   const saved = all.find((r) => r.host && sameRegistry(r.host, host));
-  const plain = f.at === "oci" && (scheme === "http" || (!scheme && !!saved?.mirrors.includes(`http://${ownHost}`))), self = plain ? `http://${ownHost}` : "";
+  const plain = f.at === "oci" && (scheme === "http" || (!scheme && !!saved?.mirrors.includes(`http://${ownHost}`))), self = plain && ownHost ? `http://${ownHost}` : "";
 
   // Mirrors: what was picked here, else what the node already uses. A registry without a certificate is reached through its own http address. Giving https:// instead drops that one.
   const kept = (saved?.mirrors ?? []).filter((m) => f.at !== "oci" || bare(m) !== host), known = MIRRORS.some(([u]) => u === kept[0]);
@@ -60,16 +63,19 @@ export function resolve(f: RegistryForm, all: Registry[]): Resolved {
   const picked = f.at === "hub" ? (f.mirror === undefined && f.mirrorUrl === undefined ? undefined : mirror === "custom" ? cleanUrl(mirrorUrl) : mirror) : f.at === "oci" && f.ociMirror !== undefined ? cleanUrl(f.ociMirror) : undefined;
   const through = picked === undefined ? kept : picked ? [picked] : [], mirrors = self ? [...through, self] : picked === undefined ? (saved?.mirrors ?? []).filter((m) => m !== `http://${ownHost}`) : through;
 
-  const l = f.login[f.at], login = l.on ?? (f.at === "ecr" && !saved?.username), user = l.user ?? saved?.username ?? (f.at === "ecr" ? "AWS" : ""), keep = !l.pass && !!saved?.password && saved.username === user.trim();
-  const edit: RegistryEdit = { host, kind: KIND[f.at] }, moved = JSON.stringify(mirrors) !== JSON.stringify(saved?.mirrors ?? []);
+  // The controller gives a saved password back only to the same addresses and the same kind of entry, so new addresses need it typed again.
+  const moved = JSON.stringify(mirrors) !== JSON.stringify(saved?.mirrors ?? []), again = moved && !!saved?.password;
+  const l = f.login[f.at], login = l.on ?? (again || (f.at === "ecr" && !saved?.username)), user = l.user ?? saved?.username ?? (f.at === "ecr" ? "AWS" : ""), keep = !l.pass && !!saved?.password && saved.username === user.trim() && !moved;
+  const edit: RegistryEdit = { host, kind: saved ? saved.kind : KIND[f.at] };
   if (moved) edit.mirrors = mirrors;
-  // Set whenever it is needed, also for an address saved before this setting existed. Only cleared along with the address that needed it.
-  const insecure = mirrors.some(isInsecure), allow = insecure !== !!saved?.allow_insecure_http && (insecure || moved);
-  if (allow) edit.allow_insecure_http = insecure;
+  // Someone has to agree to plain HTTP. An earlier yes counts only for the addresses it was given for. Cleared along with the last address that needed it.
+  const insecure = mirrors.filter(isInsecure), allowInsecure = insecure.length > 0 && (f.allowInsecureHttp ?? (!!saved?.allow_insecure_http && insecure.every((m) => saved.mirrors.includes(m))));
+  const allow = allowInsecure !== !!saved?.allow_insecure_http && (allowInsecure || moved);
+  if (allow) edit.allow_insecure_http = allowInsecure;
   if (login) { edit.username = user.trim(); if (!keep) edit.password = l.pass; }
   if (f.at === "ecr") edit.ecr_region = region;
 
-  const as = login ? user.trim() : saved?.username, notes = [f.at === "ecr" && region, through.length > 0 && `via ${through.map(bare).join(", ")}`, (plain || insecure) && "over plain HTTP", as && `signed in as ${as}`].filter(Boolean).join(", ");
+  const as = login ? user.trim() : saved?.username, notes = [f.at === "ecr" && region, through.length > 0 && `via ${through.map(bare).join(", ")}`, (plain || insecure.length > 0) && "over plain HTTP", as && `signed in as ${as}`].filter(Boolean).join(", ");
   const name = { hub: "Docker Hub", ghcr: "GHCR", ecr: "AWS ECR", oci: host || "Custom registry" }[f.at], where = named.toLowerCase() === "ghcr.io" ? "GHCR" : readEcr(typed) ? "AWS ECR" : "Custom registry";
   const error = f.at === "ecr" && !/^\d{12}$/.test(f.account) ? "Give the 12-digit AWS account ID."
     : f.at === "ecr" && !regionOk(region) ? "Give an AWS region, such as eu-central-1."
@@ -82,7 +88,10 @@ export function resolve(f: RegistryForm, all: Registry[]): Resolved {
     : !IMAGE.test(path) ? "Write the image in lowercase, with an optional tag, such as team/app:1.4.0."
     : (mirror === "custom" && !mirrorUrl.trim()) ? "Give the mirror's URL, or pick another mirror."
     : picked && !URL_.test(picked) ? "Start the mirror's URL with https:// or http://, such as https://mirror.example.com."
+    : insecure.length && !allowInsecure ? "Confirm unencrypted HTTP below, or use https://."
+    : again && !login ? "The registry's address or mirror changed. Turn the login on and enter its password again."
     : login && !user.trim() ? "Give a username to sign in with, or turn the login off."
+    : login && !l.pass && again ? "The registry's address or mirror changed. Enter the password or token again."
     : login && !l.pass && !keep ? "Give a password or token to sign in with, or turn the login off." : "";
-  return { host, image, label: notes ? `${name} (${notes})` : name, error, edit: moved || login || allow ? edit : undefined, saved, mirror, mirrorUrl, user, login };
+  return { host, image, label: notes ? `${name} (${notes})` : name, error, edit: moved || login || allow ? edit : undefined, saved, mirror, mirrorUrl, user, login, insecure, allowInsecure, keep, again };
 }

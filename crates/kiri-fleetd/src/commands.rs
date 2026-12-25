@@ -320,13 +320,20 @@ struct NodeTarget {
     lan_ip: Option<String>,
 }
 
+fn updates_cordon(kind: CommandKind, action: &str) -> bool {
+    kind == CommandKind::Machine && matches!(action, "cordon" | "drain" | "uncordon")
+}
+
 impl FleetStore {
     /// Adds a command for an approved node. Fails when the same work is already waiting.
     pub(crate) fn enqueue_command(&self, new: NewCommand<'_>, actor: &str) -> Result<NodeCommand, (u16, String)> {
+        if self.db().is_postgres() && updates_cordon(new.kind, new.action) {
+            return Err((501, format!("{} requires SQLite inventory and is unavailable on PostgreSQL", new.action)));
+        }
         self.settle_commands()?;
         let now = now_epoch_secs();
-        let mut data = self.lock_state();
-        let hostname = match data.machines.get(new.machine_id) {
+        let mut current = self.lock_state();
+        let hostname = match current.machines.get(new.machine_id) {
             None => return Err((404, format!("machine '{}' not found", new.machine_id))),
             Some(m) if m.machine.state == MachineState::Revoked => {
                 return Err((409, format!("{} is revoked", m.machine.hostname)));
@@ -336,7 +343,7 @@ impl FleetStore {
             }
             Some(m) => m.machine.hostname.clone(),
         };
-        if let Some(open) = data.commands.iter().find(|c| {
+        if let Some(open) = current.commands.iter().find(|c| {
             c.status.is_open()
                 && c.machine_id == new.machine_id
                 && c.kind == new.kind
@@ -366,16 +373,16 @@ impl FleetStore {
             (CommandKind::Vm, Some(vm)) => ("VM_ACTION", vm.vm_id.clone(), format!("VM {} on {hostname}", vm.name)),
             (CommandKind::Vm, None) => ("VM_ACTION", command.machine_id.clone(), hostname),
         };
-        data.commands.push(command.clone());
-        self.append_audit_locked(
-            &mut data,
-            actor,
-            audit,
-            &target,
-            format!("Queued {} for {about} ({})", command.action, command.id),
-        );
-        self.persist_locked(&data)
-            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        let mut next = current.clone();
+        next.commands.push(command.clone());
+        let event = AuditEvent {
+            epoch_secs: now,
+            actor: actor.into(),
+            action: audit.into(),
+            target,
+            detail: format!("Queued {} for {about} ({})", command.action, command.id),
+        };
+        self.commit_staged(&mut current, next, &[event], |_| Ok(()))?;
         Ok(command)
     }
 
@@ -438,7 +445,7 @@ impl FleetStore {
         let c = &s.command;
         let ok = c.status == CommandStatus::Completed;
         let now = now_epoch_secs() as i64;
-        if c.kind == CommandKind::Machine && ok && matches!(c.action.as_str(), "cordon" | "drain" | "uncordon") {
+        if ok && updates_cordon(c.kind, &c.action) {
             return inventory()?
                 .execute(
                     "INSERT INTO machine_telemetry (machine_id, cordoned, updated_at) VALUES (?1, ?2, ?3)
@@ -719,7 +726,8 @@ impl FleetStore {
         Some((command.clone(), target))
     }
 
-    /// Return true only for an open command whose change was saved.
+    /// Return false only on a persistence failure. A command already settled
+    /// by a concurrent check-in needs no further write.
     fn update_command(
         &self,
         id: &str,
@@ -730,7 +738,7 @@ impl FleetStore {
         let mut current = self.lock_state();
         let mut data = current.clone();
         let Some(c) = data.commands.iter_mut().find(|c| c.id == id && c.status.is_open()) else {
-            return false;
+            return true;
         };
         let before = (c.status, c.detail.clone());
         change(c, now);
@@ -794,13 +802,15 @@ impl FleetStore {
             return Err("could not persist command claim".into());
         }
         let answer = api.send(&request).and_then(|()| api.receive());
+        drop(api);
+        drop(request);
         let rotated_cert = new_cert.filter(|_| matches!(answer, Ok(Response::CertsRotated)));
-        self.update_command(&command.id, rotated_cert, |c, now| match answer {
+        let record_answer = |c: &mut NodeCommand, now| match &answer {
             Ok(Response::Rebooting) => {
                 c.detail = "The node accepted the reboot. Waiting for it to check in again.".into();
             }
             Ok(Response::RolledBack { active_slot, image }) => {
-                let slot = if active_slot == Slot::A { "A" } else { "B" };
+                let slot = if *active_slot == Slot::A { "A" } else { "B" };
                 c.finish(CommandStatus::Completed, format!("The node switched to slot {slot} ({image})."), now);
             }
             Ok(Response::CertsRotated) => {
@@ -818,7 +828,20 @@ impl FleetStore {
                 format!("The connection broke before the node answered, so it may or may not have run: {e}"),
                 now,
             ),
-        });
+        };
+
+        // Retry only the database write. Never resend an acknowledged operation or
+        // sleep with the state lock held. Each attempt starts from the latest snapshot.
+        let started = std::time::Instant::now();
+        let mut backoff = Duration::from_millis(100);
+        while !self.update_command(&command.id, rotated_cert.clone(), record_answer) {
+            if started.elapsed() >= Duration::from_secs(RUN_TTL_SECS) {
+                eprintln!("[kiri-fleetd] error: could not save node answer for {} before expiry", command.id);
+                break;
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
         Ok(())
     }
 

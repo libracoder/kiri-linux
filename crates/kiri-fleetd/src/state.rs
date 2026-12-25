@@ -2346,6 +2346,11 @@ impl FleetStore {
         self.push_node_config(id, parsed, actor, |_, _| Ok(()))
     }
 
+    pub(crate) fn resolve_node_config(candidate: &mut NodeConfig, baseline: &NodeConfig) -> Result<(), String> {
+        candidate.restore_redacted_secrets(baseline).map_err(|e| e.to_string())?;
+        candidate.validate().map_err(|e| e.to_string())
+    }
+
     /// Queues a validated config; the node gets it on its next sync (`desired_config_rev` goes up).
     pub(crate) fn push_node_config(
         &self,
@@ -2364,10 +2369,7 @@ impl FleetStore {
             if stored.machine.state == MachineState::Revoked {
                 return Err((409, "cannot push config to a revoked machine".into()));
             }
-            parsed
-                .restore_redacted_secrets(&stored.current_config())
-                .map_err(|e| (400, e.to_string()))?;
-            parsed.validate().map_err(|e| (400, e.to_string()))?;
+            Self::resolve_node_config(&mut parsed, &stored.current_config()).map_err(|e| (400, e))?;
             stored.machine.desired_fleet_rev =
                 stored.machine.desired_fleet_rev.max(stored.machine.applied_fleet_rev) + 1;
             let rev = stored.machine.desired_fleet_rev;
@@ -5129,6 +5131,29 @@ dhcp = true
     }
 
     #[test]
+    fn failed_enqueue_leaves_no_command_or_audit_entry() {
+        let (dir, startup) = test_store("enqueue");
+        join_n(&startup, 1);
+        let store = &startup.store;
+        let audit_len = store.list_audit().len();
+        let durable_len = store.db().count_audit_events().unwrap();
+        store.db().with_sqlite(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_snapshot BEFORE UPDATE ON fleet_snapshot
+                 BEGIN SELECT RAISE(ABORT, 'forced enqueue failure'); END;",
+            ).map_err(|e| e.to_string())
+        }).unwrap();
+        let request = crate::console_api::MachineActionRequest { action: "poweroff".into() };
+        let (status, message) = store.execute_machine_action("km-0", request, "admin").unwrap_err();
+        assert_eq!(status, 500);
+        assert!(message.contains("forced enqueue failure"));
+        assert!(store.lock_state().commands.is_empty());
+        assert_eq!(store.list_audit().len(), audit_len);
+        assert_eq!(store.db().count_audit_events().unwrap(), durable_len);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn two_postgres_replicas_share_pki_and_sync_state_live() {
         use std::io::{Read, Write};
         use std::net::{TcpListener, TcpStream};
@@ -5376,6 +5401,21 @@ dhcp = true
         assert_eq!(rep_a.store.get_machine_declarative_config(machine).unwrap_err().0, 501);
         assert_eq!(rep_a.store.db().current_rev().unwrap(), rev);
         assert_eq!(rep_a.store.get_machine(machine).unwrap().desired_fleet_rev, 0);
+
+        let act = |action: &str| {
+            let req = crate::console_api::MachineActionRequest { action: action.into() };
+            rep_a.store.execute_machine_action(machine, req, "admin")
+        };
+        let audit_len = rep_a.store.list_audit().len();
+        for action in ["cordon", "drain", "uncordon"] {
+            assert_eq!(act(action).unwrap_err().0, 501);
+            assert!(rep_a.store.lock_state().commands.is_empty());
+            assert_eq!(rep_a.store.list_audit().len(), audit_len);
+            assert_eq!(rep_a.store.db().current_rev().unwrap(), rev);
+        }
+        let queued = act("poweroff").unwrap();
+        assert_eq!(queued.status, "queued");
+        assert_eq!(rep_b.store.lock_state().commands[0].id, queued.id);
 
         // Write on Replica B -> immediately visible on Replica A without restart.
         let user = rep_b

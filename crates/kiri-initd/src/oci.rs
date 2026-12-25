@@ -455,29 +455,11 @@ fn parse_auth_challenge(header: &str) -> Option<AuthChallenge> {
     }
 }
 
-/// Compare parsed DNS labels. Never infer trust from a shared public suffix or the
-/// challenge's self-reported service name.
+/// Only Docker Hub has a separate trusted token issuer. Sharing a DNS suffix
+/// with the registry does not establish ownership of a token service.
 fn trusted_realm_host(endpoint: &str, realm: &str) -> bool {
-    let within =
-        |host: &str, zone: &str| host == zone || host.strip_suffix(zone).is_some_and(|prefix| prefix.ends_with('.'));
-    if endpoint == realm {
-        return true;
-    }
-    if endpoint == "localhost" || endpoint.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok() {
-        return false;
-    }
-    if within(realm, endpoint) {
-        return true;
-    }
-    match endpoint {
-        "registry-1.docker.io" => within(realm, "docker.io") || within(realm, "docker.com"),
-        "ghcr.io" => within(realm, "github.com"),
-        host if host.contains(".dkr.ecr.") && host.ends_with(".amazonaws.com") => within(realm, "amazonaws.com"),
-        // Conventional private registry and auth siblings, including multi-label parent domains.
-        host => host
-            .strip_prefix("registry.")
-            .is_some_and(|zone| zone.contains('.') && (realm == zone || realm.strip_prefix("auth.") == Some(zone))),
-    }
+    endpoint == realm
+        || (matches!(endpoint, "registry-1.docker.io" | "docker.io" | "index.docker.io") && realm == "auth.docker.io")
 }
 
 fn validate_token_realm(
@@ -1002,9 +984,25 @@ mod tests {
         let check = |host: &str, realm: &str| {
             validate_token_realm(&agent, &format!("https://{host}/v2/"), realm, Some(&auth)).is_ok()
         };
-        assert!(check("registry-1.docker.io", "https://auth.docker.io/token"));
-        assert!(check("ghcr.io", "https://auth.github.com/token"));
-        assert!(check("registry.example.org", "https://auth.example.org/token"));
+        for host in ["registry-1.docker.io", "docker.io", "index.docker.io"] {
+            assert!(check(host, "https://auth.docker.io/token"));
+            assert!(!check(host, "https://other.docker.io/token"));
+        }
+        for host in ["registry-1.docker.io", "ghcr.io", "quay.io", "gcr.io", "registry.example.org"] {
+            assert!(check(host, &format!("https://{host}/token")));
+            assert!(!check(host, &format!("https://evil.{host}/token")));
+        }
+        for host in [
+            "123456789012.dkr.ecr.eu-central-1.amazonaws.com",
+            "123456789012.dkr.ecr.cn-north-1.amazonaws.com.cn",
+        ] {
+            assert!(check(host, &format!("https://{host}/token")));
+            assert!(!check(host, "https://evil.amazonaws.com/token"));
+            assert!(!check(host, "https://other.s3.amazonaws.com/token"));
+            assert!(!check(host, "https://evil.amazonaws.com.cn/token"));
+        }
+        assert!(!check("registry.example.org", "https://auth.example.org/token"));
+        assert!(!check("ghcr.io", "https://auth.github.com/token"));
         assert!(!check("ghcr.io", "https://evil.example.com/token"));
         assert!(!check("ghcr.io", "https://github.com.evil.org/token"));
         assert!(!check("ghcr.io", "https://ghcr.io@evil.org/token"));

@@ -990,6 +990,14 @@ impl FleetStore {
             ));
         }
 
+        // Finish fallible reads before publishing a command. PostgreSQL keeps the
+        // boot slot in the snapshot and has no cordon inventory.
+        let (slot_active, cordoned) = if self.db().is_postgres() {
+            (slot_letter(self.get_machine(&machine_id)?.active_slot).to_string(), false)
+        } else {
+            let telemetry = self.get_machine_telemetry(&machine_id)?;
+            (telemetry.slot_active, telemetry.cordoned)
+        };
         let command = self.enqueue_command(
             NewCommand {
                 machine_id: &machine_id,
@@ -1000,14 +1008,13 @@ impl FleetStore {
             },
             actor,
         )?;
-        let telemetry = self.get_machine_telemetry(&machine_id)?;
         Ok(MachineActionResponse {
             id: command.id,
             machine_id,
             action,
             status: command.status.as_str().to_string(),
-            slot_active: telemetry.slot_active,
-            cordoned: telemetry.cordoned,
+            slot_active,
+            cordoned,
         })
     }
 
@@ -1970,6 +1977,14 @@ impl FleetStore {
         &self,
         machine_id: &str,
     ) -> Result<MachineConfigResponse, (u16, String)> {
+        self.declarative_config_with_baseline(machine_id).map(|(response, _)| response)
+    }
+
+    // Use the same snapshot for the visible diff and the private credential lookup.
+    fn declarative_config_with_baseline(
+        &self,
+        machine_id: &str,
+    ) -> Result<(MachineConfigResponse, NodeConfig), (u16, String)> {
         self.require_config_revisions()?;
         let (current, desired, applied) = {
             let data = self.lock_state();
@@ -2018,7 +2033,7 @@ impl FleetStore {
             _ if applied >= desired => "applied",
             _ => "queued",
         };
-        Ok(MachineConfigResponse {
+        let response = MachineConfigResponse {
             machine_id: machine_id.to_string(),
             revision: revisions.first().map_or(0, |r| r.revision),
             config_yaml,
@@ -2026,7 +2041,8 @@ impl FleetStore {
             desired_fleet_rev: desired,
             applied_fleet_rev: applied,
             revisions,
-        })
+        };
+        Ok((response, current))
     }
 
     pub fn diff_machine_declarative_config(
@@ -2034,8 +2050,12 @@ impl FleetStore {
         machine_id: &str,
         candidate_yaml: &str,
     ) -> Result<DeclarativeConfigDiffResponse, (u16, String)> {
-        let current = self.get_machine_declarative_config(machine_id)?;
-        let (candidate, mut warnings) = match parse_node_config(candidate_yaml) {
+        let (current, baseline) = self.declarative_config_with_baseline(machine_id)?;
+        let parsed = parse_node_config(candidate_yaml).and_then(|(mut candidate, warnings)| {
+            Self::resolve_node_config(&mut candidate, &baseline)?;
+            Ok((candidate, warnings))
+        });
+        let (candidate, mut warnings) = match parsed {
             Ok(parsed) => parsed,
             Err(e) => {
                 return Ok(DeclarativeConfigDiffResponse {
@@ -2727,7 +2747,7 @@ fn parse_node_config(input: &str) -> Result<(NodeConfig, Vec<String>), String> {
     };
     let config: NodeConfig =
         serde_json::from_value(written.clone()).map_err(|e| format!("not a kiri.node/v1 config: {e}"))?;
-    config.validate().map_err(|e| e.to_string())?;
+    // Push and dry-run both validate after restoring write-only credentials.
     let understood = serde_json::to_value(&config).map_err(|e| e.to_string())?;
     let mut ignored = Vec::new();
     unknown_settings(&written, &understood, "", &mut ignored);

@@ -122,19 +122,21 @@ function ImageGroup({ id, source, value, placeholder, autoFocus, regSelect, onVa
 
 /** Which registry the image is on, the image, the mirror in front of it and the login for it. */
 export function RegistryFields({ f, r, onChange }: { f: RegistryForm; r: Resolved; onChange: (f: RegistryForm) => void }) {
-  const up = (p: Partial<RegistryForm>): void => onChange({ ...f, ...p }), image = (v: string): void => up({ image: { ...f.image, [f.at]: v } }), login = (p: Partial<Login>): void => up({ login: { ...f.login, [f.at]: { ...f.login[f.at], ...p } } });
+  const up = (p: Partial<RegistryForm>): void => onChange({ ...f, ...p });
+  // A yes to plain HTTP was for the addresses shown then, so changing one asks again. With no address typed, the image names the registry.
+  const move = (p: Partial<RegistryForm>): void => up({ ...p, allowInsecureHttp: undefined }), image = (v: string): void => (f.at === "oci" && /^(https?:\/*)?$/i.test(f.host.trim()) ? move : up)({ image: { ...f.image, [f.at]: v } }), login = (p: Partial<Login>): void => up({ login: { ...f.login, [f.at]: { ...f.login[f.at], ...p } } });
   const ecr = (v: string, other: () => void): void => { const e = readEcr(v); if (e) up({ account: e.account, region: e.region, otherRegion: e.otherRegion, image: { ...f.image, ecr: e.repo || f.image.ecr } }); else other(); };
   // Only a fresh form puts the cursor in the image. Changing the registry leaves it where it is.
   const first = useRef(true);
   useEffect(() => { first.current = false; }, []);
-  const l = LOGIN[f.at], saved = r.saved?.username, plain = /^http:\/\//i.test(f.host.trim());
+  const l = LOGIN[f.at], saved = r.saved?.username;
   const regOpts: Option[] = [
     { value: "hub", label: "Docker Hub", icon: <RegLogo kind="hub" /> },
     { value: "ghcr", label: "GHCR", icon: <RegLogo kind="ghcr" /> },
     { value: "ecr", label: "AWS ECR", icon: <RegLogo kind="ecr" /> },
     { value: "oci", label: "Custom", icon: <RegLogo kind="oci" /> },
   ];
-  const regSelect = <Select label="Registry" value={f.at} onChange={(v) => up({ at: v as Source })} options={regOpts} />;
+  const regSelect = <Select label="Registry" value={f.at} onChange={(v) => move({ at: v as Source })} options={regOpts} />;
   return (
     <>
       {f.at === "ecr" ? (
@@ -151,14 +153,15 @@ export function RegistryFields({ f, r, onChange }: { f: RegistryForm; r: Resolve
         <Field label="Region">{(id) => <Select id={id} label="Region" value={f.otherRegion ? "other" : f.region} onChange={(v) => up(v === "other" ? { otherRegion: true, region: "" } : { otherRegion: false, region: v })} options={[...REGIONS.map((x) => ({ value: x, label: x })), { value: "other", label: "Another region" }]} />}</Field>
         {f.otherRegion && <Field label="Region name">{(id) => <input id={id} className="inp mono" maxLength={32} value={f.region} onChange={(e) => up({ region: e.target.value.trim().toLowerCase() })} placeholder="af-south-1" {...text} />}</Field>}
       </div>}
-      {f.at === "oci" && <Field label="Registry address" help={plain ? "Reached over plain HTTP, so images and any login cross the network unencrypted. Use it only on a closed network." : "A name or IP address the node can reach, with its port. Start with http:// if it has no certificate."}>{(id) => <input id={id} className="inp mono" maxLength={255} value={f.host} onChange={(e) => up({ host: e.target.value })} placeholder="registry.internal:5000" {...text} />}</Field>}
-      {f.at === "hub" && <Field label="Public pull-through cache / mirror" help={r.mirror.includes("public.ecr.aws") ? "Carries Docker's official images only. The node gets anything else from Docker Hub." : r.mirror ? "The node looks here first, then on Docker Hub." : "A mirror keeps copies of public images, so the node uses up less of Docker Hub's pull limit."}>{(id) => <Select id={id} label="Public pull-through cache / mirror" value={r.mirror} onChange={(v) => up({ mirror: v })} options={opts(...MIRRORS)} />}</Field>}
-      {f.at === "hub" && r.mirror === "custom" && <Field label="Mirror URL">{(id) => <input id={id} className="inp mono" maxLength={400} value={r.mirrorUrl} onChange={(e) => up({ mirror: "custom", mirrorUrl: e.target.value })} placeholder="https://mirror.example.com" {...text} />}</Field>}
-      {f.at === "oci" && <Field label="Pull-through mirror URL (optional)" help="The node looks here first, then on the registry itself.">{(id) => <input id={id} className="inp mono" maxLength={400} value={r.mirrorUrl} onChange={(e) => up({ ociMirror: e.target.value })} placeholder="https://mirror.internal" {...text} />}</Field>}
+      {f.at === "oci" && <Field label="Registry address" help="A name or IP address the node can reach, with its port. Start with http:// if it has no certificate.">{(id) => <input id={id} className="inp mono" maxLength={255} value={f.host} onChange={(e) => move({ host: e.target.value })} placeholder="registry.internal:5000" {...text} />}</Field>}
+      {f.at === "hub" && <Field label="Public pull-through cache / mirror" help={r.mirror.includes("public.ecr.aws") ? "Carries Docker's official images only. The node gets anything else from Docker Hub." : r.mirror ? "The node looks here first, then on Docker Hub." : "A mirror keeps copies of public images, so the node uses up less of Docker Hub's pull limit."}>{(id) => <Select id={id} label="Public pull-through cache / mirror" value={r.mirror} onChange={(v) => move({ mirror: v })} options={opts(...MIRRORS)} />}</Field>}
+      {f.at === "hub" && r.mirror === "custom" && <Field label="Mirror URL">{(id) => <input id={id} className="inp mono" maxLength={400} value={r.mirrorUrl} onChange={(e) => move({ mirror: "custom", mirrorUrl: e.target.value })} placeholder="https://mirror.example.com" {...text} />}</Field>}
+      {f.at === "oci" && <Field label="Pull-through mirror URL (optional)" help="The node looks here first, then on the registry itself.">{(id) => <input id={id} className="inp mono" maxLength={400} value={r.mirrorUrl} onChange={(e) => move({ ociMirror: e.target.value })} placeholder="https://mirror.internal" {...text} />}</Field>}
+      {r.insecure.length > 0 && <div><Check checked={r.allowInsecure} onChange={(on) => up({ allowInsecureHttp: on })}>Allow unencrypted HTTP for this closed-network registry</Check><div className="help">Images and any login will cross the network without TLS on the way to {r.insecure.map((u) => u.replace(/^http:\/\//i, "")).join(" and ")}. Anyone on that network could read or change them.</div></div>}
       <div style={{ display: "grid", gap: 12 }}>
-        <div><Check checked={r.login} onChange={(on) => login({ on })}>{l.title}</Check><div className="help">{!r.login && saved ? `This node already signs in here as ${saved}. Turn this on only to change that.` : l.help}</div></div>
+        <div><Check checked={r.login} onChange={(on) => login({ on })}>{l.title}</Check><div className="help">{r.again ? "The registry's address or mirror changed, so its saved password has to be entered again." : !r.login && saved ? `This node already signs in here as ${saved}. Turn this on only to change that.` : l.help}</div></div>
         {r.login && <div className="row2"><Field label={l.user}>{(id) => <input id={id} className="inp" maxLength={255} value={r.user} onChange={(e) => login({ user: e.target.value })} {...text} />}</Field>
-          <Field label={l.pass}>{(id) => <input id={id} className="inp" type="password" value={f.login[f.at].pass} onChange={(e) => login({ pass: e.target.value })} placeholder={r.saved?.password && saved === r.user.trim() ? "Leave empty to keep the saved one" : ""} {...text} autoComplete="new-password" />}</Field></div>}
+          <Field label={l.pass}>{(id) => <input id={id} className="inp" type="password" value={f.login[f.at].pass} onChange={(e) => login({ pass: e.target.value })} placeholder={r.keep ? "Leave empty to keep the saved one" : ""} {...text} autoComplete="new-password" />}</Field></div>}
         {r.login && f.at === "ecr" && <CodeBlock label="Get the password" text={`aws ecr get-login-password --region ${regionOk(f.region) ? f.region : "<region>"}`} />}
         {r.login && <div className="help" style={{ margin: 0 }}>The login is written into the node's config and used for every image from {r.host && f.at !== "ecr" ? r.host : "this registry"}.</div>}
       </div>

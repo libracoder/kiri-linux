@@ -473,6 +473,15 @@ pub fn normalize_registry_host(host: &str) -> String {
     }
 }
 
+/// Mirror resolution strips trailing slashes. Only the authority is case-insensitive:
+/// preserve the scheme, port, path, query and fragment when matching credentials.
+fn mirror_destination(url: &str) -> (&str, String, &str) {
+    let url = url.trim().trim_end_matches('/');
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let (authority, suffix) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    (scheme, authority.to_ascii_lowercase(), suffix)
+}
+
 /// Validate the authority separately so an HTTP exception cannot match userinfo or a host prefix.
 pub fn registry_url_allowed(url: &str, allow_insecure_http: bool) -> bool {
     if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
@@ -497,9 +506,13 @@ pub fn registry_url_allowed(url: &str, allow_insecure_http: bool) -> bool {
 
 /// Validate a VM address and supply a subnet prefix for NoCloud when omitted.
 pub fn vm_address_cidr(input: &str) -> Option<String> {
-    let (address, prefix) = input.split_once('/').map_or((input, "24"), |(a, p)| (a, p));
+    let (address, prefix) = input.split_once('/').map_or((input, None), |(a, p)| (a, Some(p)));
     let ip = address.parse::<std::net::IpAddr>().ok()?;
-    let prefix = prefix.parse::<u8>().ok()?;
+    let prefix = match prefix {
+        Some(p) => p.parse::<u8>().ok()?,
+        None if ip.is_ipv4() => 24,
+        None => 64,
+    };
     (prefix <= if ip.is_ipv4() { 32 } else { 128 }).then(|| format!("{ip}/{prefix}"))
 }
 
@@ -811,6 +824,8 @@ impl NodeConfig {
                     normalize_registry_host(&r.host) == host
                         && r.kind.trim().eq_ignore_ascii_case(reg.kind.trim())
                         && r.username == reg.username
+                        && r.mirrors.iter().map(|m| mirror_destination(m))
+                            .eq(reg.mirrors.iter().map(|m| mirror_destination(m)))
                 });
                 let old = matches
                     .next()
@@ -1872,6 +1887,34 @@ mirrors = ["https://cache.internal.local"]
             .unwrap()
             .env
             .insert("NEW_TOKEN".into(), REDACTED.into());
+        assert!(edit.restore_redacted_secrets(&cfg).is_err());
+    }
+
+    #[test]
+    fn redacted_registry_password_is_bound_to_mirror_destinations() {
+        let mut cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        cfg.workloads.registries.push(RegistryConfig {
+            host: "*".into(),
+            kind: "mirror".into(),
+            mirrors: vec!["https://cache.example:5000/Team/".into()],
+            username: Some("puller".into()),
+            password: Some(format!("test-cred-{}", std::process::id())),
+            ..Default::default()
+        });
+        for (destination, valid) in [
+            ("https://CACHE.EXAMPLE:5000/Team", true),
+            ("https://other.example:5000/Team", false),
+            ("https://cache.example:5001/Team", false),
+            ("https://cache.example:5000/team", false),
+            ("http://cache.example:5000/Team", false),
+        ] {
+            let mut edit = cfg.redacted();
+            edit.workloads.registries[0].mirrors[0] = destination.into();
+            assert_eq!(edit.restore_redacted_secrets(&cfg).is_ok(), valid);
+            assert_eq!(edit.workloads.registries[0].password == cfg.workloads.registries[0].password, valid);
+        }
+        let mut edit = cfg.redacted();
+        edit.workloads.registries[0].mirrors.push("https://other.example".into());
         assert!(edit.restore_redacted_secrets(&cfg).is_err());
     }
 
