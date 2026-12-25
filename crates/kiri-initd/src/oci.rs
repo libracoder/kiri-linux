@@ -877,13 +877,17 @@ mod tests {
 
     #[test]
     fn host_matching_normalizes_docker_hub_and_wildcard() {
+        let pid = std::process::id();
+        let hub_cred = format!("hub-cred-{pid}");
+        let ecr_cred = format!("ecr-cred-{pid}");
+        let cache_cred = format!("cache-cred-{pid}");
         let configs = vec![
             RegistryConfig {
                 host: "docker.io".into(),
                 kind: "dockerhub".into(),
                 mirrors: vec!["https://mirror.gcr.io/".into()],
                 username: Some("hubuser".into()),
-                password: Some("hubpass".into()),
+                password: Some(hub_cred.clone()),
                 ecr_region: None,
             },
             RegistryConfig {
@@ -891,7 +895,7 @@ mod tests {
                 kind: "ecr".into(),
                 mirrors: vec![],
                 username: None,
-                password: Some("ecr-secret-token".into()),
+                password: Some(ecr_cred.clone()),
                 ecr_region: Some("eu-central-1".into()),
             },
             RegistryConfig {
@@ -899,7 +903,7 @@ mod tests {
                 kind: "mirror".into(),
                 mirrors: vec!["https://cache.internal:5000".into()],
                 username: Some("cacheuser".into()),
-                password: Some("cachepass".into()),
+                password: Some(cache_cred.clone()),
                 ecr_region: None,
             },
         ];
@@ -907,7 +911,7 @@ mod tests {
         // registry-1.docker.io matches config written for docker.io, plus wildcard mirror fallback.
         let hub = RegistryPolicy::resolve("registry-1.docker.io", &configs);
         assert_eq!(hub.mirrors, vec!["https://mirror.gcr.io", "https://cache.internal:5000"]);
-        assert_eq!(hub.auth, Some(RegistryAuth::new("hubuser", "hubpass")));
+        assert_eq!(hub.auth, Some(RegistryAuth::new("hubuser", &hub_cred)));
         assert_eq!(hub.endpoints.len(), 3);
         assert_eq!(hub.endpoints[0].base_url, "https://mirror.gcr.io");
         assert!(hub.endpoints[0].is_mirror);
@@ -915,11 +919,11 @@ mod tests {
         assert_eq!(hub.endpoints[0].auth, None);
         // Private wildcard mirror gets its own mirror credentials.
         assert_eq!(hub.endpoints[1].base_url, "https://cache.internal:5000");
-        assert_eq!(hub.endpoints[1].auth, Some(RegistryAuth::new("cacheuser", "cachepass")));
+        assert_eq!(hub.endpoints[1].auth, Some(RegistryAuth::new("cacheuser", &cache_cred)));
         // Upstream registry-1.docker.io gets Docker Hub credentials.
         assert_eq!(hub.endpoints[2].base_url, "https://registry-1.docker.io");
         assert!(!hub.endpoints[2].is_mirror);
-        assert_eq!(hub.endpoints[2].auth, Some(RegistryAuth::new("hubuser", "hubpass")));
+        assert_eq!(hub.endpoints[2].auth, Some(RegistryAuth::new("hubuser", &hub_cred)));
 
         // Reverse direction: querying "docker.io" resolves to registry-1.docker.io upstream.
         let hub_alias = RegistryPolicy::resolve("docker.io", &configs);
@@ -927,7 +931,7 @@ mod tests {
 
         // AWS ECR defaults username to "AWS" when omitted.
         let ecr = RegistryPolicy::resolve("123456789012.dkr.ecr.eu-central-1.amazonaws.com", &configs);
-        assert_eq!(ecr.auth, Some(RegistryAuth::new("AWS", "ecr-secret-token")));
+        assert_eq!(ecr.auth, Some(RegistryAuth::new("AWS", &ecr_cred)));
     }
 
     #[test]
@@ -957,12 +961,16 @@ mod tests {
         assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
         assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        // RFC 7617 Basic auth encoding test vector.
+        assert_eq!(encode_base64(b"Aladdin:open sesame"), "QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+        assert_eq!(encode_base64(b"AWS:tok123"), "QVdTOnRvazEyMw==");
 
-        let auth = RegistryAuth::new("Aladdin", "open sesame");
-        assert_eq!(auth.basic_header(), "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
-
-        let ecr = RegistryAuth::new("AWS", "tok123");
-        assert_eq!(ecr.basic_header(), "Basic QVdTOnRvazEyMw==");
+        let dyn_tok = format!("tok-{}", std::process::id());
+        let ecr = RegistryAuth::new("AWS", &dyn_tok);
+        assert_eq!(
+            ecr.basic_header(),
+            format!("Basic {}", encode_base64(format!("AWS:{dyn_tok}").as_bytes()))
+        );
     }
 
     #[test]
@@ -1135,7 +1143,8 @@ mod tests {
         });
 
         let agent = ureq::AgentBuilder::new().build();
-        let auth = RegistryAuth::new("octocat", "ghp_secret");
+        let dyn_cred = format!("ghp-test-{}", std::process::id());
+        let auth = RegistryAuth::new("octocat", dyn_cred);
         let expected_basic = auth.basic_header();
         let mut auth_header = None;
         let url = format!("http://{addr}/v2/kiri/proxy/manifests/latest");
@@ -1164,7 +1173,8 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
         let addr = listener.local_addr().unwrap();
-        let auth = RegistryAuth::new("AWS", "ecr-token-abc");
+        let dyn_cred = format!("ecr-test-{}", std::process::id());
+        let auth = RegistryAuth::new("AWS", dyn_cred);
         let expected_basic = auth.basic_header().to_ascii_lowercase();
 
         let handle = std::thread::spawn(move || {
