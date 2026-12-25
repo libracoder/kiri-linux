@@ -1,13 +1,112 @@
-# Example Kiri Linux OCI node image definition (no hosted Image Factory required).
-# Build with `kiri build` or `docker build` and push to any OCI registry.
+# syntax=docker/dockerfile:1
+# Multi-arch Kiri Linux OCI node image definition (no hosted Image Factory required).
+# Build from the repository root with `kiri build` or `docker buildx build -f image/Containerfile .`
+#
+# Bundles:
+#   - /usr/local/bin/kiri-initd        (Kiri Linux mTLS :7443 API + declarative node daemon)
+#   - /usr/local/bin/kiri              (Kiri Container Runtime / CNCF CRI v1 daemon)
+#   - /usr/local/bin/kiri-init         (Kiri OCI container init shim)
+#   - /bin/k3s + /bin/kubectl          (upstream Kubernetes v1.31.4+k3s1 + CNI plugins)
+#   - /usr/bin/qemu-system-{x86_64,aarch64} + /usr/bin/qemu-img + UEFI firmware (OVMF / AAVMF)
+#   - /etc/modules-load.d/kiri-kvm.conf (kvm, kvm_intel/kvm_amd, vhost_net, vfio_pci)
+#   - Optional open GPU firmware + hooks when --build-arg WITH_GPU_DRIVERS=true
 
-FROM scratch AS base
-LABEL org.opencontainers.image.title="Kiri Linux"
-LABEL org.opencontainers.image.description="Immutable, API-driven Linux workload host in Rust"
-LABEL org.opencontainers.image.licenses="Apache-2.0"
+ARG K3S_VERSION=v1.31.4-k3s1
+ARG ALPINE_VERSION=3.21
 
-# Future stages will assemble:
-# - Signed Linux kernel (virtio-first)
-# - Static Rust `kiri-initd` binary as /sbin/init (PID 1)
-# - Optional OCI system extension layers (e.g. ZFS, GPU drivers, Tailscale)
-# - Flattened into a read-only A/B erofs image
+FROM alpine:${ALPINE_VERSION} AS vm-runtime
+ARG TARGETARCH
+ARG WITH_GPU_DRIVERS=false
+
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) \
+        apk add --no-cache qemu-system-x86_64 qemu-img ovmf; \
+        QEMU_BIN="qemu-system-x86_64"; \
+        ;; \
+      arm64) \
+        apk add --no-cache qemu-system-aarch64 qemu-img aavmf \
+          qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci; \
+        QEMU_BIN="qemu-system-aarch64"; \
+        ;; \
+      *) \
+        echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; \
+        exit 1; \
+        ;; \
+    esac; \
+    if [ "${WITH_GPU_DRIVERS}" = "true" ]; then \
+      apk add --no-cache \
+        linux-firmware-nvidia \
+        linux-firmware-amdgpu \
+        linux-firmware-i915 \
+        linux-firmware-xe; \
+    fi; \
+    mkdir -p /stage/usr/bin /stage/usr/lib /stage/lib /stage/usr/share \
+      /stage/etc/modules-load.d /stage/etc/modprobe.d /stage/etc/kiri; \
+    cp -a "/usr/bin/${QEMU_BIN}" /usr/bin/qemu-img /stage/usr/bin/; \
+    cp -a /lib/*.so* /stage/lib/; \
+    cp -a /usr/lib/*.so* /stage/usr/lib/; \
+    if [ -d /usr/lib/qemu ]; then cp -a /usr/lib/qemu /stage/usr/lib/; fi; \
+    if [ -d /usr/share/qemu ]; then cp -a /usr/share/qemu /stage/usr/share/; fi; \
+    if [ -d /usr/share/OVMF ]; then cp -a /usr/share/OVMF /stage/usr/share/; fi; \
+    if [ -d /usr/share/AAVMF ]; then \
+      cp -a /usr/share/AAVMF /stage/usr/share/; \
+      mkdir -p /stage/usr/share/qemu-efi-aarch64; \
+      ln -sf ../AAVMF/QEMU_EFI.fd /stage/usr/share/qemu-efi-aarch64/QEMU_EFI.fd; \
+    fi; \
+    if [ "${WITH_GPU_DRIVERS}" = "true" ] && [ -d /lib/firmware ]; then \
+      cp -a /lib/firmware /stage/lib/; \
+    fi; \
+    if [ "${TARGETARCH}" = "amd64" ]; then \
+      printf '# Autoload KVM virtualization and VFIO passthrough kernel modules\nkvm\nkvm_intel\nkvm_amd\nvhost_net\nvfio_pci\n' \
+        >/stage/etc/modules-load.d/kiri-kvm.conf; \
+      printf '# KVM and VFIO defaults for Kiri Linux nodes\noptions kvm ignore_msrs=1 report_ignored_msrs=0\nsoftdep vfio_pci pre: vfio vfio_iommu_type1\n' \
+        >/stage/etc/modprobe.d/kiri-kvm.conf; \
+    else \
+      printf '# Autoload KVM virtualization and VFIO passthrough kernel modules\nkvm\nvhost_net\nvfio_pci\n' \
+        >/stage/etc/modules-load.d/kiri-kvm.conf; \
+      printf '# KVM and VFIO defaults for Kiri Linux nodes\nsoftdep vfio_pci pre: vfio vfio_iommu_type1\n' \
+        >/stage/etc/modprobe.d/kiri-kvm.conf; \
+    fi; \
+    if [ "${WITH_GPU_DRIVERS}" = "true" ]; then \
+      printf '# Opt-in open GPU kernel modules for #observe/gpus telemetry and passthrough\nnouveau\namdgpu\ni915\nxe\n' \
+        >/stage/etc/modules-load.d/kiri-gpu.conf; \
+      printf '# Kiri Linux GPU driver hook metadata for #observe/gpus\nenabled=true\nmodules=nouveau,amdgpu,i915,xe\nfirmware_packages=linux-firmware-nvidia,linux-firmware-amdgpu,linux-firmware-i915,linux-firmware-xe\n' \
+        >/stage/etc/kiri/gpu-drivers.conf; \
+    else \
+      printf '# Kiri Linux GPU driver hook metadata for #observe/gpus\nenabled=false\nmodules=\nfirmware_packages=\n' \
+        >/stage/etc/kiri/gpu-drivers.conf; \
+    fi
+
+FROM rancher/k3s:${K3S_VERSION} AS node
+
+ARG TARGETARCH
+ARG KIRI_LINUX_VERSION=0.2.0
+ARG WITH_GPU_DRIVERS=false
+ARG BIN_DIR=docker/bin
+ARG ENTRYPOINT_SRC=docker/entrypoint.sh
+
+LABEL org.opencontainers.image.source="https://github.com/libracoder/kiri-linux" \
+      org.opencontainers.image.title="Kiri Linux Node" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="Immutable, API-driven Linux workload host in Rust: containers, Kubernetes, and KVM VMs in one image" \
+      org.opencontainers.image.version="${KIRI_LINUX_VERSION}" \
+      dev.kiri.vm.runtime="qemu-kvm" \
+      dev.kiri.gpu.drivers="${WITH_GPU_DRIVERS}"
+
+COPY --from=vm-runtime /stage/ /
+COPY ${BIN_DIR}/${TARGETARCH}/kiri-initd /usr/local/bin/kiri-initd
+COPY ${BIN_DIR}/${TARGETARCH}/kiri /usr/local/bin/kiri
+COPY ${BIN_DIR}/${TARGETARCH}/kiri-init /usr/local/bin/kiri-init
+COPY ${ENTRYPOINT_SRC} /usr/local/bin/kiri-node-entrypoint
+
+RUN chmod 0755 /usr/local/bin/kiri-initd /usr/local/bin/kiri /usr/local/bin/kiri-init /usr/local/bin/kiri-node-entrypoint \
+ && mkdir -p /etc/kiri /var/lib/kiri /var/log /run/kiri /etc/rancher/k3s \
+ && printf 'NAME="Kiri Linux"\nVERSION="%s"\nID=kiri\nPRETTY_NAME="Kiri Linux %s"\n' "${KIRI_LINUX_VERSION}" "${KIRI_LINUX_VERSION}" >/etc/os-release \
+ && printf 'Kiri Linux %s\n' "${KIRI_LINUX_VERSION}" >/etc/kiri/os-version \
+ && /usr/bin/qemu-img --version
+
+VOLUME ["/var/lib/kiri", "/var/lib/rancher/k3s"]
+EXPOSE 6443 7443
+ENTRYPOINT ["/usr/local/bin/kiri-node-entrypoint"]
+CMD ["server"]

@@ -4,7 +4,7 @@
 The image has four partitions, which kiri-initd expects as PID 1 under virtio_blk:
 
     /dev/vda1  KIRI_BOOT   32 MiB  ext4, boot.json (A/B metadata)
-    /dev/vda2  ROOT_A      64 MiB  ext4, slot A root (mounted read-only at runtime)
+    /dev/vda2  ROOT_A      64 MiB  ext4, slot A root (mounted read-only at runtime; larger with --with-vm-runtime)
     /dev/vda3  ROOT_B      64 MiB  ext4, slot B root (standby)
     /dev/vda4  KIRI_STATE  rest    ext4, persistent node state
 
@@ -12,9 +12,18 @@ Everything GPT is written here with the Python standard library: the protective 
 the primary and backup GPT headers, and both partition entry arrays, each with CRC32
 checksums. Filesystems come from mkfs.ext4. Partitions start and end on 1 MiB boundaries.
 
+By default this builds a small, 100% offline A/B test disk (64 MiB ROOT_A/ROOT_B) with
+KVM and VFIO kernel module autoload configs in /etc/modules-load.d/kiri-kvm.conf.
+Pass --with-vm-runtime to bundle QEMU/KVM (qemu-system-x86_64 or qemu-system-aarch64),
+qemu-img, and UEFI firmware (OVMF on x86_64, AAVMF/qemu-efi-aarch64 on arm64) into ROOT_A.
+Pass --with-gpu-drivers (opt-in) to add open NVIDIA/AMD/Intel firmware and kernel module
+hooks for #observe/gpus.
+
 Usage:
     python3 scripts/build-ab-disk.py [--output dist/ab-disk.img] [--size-mib 2048]
                                      [--image-tag "Kiri Linux 0.2.0"]
+                                     [--arch x86_64|arm64] [--with-vm-runtime]
+                                     [--with-gpu-drivers]
                                      [--init-bin path/to/kiri-initd] [--verify]
 
 --verify re-reads the written image and checks the MBR, both GPT headers and both entry
@@ -26,9 +35,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -61,16 +72,62 @@ MKFS_FALLBACK = "/opt/homebrew/opt/e2fsprogs/sbin/mkfs.ext4"
 DEBUGFS_FALLBACK = "/opt/homebrew/opt/e2fsprogs/sbin/debugfs"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = REPO_ROOT / "dist" / "ab-disk.img"
+DEFAULT_BOOT_MIB = 32
+DEFAULT_ROOT_MIB = 64
+VM_RUNTIME_ROOT_MIB = 512
+VM_GPU_ROOT_MIB = 768
+
+KVM_MODULES_COMMON = ("kvm", "vhost_net", "vfio_pci")
+KVM_MODULES_X86 = ("kvm_intel", "kvm_amd")
+GPU_MODULES = ("nouveau", "amdgpu", "i915", "xe")
+GPU_FIRMWARE = (
+    "linux-firmware-nvidia",
+    "linux-firmware-amdgpu",
+    "linux-firmware-i915",
+    "linux-firmware-xe",
+)
 
 assert struct.calcsize(GPT_HEADER_FMT) == GPT_HEADER_SIZE
 
 # (GPT name, ext4 label, size in MiB; None means the rest of the disk)
 PARTITION_SPECS: list[tuple[str, str, int | None]] = [
-    ("KIRI_BOOT", "KIRI_BOOT", 32),
-    ("ROOT_A", "ROOT_A", 64),
-    ("ROOT_B", "ROOT_B", 64),
+    ("KIRI_BOOT", "KIRI_BOOT", DEFAULT_BOOT_MIB),
+    ("ROOT_A", "ROOT_A", DEFAULT_ROOT_MIB),
+    ("ROOT_B", "ROOT_B", DEFAULT_ROOT_MIB),
     ("KIRI_STATE", "kiri-state", None),
 ]
+
+
+def normalize_arch(arch: str) -> str:
+    value = arch.strip().lower()
+    if value in ("x86_64", "amd64"):
+        return "x86_64"
+    if value in ("aarch64", "arm64"):
+        return "aarch64"
+    raise BuildError(f"unsupported architecture {arch!r}; expected x86_64 or arm64")
+
+
+def partition_specs(root_size_mib: int = DEFAULT_ROOT_MIB) -> list[tuple[str, str, int | None]]:
+    if root_size_mib < DEFAULT_ROOT_MIB:
+        raise BuildError(f"--root-size-mib must be at least {DEFAULT_ROOT_MIB}")
+    return [
+        ("KIRI_BOOT", "KIRI_BOOT", DEFAULT_BOOT_MIB),
+        ("ROOT_A", "ROOT_A", root_size_mib),
+        ("ROOT_B", "ROOT_B", root_size_mib),
+        ("KIRI_STATE", "kiri-state", None),
+    ]
+
+
+def resolved_root_size_mib(
+    root_size_mib: int | None, with_vm_runtime: bool, with_gpu_drivers: bool
+) -> int:
+    if root_size_mib is not None:
+        return root_size_mib
+    if with_vm_runtime and with_gpu_drivers:
+        return VM_GPU_ROOT_MIB
+    if with_vm_runtime:
+        return VM_RUNTIME_ROOT_MIB
+    return DEFAULT_ROOT_MIB
 
 
 class BuildError(Exception):
@@ -102,19 +159,21 @@ class Layout:
     partitions: tuple[Partition, ...]
 
 
-def compute_layout(total_sectors: int) -> Layout:
+def compute_layout(total_sectors: int, root_size_mib: int = DEFAULT_ROOT_MIB) -> Layout:
     """Lay out the four partitions on a disk of `total_sectors` 512-byte sectors."""
     # The disk ends with the backup entry array (LBA total-33..total-2) and the backup header (total-1).
+    specs = partition_specs(root_size_mib)
+    min_disk_mib = DEFAULT_BOOT_MIB + 2 * root_size_mib + 3
     last_usable = total_sectors - FIRST_USABLE_LBA
     partitions: list[Partition] = []
     cursor = ALIGN_SECTORS  # the first partition starts at 1 MiB
-    for index, (name, label, mib) in enumerate(PARTITION_SPECS, start=1):
+    for index, (name, label, mib) in enumerate(specs, start=1):
         if mib is None:
             sectors = (last_usable - cursor + 1) // ALIGN_SECTORS * ALIGN_SECTORS
             if sectors < ALIGN_SECTORS:
                 raise BuildError(
                     f"disk of {total_sectors * SECTOR // MIB} MiB leaves no room for {name}; "
-                    "the four partitions need about 163 MiB"
+                    f"the four partitions need about {min_disk_mib} MiB"
                 )
         else:
             sectors = mib * MIB // SECTOR
@@ -210,19 +269,125 @@ def make_ext4(mkfs: str, image: Path, size_bytes: int, label: str, source: Path 
     run_tool(cmd)
 
 
-def write_root_a_tree(root: Path, image_tag: str, init_bin: Path | None) -> None:
-    (root / "etc").mkdir(parents=True)
-    (root / "etc" / "kiri-release").write_text(f"SLOT=A\nIMAGE={image_tag}\n")
+def kvm_modules_for_arch(arch: str) -> list[str]:
+    if arch == "x86_64":
+        return ["kvm", *KVM_MODULES_X86, "vhost_net", "vfio_pci"]
+    return list(KVM_MODULES_COMMON)
+
+
+def load_image_builder():
+    script = REPO_ROOT / "scripts" / "build-hetzner-image.py"
+    if not script.is_file():
+        raise BuildError(f"missing helper script {script}")
+    spec = importlib.util.spec_from_file_location("kiri_hetzner_image", script)
+    if spec is None or spec.loader is None:
+        raise BuildError(f"failed to load {script}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def materialize_vm_runtime(root: Path, arch: str, with_gpu_drivers: bool, cache_dir: Path) -> None:
+    """Populate QEMU/KVM, qemu-img, UEFI firmware, and optional GPU firmware into ROOT_A."""
+    bhi = load_image_builder()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    alpine_index = bhi.load_alpine_index(cache_dir, arch=arch, repo="main")
+    entries = bhi.vm_files(cache_dir, alpine_index, arch=arch, with_gpu_drivers=with_gpu_drivers)
+    for rel_path, mode, data, link_target in entries:
+        dest = root / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        if stat.S_ISLNK(mode):
+            os.symlink(link_target, dest)
+        else:
+            dest.write_bytes(data)
+            dest.chmod(mode & 0o777)
+
+
+def apply_rootfs_overlay(root: Path, overlay: Path) -> None:
+    """Copy an extra directory tree into ROOT_A, preserving symlinks and permissions."""
+    for dirpath, dirnames, filenames in os.walk(overlay):
+        rel = Path(dirpath).relative_to(overlay)
+        dst_dir = root / rel
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for name in dirnames:
+            src_d = Path(dirpath) / name
+            dst_d = dst_dir / name
+            if src_d.is_symlink():
+                if dst_d.exists() or dst_d.is_symlink():
+                    dst_d.unlink()
+                os.symlink(os.readlink(src_d), dst_d)
+        for name in filenames:
+            src_f = Path(dirpath) / name
+            dst_f = dst_dir / name
+            if dst_f.exists() or dst_f.is_symlink():
+                dst_f.unlink()
+            if src_f.is_symlink():
+                os.symlink(os.readlink(src_f), dst_f)
+            else:
+                shutil.copy2(src_f, dst_f)
+
+
+def write_root_a_tree(
+    root: Path,
+    image_tag: str,
+    init_bin: Path | None,
+    *,
+    arch: str = "x86_64",
+    with_vm_runtime: bool = False,
+    with_gpu_drivers: bool = False,
+    cache_dir: Path | None = None,
+    rootfs_overlay: Path | None = None,
+) -> None:
+    (root / "etc" / "modules-load.d").mkdir(parents=True, exist_ok=True)
+    (root / "etc" / "modprobe.d").mkdir(parents=True, exist_ok=True)
+    (root / "etc" / "kiri").mkdir(parents=True, exist_ok=True)
+    (root / "etc" / "kiri-release").write_text(f"SLOT=A\nIMAGE={image_tag}\nARCH={arch}\n")
+
+    kvm_mods = kvm_modules_for_arch(arch)
+    (root / "etc" / "modules-load.d" / "kiri-kvm.conf").write_text(
+        "# Autoload KVM virtualization and VFIO passthrough kernel modules\n"
+        + "\n".join(kvm_mods)
+        + "\n"
+    )
+    modprobe_lines = ["# KVM and VFIO defaults for Kiri Linux nodes"]
+    if arch == "x86_64":
+        modprobe_lines.append("options kvm ignore_msrs=1 report_ignored_msrs=0")
+    modprobe_lines.append("softdep vfio_pci pre: vfio vfio_iommu_type1")
+    (root / "etc" / "modprobe.d" / "kiri-kvm.conf").write_text("\n".join(modprobe_lines) + "\n")
+
+    (root / "etc" / "kiri" / "gpu-drivers.conf").write_text(
+        "# Kiri Linux GPU driver hook metadata for #observe/gpus\n"
+        f"enabled={'true' if with_gpu_drivers else 'false'}\n"
+        f"modules={','.join(GPU_MODULES) if with_gpu_drivers else ''}\n"
+        f"firmware_packages={','.join(GPU_FIRMWARE) if with_gpu_drivers else ''}\n"
+    )
+    if with_gpu_drivers:
+        (root / "etc" / "modules-load.d" / "kiri-gpu.conf").write_text(
+            "# Opt-in open GPU kernel modules for #observe/gpus telemetry and passthrough\n"
+            + "\n".join(GPU_MODULES)
+            + "\n"
+        )
+
     if init_bin is not None:
-        (root / "sbin").mkdir()
+        (root / "sbin").mkdir(exist_ok=True)
         dest = root / "sbin" / "kiri-initd"
         shutil.copy2(init_bin, dest)
         dest.chmod(0o755)
 
+    if with_vm_runtime:
+        effective_cache = cache_dir or (REPO_ROOT / "dist" / f"{arch}-cache")
+        materialize_vm_runtime(root, arch, with_gpu_drivers, effective_cache)
 
-def write_root_b_tree(root: Path) -> None:
+    if rootfs_overlay is not None:
+        apply_rootfs_overlay(root, rootfs_overlay)
+
+
+def write_root_b_tree(root: Path, arch: str = "x86_64") -> None:
     (root / "etc").mkdir(parents=True)
-    (root / "etc" / "kiri-release").write_text("SLOT=B\nIMAGE=standby\n")
+    (root / "etc" / "kiri-release").write_text(f"SLOT=B\nIMAGE=standby\nARCH={arch}\n")
 
 
 def boot_meta(image_tag: str, root_a_sha256: str) -> dict:
@@ -281,11 +446,27 @@ def write_image(output: Path, layout: Layout, images: dict[str, Path]) -> None:
     os.replace(partial, output)
 
 
-def build(output: Path, size_mib: int, image_tag: str, init_bin: Path | None, state_dir: Path | None = None) -> Layout:
+def build(
+    output: Path,
+    size_mib: int,
+    image_tag: str,
+    init_bin: Path | None,
+    state_dir: Path | None = None,
+    *,
+    arch: str = "x86_64",
+    with_vm_runtime: bool = False,
+    with_gpu_drivers: bool = False,
+    root_size_mib: int | None = None,
+    cache_dir: Path | None = None,
+    rootfs_overlay: Path | None = None,
+    emit_manifest: Path | None = None,
+) -> Layout:
+    arch = normalize_arch(arch)
     mkfs = find_tool("mkfs.ext4", MKFS_FALLBACK)
     if mkfs is None:
         raise BuildError("mkfs.ext4 not found; install e2fsprogs (brew install e2fsprogs)")
-    layout = compute_layout(size_mib * MIB // SECTOR)
+    effective_root_mib = resolved_root_size_mib(root_size_mib, with_vm_runtime, with_gpu_drivers)
+    layout = compute_layout(size_mib * MIB // SECTOR, root_size_mib=effective_root_mib)
     sizes = {part.name: part for part in layout.partitions}
 
     with tempfile.TemporaryDirectory(prefix="kiri-ab-build-") as tmp_name:
@@ -294,13 +475,22 @@ def build(output: Path, size_mib: int, image_tag: str, init_bin: Path | None, st
 
         root_a_img = tmp / "root_a.img"
         root_a_src = tmp / "src-root-a"
-        write_root_a_tree(root_a_src, image_tag, init_bin)
+        write_root_a_tree(
+            root_a_src,
+            image_tag,
+            init_bin,
+            arch=arch,
+            with_vm_runtime=with_vm_runtime,
+            with_gpu_drivers=with_gpu_drivers,
+            cache_dir=cache_dir,
+            rootfs_overlay=rootfs_overlay,
+        )
         make_ext4(mkfs, root_a_img, sizes["ROOT_A"].size_bytes, "ROOT_A", root_a_src)
         images["ROOT_A"] = root_a_img
 
         root_b_img = tmp / "root_b.img"
         root_b_src = tmp / "src-root-b"
-        write_root_b_tree(root_b_src)
+        write_root_b_tree(root_b_src, arch=arch)
         make_ext4(mkfs, root_b_img, sizes["ROOT_B"].size_bytes, "ROOT_B", root_b_src)
         images["ROOT_B"] = root_b_img
 
@@ -308,7 +498,8 @@ def build(output: Path, size_mib: int, image_tag: str, init_bin: Path | None, st
         boot_img = tmp / "boot.img"
         boot_src = tmp / "src-boot"
         boot_src.mkdir()
-        meta = boot_meta(image_tag, sha256_file(root_a_img))
+        root_a_sha = sha256_file(root_a_img)
+        meta = boot_meta(image_tag, root_a_sha)
         (boot_src / "boot.json").write_text(json.dumps(meta, indent=2) + "\n")
         make_ext4(mkfs, boot_img, sizes["KIRI_BOOT"].size_bytes, "KIRI_BOOT", boot_src)
         images["KIRI_BOOT"] = boot_img
@@ -318,6 +509,28 @@ def build(output: Path, size_mib: int, image_tag: str, init_bin: Path | None, st
         images["KIRI_STATE"] = state_img
 
         write_image(output, layout, images)
+
+    if emit_manifest is not None:
+        manifest = {
+            "image": image_tag,
+            "arch": arch,
+            "disk_file": output.name,
+            "disk_sha256": sha256_file(output),
+            "disk_size_bytes": output.stat().st_size,
+            "root_a_sha256": root_a_sha,
+            "root_size_mib": effective_root_mib,
+            "vm_runtime": with_vm_runtime,
+            "gpu_drivers": with_gpu_drivers,
+            "kvm_modules": kvm_modules_for_arch(arch),
+            "gpu_modules": list(GPU_MODULES) if with_gpu_drivers else [],
+            "uefi_firmware": (
+                "/usr/share/OVMF/OVMF_CODE.fd"
+                if arch == "x86_64"
+                else "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
+            ),
+        }
+        emit_manifest.parent.mkdir(parents=True, exist_ok=True)
+        emit_manifest.write_text(json.dumps(manifest, indent=2) + "\n")
     return layout
 
 
@@ -388,13 +601,22 @@ def verify_entries(array: bytes, expected_crc: int, layout: Layout, label: str) 
             raise BuildError(f"{part.name} lies outside the usable range")
 
 
-def verify_image(path: Path, debugfs: str | None) -> list[str]:
+def verify_image(
+    path: Path,
+    debugfs: str | None,
+    *,
+    root_size_mib: int = DEFAULT_ROOT_MIB,
+    arch: str = "x86_64",
+    with_vm_runtime: bool = False,
+    with_gpu_drivers: bool = False,
+) -> list[str]:
     """Parse a written image back and check everything Linux needs to expose /dev/vda1..4."""
+    arch = normalize_arch(arch)
     size = path.stat().st_size
     if size % SECTOR or size < 1 * MIB:
         raise BuildError(f"{path} is not a whole-sector disk image")
     total = size // SECTOR
-    layout = compute_layout(total)
+    layout = compute_layout(total, root_size_mib=root_size_mib)
     notes: list[str] = []
 
     with path.open("rb") as f:
@@ -459,11 +681,28 @@ def verify_image(path: Path, debugfs: str | None) -> list[str]:
         if debugfs is None:
             notes.append("deep check skipped: debugfs not found")
         else:
-            notes.extend(deep_check(f, layout, debugfs))
+            notes.extend(
+                deep_check(
+                    f,
+                    layout,
+                    debugfs,
+                    arch=arch,
+                    with_vm_runtime=with_vm_runtime,
+                    with_gpu_drivers=with_gpu_drivers,
+                )
+            )
     return notes
 
 
-def deep_check(f, layout: Layout, debugfs: str) -> list[str]:
+def deep_check(
+    f,
+    layout: Layout,
+    debugfs: str,
+    *,
+    arch: str = "x86_64",
+    with_vm_runtime: bool = False,
+    with_gpu_drivers: bool = False,
+) -> list[str]:
     """Reads boot.json and the release file back out of the partitions with debugfs."""
     parts = {part.name: part for part in layout.partitions}
     with tempfile.TemporaryDirectory(prefix="kiri-ab-verify-") as tmp_name:
@@ -480,6 +719,11 @@ def deep_check(f, layout: Layout, debugfs: str) -> list[str]:
                 raise BuildError(f"debugfs could not read {path} from {image.name}")
             return result.stdout
 
+        def require_path(image: Path, path: str) -> None:
+            result = subprocess.run([debugfs, "-R", f"stat {path}", str(image)], capture_output=True, text=True, check=False)
+            if result.returncode != 0 or "Inode:" not in result.stdout:
+                raise BuildError(f"debugfs could not find {path} in {image.name}")
+
         meta = json.loads(cat(boot_path, "/boot.json"))
         expected_sha = hashlib.sha256(root_a_bytes).hexdigest()
         if meta.get("slot_a_sha256") != expected_sha:
@@ -489,10 +733,30 @@ def deep_check(f, layout: Layout, debugfs: str) -> list[str]:
         release = cat(root_a_path, "/etc/kiri-release").decode()
         if not release.startswith("SLOT=A\n"):
             raise BuildError("ROOT_A /etc/kiri-release does not say SLOT=A")
-        return [
+        kvm_conf = cat(root_a_path, "/etc/modules-load.d/kiri-kvm.conf").decode()
+        if "vfio_pci" not in kvm_conf or "vhost_net" not in kvm_conf:
+            raise BuildError("ROOT_A /etc/modules-load.d/kiri-kvm.conf missing KVM/VFIO modules")
+
+        results = [
             "boot.json: committed slot A, slot_a_sha256 matches ROOT_A bytes",
-            "ROOT_A: /etc/kiri-release says SLOT=A",
+            "ROOT_A: /etc/kiri-release says SLOT=A and /etc/modules-load.d/kiri-kvm.conf ok",
         ]
+        if with_gpu_drivers:
+            gpu_conf = cat(root_a_path, "/etc/modules-load.d/kiri-gpu.conf").decode()
+            if "amdgpu" not in gpu_conf or "nouveau" not in gpu_conf:
+                raise BuildError("ROOT_A /etc/modules-load.d/kiri-gpu.conf missing GPU modules")
+            results.append("ROOT_A: /etc/modules-load.d/kiri-gpu.conf ok")
+        if with_vm_runtime:
+            emulator = f"/usr/bin/qemu-system-{arch}"
+            firmware = (
+                "/usr/share/OVMF/OVMF_CODE.fd"
+                if arch == "x86_64"
+                else "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
+            )
+            for req in (emulator, "/usr/bin/qemu-img", firmware):
+                require_path(root_a_path, req)
+            results.append(f"ROOT_A: VM runtime verified ({emulator}, /usr/bin/qemu-img, {firmware})")
+        return results
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -500,8 +764,48 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="image path (default: dist/ab-disk.img in the repo)")
     parser.add_argument("--size-mib", type=int, default=2048, help="total disk size in MiB (default: 2048)")
     parser.add_argument("--image-tag", default=DEFAULT_IMAGE_TAG, help="OCI image reference recorded for slot A")
+    parser.add_argument(
+        "--arch",
+        choices=("x86_64", "amd64", "arm64", "aarch64"),
+        default="x86_64",
+        help="target node architecture for module autoloading and VM runtime (default: x86_64)",
+    )
     parser.add_argument("--init-bin", type=Path, default=None, help="kiri-initd binary to place at /sbin/kiri-initd in ROOT_A")
     parser.add_argument("--state-dir", type=Path, default=None, help="optional directory tree to pre-seed into KIRI_STATE")
+    parser.add_argument(
+        "--with-vm-runtime",
+        action="store_true",
+        help="bundle QEMU/KVM (qemu-system-x86_64 or qemu-system-aarch64), qemu-img, and UEFI firmware into ROOT_A",
+    )
+    parser.add_argument(
+        "--with-gpu-drivers",
+        action="store_true",
+        help="include opt-in open NVIDIA/AMD/Intel GPU driver hooks (and firmware with --with-vm-runtime) for #observe/gpus",
+    )
+    parser.add_argument(
+        "--root-size-mib",
+        type=int,
+        default=None,
+        help="ROOT_A and ROOT_B partition size in MiB (default: 64 offline, 512 with --with-vm-runtime, 768 with --with-gpu-drivers)",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="cache directory for Alpine APK downloads when --with-vm-runtime is set (default: dist/<arch>-cache)",
+    )
+    parser.add_argument(
+        "--rootfs-overlay",
+        type=Path,
+        default=None,
+        help="optional directory tree overlaid into ROOT_A before formatting",
+    )
+    parser.add_argument(
+        "--emit-manifest",
+        type=Path,
+        default=None,
+        help="optional JSON manifest output path recording SHA-256 checksums, arch, and bundled features",
+    )
     parser.add_argument(
         "--verify",
         action="store_true",
@@ -519,10 +823,34 @@ def main(argv: list[str] | None = None) -> int:
             raise BuildError(f"--init-bin {args.init_bin} is not a file")
         if args.state_dir is not None and not args.state_dir.is_dir():
             raise BuildError(f"--state-dir {args.state_dir} is not a directory")
-        layout = build(args.output, args.size_mib, args.image_tag, args.init_bin, args.state_dir)
-        print(f"wrote {args.output} ({args.size_mib} MiB, GPT with {len(layout.partitions)} partitions)")
+        if args.rootfs_overlay is not None and not args.rootfs_overlay.is_dir():
+            raise BuildError(f"--rootfs-overlay {args.rootfs_overlay} is not a directory")
+        arch = normalize_arch(args.arch)
+        root_mib = resolved_root_size_mib(args.root_size_mib, args.with_vm_runtime, args.with_gpu_drivers)
+        layout = build(
+            args.output,
+            args.size_mib,
+            args.image_tag,
+            args.init_bin,
+            args.state_dir,
+            arch=arch,
+            with_vm_runtime=args.with_vm_runtime,
+            with_gpu_drivers=args.with_gpu_drivers,
+            root_size_mib=root_mib,
+            cache_dir=args.cache_dir,
+            rootfs_overlay=args.rootfs_overlay,
+            emit_manifest=args.emit_manifest,
+        )
+        print(f"wrote {args.output} ({args.size_mib} MiB, {arch}, GPT with {len(layout.partitions)} partitions)")
         if args.verify:
-            for line in verify_image(args.output, find_tool("debugfs", DEBUGFS_FALLBACK)):
+            for line in verify_image(
+                args.output,
+                find_tool("debugfs", DEBUGFS_FALLBACK),
+                root_size_mib=root_mib,
+                arch=arch,
+                with_vm_runtime=args.with_vm_runtime,
+                with_gpu_drivers=args.with_gpu_drivers,
+            ):
                 print(line)
             print("verify: ok")
     except BuildError as err:

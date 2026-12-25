@@ -18,6 +18,11 @@ on:
       tag:
         description: Released tag to build the image for (e.g. v0.3.0-alpha.1)
         required: true
+      with_gpu_drivers:
+        description: Include open NVIDIA/AMD/Intel GPU firmware and kernel module hooks (-gpu tag)
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -100,11 +105,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
+          WITH_GPU_DRIVERS: ${{ github.event.inputs.with_gpu_drivers || 'false' }}
         run: |
-          TAGS="${IMAGE}:${TAG}"
+          SUFFIX=""
+          if [ "$WITH_GPU_DRIVERS" = "true" ]; then SUFFIX="-gpu"; fi
+          TAGS="${IMAGE}:${TAG}${SUFFIX}"
           # `latest` follows the repo's Latest GitHub Release, never a pre-release.
           LATEST="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
-          if [ "$LATEST" = "$TAG" ]; then TAGS="${TAGS},${IMAGE}:latest"; fi
+          if [ "$LATEST" = "$TAG" ]; then TAGS="${TAGS},${IMAGE}:latest${SUFFIX}"; fi
           echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
           echo "$TAGS"
 
@@ -118,10 +126,12 @@ jobs:
 
       - uses: docker/build-push-action@v6
         with:
-          context: docker
-          file: docker/Dockerfile.node
+          context: .
+          file: image/Containerfile
+          target: node
           platforms: linux/amd64,linux/arm64
           build-args: |
             KIRI_LINUX_VERSION=${{ steps.tag.outputs.version }}
+            WITH_GPU_DRIVERS=${{ github.event.inputs.with_gpu_drivers || 'false' }}
           tags: ${{ steps.tags.outputs.tags }}
           push: true

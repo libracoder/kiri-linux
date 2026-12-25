@@ -1,0 +1,287 @@
+name: CNCF Sonobuoy Conformance
+
+# Runs official CNCF Sonobuoy Kubernetes conformance against a Kiri Linux cluster on Linux.
+#   - On release tags (`v*`): defaults to `--mode=certified-conformance`
+#   - On `workflow_dispatch`: selectable `quick`, `certified-conformance`, or `non-disruptive-conformance`
+#   - Uses `secrets.KIRI_CONFORMANCE_KUBECONFIG` (base64 kubeconfig) when provided; otherwise boots an
+#     ephemeral Linux Kiri Linux Kubernetes node directly on the runner for self-contained CI testing.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "CNCF Sonobuoy conformance mode"
+        type: choice
+        required: false
+        default: "quick"
+        options:
+          - quick
+          - certified-conformance
+          - non-disruptive-conformance
+      sonobuoy_version:
+        description: "Sonobuoy release version to install (without leading v)"
+        type: string
+        required: false
+        default: "0.57.3"
+      node_image:
+        description: "Optional Kiri Linux node image to boot when no external kubeconfig secret is set"
+        type: string
+        required: false
+        default: ""
+      timeout_seconds:
+        description: "Sonobuoy wait timeout in seconds"
+        type: string
+        required: false
+        default: "10800"
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: conformance-${{ github.ref }}-${{ github.event.inputs.mode || 'default' }}
+  cancel-in-progress: false
+
+jobs:
+  sonobuoy-conformance:
+    name: CNCF Sonobuoy Conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve conformance parameters
+        id: params
+        env:
+          INPUT_MODE: ${{ github.event.inputs.mode }}
+          INPUT_SONOBUOY_VERSION: ${{ github.event.inputs.sonobuoy_version }}
+          INPUT_NODE_IMAGE: ${{ github.event.inputs.node_image }}
+          INPUT_TIMEOUT: ${{ github.event.inputs.timeout_seconds }}
+        run: |
+          if [ -n "$INPUT_MODE" ]; then
+            MODE="$INPUT_MODE"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            MODE="certified-conformance"
+          else
+            MODE="quick"
+          fi
+          SONOBUOY_VER="${INPUT_SONOBUOY_VERSION:-0.57.3}"
+          TIMEOUT_SECS="${INPUT_TIMEOUT:-10800}"
+          if [ -n "$INPUT_NODE_IMAGE" ]; then
+            NODE_IMAGE="$INPUT_NODE_IMAGE"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            NODE_IMAGE="ghcr.io/libracoder/kiri-linux:${GITHUB_REF_NAME}"
+          else
+            NODE_IMAGE="ghcr.io/libracoder/kiri-linux:latest"
+          fi
+          {
+            echo "mode=${MODE}"
+            echo "sonobuoy_version=${SONOBUOY_VER}"
+            echo "node_image=${NODE_IMAGE}"
+            echo "timeout_seconds=${TIMEOUT_SECS}"
+          } >> "$GITHUB_OUTPUT"
+          echo "mode=${MODE} sonobuoy=${SONOBUOY_VER} node_image=${NODE_IMAGE} timeout=${TIMEOUT_SECS}s"
+
+      - name: Install verified CNCF Sonobuoy and kubectl
+        env:
+          SONOBUOY_VERSION: ${{ steps.params.outputs.sonobuoy_version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          TARBALL="sonobuoy_${SONOBUOY_VERSION}_linux_amd64.tar.gz"
+          BASE_URL="https://github.com/vmware-tanzu/sonobuoy/releases/download/v${SONOBUOY_VERSION}"
+          curl -fsSL "${BASE_URL}/${TARBALL}" -o "${TARBALL}"
+          curl -fsSL "${BASE_URL}/sonobuoy_${SONOBUOY_VERSION}_checksums.txt" -o checksums.txt
+          grep " ${TARBALL}$" checksums.txt | sha256sum -c -
+          tar -xzf "${TARBALL}" sonobuoy
+          chmod 0755 sonobuoy
+          sudo mv sonobuoy /usr/local/bin/sonobuoy
+          sonobuoy version
+
+          if ! command -v kubectl >/dev/null 2>&1; then
+            KUBECTL_VER="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
+            curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/amd64/kubectl" -o kubectl
+            curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/amd64/kubectl.sha256" -o kubectl.sha256
+            echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c -
+            chmod 0755 kubectl
+            sudo mv kubectl /usr/local/bin/kubectl
+          fi
+          kubectl version --client
+
+      - name: Prepare Kiri Linux cluster kubeconfig
+        id: cluster
+        env:
+          KIRI_CONFORMANCE_KUBECONFIG: ${{ secrets.KIRI_CONFORMANCE_KUBECONFIG }}
+          NODE_IMAGE: ${{ steps.params.outputs.node_image }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          KUBECONFIG_PATH="$RUNNER_TEMP/kubeconfig.yaml"
+          if [ -n "${KIRI_CONFORMANCE_KUBECONFIG}" ]; then
+            echo "Using external Kiri Linux cluster kubeconfig from KIRI_CONFORMANCE_KUBECONFIG secret."
+            printf '%s' "${KIRI_CONFORMANCE_KUBECONFIG}" | base64 -d > "${KUBECONFIG_PATH}"
+            chmod 0600 "${KUBECONFIG_PATH}"
+            echo "cluster_source=external-secret" >> "$GITHUB_OUTPUT"
+            echo "kubeconfig=${KUBECONFIG_PATH}" >> "$GITHUB_OUTPUT"
+          else
+            echo "No external KIRI_CONFORMANCE_KUBECONFIG secret configured; starting ephemeral Kiri Linux node."
+            IMAGE_TO_RUN="${NODE_IMAGE}"
+            echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null 2>&1 || true
+            if ! docker pull "${IMAGE_TO_RUN}" >/dev/null 2>&1; then
+              echo "Could not pull ${IMAGE_TO_RUN}; falling back to rancher/k3s:v1.31.4-k3s1 base."
+              IMAGE_TO_RUN="rancher/k3s:v1.31.4-k3s1"
+              docker pull "${IMAGE_TO_RUN}"
+            fi
+            docker run -d \
+              --name kiri-conformance-node \
+              --hostname kiri-conformance-01 \
+              --privileged \
+              --cgroupns=private \
+              -p 127.0.0.1:6443:6443 \
+              -e K3S_KUBECONFIG_MODE=644 \
+              "${IMAGE_TO_RUN}" \
+              server --disable=traefik --tls-san=127.0.0.1
+
+            READY=0
+            for i in $(seq 1 90); do
+              if docker exec kiri-conformance-node test -s /etc/rancher/k3s/k3s.yaml 2>/dev/null; then
+                docker exec kiri-conformance-node cat /etc/rancher/k3s/k3s.yaml > "${KUBECONFIG_PATH}"
+                chmod 0600 "${KUBECONFIG_PATH}"
+                if kubectl --kubeconfig "${KUBECONFIG_PATH}" get nodes --no-headers 2>/dev/null | grep -q " Ready "; then
+                  READY=1
+                  break
+                fi
+              fi
+              sleep 2
+            done
+            if [ "${READY}" -ne 1 ]; then
+              echo "Ephemeral Kiri Linux node did not reach Ready state:" >&2
+              docker logs --tail 100 kiri-conformance-node >&2 || true
+              exit 1
+            fi
+            echo "cluster_source=ephemeral-container:${IMAGE_TO_RUN}" >> "$GITHUB_OUTPUT"
+            echo "kubeconfig=${KUBECONFIG_PATH}" >> "$GITHUB_OUTPUT"
+          fi
+
+          kubectl --kubeconfig "${KUBECONFIG_PATH}" get nodes -o wide
+          K8S_SERVER_VER="$(kubectl --kubeconfig "${KUBECONFIG_PATH}" version -o json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("serverVersion",{}).get("gitVersion","unknown"))')"
+          echo "k8s_version=${K8S_SERVER_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Run CNCF Sonobuoy conformance suite
+        id: sonobuoy_run
+        env:
+          KUBECONFIG: ${{ steps.cluster.outputs.kubeconfig }}
+          MODE: ${{ steps.params.outputs.mode }}
+          TIMEOUT_SECONDS: ${{ steps.params.outputs.timeout_seconds }}
+        run: |
+          mkdir -p conformance-results
+          sonobuoy run \
+            --kubeconfig "${KUBECONFIG}" \
+            --mode "${MODE}" \
+            --wait \
+            --wait-output progress \
+            --timeout "${TIMEOUT_SECONDS}"
+
+      - name: Retrieve and analyze Sonobuoy conformance results
+        id: results
+        if: always() && steps.cluster.outputs.kubeconfig != ''
+        env:
+          KUBECONFIG: ${{ steps.cluster.outputs.kubeconfig }}
+          MODE: ${{ steps.params.outputs.mode }}
+          SONOBUOY_VERSION: ${{ steps.params.outputs.sonobuoy_version }}
+          CLUSTER_SOURCE: ${{ steps.cluster.outputs.cluster_source }}
+          K8S_VERSION: ${{ steps.cluster.outputs.k8s_version }}
+        run: |
+          mkdir -p conformance-results/cncf-submission
+          RESULTS_TAR="$(sonobuoy retrieve --kubeconfig "${KUBECONFIG}" conformance-results)"
+          echo "Retrieved results archive: ${RESULTS_TAR}"
+
+          sonobuoy results "${RESULTS_TAR}" | tee conformance-results/sonobuoy-summary.txt
+          sonobuoy results "${RESULTS_TAR}" --mode=detailed > conformance-results/sonobuoy-detailed.txt || true
+          sonobuoy results "${RESULTS_TAR}" --mode=dump > conformance-results/sonobuoy-dump.yaml || true
+
+          tar -xzf "${RESULTS_TAR}" -C conformance-results/cncf-submission \
+            --wildcards \
+            'plugins/e2e/results/global/e2e.log' \
+            'plugins/e2e/results/global/junit_01.xml' 2>/dev/null || true
+
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          from datetime import datetime, timezone
+
+          summary_text = pathlib.Path("conformance-results/sonobuoy-summary.txt").read_text(encoding="utf-8")
+          status_match = re.findall(r"Status:\s*(\S+)", summary_text)
+          overall = "failed" if any(s.lower() == "failed" for s in status_match) else (status_match[-1].lower() if status_match else "unknown")
+
+          report = {
+              "mode": os.environ["MODE"],
+              "sonobuoy_version": os.environ["SONOBUOY_VERSION"],
+              "kubernetes_version": os.environ["K8S_VERSION"],
+              "cluster_source": os.environ["CLUSTER_SOURCE"],
+              "overall_status": overall,
+              "git_ref": os.environ["GITHUB_REF"],
+              "git_sha": os.environ["GITHUB_SHA"],
+              "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          pathlib.Path("conformance-results/conformance-report.json").write_text(
+              json.dumps(report, indent=2) + "\n", encoding="utf-8"
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"overall_status={overall}\n")
+          PY
+
+          (
+            cd conformance-results
+            find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS
+          )
+
+          {
+            echo "## CNCF Sonobuoy Conformance Report"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Mode | \`${MODE}\` |"
+            echo "| Kubernetes Version | \`${K8S_VERSION}\` |"
+            echo "| Sonobuoy Version | \`v${SONOBUOY_VERSION}\` |"
+            echo "| Cluster Source | \`${CLUSTER_SOURCE}\` |"
+            echo "| Ref | \`${GITHUB_REF_NAME}\` |"
+            echo ""
+            echo "### Sonobuoy Results"
+            echo '```text'
+            cat conformance-results/sonobuoy-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup Sonobuoy resources and ephemeral cluster
+        if: always() && steps.cluster.outputs.kubeconfig != ''
+        env:
+          KUBECONFIG: ${{ steps.cluster.outputs.kubeconfig }}
+          CLUSTER_SOURCE: ${{ steps.cluster.outputs.cluster_source }}
+        run: |
+          if [ "${CLUSTER_SOURCE}" = "external-secret" ]; then
+            sonobuoy delete --kubeconfig "${KUBECONFIG}" --wait || true
+          else
+            docker rm -f kiri-conformance-node >/dev/null 2>&1 || true
+          fi
+
+      - name: Upload CNCF Sonobuoy conformance report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cncf-sonobuoy-conformance-${{ steps.params.outputs.mode }}-${{ github.ref_name }}
+          retention-days: 90
+          path: conformance-results/
+
+      - name: Enforce conformance pass status
+        env:
+          OVERALL_STATUS: ${{ steps.results.outputs.overall_status }}
+        run: |
+          if [ "${OVERALL_STATUS}" != "passed" ]; then
+            echo "CNCF Sonobuoy conformance status is '${OVERALL_STATUS}' (expected 'passed')." >&2
+            exit 1
+          fi
