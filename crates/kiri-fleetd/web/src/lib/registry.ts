@@ -68,8 +68,8 @@ export function resolve(f: RegistryForm, all: Registry[]): Resolved {
   const l = f.login[f.at], login = l.on ?? (again || (f.at === "ecr" && !saved?.username)), user = l.user ?? saved?.username ?? (f.at === "ecr" ? "AWS" : ""), keep = !l.pass && !!saved?.password && saved.username === user.trim() && !moved;
   const edit: RegistryEdit = { host, kind: saved ? saved.kind : KIND[f.at] };
   if (moved) edit.mirrors = mirrors;
-  // Someone has to agree to plain HTTP. An earlier yes counts only for the addresses it was given for. Cleared along with the last address that needed it.
-  const insecure = mirrors.filter(isInsecure), allowInsecure = insecure.length > 0 && (f.allowInsecureHttp ?? (!!saved?.allow_insecure_http && insecure.every((m) => saved.mirrors.includes(m))));
+  // Someone has to explicitly confirm plain HTTP on the current form. Cleared along with the last address that needed it.
+  const insecure = mirrors.filter(isInsecure), allowInsecure = insecure.length > 0 && f.allowInsecureHttp === true;
   const allow = allowInsecure !== !!saved?.allow_insecure_http && (allowInsecure || moved);
   if (allow) edit.allow_insecure_http = allowInsecure;
   if (login) { edit.username = user.trim(); if (!keep) edit.password = l.pass; }

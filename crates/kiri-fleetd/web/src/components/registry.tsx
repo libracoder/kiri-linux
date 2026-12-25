@@ -124,7 +124,7 @@ function ImageGroup({ id, source, value, placeholder, autoFocus, regSelect, onVa
 export function RegistryFields({ f, r, onChange }: { f: RegistryForm; r: Resolved; onChange: (f: RegistryForm) => void }) {
   const up = (p: Partial<RegistryForm>): void => onChange({ ...f, ...p });
   // A yes to plain HTTP was for the addresses shown then, so changing one asks again. With no address typed, the image names the registry.
-  const move = (p: Partial<RegistryForm>): void => up({ ...p, allowInsecureHttp: undefined }), image = (v: string): void => (f.at === "oci" && /^(https?:\/*)?$/i.test(f.host.trim()) ? move : up)({ image: { ...f.image, [f.at]: v } }), login = (p: Partial<Login>): void => up({ login: { ...f.login, [f.at]: { ...f.login[f.at], ...p } } });
+  const move = (p: Partial<RegistryForm>): void => up({ ...p, allowInsecureHttp: false }), image = (v: string): void => (f.at === "oci" && /^(https?:\/*)?$/i.test(f.host.trim()) ? move : up)({ image: { ...f.image, [f.at]: v } }), login = (p: Partial<Login>): void => up({ login: { ...f.login, [f.at]: { ...f.login[f.at], ...p } } });
   const ecr = (v: string, other: () => void): void => { const e = readEcr(v); if (e) up({ account: e.account, region: e.region, otherRegion: e.otherRegion, image: { ...f.image, ecr: e.repo || f.image.ecr } }); else other(); };
   // Only a fresh form puts the cursor in the image. Changing the registry leaves it where it is.
   const first = useRef(true);
