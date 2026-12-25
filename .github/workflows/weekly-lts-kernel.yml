@@ -37,43 +37,71 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    name: Plan LTS build matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Build target architecture matrix
+        id: set-matrix
+        env:
+          INPUT_ARCH: ${{ github.event.inputs.arch || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          arch = os.environ.get("INPUT_ARCH") or "all"
+          entries = [
+              {
+                  "arch": "x86_64",
+                  "alpine_arch": "x86_64",
+                  "os": "ubuntu-24.04",
+                  "rust_target": "x86_64-unknown-linux-musl",
+                  "qemu_bin": "qemu-system-x86_64",
+                  "qemu_pkg": "qemu-system-x86",
+                  "fw_pkg": "ovmf",
+                  "qemu_machine": "q35",
+                  "console_dev": "ttyS0",
+              },
+              {
+                  "arch": "arm64",
+                  "alpine_arch": "aarch64",
+                  "os": "ubuntu-24.04-arm",
+                  "rust_target": "aarch64-unknown-linux-musl",
+                  "qemu_bin": "qemu-system-aarch64",
+                  "qemu_pkg": "qemu-system-arm",
+                  "fw_pkg": "qemu-efi-aarch64",
+                  "qemu_machine": "virt",
+                  "console_dev": "ttyAMA0",
+              },
+          ]
+          if arch != "all":
+              entries = [e for e in entries if e["arch"] == arch]
+          payload = json.dumps({"include": entries}, separators=(",", ":"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={payload}\n")
+          print(f"Selected architectures: {[e['arch'] for e in entries]}")
+          PY
+
   build-ab-image:
     name: Build LTS A/B (${{ matrix.arch }})
-    if: >-
-      github.event.inputs.arch == '' ||
-      github.event.inputs.arch == 'all' ||
-      github.event.inputs.arch == matrix.arch
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            alpine_arch: x86_64
-            os: ubuntu-latest
-            rust_target: x86_64-unknown-linux-musl
-            qemu_bin: qemu-system-x86_64
-            qemu_pkg: qemu-system-x86
-            fw_pkg: ovmf
-            qemu_machine: q35
-            console_dev: ttyS0
-          - arch: arm64
-            alpine_arch: aarch64
-            os: ubuntu-24.04-arm
-            rust_target: aarch64-unknown-linux-musl
-            qemu_bin: qemu-system-aarch64
-            qemu_pkg: qemu-system-arm
-            fw_pkg: qemu-efi-aarch64
-            qemu_machine: virt
-            console_dev: ttyAMA0
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: weekly-lts-${{ matrix.arch }}
 
@@ -244,8 +272,7 @@ jobs:
           fi
           set +e
           timeout 45s "${QEMU_BIN}" \
-            -M "${QEMU_MACHINE}" \
-            -accel "${ACCEL}" \
+            -machine "${QEMU_MACHINE},accel=${ACCEL}" \
             -cpu max \
             -m 512M \
             -smp 2 \
@@ -369,7 +396,7 @@ jobs:
             ${{ steps.package.outputs.sums_path }}
 
       - name: Upload signed LTS A/B image artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: weekly-lts-ab-${{ matrix.arch }}${{ github.event.inputs.gpu_drivers == 'true' && '-gpu' || '' }}
           retention-days: 30

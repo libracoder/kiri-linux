@@ -7,9 +7,11 @@ name: CNCF Sonobuoy Conformance
 #     ephemeral Linux Kiri Linux Kubernetes node directly on the runner for self-contained CI testing.
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_run:
+    workflows:
+      - "Node image"
+    types:
+      - completed
   workflow_dispatch:
     inputs:
       mode:
@@ -48,10 +50,13 @@ concurrency:
 jobs:
   sonobuoy-conformance:
     name: CNCF Sonobuoy Conformance
-    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve conformance parameters
         id: params
@@ -129,10 +134,9 @@ jobs:
             echo "No external KIRI_CONFORMANCE_KUBECONFIG secret configured; starting ephemeral Kiri Linux node."
             IMAGE_TO_RUN="${NODE_IMAGE}"
             echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null 2>&1 || true
-            if ! docker pull "${IMAGE_TO_RUN}" >/dev/null 2>&1; then
-              echo "Could not pull ${IMAGE_TO_RUN}; falling back to rancher/k3s:v1.31.4-k3s1 base."
-              IMAGE_TO_RUN="rancher/k3s:v1.31.4-k3s1"
-              docker pull "${IMAGE_TO_RUN}"
+            if ! docker pull "${IMAGE_TO_RUN}"; then
+              echo "Failed to pull Kiri Linux node image '${IMAGE_TO_RUN}'. Refusing to fall back to stock k3s." >&2
+              exit 1
             fi
             docker run -d \
               --name kiri-conformance-node \
@@ -145,7 +149,7 @@ jobs:
               server --disable=traefik --tls-san=127.0.0.1
 
             READY=0
-            for i in $(seq 1 90); do
+            for _ in $(seq 1 90); do
               if docker exec kiri-conformance-node test -s /etc/rancher/k3s/k3s.yaml 2>/dev/null; then
                 docker exec kiri-conformance-node cat /etc/rancher/k3s/k3s.yaml > "${KUBECONFIG_PATH}"
                 chmod 0600 "${KUBECONFIG_PATH}"
@@ -237,7 +241,8 @@ jobs:
 
           (
             cd conformance-results
-            find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS
+            find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > ../SHA256SUMS.tmp
+            mv ../SHA256SUMS.tmp SHA256SUMS
           )
 
           {
@@ -271,7 +276,7 @@ jobs:
 
       - name: Upload CNCF Sonobuoy conformance report artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cncf-sonobuoy-conformance-${{ steps.params.outputs.mode }}-${{ github.ref_name }}
           retention-days: 90
