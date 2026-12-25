@@ -858,6 +858,7 @@ mod tests {
             mirrors: vec!["https://mirror.gcr.io".into()],
             username: Some("puller".into()),
             password: Some("secret".into()),
+            allow_insecure_http: false,
             ecr_region: None,
         }];
         let mut desired = BTreeMap::new();

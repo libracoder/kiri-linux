@@ -2,7 +2,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use flate2::read::GzDecoder;
-use kiri_node_config::RegistryConfig;
+use kiri_node_config::{RegistryConfig, normalize_registry_host, registry_url_allowed};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -40,22 +40,6 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-/// Normalizes an OCI registry host for lookup.
-/// Maps Docker Hub aliases (`docker.io`, `index.docker.io`, `registry-1.docker.io`)
-/// to `registry-1.docker.io`.
-pub fn normalize_registry_host(host: &str) -> String {
-    let trimmed = host
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .to_ascii_lowercase();
-    match trimmed.as_str() {
-        "docker.io" | "index.docker.io" | "registry-1.docker.io" => "registry-1.docker.io".to_string(),
-        _ => trimmed,
-    }
-}
-
 fn extract_url_host(url: &str) -> String {
     let without_scheme = url
         .trim()
@@ -72,6 +56,7 @@ fn extract_url_host(url: &str) -> String {
 pub struct RegistryAuth {
     pub username: String,
     pub password: String,
+    allow_insecure_http: bool,
 }
 
 impl RegistryAuth {
@@ -80,6 +65,7 @@ impl RegistryAuth {
         Self {
             username: username.into(),
             password: password.into(),
+            allow_insecure_http: false,
         }
     }
 
@@ -103,6 +89,7 @@ fn auth_from_config(cfg: &RegistryConfig) -> Option<RegistryAuth> {
     Some(RegistryAuth {
         username,
         password: password.to_string(),
+        allow_insecure_http: cfg.allow_insecure_http,
     })
 }
 
@@ -169,15 +156,18 @@ impl RegistryPolicy {
         let mut seen_urls = BTreeSet::new();
 
         for entry in exact.iter().chain(wildcards.iter()) {
-            let entry_is_mirror = entry.kind.trim().eq_ignore_ascii_case("mirror");
+            let entry_is_mirror = entry.host.trim() == "*" || entry.kind.trim().eq_ignore_ascii_case("mirror");
             let entry_mirror_auth = if entry_is_mirror { auth_from_config(entry) } else { None };
             for raw_mirror in &entry.mirrors {
                 let base_url = raw_mirror.trim().trim_end_matches('/').to_string();
-                if base_url.is_empty() || !seen_urls.insert(base_url.clone()) {
+                if !registry_url_allowed(&base_url, entry.allow_insecure_http) || !seen_urls.insert(base_url.clone()) {
                     continue;
                 }
                 let mirror_host = extract_url_host(&base_url);
-                let mirror_auth = entry_mirror_auth.clone().or_else(|| lookup_host_auth(&mirror_host));
+                let mirror_auth = entry_mirror_auth
+                    .clone()
+                    .or_else(|| lookup_host_auth(&mirror_host))
+                    .filter(|auth| registry_url_allowed(&base_url, auth.allow_insecure_http));
                 mirrors.push(base_url.clone());
                 endpoints.push(RegistryEndpoint {
                     base_url,
@@ -190,13 +180,7 @@ impl RegistryPolicy {
         let upstream_auth = exact
             .iter()
             .filter(|r| !r.kind.trim().eq_ignore_ascii_case("mirror") || r.mirrors.is_empty())
-            .find_map(|r| auth_from_config(r))
-            .or_else(|| {
-                wildcards
-                    .iter()
-                    .filter(|r| !r.kind.trim().eq_ignore_ascii_case("mirror") || r.mirrors.is_empty())
-                    .find_map(|r| auth_from_config(r))
-            });
+            .find_map(|r| auth_from_config(r));
 
         let upstream_base = format!("https://{target}");
         if seen_urls.insert(upstream_base.clone()) {
@@ -471,6 +455,53 @@ fn parse_auth_challenge(header: &str) -> Option<AuthChallenge> {
     }
 }
 
+/// Compare parsed DNS labels. Never infer trust from a shared public suffix or the
+/// challenge's self-reported service name.
+fn trusted_realm_host(endpoint: &str, realm: &str) -> bool {
+    let within =
+        |host: &str, zone: &str| host == zone || host.strip_suffix(zone).is_some_and(|prefix| prefix.ends_with('.'));
+    if endpoint == realm {
+        return true;
+    }
+    if endpoint == "localhost" || endpoint.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    if within(realm, endpoint) {
+        return true;
+    }
+    match endpoint {
+        "registry-1.docker.io" => within(realm, "docker.io") || within(realm, "docker.com"),
+        "ghcr.io" => within(realm, "github.com"),
+        host if host.contains(".dkr.ecr.") && host.ends_with(".amazonaws.com") => within(realm, "amazonaws.com"),
+        // Conventional private registry and auth siblings, including multi-label parent domains.
+        host => host
+            .strip_prefix("registry.")
+            .is_some_and(|zone| zone.contains('.') && (realm == zone || realm.strip_prefix("auth.") == Some(zone))),
+    }
+}
+
+fn validate_token_realm(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    realm: &str,
+    auth: Option<&RegistryAuth>,
+) -> Result<(), String> {
+    if !registry_url_allowed(realm, auth.is_some_and(|a| a.allow_insecure_http)) {
+        return Err("registry supplied an invalid or insecure token realm".into());
+    }
+    let parsed = |url: &str| {
+        agent
+            .get(url)
+            .request_url()
+            .map_err(|_| "invalid registry URL".to_string())
+    };
+    let realm = parsed(realm)?;
+    if auth.is_some() && !trusted_realm_host(parsed(endpoint)?.host(), realm.host()) {
+        return Err("registry requested credentials for an untrusted token realm".into());
+    }
+    Ok(())
+}
+
 fn fetch_bearer_token(
     agent: &ureq::Agent,
     realm: &str,
@@ -504,6 +535,11 @@ fn registry_get(
     auth: Option<&RegistryAuth>,
     auth_header: &mut Option<String>,
 ) -> Result<ureq::Response, String> {
+    if (auth.is_some() || auth_header.is_some())
+        && !registry_url_allowed(url, auth.is_some_and(|a| a.allow_insecure_http))
+    {
+        return Err("refusing registry authentication over insecure HTTP".into());
+    }
     let mut req = agent.get(url);
     if let Some(a) = accept {
         req = req.set("Accept", a);
@@ -517,6 +553,7 @@ fn registry_get(
             let www = resp.header("www-authenticate").unwrap_or("").to_string();
             let new_header = match parse_auth_challenge(&www) {
                 Some(AuthChallenge::Bearer { realm, service, scope }) => {
+                    validate_token_realm(agent, url, &realm, auth)?;
                     let new_tok = fetch_bearer_token(agent, &realm, service.as_deref(), scope.as_deref(), auth)?;
                     format!("Bearer {new_tok}")
                 }
@@ -888,6 +925,7 @@ mod tests {
                 mirrors: vec!["https://mirror.gcr.io/".into()],
                 username: Some("hubuser".into()),
                 password: Some(hub_cred.clone()),
+                allow_insecure_http: false,
                 ecr_region: None,
             },
             RegistryConfig {
@@ -896,6 +934,7 @@ mod tests {
                 mirrors: vec![],
                 username: None,
                 password: Some(ecr_cred.clone()),
+                allow_insecure_http: false,
                 ecr_region: Some("eu-central-1".into()),
             },
             RegistryConfig {
@@ -904,6 +943,7 @@ mod tests {
                 mirrors: vec!["https://cache.internal:5000".into()],
                 username: Some("cacheuser".into()),
                 password: Some(cache_cred.clone()),
+                allow_insecure_http: false,
                 ecr_region: None,
             },
         ];
@@ -932,6 +972,46 @@ mod tests {
         // AWS ECR defaults username to "AWS" when omitted.
         let ecr = RegistryPolicy::resolve("123456789012.dkr.ecr.eu-central-1.amazonaws.com", &configs);
         assert_eq!(ecr.auth, Some(RegistryAuth::new("AWS", &ecr_cred)));
+    }
+
+    #[test]
+    fn wildcard_credentials_are_scoped_to_explicit_secure_mirrors() {
+        let mut cfg = RegistryConfig {
+            host: "*".into(),
+            password: Some(format!("test-cred-{}", std::process::id())),
+            ..Default::default()
+        };
+        for host in ["ghcr.io", "evil.example.com"] {
+            let policy = RegistryPolicy::resolve(host, std::slice::from_ref(&cfg));
+            assert!(policy.auth.is_none() && policy.endpoints[0].auth.is_none());
+        }
+        cfg.mirrors = vec!["https://cache.example".into(), "http://insecure.example".into()];
+        let resolve = |cfg: &RegistryConfig| RegistryPolicy::resolve("ghcr.io", std::slice::from_ref(cfg));
+        let secure = resolve(&cfg);
+        assert_eq!(secure.mirrors, ["https://cache.example"]);
+        assert!(secure.endpoints[0].auth.is_some() && secure.endpoints[1].auth.is_none());
+        cfg.allow_insecure_http = true;
+        let opted_in = resolve(&cfg);
+        assert!(opted_in.endpoints[1].auth.is_some() && opted_in.endpoints[2].auth.is_none());
+    }
+
+    #[test]
+    fn credentials_require_trusted_https_token_realms() {
+        let agent = ureq::Agent::new();
+        let auth = RegistryAuth::new("user", format!("test-cred-{}", std::process::id()));
+        let check = |host: &str, realm: &str| {
+            validate_token_realm(&agent, &format!("https://{host}/v2/"), realm, Some(&auth)).is_ok()
+        };
+        assert!(check("registry-1.docker.io", "https://auth.docker.io/token"));
+        assert!(check("ghcr.io", "https://auth.github.com/token"));
+        assert!(check("registry.example.org", "https://auth.example.org/token"));
+        assert!(!check("ghcr.io", "https://evil.example.com/token"));
+        assert!(!check("ghcr.io", "https://github.com.evil.org/token"));
+        assert!(!check("ghcr.io", "https://ghcr.io@evil.org/token"));
+        assert!(!check("ghcr.io", "http://ghcr.io/token"));
+        let mut cached = Some(auth.basic_header());
+        let err = registry_get(&agent, "http://cache.example/v2/", None, Some(&auth), &mut cached).unwrap_err();
+        assert!(err.contains("insecure HTTP"));
     }
 
     #[test]
@@ -1097,6 +1177,36 @@ mod tests {
         let hits = mirror_hits.lock().unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].starts_with("GET /v2/library/busybox/manifests/latest "), "{}", hits[0]);
+    }
+
+    #[test]
+    fn untrusted_challenge_never_contacts_the_token_server() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let registry = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = registry.local_addr().unwrap();
+        let token_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = token_server.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = registry.accept().unwrap();
+            let mut buf = [0; 4096];
+            assert!(stream.read(&mut buf).unwrap() > 0);
+            write!(stream, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://localhost:{port}/token\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(3))
+            .build();
+        let auth = RegistryAuth::new("user", format!("test-cred-{}", std::process::id()));
+        let url = format!("http://{addr}/v2/");
+        let err = registry_get(&agent, &url, None, Some(&auth), &mut None).unwrap_err();
+        handle.join().unwrap();
+        assert!(err.contains("untrusted token realm"));
+        token_server.set_nonblocking(true).unwrap();
+        assert_eq!(
+            token_server.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

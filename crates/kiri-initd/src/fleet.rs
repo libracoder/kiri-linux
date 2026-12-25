@@ -1127,8 +1127,8 @@ pub fn spawn_agent(
                         continue;
                     }
 
-                    // The controller reads results only from approved nodes, so until then nothing
-                    // counts as delivered.
+                    // Only an approved, successful sync acknowledges these results. On a
+                    // persistence failure the controller returns 500 and unsent() retries them.
                     if resp.approved {
                         let (ready, fresh) = {
                             let mut queue = lock(&commands);
@@ -3302,6 +3302,23 @@ mesh_port = 51821
         assert!(clone.full_clone && !clone.is_template && clone.uefi == Some(true));
         let state = VmLiveState { vm_id: "vm_a".into(), running: true };
         assert_eq!(serde_json::to_value(state).unwrap(), json!({ "vm_id": "vm_a", "running": true }));
+    }
+
+    #[test]
+    fn unacknowledged_completion_survives_a_failed_sync_and_restart() {
+        let dir = TempDir::new("sync-retry");
+        let (mut queue, _) = new_queue(&dir, "boot-1");
+        queue.accept(vec![command("cmd_retry", CommandKind::Machine, "cordon")], 10);
+        queue.acknowledge(&queue.unsent(), 11);
+        queue.finish("cmd_retry", Ok(CommandOutcome::new("cordoned")));
+        let sent = queue.unsent();
+        assert_eq!(sent[0].status, CommandStatus::Completed);
+        // A failed sync never reaches acknowledge().
+        drop(queue);
+        let (mut queue, _) = new_queue(&dir, "boot-1");
+        assert_eq!(queue.unsent(), sent);
+        queue.acknowledge(&sent, 12);
+        assert!(queue.unsent().is_empty());
     }
 
     #[test]

@@ -949,6 +949,14 @@ impl FleetStore {
     }
 
     pub(crate) fn persist_locked(&self, data: &FleetStateData) -> Result<(), FleetStoreError> {
+        self.persist_locked_with(data, |_| Ok(()))
+    }
+
+    fn persist_locked_with(
+        &self,
+        data: &FleetStateData,
+        related: impl FnOnce(Option<&rusqlite::Connection>) -> Result<(), String>,
+    ) -> Result<(), FleetStoreError> {
         let snapshot_json = serde_json::to_string(data)?;
         let machines: Vec<MachineIndexRow> = data
             .machines
@@ -997,7 +1005,7 @@ impl FleetStore {
 
         let new_rev = self
             .db
-            .save_state(&StateWriteBatch {
+            .save_state_with(&StateWriteBatch {
                 fleet_name: &data.fleet_name,
                 next_mesh_host: data.next_mesh_host,
                 snapshot_json: &snapshot_json,
@@ -1005,9 +1013,42 @@ impl FleetStore {
                 clusters: &clusters,
                 tokens: &tokens,
                 users: &users,
-            })
+            }, related)
             .map_err(FleetStoreError::Db)?;
         self.local_rev.store(new_rev, Ordering::Release);
+        Ok(())
+    }
+
+    /// Keep the previous in-memory snapshot live until the transaction commits. A failed
+    /// write must leave the next check-in free to retry the same change.
+    pub(crate) fn commit_staged(
+        &self,
+        current: &mut FleetStateData,
+        mut next: FleetStateData,
+        events: &[AuditEvent],
+        related: impl FnOnce(Option<&rusqlite::Connection>) -> Result<(), String>,
+    ) -> Result<(), (u16, String)> {
+        next.audit.extend_from_slice(events);
+        next.audit.drain(..next.audit.len().saturating_sub(MAX_AUDIT_IN_MEMORY));
+        self.persist_locked_with(&next, |conn| {
+            related(conn)?;
+            if let Some(conn) = conn {
+                for event in events {
+                    FleetDb::insert_audit_sqlite(conn, event)?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        *current = next;
+        for event in events {
+            if self.db.is_postgres() {
+                let _ = self.db.append_audit(event);
+            }
+            if let Ok(line) = serde_json::to_string(event) {
+                let _ = append_fsync_line(&self.audit_path, &line);
+            }
+        }
         Ok(())
     }
 
@@ -2277,7 +2318,7 @@ impl FleetStore {
         id: &str,
         config_toml: &str,
     ) -> Result<(String, u64, ConfigDiff), (u16, String)> {
-        let desired = NodeConfig::parse_toml(config_toml)
+        let mut desired = NodeConfig::parse_toml(config_toml)
             .map_err(|e| (400, format!("invalid node config TOML: {e}")))?;
         let data = self.lock_state();
         let Some(stored) = data.machines.get(id) else {
@@ -2287,6 +2328,9 @@ impl FleetStore {
             return Err((409, "cannot diff config for a revoked machine".into()));
         }
         let baseline = stored.current_config();
+        desired
+            .restore_redacted_secrets(&baseline)
+            .map_err(|e| (400, e.to_string()))?;
         let diff = baseline.diff(&desired);
         Ok((stored.machine.hostname.clone(), stored.machine.desired_fleet_rev, diff))
     }
@@ -2299,18 +2343,20 @@ impl FleetStore {
     ) -> Result<KiriMachine, (u16, String)> {
         let parsed = NodeConfig::parse_toml(config_toml)
             .map_err(|e| (400, format!("invalid node config TOML: {e}")))?;
-        self.push_node_config(id, parsed, actor)
+        self.push_node_config(id, parsed, actor, |_, _| Ok(()))
     }
 
     /// Queues a validated config; the node gets it on its next sync (`desired_config_rev` goes up).
     pub(crate) fn push_node_config(
         &self,
         id: &str,
-        parsed: NodeConfig,
+        mut parsed: NodeConfig,
         actor: &str,
+        save_revision: impl FnOnce(Option<&rusqlite::Connection>, u64) -> Result<(), String>,
     ) -> Result<KiriMachine, (u16, String)> {
         let now = now_epoch_secs();
-        let mut data = self.lock_state();
+        let mut current = self.lock_state();
+        let mut data = current.clone();
         let (machine, hostname, rev) = {
             let Some(stored) = data.machines.get_mut(id) else {
                 return Err((404, format!("machine '{id}' not found")));
@@ -2318,6 +2364,10 @@ impl FleetStore {
             if stored.machine.state == MachineState::Revoked {
                 return Err((409, "cannot push config to a revoked machine".into()));
             }
+            parsed
+                .restore_redacted_secrets(&stored.current_config())
+                .map_err(|e| (400, e.to_string()))?;
+            parsed.validate().map_err(|e| (400, e.to_string()))?;
             stored.machine.desired_fleet_rev =
                 stored.machine.desired_fleet_rev.max(stored.machine.applied_fleet_rev) + 1;
             let rev = stored.machine.desired_fleet_rev;
@@ -2332,15 +2382,14 @@ impl FleetStore {
             );
             (stored.machine.clone(), stored.machine.hostname.clone(), rev)
         };
-        self.append_audit_locked(
-            &mut data,
-            actor,
-            "PUSH_CONFIG",
-            id,
-            format!("Queued desired config rev {rev} for {hostname}"),
-        );
-        self.persist_locked(&data)
-            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        let event = AuditEvent {
+            epoch_secs: now,
+            actor: actor.into(),
+            action: "PUSH_CONFIG".into(),
+            target: id.into(),
+            detail: format!("Queued desired config rev {rev} for {hostname}"),
+        };
+        self.commit_staged(&mut current, data, &[event], |conn| save_revision(conn, rev))?;
         Ok(machine)
     }
 
@@ -5304,6 +5353,29 @@ dhcp = true
             rep_b.store.list_tokens().iter().any(|t| t.id == tok.summary.id),
             "replica B must see token created on replica A via rev sync"
         );
+
+        // The revision API is SQLite-only. Reject it before publishing desired state.
+        let machine = "km-pg-revision";
+        rep_a
+            .store
+            .join_machine(
+                sample_join(machine, "pg-node", "pubPG", &tok.token, "192.168.77.10:51820"),
+                None,
+            )
+            .unwrap();
+        let rev = rep_a.store.db().current_rev().unwrap();
+        let request = crate::console_api::PutMachineConfigRequest {
+            config_yaml: "schema: kiri.node/v1\nnode:\n  hostname: updated\n  image: example\n".into(),
+        };
+        let (status, reason) = rep_a
+            .store
+            .put_machine_declarative_config(machine, request, "admin")
+            .unwrap_err();
+        assert_eq!(status, 501);
+        assert!(reason.contains("PostgreSQL"));
+        assert_eq!(rep_a.store.get_machine_declarative_config(machine).unwrap_err().0, 501);
+        assert_eq!(rep_a.store.db().current_rev().unwrap(), rev);
+        assert_eq!(rep_a.store.get_machine(machine).unwrap().desired_fleet_rev, 0);
 
         // Write on Replica B -> immediately visible on Replica A without restart.
         let user = rep_b

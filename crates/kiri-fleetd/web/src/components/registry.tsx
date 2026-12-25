@@ -50,21 +50,21 @@ const fmtStars = (n?: number): string => (!n ? "" : n >= 1000 ? `${(n / 1000).to
 function ImageGroup({ id, source, value, placeholder, autoFocus, regSelect, onValue }: {
   id: string; source: Source; value: string; placeholder: string; autoFocus?: boolean; regSelect: ReactNode; onValue: (v: string) => void;
 }) {
-  const [open, setOpen] = useState(false), [at, setAt] = useState(0), [remote, setRemote] = useState<ImgHit[]>([]), [loading, setLoading] = useState(false);
+  const [open, setOpen] = useState(false), [at, setAt] = useState(0), [found, setFound] = useState<{ term: string; hits: ImgHit[]; failed: boolean } | null>(null);
   const wrap = useRef<HTMLDivElement>(null);
   const q = value.trim(), term = q.split(":")[0] ?? "";
+  // Live results are for Docker Hub only. `found` keeps the last answer up while the next one is on its way.
+  const live = source === "hub" && term.length >= 2 && !S().demo, done = live && found?.term === term ? found : null, loading = live && !done;
   useEffect(() => {
-    if (!open || source !== "hub" || term.length < 2 || S().demo) { setRemote([]); setLoading(false); return; }
+    if (!open || !live) { setFound(null); return; }
     let dead = false;
-    setLoading(true);
     const t = window.setTimeout(() => {
-      void api<{ results: { name: string; description: string; official: boolean; stars: number }[] }>("GET", `/api/v1/registries/search?q=${encodeURIComponent(term)}`)
-        .then((r) => { if (!dead) setRemote((r.results ?? []).map((x) => ({ name: x.name, desc: x.description, official: x.official, stars: x.stars }))); })
-        .catch(() => { if (!dead) setRemote([]); })
-        .finally(() => { if (!dead) setLoading(false); });
+      void api<{ error?: string; results: { name: string; description: string; official: boolean; stars: number }[] }>("GET", `/api/v1/registries/search?q=${encodeURIComponent(term)}`)
+        .then((r) => { if (!dead) setFound({ term, failed: !!r.error, hits: r.error ? [] : (r.results ?? []).map((x) => ({ name: x.name, desc: x.description, official: x.official, stars: x.stars })) }); })
+        .catch(() => { if (!dead) setFound({ term, failed: true, hits: [] }); });
     }, 200);
     return () => { dead = true; clearTimeout(t); };
-  }, [open, source, term]);
+  }, [open, live, term]);
   useEffect(() => {
     if (!open) return;
     const away = (e: Event): void => { if (!wrap.current?.contains(e.target as Node)) setOpen(false); };
@@ -72,10 +72,13 @@ function ImageGroup({ id, source, value, placeholder, autoFocus, regSelect, onVa
     return () => document.removeEventListener("pointerdown", away, true);
   }, [open]);
   const items = useMemo(() => {
-    if (source === "hub" && term.length >= 2 && remote.length) return remote;
+    if (live && found?.hits.length) return found.hits;
     const base = CATALOG[source], low = term.toLowerCase();
     return low ? base.filter((x) => x.name.toLowerCase().includes(low) || x.desc.toLowerCase().includes(low)) : base;
-  }, [source, term, remote]);
+  }, [source, term, live, found]);
+  const title = loading ? `Searching Docker Hub for "${term}"...`
+    : done ? (done.failed ? "Suggested images (live search unavailable)" : done.hits.length ? `Docker Hub results for "${term}"` : "Suggested images")
+    : { hub: "Popular on Docker Hub", ghcr: "Popular on GHCR", ecr: "Popular on AWS ECR", oci: "" }[source];
   const showPop = open && (items.length > 0 || loading);
   const pick = (hit: ImgHit): void => { onValue(hit.name); setOpen(false); };
   const onKey = (e: KeyboardEvent<HTMLInputElement>): void => {
@@ -98,7 +101,7 @@ function ImageGroup({ id, source, value, placeholder, autoFocus, regSelect, onVa
       {showPop && (
         <div className="img-pop" role="listbox" aria-label="Image suggestions">
           <div className="img-hd">
-            <span>{source === "hub" && term.length >= 2 && !S().demo ? (loading ? `Searching Docker Hub for "${term}"...` : `Docker Hub results for "${term}"`) : source === "hub" ? "Popular on Docker Hub" : source === "ghcr" ? "Popular on GHCR" : "Popular on AWS ECR"}</span>
+            <span>{title}</span>
             {loading && <Icon n="refresh" className="spin" />}
           </div>
           {items.map((x, i) => (

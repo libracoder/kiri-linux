@@ -29,7 +29,12 @@ const KIND: Record<Source, string> = { hub: "dockerhub", ghcr: "ghcr", ecr: "ecr
 const REGION = /^[a-z]{2}(-[a-z]+)+-\d$/, HOST = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/, URL_ = /^https?:\/\/[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?(\/[\w./-]*)?$/i;
 const IMAGE = /^[a-z0-9][a-z0-9._/-]*(:\w[\w.-]{0,127})?(@sha256:[0-9a-f]{64})?$/;
 const bare = (u: string): string => u.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
-const cleanUrl = (u: string): string => u.trim().replace(/\/+$/, "");
+const cleanUrl = (u: string): string => u.trim().replace(/\/+$/, "").replace(/^https?(?=:)/i, (s) => s.toLowerCase());
+/** An http:// address on another machine. The node only uses one when its registry entry allows it. */
+export function isInsecure(u: string): boolean {
+  if (!/^http:\/\//i.test(u.trim())) return false;
+  try { return !["localhost", "127.0.0.1", "[::1]"].includes(new URL(u.trim()).hostname); } catch { return true; }
+}
 /** The registry named at the front of an image, when there is one. */
 const namedHost = (image: string): string => { const i = image.indexOf("/"), first = i < 0 ? "" : image.slice(0, i); return /[.:]/.test(first) || first === "localhost" ? first : ""; };
 export const regionOk = (r: string): boolean => REGION.test(r.trim());
@@ -49,19 +54,22 @@ export function resolve(f: RegistryForm, all: Registry[]): Resolved {
   const saved = all.find((r) => r.host && sameRegistry(r.host, host));
   const plain = f.at === "oci" && (scheme === "http" || (!scheme && !!saved?.mirrors.includes(`http://${ownHost}`))), self = plain ? `http://${ownHost}` : "";
 
-  // Mirrors: what was picked here, else what the node already uses. A registry without a certificate is reached through its own http address.
+  // Mirrors: what was picked here, else what the node already uses. A registry without a certificate is reached through its own http address. Giving https:// instead drops that one.
   const kept = (saved?.mirrors ?? []).filter((m) => f.at !== "oci" || bare(m) !== host), known = MIRRORS.some(([u]) => u === kept[0]);
   const mirror = f.at !== "hub" ? "" : f.mirror ?? (kept[0] ? (known ? kept[0] : "custom") : ""), mirrorUrl = (f.at === "oci" ? f.ociMirror : f.mirrorUrl) ?? (f.at === "oci" || !known ? kept[0] ?? "" : "");
   const picked = f.at === "hub" ? (f.mirror === undefined && f.mirrorUrl === undefined ? undefined : mirror === "custom" ? cleanUrl(mirrorUrl) : mirror) : f.at === "oci" && f.ociMirror !== undefined ? cleanUrl(f.ociMirror) : undefined;
-  const through = picked === undefined ? kept : picked ? [picked] : [], mirrors = self ? [...through, self] : picked === undefined ? saved?.mirrors ?? [] : through;
+  const through = picked === undefined ? kept : picked ? [picked] : [], mirrors = self ? [...through, self] : picked === undefined ? (saved?.mirrors ?? []).filter((m) => m !== `http://${ownHost}`) : through;
 
   const l = f.login[f.at], login = l.on ?? (f.at === "ecr" && !saved?.username), user = l.user ?? saved?.username ?? (f.at === "ecr" ? "AWS" : ""), keep = !l.pass && !!saved?.password && saved.username === user.trim();
   const edit: RegistryEdit = { host, kind: KIND[f.at] }, moved = JSON.stringify(mirrors) !== JSON.stringify(saved?.mirrors ?? []);
   if (moved) edit.mirrors = mirrors;
+  // Set whenever it is needed, also for an address saved before this setting existed. Only cleared along with the address that needed it.
+  const insecure = mirrors.some(isInsecure), allow = insecure !== !!saved?.allow_insecure_http && (insecure || moved);
+  if (allow) edit.allow_insecure_http = insecure;
   if (login) { edit.username = user.trim(); if (!keep) edit.password = l.pass; }
   if (f.at === "ecr") edit.ecr_region = region;
 
-  const as = login ? user.trim() : saved?.username, notes = [f.at === "ecr" && region, through.length > 0 && `via ${through.map(bare).join(", ")}`, plain && "over plain HTTP", as && `signed in as ${as}`].filter(Boolean).join(", ");
+  const as = login ? user.trim() : saved?.username, notes = [f.at === "ecr" && region, through.length > 0 && `via ${through.map(bare).join(", ")}`, (plain || insecure) && "over plain HTTP", as && `signed in as ${as}`].filter(Boolean).join(", ");
   const name = { hub: "Docker Hub", ghcr: "GHCR", ecr: "AWS ECR", oci: host || "Custom registry" }[f.at], where = named.toLowerCase() === "ghcr.io" ? "GHCR" : readEcr(typed) ? "AWS ECR" : "Custom registry";
   const error = f.at === "ecr" && !/^\d{12}$/.test(f.account) ? "Give the 12-digit AWS account ID."
     : f.at === "ecr" && !regionOk(region) ? "Give an AWS region, such as eu-central-1."
@@ -76,5 +84,5 @@ export function resolve(f: RegistryForm, all: Registry[]): Resolved {
     : picked && !URL_.test(picked) ? "Start the mirror's URL with https:// or http://, such as https://mirror.example.com."
     : login && !user.trim() ? "Give a username to sign in with, or turn the login off."
     : login && !l.pass && !keep ? "Give a password or token to sign in with, or turn the login off." : "";
-  return { host, image, label: notes ? `${name} (${notes})` : name, error, edit: moved || login ? edit : undefined, saved, mirror, mirrorUrl, user, login };
+  return { host, image, label: notes ? `${name} (${notes})` : name, error, edit: moved || login || allow ? edit : undefined, saved, mirror, mirrorUrl, user, login };
 }

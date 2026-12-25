@@ -14,7 +14,7 @@
 //! A command nobody confirms expires, so an old power-off cannot run weeks later.
 
 use crate::state::{FleetStateData, FleetStore, now_epoch_secs, random_hex};
-use kiri_node_proto::fleet::{MachineSyncResponse, MachineState};
+use kiri_node_proto::fleet::{AuditEvent, MachineState, MachineSyncResponse};
 use kiri_node_proto::{ClientRole, Request, Response, Slot, read_frame, tls, write_frame};
 use ring::rand::SystemRandom;
 use rusqlite::params;
@@ -394,147 +394,161 @@ impl FleetStore {
 
     /// Closes commands that expired. Called wherever command state is read.
     pub(crate) fn settle_commands(&self) -> Result<(), (u16, String)> {
-        let mut data = self.lock_state();
+        let mut current = self.lock_state();
+        if !current.commands.iter().any(|c| c.status.is_open()) {
+            return Ok(());
+        }
+        let mut data = current.clone();
         let settled = expire_locked(&mut data, now_epoch_secs());
         if settled.is_empty() {
             return Ok(());
         }
-        self.finish_settled(data, settled)
+        self.finish_settled(&mut current, data, settled)
     }
 
-    /// Records settled commands: audit, state, then the VM and cordon rows they change.
     fn finish_settled(
         &self,
-        mut data: std::sync::MutexGuard<'_, FleetStateData>,
+        current: &mut FleetStateData,
+        next: FleetStateData,
         settled: Vec<Settled>,
     ) -> Result<(), (u16, String)> {
+        let mut events = Vec::new();
         for s in settled.iter().filter(|s| !s.command.status.is_open()) {
             let c = &s.command;
-            let target = c.vm_id().unwrap_or(&c.machine_id).to_string();
             let detail = format!("{} {} ({}). {}", c.action, c.status.as_str(), c.id, c.detail);
-            self.append_audit_locked(&mut data, "kiri-fleetd", "COMMAND_RESULT", &target, detail.trim_end());
+            events.push(AuditEvent {
+                epoch_secs: now_epoch_secs(),
+                actor: "kiri-fleetd".into(),
+                action: "COMMAND_RESULT".into(),
+                target: c.vm_id().unwrap_or(&c.machine_id).to_string(),
+                detail: detail.trim_end().into(),
+            });
         }
-        self.persist_locked(&data)
-            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
-        drop(data);
-        for s in &settled {
-            self.apply_effect(s).map_err(|e| (500, format!("database error: {e}")))?;
-        }
-        Ok(())
+        self.commit_staged(current, next, &events, |conn| {
+            for s in &settled {
+                Self::apply_effect(conn, s)?;
+            }
+            Ok(())
+        })
     }
 
-    /// Updates the inventory to what the node confirmed, or back to what it was.
-    fn apply_effect(&self, s: &Settled) -> Result<(), String> {
+    /// Updates inventory in the transaction that records the node's result.
+    fn apply_effect(conn: Option<&rusqlite::Connection>, s: &Settled) -> Result<(), String> {
+        let inventory = || conn.ok_or_else(|| "command inventory requires SQLite".to_string());
         let c = &s.command;
         let ok = c.status == CommandStatus::Completed;
         let now = now_epoch_secs() as i64;
         if c.kind == CommandKind::Machine && ok && matches!(c.action.as_str(), "cordon" | "drain" | "uncordon") {
-            return self.db().with_sqlite(|conn| {
-                conn.execute(
+            return inventory()?
+                .execute(
                     "INSERT INTO machine_telemetry (machine_id, cordoned, updated_at) VALUES (?1, ?2, ?3)
                      ON CONFLICT(machine_id) DO UPDATE SET cordoned = excluded.cordoned",
                     params![c.machine_id, i64::from(c.action != "uncordon"), now],
                 )
                 .map(|_| ())
-                .map_err(|e| e.to_string())
-            });
+                .map_err(|e| e.to_string());
         }
         let Some(vm) = &c.vm else { return Ok(()) };
-        self.db().with_sqlite(|conn| {
-            let run = |sql: &str, args: &[&dyn rusqlite::ToSql]| {
-                conn.execute(sql, args).map(|_| ()).map_err(|e| e.to_string())
+        let conn = inventory()?;
+        let run = |sql: &str, args: &[&dyn rusqlite::ToSql]| match conn.execute(sql, args).map_err(|e| e.to_string())? {
+            1 => Ok(()),
+            _ => Err(format!("missing inventory row for command {}", c.id)),
+        };
+        let clear_related = |sql: &str| {
+            conn.execute(sql, params![vm.vm_id])
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        if let Some(snap) = &vm.snapshot_id {
+            return match (c.action.as_str(), c.status) {
+                (_, CommandStatus::Queued | CommandStatus::Running) => Ok(()),
+                ("snapshot-delete", CommandStatus::Completed) => run("DELETE FROM vm_snapshots WHERE id = ?1", &[snap]),
+                ("snapshot-delete", _) => run(
+                    "UPDATE vm_snapshots SET status = ?1 WHERE id = ?2",
+                    &[&c.revert_status, snap],
+                ),
+                (_, CommandStatus::Completed) => run(
+                    "UPDATE vm_snapshots SET status = 'ready', size_mb = ?1 WHERE id = ?2",
+                    &[&s.size_mb.map(|n| n as i64), snap],
+                ),
+                _ => run("UPDATE vm_snapshots SET status = 'failed' WHERE id = ?1", &[snap]),
             };
-            if let Some(snap) = &vm.snapshot_id {
-                return match (c.action.as_str(), c.status) {
-                    (_, CommandStatus::Queued | CommandStatus::Running) => Ok(()),
-                    ("snapshot-delete", CommandStatus::Completed) => {
-                        run("DELETE FROM vm_snapshots WHERE id = ?1", &[snap])
-                    }
-                    ("snapshot-delete", _) => {
-                        run("UPDATE vm_snapshots SET status = ?1 WHERE id = ?2", &[&c.revert_status, snap])
-                    }
-                    (_, CommandStatus::Completed) => run(
-                        "UPDATE vm_snapshots SET status = 'ready', size_mb = ?1 WHERE id = ?2",
-                        &[&s.size_mb.map(|n| n as i64), snap],
-                    ),
-                    _ => run("UPDATE vm_snapshots SET status = 'failed' WHERE id = ?1", &[snap]),
-                };
-            }
-            if let Some(backup) = vm.backup_id.as_ref().filter(|_| c.action != "backup-restore") {
-                return match (c.action.as_str(), c.status) {
-                    (_, CommandStatus::Queued | CommandStatus::Running) => Ok(()),
-                    ("backup-delete", CommandStatus::Completed) => {
-                        run("DELETE FROM vm_backups WHERE id = ?1", &[backup])
-                    }
-                    ("backup-delete", _) => run(
-                        "UPDATE vm_backups SET status = ?1, detail = ?2 WHERE id = ?3",
-                        &[&c.revert_status, &c.detail, backup],
-                    ),
-                    (_, CommandStatus::Completed) => run(
-                        "UPDATE vm_backups SET status = 'ready', detail = ?1, size_mb = ?2, sha256 = ?3
-                         WHERE id = ?4",
-                        &[&c.detail, &s.size_mb.map(|n| n as i64), &s.sha256, backup],
-                    ),
-                    _ => run(
-                        "UPDATE vm_backups SET status = 'failed', detail = ?1 WHERE id = ?2",
-                        &[&c.detail, backup],
-                    ),
-                };
-            }
-            if ok && c.action == "backup-restore" {
-                // The snapshots were in the disk that is gone, and the new one stands on its own.
-                run("DELETE FROM vm_snapshots WHERE vm_id = ?1", &[&vm.vm_id])?;
-                run("UPDATE hypervisor_vms SET template_id = NULL WHERE id = ?1", &[&vm.vm_id])?;
-            }
-            if ok && c.action == "resize" {
-                // The detail says when the host starts using it.
-                return run(
-                    "UPDATE hypervisor_vms SET vcpus = ?1, memory_mb = ?2, disk_gb = ?3, iso_url = ?4,
-                            network_bridge = ?5, uefi = ?6, gpu_pci_bdf = ?7, is_template = ?8,
-                            status = ?9, status_detail = ?10, updated_at = ?11
-                     WHERE id = ?12",
-                    &[
-                        &vm.vcpus,
-                        &(vm.memory_mb as i64),
-                        &(vm.disk_gb as i64),
-                        &vm.iso_url,
-                        &vm.network_bridge,
-                        &vm.uefi,
-                        &vm.gpu_pci_bdf,
-                        &vm.is_template,
-                        &c.revert_status,
-                        &c.detail,
-                        &now,
-                        &vm.vm_id,
-                    ],
-                );
-            }
-            if ok && c.action == "delete" {
-                run("DELETE FROM vm_snapshots WHERE vm_id = ?1", &[&vm.vm_id])?;
-                run("DELETE FROM vm_backups WHERE vm_id = ?1", &[&vm.vm_id])?;
-                run("DELETE FROM vm_console_tickets WHERE vm_id = ?1", &[&vm.vm_id])?;
-                return run("DELETE FROM hypervisor_vms WHERE id = ?1", &[&vm.vm_id]);
-            }
-            let (status, detail) = match c.status {
-                CommandStatus::Queued => return Ok(()),
-                CommandStatus::Running if c.action == "create" => ("starting", ""),
-                CommandStatus::Running if c.action == "clone" => ("cloning", ""),
-                CommandStatus::Running => return Ok(()),
-                CommandStatus::Completed
-                    if matches!(c.action.as_str(), "stop" | "clone" | "backup-restore") || vm.is_template =>
-                {
-                    ("stopped", "")
-                }
-                CommandStatus::Completed => ("running", ""),
-                CommandStatus::Failed | CommandStatus::Expired => (c.revert_status.as_str(), c.detail.as_str()),
+        }
+        if let Some(backup) = vm.backup_id.as_ref().filter(|_| c.action != "backup-restore") {
+            return match (c.action.as_str(), c.status) {
+                (_, CommandStatus::Queued | CommandStatus::Running) => Ok(()),
+                ("backup-delete", CommandStatus::Completed) => run("DELETE FROM vm_backups WHERE id = ?1", &[backup]),
+                ("backup-delete", _) => run(
+                    "UPDATE vm_backups SET status = ?1, detail = ?2 WHERE id = ?3",
+                    &[&c.revert_status, &c.detail, backup],
+                ),
+                (_, CommandStatus::Completed) => run(
+                    "UPDATE vm_backups SET status = 'ready', detail = ?1, size_mb = ?2, sha256 = ?3
+                     WHERE id = ?4",
+                    &[&c.detail, &s.size_mb.map(|n| n as i64), &s.sha256, backup],
+                ),
+                _ => run(
+                    "UPDATE vm_backups SET status = 'failed', detail = ?1 WHERE id = ?2",
+                    &[&c.detail, backup],
+                ),
             };
+        }
+        if ok && c.action == "backup-restore" {
+            // The snapshots were in the disk that is gone, and the new one stands on its own.
+            clear_related("DELETE FROM vm_snapshots WHERE vm_id = ?1")?;
             run(
-                "UPDATE hypervisor_vms SET status = ?1, status_detail = ?2, updated_at = ?3,
-                        ip_address = COALESCE(?4, ip_address)
-                 WHERE id = ?5",
-                &[&status, &detail, &now, &s.ip_address, &vm.vm_id],
-            )
-        })
+                "UPDATE hypervisor_vms SET template_id = NULL WHERE id = ?1",
+                &[&vm.vm_id],
+            )?;
+        }
+        if ok && c.action == "resize" {
+            // The detail says when the host starts using it.
+            return run(
+                "UPDATE hypervisor_vms SET vcpus = ?1, memory_mb = ?2, disk_gb = ?3, iso_url = ?4,
+                        network_bridge = ?5, uefi = ?6, gpu_pci_bdf = ?7, is_template = ?8,
+                        status = ?9, status_detail = ?10, updated_at = ?11
+                 WHERE id = ?12",
+                &[
+                    &vm.vcpus,
+                    &(vm.memory_mb as i64),
+                    &(vm.disk_gb as i64),
+                    &vm.iso_url,
+                    &vm.network_bridge,
+                    &vm.uefi,
+                    &vm.gpu_pci_bdf,
+                    &vm.is_template,
+                    &c.revert_status,
+                    &c.detail,
+                    &now,
+                    &vm.vm_id,
+                ],
+            );
+        }
+        if ok && c.action == "delete" {
+            clear_related("DELETE FROM vm_snapshots WHERE vm_id = ?1")?;
+            clear_related("DELETE FROM vm_backups WHERE vm_id = ?1")?;
+            clear_related("DELETE FROM vm_console_tickets WHERE vm_id = ?1")?;
+            return run("DELETE FROM hypervisor_vms WHERE id = ?1", &[&vm.vm_id]);
+        }
+        let (status, detail) = match c.status {
+            CommandStatus::Queued => return Ok(()),
+            CommandStatus::Running if c.action == "create" => ("starting", ""),
+            CommandStatus::Running if c.action == "clone" => ("cloning", ""),
+            CommandStatus::Running => return Ok(()),
+            CommandStatus::Completed
+                if matches!(c.action.as_str(), "stop" | "clone" | "backup-restore") || vm.is_template =>
+            {
+                ("stopped", "")
+            }
+            CommandStatus::Completed => ("running", ""),
+            CommandStatus::Failed | CommandStatus::Expired => (c.revert_status.as_str(), c.detail.as_str()),
+        };
+        run(
+            "UPDATE hypervisor_vms SET status = ?1, status_detail = ?2, updated_at = ?3,
+                    ip_address = COALESCE(?4, ip_address)
+             WHERE id = ?5",
+            &[&status, &detail, &now, &s.ip_address, &vm.vm_id],
+        )
     }
 
     /// Shows VMs as their host found them, for guests that shut down or crashed on their own. VMs
@@ -580,10 +594,15 @@ impl FleetStore {
         uptime_secs: u64,
     ) -> Result<Vec<PendingNodeCommand>, (u16, String)> {
         let now = now_epoch_secs();
-        let mut data = self.lock_state();
-        if !data.commands.iter().any(|c| c.machine_id == machine_id && c.status.is_open()) {
+        let mut current = self.lock_state();
+        if !current
+            .commands
+            .iter()
+            .any(|c| c.machine_id == machine_id && c.status.is_open())
+        {
             return Ok(Vec::new());
         }
+        let mut data = current.clone();
         let mut settled = Vec::new();
         for r in results {
             let Some(c) = data
@@ -654,10 +673,9 @@ impl FleetStore {
             });
         }
         if newly_sent || !settled.is_empty() {
-            self.finish_settled(data, settled)?;
-        } else {
-            drop(data);
+            self.finish_settled(&mut current, data, settled)?;
         }
+        drop(current);
         if call_node_api && let Some(store) = self.this.upgrade() {
             let id = machine_id.to_string();
             std::thread::spawn(move || store.call_node_api(&id));
@@ -674,7 +692,9 @@ impl FleetStore {
         while let Some((command, target)) = self.next_node_api_command(machine_id) {
             if let Err(why) = self.deliver_over_node_api(&command, &target) {
                 // Nothing was sent, so it stays queued for the next check-in.
-                self.update_command(&command.id, |c, _| c.detail = format!("Could not reach the node API: {why}"));
+                self.update_command(&command.id, None, |c, _| {
+                    c.detail = format!("Could not reach the node API: {why}")
+                });
                 break;
             }
         }
@@ -699,10 +719,16 @@ impl FleetStore {
         Some((command.clone(), target))
     }
 
-    /// Changes one open command and records the result. Returns false when it is no longer open.
-    fn update_command(&self, id: &str, change: impl FnOnce(&mut NodeCommand, u64)) -> bool {
+    /// Return true only for an open command whose change was saved.
+    fn update_command(
+        &self,
+        id: &str,
+        rotated_cert: Option<String>,
+        change: impl FnOnce(&mut NodeCommand, u64),
+    ) -> bool {
         let now = now_epoch_secs();
-        let mut data = self.lock_state();
+        let mut current = self.lock_state();
+        let mut data = current.clone();
         let Some(c) = data.commands.iter_mut().find(|c| c.id == id && c.status.is_open()) else {
             return false;
         };
@@ -711,9 +737,16 @@ impl FleetStore {
         if before == (c.status, c.detail.clone()) {
             return true;
         }
+        if let Some(cert) = rotated_cert
+            && let Some(machine) = data.machines.get_mut(&c.machine_id)
+        {
+            machine.node_cert_pem = Some(cert);
+            machine.node_cert_rotated_at = Some(now);
+        }
         let settled = Settled::from(&*c);
-        if let Err((_, e)) = self.finish_settled(data, vec![settled]) {
+        if let Err((_, e)) = self.finish_settled(&mut current, data, vec![settled]) {
             eprintln!("[kiri-fleetd] warn: could not record command {id}: {e}");
+            return false;
         }
         true
     }
@@ -745,7 +778,7 @@ impl FleetStore {
 
         // Claimed before it is sent: a lost answer must never make the node do it twice.
         let mut claimed = false;
-        self.update_command(&command.id, |c, now| {
+        let saved = self.update_command(&command.id, None, |c, now| {
             if c.status == CommandStatus::Queued {
                 c.status = CommandStatus::Running;
                 c.started_at = Some(now);
@@ -757,16 +790,12 @@ impl FleetStore {
             return Ok(());
         }
 
-        let answer = api.send(&request).and_then(|()| api.receive());
-        if let (Ok(Response::CertsRotated), Some(cert)) = (&answer, new_cert) {
-            let mut data = self.lock_state();
-            if let Some(m) = data.machines.get_mut(&command.machine_id) {
-                m.node_cert_pem = Some(cert);
-                m.node_cert_rotated_at = Some(now_epoch_secs());
-            }
-            // Saved together with the command below.
+        if !saved {
+            return Err("could not persist command claim".into());
         }
-        self.update_command(&command.id, |c, now| match answer {
+        let answer = api.send(&request).and_then(|()| api.receive());
+        let rotated_cert = new_cert.filter(|_| matches!(answer, Ok(Response::CertsRotated)));
+        self.update_command(&command.id, rotated_cert, |c, now| match answer {
             Ok(Response::Rebooting) => {
                 c.detail = "The node accepted the reboot. Waiting for it to check in again.".into();
             }

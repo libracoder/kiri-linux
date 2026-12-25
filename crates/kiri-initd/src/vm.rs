@@ -281,6 +281,11 @@ fn validate_size(spec: &VmCommandSpec) -> Result<(), String> {
 /// Checks what goes into QEMU's arguments, into files and out on the network. The controller has
 /// the same rules, but the node does not rely on that.
 fn validate_options(spec: &VmCommandSpec) -> Result<(), String> {
+    if let Some(ip) = configured_ip(spec)
+        && kiri_node_config::vm_address_cidr(&ip).is_none()
+    {
+        return Err("Invalid VM IP address or subnet prefix.".into());
+    }
     for url in [&spec.image_url, &spec.iso_url].into_iter().flatten() {
         url_host(url)?;
     }
@@ -1264,11 +1269,29 @@ fn sync_file(file: &Path) -> Result<(), String> {
 
 /// Writes the VM's cloud-init disk when it has settings for one.
 fn write_seed(vm: &VmPaths, spec: &VmCommandSpec) -> Result<(), String> {
-    if spec.ssh_public_key.is_none() && spec.cloud_init_user_data.is_none() {
+    let network = if let Some(ip) = configured_ip(spec) {
+        let cidr = kiri_node_config::vm_address_cidr(&ip).ok_or("Invalid VM IP address or subnet prefix.")?;
+        // The single virtio NIC may use predictable (en*) or legacy (eth*) naming.
+        Some(format!(
+            "version: 2
+ethernets:
+  virtio:
+    match:
+      name: 'e[nt]*'
+    dhcp4: false
+    dhcp6: false
+    addresses:
+      - '{cidr}'
+"
+        ))
+    } else {
+        None
+    };
+    if spec.ssh_public_key.is_none() && spec.cloud_init_user_data.is_none() && network.is_none() {
         return Ok(());
     }
     let (meta_data, user_data) = cloud_init_files(spec);
-    let iso = seed_iso(meta_data.as_bytes(), user_data.as_bytes());
+    let iso = seed_iso(meta_data.as_bytes(), user_data.as_bytes(), network.as_deref());
     fs::write(vm.seed(), iso).map_err(|e| format!("write {}: {e}", vm.seed().display()))
 }
 
@@ -1331,9 +1354,9 @@ fn host_name(spec: &VmCommandSpec) -> String {
 
 const SECTOR: usize = 2048;
 
-/// An ISO 9660 image labelled `CIDATA` with the two files cloud-init reads. The real file names are
+/// An ISO 9660 image labelled `CIDATA` with the NoCloud files. The real file names are
 /// in Rock Ridge entries; plain ISO 9660 has them in capitals, which Linux shows in lowercase.
-fn seed_iso(meta_data: &[u8], user_data: &[u8]) -> Vec<u8> {
+fn seed_iso(meta_data: &[u8], user_data: &[u8], network: Option<&str>) -> Vec<u8> {
     const PATH_TABLE_LE: u32 = 18;
     const PATH_TABLE_BE: u32 = 19;
     const ROOT: u32 = 20;
@@ -1341,8 +1364,12 @@ fn seed_iso(meta_data: &[u8], user_data: &[u8]) -> Vec<u8> {
     const DIR: u32 = 0o040_555;
     const FILE: u32 = 0o100_444;
     let sectors = |len: usize| len.div_ceil(SECTOR) as u32;
-    let user_at = FIRST_FILE + sectors(meta_data.len());
-    let end = user_at + sectors(user_data.len());
+    let mut files = vec![(&b"META-DATA.;1"[..], "meta-data", meta_data)];
+    if let Some(network) = network {
+        files.push((b"NETWORK-CONFIG.;1", "network-config", network.as_bytes()));
+    }
+    files.push((b"USER-DATA.;1", "user-data", user_data));
+    let mut end = FIRST_FILE;
 
     let mut root = Vec::new();
     // Rock Ridge is announced in the first record of the root directory.
@@ -1357,14 +1384,12 @@ fn seed_iso(meta_data: &[u8], user_data: &[u8]) -> Vec<u8> {
         true,
         &rock_ridge_mode(DIR),
     ));
-    for (iso_name, name, at, data) in [
-        (&b"META-DATA.;1"[..], "meta-data", FIRST_FILE, meta_data),
-        (b"USER-DATA.;1", "user-data", user_at, user_data),
-    ] {
+    for &(iso_name, name, data) in &files {
         let mut extra = vec![b'N', b'M', 5 + name.len() as u8, 1, 0];
         extra.extend(name.as_bytes());
         extra.extend(rock_ridge_mode(FILE));
-        root.extend(directory_record(iso_name, at, data.len(), false, &extra));
+        root.extend(directory_record(iso_name, end, data.len(), false, &extra));
+        end += sectors(data.len());
     }
 
     let mut volume = vec![0; SECTOR];
@@ -1398,8 +1423,9 @@ fn seed_iso(meta_data: &[u8], user_data: &[u8]) -> Vec<u8> {
     add(&[&[1, 0][..], &ROOT.to_le_bytes(), &[1, 0, 0, 0]].concat());
     add(&[&[1, 0][..], &ROOT.to_be_bytes(), &[0, 1, 0, 0]].concat());
     add(&root);
-    add(meta_data);
-    add(user_data);
+    for (_, _, data) in files {
+        add(data);
+    }
     iso
 }
 
@@ -2904,7 +2930,7 @@ pub(crate) mod tests {
             )
         );
 
-        let iso = seed_iso(meta_data.as_bytes(), user_data.as_bytes());
+        let iso = seed_iso(meta_data.as_bytes(), user_data.as_bytes(), None);
         assert_eq!(iso.len() % SECTOR, 0);
         let volume = &iso[16 * SECTOR..17 * SECTOR];
         assert_eq!(&volume[..7], b"\x01CD001\x01");
@@ -2927,11 +2953,61 @@ pub(crate) mod tests {
         assert_eq!(bare, "#cloud-config\nhostname: x");
 
         let (dir, _, vms) = setup("seed");
-        vms.execute("create", &spec("vm_plain")).unwrap();
+        let plain = VmCommandSpec {
+            ip_address: String::new(),
+            ..spec("vm_plain")
+        };
+        vms.execute("create", &plain).unwrap();
         assert!(!dir.0.join("vms/vm_plain/seed.iso").exists());
         vms.execute("create", &with(Some(key), None)).unwrap();
         let written = fs::read(dir.0.join("vms/vm_a/seed.iso")).unwrap();
         assert!(iso_file(&written, b"USER-DATA.;1").ends_with(format!("\"{key}\"\n").as_bytes()));
+    }
+
+    #[test]
+    fn static_ip_alone_seeds_nocloud_network_config() {
+        let (dir, _, vms) = setup("network-seed");
+        for (id, ip, expected) in [
+            ("vm_default", "10.0.0.5", "10.0.0.5/24"),
+            ("vm_prefix", "10.0.0.6/27", "10.0.0.6/27"),
+            ("vm_ipv6", "2001:db8::1/64", "2001:db8::1/64"),
+        ] {
+            let vm = VmCommandSpec {
+                ip_address: ip.into(),
+                ..spec(id)
+            };
+            vms.execute("create", &vm).unwrap();
+            let iso = fs::read(dir.0.join(format!("vms/{id}/seed.iso"))).unwrap();
+            let network = String::from_utf8(iso_file(&iso, b"NETWORK-CONFIG.;1")).unwrap();
+            assert!(network.starts_with("version: 2\nethernets:"));
+            assert!(network.contains("name: 'e[nt]*'") && network.contains(expected));
+            assert!(iso_file(&iso, b"USER-DATA.;1").starts_with(b"#cloud-config"));
+            assert_eq!(
+                &iso[16 * SECTOR + 80..16 * SECTOR + 88],
+                &both_endian((iso.len() / SECTOR) as u32)
+            );
+        }
+        let vm = VmCommandSpec {
+            ip_address: String::new(),
+            cloud_init_user_data: Some("hostname: dhcp".into()),
+            ..spec("vm_dhcp")
+        };
+        vms.execute("create", &vm).unwrap();
+        let iso = fs::read(dir.0.join("vms/vm_dhcp/seed.iso")).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&iso)
+                .to_ascii_lowercase()
+                .contains("network-config")
+        );
+        for ip in ["10.0.0.1/33", "10.0.0.1\nbad:", "2001:db8::1/129"] {
+            assert!(
+                validate_options(&VmCommandSpec {
+                    ip_address: ip.into(),
+                    ..spec("vm_bad")
+                })
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -3372,7 +3448,7 @@ pub(crate) mod tests {
 
         // The rest on a running VM from a raw image, with an ISO in the drive.
         let iso = dir.0.join("tools.iso");
-        fs::write(&iso, seed_iso(b"a", b"b")).unwrap();
+        fs::write(&iso, seed_iso(b"a", b"b", None)).unwrap();
         let (iso_base, _) = serve(vec![("/iso", fs::read(&iso).unwrap())]);
         let vm = VmCommandSpec {
             iso_url: Some(format!("{iso_base}/iso")),

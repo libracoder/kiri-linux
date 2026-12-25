@@ -110,10 +110,10 @@ export function removeContainer(text: string, name: string): string {
 }
 
 /** One [[workloads.registries]] entry: where the node looks first for a registry's images, and how it signs in there. */
-export interface Registry { host: string; kind: string; mirrors: string[]; username?: string; password?: string; ecr_region?: string }
+export interface Registry { host: string; kind: string; mirrors: string[]; username?: string; password?: string; ecr_region?: string; /** Lets the node use http:// addresses on other machines, unencrypted. */ allow_insecure_http?: boolean }
 /** A change to one entry. A key left out keeps its value, and an empty mirror list removes the mirrors. */
 export type RegistryEdit = Pick<Registry, "host" | "kind"> & Partial<Registry>;
-const REG = ["workloads", "registries"], REG_KEYS = ["kind", "mirrors", "username", "password", "ecr_region"] as const;
+const REG = ["workloads", "registries"], REG_KEYS = ["kind", "mirrors", "username", "password", "ecr_region", "allow_insecure_http"] as const;
 // Docker Hub answers to several names, and the node treats them as one.
 const regHost = (h: string): string => h.trim().toLowerCase().replace(/^(registry-1|index)\.docker\.io$/, "docker.io");
 export const sameRegistry = (a: string, b: string): boolean => regHost(a) === regHost(b);
@@ -122,9 +122,11 @@ export function readRegistries(text: string): Registry[] {
   const lines = split(text);
   return blocks(lines).filter((b) => b.array && same(b.path, REG)).map((b) => {
     const v = values(lines, b), str = (x: Scalar | undefined): string | undefined => (typeof x === "string" && x ? x : undefined);
-    return { host: str(v.host) ?? "", kind: str(v.kind) ?? "", mirrors: Array.isArray(v.mirrors) ? v.mirrors : [], username: str(v.username), password: str(v.password), ecr_region: str(v.ecr_region) };
+    return { host: str(v.host) ?? "", kind: str(v.kind) ?? "", mirrors: Array.isArray(v.mirrors) ? v.mirrors : [], username: str(v.username), password: str(v.password), ecr_region: str(v.ecr_region), allow_insecure_http: typeof v.allow_insecure_http === "boolean" ? v.allow_insecure_http : undefined };
   });
 }
+// An empty value is the same as none, so it is left out of the file.
+const filled = (v: Registry[(typeof REG_KEYS)[number]]): boolean => (typeof v === "boolean" ? v : !!v?.length);
 /** Changes the entry for this host where it stands, or adds one when the node has none. */
 export function setRegistry(text: string, r: RegistryEdit): string {
   const lines = split(text), row = (k: (typeof REG_KEYS)[number]): string => { const v = r[k]; return `${k} = ${Array.isArray(v) ? `[${v.map((x) => JSON.stringify(x)).join(", ")}]` : JSON.stringify(v)}`; };
@@ -136,7 +138,7 @@ export function setRegistry(text: string, r: RegistryEdit): string {
   }
   const all = blocks(lines).filter((b) => b.array && same(b.path, REG)), b = all.find((x) => sameRegistry(String(values(lines, x).host ?? ""), r.host));
   if (!b) {
-    const block = ["[[workloads.registries]]", `host = ${JSON.stringify(r.host)}`, ...REG_KEYS.filter((k) => r[k]?.length).map(row)];
+    const block = ["[[workloads.registries]]", `host = ${JSON.stringify(r.host)}`, ...REG_KEYS.filter((k) => filled(r[k])).map(row)];
     lines.splice(all[all.length - 1]?.end ?? lines.length, 0, "", ...block, "");
     return join(lines);
   }
@@ -147,7 +149,7 @@ export function setRegistry(text: string, r: RegistryEdit): string {
     let at = -1, n = 1;
     for (let i = b.start + 1; i < end; i++) if (new RegExp(`^\\s*${k}\\s*=`).test(lines[i]!)) { at = i; break; }
     if (at >= 0 && /=\s*\[[^\]]*$/.test(lines[at]!)) while (at + n < end && !lines[at + n - 1]!.includes("]")) n++;
-    const put = r[k]!.length ? [row(k)] : [];
+    const put = filled(r[k]) ? [row(k)] : [];
     if (at < 0) { n = 0; at = end; while (at > b.start + 1 && /^\s*(#.*)?$/.test(lines[at - 1]!)) at--; }
     lines.splice(at, n, ...put);
     end += put.length - n;

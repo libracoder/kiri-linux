@@ -624,19 +624,24 @@ fn dispatch(
             Ok(resp) => resp,
             Err((status, msg)) => return HttpResponse::error(status, msg),
         };
-        // Agents that know nothing of commands leave the field out. Trouble with the command queue
-        // must not stop a node from syncing.
-        let SyncCommandResults { command_results: results, vm_states } =
-            serde_json::from_slice(&req.body).unwrap_or_default();
+        // An approved 200 acknowledges every submitted result. Reject malformed reports
+        // and persistence failures so the agent retains its command log for retry.
+        let SyncCommandResults {
+            command_results: results,
+            vm_states,
+        } = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error(400, format!("invalid command results: {e}")),
+        };
         let pending_commands = if !sync.approved || sync.revoked {
             Vec::new()
         } else {
-            let pending = store.sync_commands(&machine_id, results, uptime_secs).unwrap_or_else(|(_, e)| {
-                eprintln!("[kiri-fleetd] warn: command queue of {machine_id}: {e}");
-                Vec::new()
-            });
+            let pending = match store.sync_commands(&machine_id, results, uptime_secs) {
+                Ok(pending) => pending,
+                Err((status, msg)) => return HttpResponse::error(status, msg),
+            };
             if let Err(e) = store.reconcile_vm_states(&machine_id, &vm_states) {
-                eprintln!("[kiri-fleetd] warn: VM states of {machine_id}: {e}");
+                return HttpResponse::error(500, format!("failed to persist VM states: {e}"));
             }
             pending
         };
@@ -1980,6 +1985,7 @@ fn status_reason(status: u16) -> &'static str {
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Unknown",
     }
@@ -4024,7 +4030,7 @@ dhcp = true
         for (k, v) in json!({
             "imageUrl": "https://cloud.example/debian-12.qcow2", "isoUrl": "http://10.0.0.1/tools.iso",
             "sshPublicKey": " ssh-ed25519 AAAAC3Nza me@laptop ", "cloudInitUserData": "password: hunter2\n",
-            "networkBridge": "vmbr0", "uefi": true, "gpuPciBdf": "0000:0A:00.0"
+            "networkBridge": "vmbr0", "uefi": true, "gpuPciBdf": "0000:0A:00.0", "ipAddress": "10.0.0.5/27"
         })
         .as_object()
         .unwrap()
@@ -4043,6 +4049,7 @@ dhcp = true
             ("ssh_public_key", json!("ssh-ed25519 AAAAC3Nza me@laptop")),
             ("cloud_init_user_data", json!("password: hunter2\n")),
             ("network_bridge", json!("vmbr0")),
+            ("ip_address", json!("10.0.0.5/27")),
             ("uefi", json!(true)),
             ("gpu_pci_bdf", json!("0000:0a:00.0")),
         ] {
@@ -4452,6 +4459,155 @@ dhcp = true
     }
 
     #[test]
+    fn command_inventory_failure_is_retryable_over_sync() {
+        let srv = TestTlsServer::start("cmd-rollback");
+        let id = "km-retry";
+        let joined = srv.join(id, true);
+        let token = &joined.machine_token;
+        let (st, queued) = srv.api("POST", "machines/km-retry/actions", json!({"action": "cordon"}));
+        assert_eq!(st, 202);
+        srv.sync(id, token, 500, Value::Null);
+        let sql = |text: &str| {
+            srv.store
+                .db()
+                .with_sqlite(|conn| conn.execute_batch(text).map_err(|e| e.to_string()))
+                .unwrap()
+        };
+        sql(
+            "CREATE TRIGGER fail_inventory BEFORE INSERT ON machine_telemetry WHEN NEW.cordoned = 1
+             BEGIN SELECT RAISE(ABORT, 'forced inventory failure'); END;",
+        );
+        let mut req = serde_json::to_value(sample_sync_req(id, token, id, "Kiri Linux 0.3.0", 0, false, None)).unwrap();
+        req["command_results"] = json!([{"id": queued["id"], "status": "completed"}]);
+        let submit = || tls_json(srv.addr, &srv.ca_fp, "POST", "/v1/machines/sync", None, Some(&req)).unwrap();
+        let (st, body) = submit();
+        assert_eq!(st, 500);
+        assert!(body.contains("forced inventory failure"));
+        let telemetry = || srv.get("machines/km-retry/telemetry");
+        assert_eq!(telemetry()["actions"][0]["status"], "queued");
+        assert_eq!(telemetry()["cordoned"], false);
+        sql("DROP TRIGGER fail_inventory;
+             CREATE TRIGGER fail_snapshot BEFORE UPDATE ON fleet_snapshot
+             WHEN (SELECT cordoned FROM machine_telemetry WHERE machine_id = 'km-retry') = 1
+             BEGIN SELECT RAISE(ABORT, 'forced snapshot failure'); END;");
+        assert_eq!(submit().0, 500);
+        assert_eq!(telemetry()["actions"][0]["status"], "queued");
+        assert_eq!(telemetry()["cordoned"], false);
+        sql("DROP TRIGGER fail_snapshot");
+        assert_eq!(submit().0, 200);
+        assert_eq!(telemetry()["actions"][0]["status"], "completed");
+        assert_eq!(telemetry()["cordoned"], true);
+    }
+
+    #[test]
+    fn failure_to_insert_revision_does_not_queue_config() {
+        let srv = TestTlsServer::start("cfg-rollback");
+        let joined = srv.join("km-rev", true);
+        srv.store
+            .db()
+            .with_sqlite(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_revision BEFORE INSERT ON machine_config_revisions
+             BEGIN SELECT RAISE(ABORT, 'forced revision failure'); END;",
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        let cfg = "schema: kiri.node/v1\nnode:\n  hostname: example\n  image: example\n";
+        let (st, _) = srv.api("PUT", "machines/km-rev/config", json!({"configYaml": cfg}));
+        assert_eq!(st, 500);
+        let response = srv.sync("km-rev", &joined.machine_token, 5, Value::Null);
+        assert_eq!(response["desired_config_rev"], 0);
+        assert!(response["desired_config"].is_null());
+        assert_eq!(srv.get("machines/km-rev/config")["revision"], 0);
+    }
+
+    #[test]
+    fn config_history_redacts_legacy_rows_for_viewers_and_admins() {
+        let srv = TestTlsServer::start("cfg-viewer");
+        let joined = srv.join("km-history", true);
+        let viewer = srv
+            .store
+            .create_user(
+                kiri_node_proto::fleet::CreateUserRequest {
+                    name: "config-reader".into(),
+                    email: String::new(),
+                    role: "viewer".into(),
+                },
+                "admin",
+            )
+            .unwrap();
+        let secret = format!("test-cred-{}", std::process::id());
+        let cfg = format!(
+            r#"schema = "kiri.node/v1"
+[node]
+hostname = "alpha-1"
+image = "alpha:1"
+[fleet]
+join_token = "{secret}"
+[workloads.containers.web]
+image = "web:1"
+[workloads.containers.web.env]
+API_SECRET = "{secret}"
+[[workloads.registries]]
+host = "ghcr.io"
+username = "puller"
+password = "{secret}"
+# {secret}
+"#
+        );
+        let put = |text: &str| {
+            srv.api("PUT", "machines/km-history/config", json!({"configYaml": text}))
+                .0
+        };
+        assert_eq!(put(&cfg), 202);
+        let shown = srv.get("machines/km-history/config")["configYaml"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(put(&shown.replace("puller", "other")), 400);
+        assert_eq!(put(&shown), 202);
+        let sync = srv.sync("km-history", &joined.machine_token, 5, Value::Null);
+        let workloads = &sync["desired_config"]["workloads"];
+        assert!(workloads["registries"][0]["password"] == secret);
+        assert!(workloads["containers"]["web"]["env"]["API_SECRET"] == secret);
+        let yaml = format!(
+            "schema: kiri.node/v1\nnode:\n  hostname: legacy\n  image: legacy\nfleet:\n  join_token: {secret}\n"
+        );
+        srv.store
+            .db()
+            .with_sqlite(|conn| {
+                let stored: String = conn
+                    .query_row("SELECT config_yaml FROM machine_config_revisions LIMIT 1", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| e.to_string())?;
+                assert!(!stored.contains(&secret));
+                conn.execute(
+                    "UPDATE machine_config_revisions SET config_yaml = CASE revision WHEN 1 THEN ?1 ELSE ?2 END",
+                    rusqlite::params![yaml, cfg],
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        for token in [&viewer.token, &srv.admin_token] {
+            let (status, body) =
+                tls_get(srv.addr, &srv.ca_fp, "/api/v1/machines/km-history/config", Some(token)).unwrap();
+            assert_eq!(status, 200);
+            assert!(!body.contains(&secret));
+            let config: Value = serde_json::from_str(&body).unwrap();
+            assert!(config["configYaml"].as_str().unwrap().contains("<redacted>"));
+            let revisions = config["revisions"].as_array().unwrap();
+            assert_eq!(revisions.len(), 2);
+            assert!(
+                revisions
+                    .iter()
+                    .all(|rev| rev["configYaml"].as_str().unwrap().contains("<redacted>"))
+            );
+        }
+    }
+
+    #[test]
     fn saved_config_is_delivered_to_the_node() {
         let srv = TestTlsServer::start("decl-cfg");
         let joined = srv.join("km-cfg", true);
@@ -4484,8 +4640,8 @@ dhcp = true
         let d = diff(&rev2);
         assert_eq!(d["valid"], true);
         let lines = d["diffLines"].as_array().unwrap();
-        assert!(lines.iter().any(|l| l["kind"] == "del" && l["line"] == "  image: Kiri Linux 0.3.0"));
-        assert!(lines.iter().any(|l| l["kind"] == "add" && l["line"] == "  image: Kiri Linux 0.4.0"));
+        assert!(lines.iter().any(|l| l["kind"] == "del" && l["line"] == "image = \"Kiri Linux 0.3.0\""));
+        assert!(lines.iter().any(|l| l["kind"] == "add" && l["line"] == "image = \"Kiri Linux 0.4.0\""));
         for bad in ["   ", "schema: kiri.node/v1\nnode: [", "[node\nhostname = 1", "schema: other/v9\nnode:\n  hostname: x\n"] {
             assert_eq!(diff(bad)["valid"], false, "{bad:?}");
             assert_eq!(put("km-cfg", bad).0, 400, "{bad:?}");
@@ -4496,14 +4652,16 @@ dhcp = true
 
         assert_eq!(put("km-cfg", &rev2).0, 202);
         let c = get();
-        assert_eq!((&c["revision"], &c["configYaml"]), (&json!(2), &json!(rev2)));
+        assert_eq!(c["revision"], 2);
+        let shown = kiri_node_config::NodeConfig::parse_toml(c["configYaml"].as_str().unwrap()).unwrap();
+        assert_eq!(shown.node.image, "Kiri Linux 0.4.0");
         assert_eq!(c["revisions"].as_array().unwrap().len(), 2);
 
         // A config pushed another way since then is what the editor opens, not the stale text.
         let toml = "schema = \"kiri.node/v1\"\n\n[node]\nhostname = \"baremetal-02\"\nimage = \"Kiri Linux 0.4.0\"\n\n[fleet]\njoin_token = \"kjt_secret\"\n";
         assert_eq!(srv.api("POST", "machines/km-cfg/config", json!({ "config_toml": toml })).0, 200);
         let shown = get()["configYaml"].as_str().unwrap().to_string();
-        assert!(shown.contains("baremetal-02") && !shown.contains("kjt_secret"), "{shown}");
+        assert!(shown.contains("baremetal-02") && !shown.contains("kjt_secret"));
         // Saving the text with the secret hidden keeps the secret.
         assert_eq!(put("km-cfg", &shown).0, 202);
         let resp = srv.sync("km-cfg", &joined.machine_token, 5, Value::Null);

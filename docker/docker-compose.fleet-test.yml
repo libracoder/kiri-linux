@@ -41,8 +41,8 @@ services:
       target: controller
     hostname: fleet-controller
     ports:
-      - "4396:4396"
-      - "8443:8443"
+      - "127.0.0.1:4396:4396"
+      - "127.0.0.1:8443:8443"
     volumes:
       - fleet-controller-data:/var/lib/kiri-fleet
     healthcheck:

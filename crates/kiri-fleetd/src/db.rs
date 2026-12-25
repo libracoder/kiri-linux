@@ -858,14 +858,37 @@ impl FleetDb {
     /// Atomically commits the full Fleet state snapshot and refreshes indexed projection tables
     /// in a single transaction, returning the new monotonic snapshot revision.
     pub fn save_state(&self, batch: &StateWriteBatch<'_>) -> Result<u64, String> {
+        self.save_state_with(batch, |_| Ok(()))
+    }
+
+    /// Run related writes in the snapshot transaction. On PostgreSQL the callback receives
+    /// no SQLite connection and can reject unsupported operations before any state is saved.
+    pub(crate) fn save_state_with(
+        &self,
+        batch: &StateWriteBatch<'_>,
+        related: impl FnOnce(Option<&Connection>) -> Result<(), String>,
+    ) -> Result<u64, String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         match &self.backend {
-            DbBackend::Sqlite { conn, .. } => save_state_sqlite(conn, now, batch),
-            DbBackend::Postgres { client, .. } => save_state_postgres(client, now, batch),
+            DbBackend::Sqlite { conn, .. } => save_state_sqlite(conn, now, batch, related),
+            DbBackend::Postgres { client, .. } => {
+                related(None)?;
+                save_state_postgres(client, now, batch)
+            }
         }
+    }
+
+    pub(crate) fn insert_audit_sqlite(conn: &Connection, ev: &AuditEvent) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO audit_events (epoch_secs, actor, action, target, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![ev.epoch_secs as i64, ev.actor, ev.action, ev.target, ev.detail],
+        )
+        .map_err(|e| format!("insert audit_event: {e}"))?;
+        Ok(())
     }
 
     /// Appends one audit event directly to the durable `audit_events` table.
@@ -873,13 +896,7 @@ impl FleetDb {
         match &self.backend {
             DbBackend::Sqlite { conn, .. } => {
                 let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
-                conn.execute(
-                    "INSERT INTO audit_events (epoch_secs, actor, action, target, detail)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![ev.epoch_secs as i64, ev.actor, ev.action, ev.target, ev.detail],
-                )
-                .map_err(|e| format!("insert audit_event: {e}"))?;
-                Ok(())
+                Self::insert_audit_sqlite(&conn, ev)
             }
             DbBackend::Postgres { client, .. } => {
                 let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2408,12 +2425,14 @@ fn save_state_sqlite(
     conn_mutex: &Mutex<Connection>,
     now: i64,
     batch: &StateWriteBatch<'_>,
+    related: impl FnOnce(Option<&Connection>) -> Result<(), String>,
 ) -> Result<u64, String> {
     let mut conn = conn_mutex.lock().unwrap_or_else(PoisonError::into_inner);
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("begin sqlite tx: {e}"))?;
 
+    related(Some(&tx))?;
     tx.execute(
         "INSERT INTO meta (key, value) VALUES ('fleet_name', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",

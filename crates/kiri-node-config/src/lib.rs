@@ -457,6 +457,52 @@ pub struct WorkloadsConfig {
     pub kubernetes: KubernetesWorkload,
 }
 
+/// Normalizes an OCI registry host for lookup.
+/// Maps Docker Hub aliases (`docker.io`, `index.docker.io`, `registry-1.docker.io`)
+/// to `registry-1.docker.io`.
+pub fn normalize_registry_host(host: &str) -> String {
+    let trimmed = host
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    match trimmed.as_str() {
+        "docker.io" | "index.docker.io" | "registry-1.docker.io" => "registry-1.docker.io".to_string(),
+        _ => trimmed,
+    }
+}
+
+/// Validate the authority separately so an HTTP exception cannot match userinfo or a host prefix.
+pub fn registry_url_allowed(url: &str, allow_insecure_http: bool) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return false;
+    }
+    let Some((scheme @ ("http" | "https"), rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !authority.ends_with(']') && port.parse::<u16>().is_ok() => host,
+        _ => authority,
+    };
+    !host.is_empty()
+        && (scheme == "https"
+            || allow_insecure_http
+            || matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]"))
+}
+
+/// Validate a VM address and supply a subnet prefix for NoCloud when omitted.
+pub fn vm_address_cidr(input: &str) -> Option<String> {
+    let (address, prefix) = input.split_once('/').map_or((input, "24"), |(a, p)| (a, p));
+    let ip = address.parse::<std::net::IpAddr>().ok()?;
+    let prefix = prefix.parse::<u8>().ok()?;
+    (prefix <= if ip.is_ipv4() { 32 } else { 128 }).then(|| format!("{ip}/{prefix}"))
+}
+
 /// Container registry mirror and authentication configuration (`[[workloads.registries]]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryConfig {
@@ -469,6 +515,9 @@ pub struct RegistryConfig {
     /// Ordered pull-through cache / mirror base URLs (e.g. `"https://mirror.gcr.io"`).
     #[serde(default)]
     pub mirrors: Vec<String>,
+    /// Permit plaintext HTTP to non-loopback mirrors and trusted token endpoints.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
     /// Optional username for Basic auth or Bearer token exchange (e.g. `"AWS"` for ECR).
     #[serde(default)]
     pub username: Option<String>,
@@ -691,12 +740,86 @@ impl NodeConfig {
         for c in out.workloads.containers.values_mut() {
             for (k, v) in c.env.iter_mut() {
                 let upper = k.to_ascii_uppercase();
-                if upper.contains("SECRET") || upper.contains("TOKEN") || upper.contains("PASSWORD") || upper.contains("KEY") {
+                if [
+                    "SECRET",
+                    "TOKEN",
+                    "PASS",
+                    "KEY",
+                    "CREDENTIAL",
+                    "AUTH",
+                    "DATABASE_URL",
+                    "DSN",
+                ]
+                .iter()
+                .any(|name| upper.contains(name))
+                {
                     *v = REDACTED.to_string();
                 }
             }
         }
         out
+    }
+
+    /// Resolve write-only placeholders before diffing or applying a config. Never treat a
+    /// placeholder as a new credential, including when a registry changes identity.
+    pub fn restore_redacted_secrets(&mut self, previous: &NodeConfig) -> Result<(), ConfigError> {
+        fn restore(value: &mut String, old: Option<&String>, path: &str) -> Result<(), ConfigError> {
+            if value == REDACTED {
+                let secret = old.filter(|v| v.as_str() != REDACTED).ok_or_else(|| {
+                    ConfigError::Validation(vec![format!("{path} is {REDACTED}, enter its real value")])
+                })?;
+                value.clone_from(secret);
+            }
+            Ok(())
+        }
+
+        for (value, old, path) in [
+            (
+                &mut self.fleet.join_token,
+                &previous.fleet.join_token,
+                "fleet.join_token",
+            ),
+            (
+                &mut self.network.wireguard.private_key,
+                &previous.network.wireguard.private_key,
+                "network.wireguard.private_key",
+            ),
+            (
+                &mut self.workloads.kubernetes.token,
+                &previous.workloads.kubernetes.token,
+                "workloads.kubernetes.token",
+            ),
+        ] {
+            if let Some(value) = value {
+                restore(value, old.as_ref(), path)?;
+            }
+        }
+        for (name, container) in &mut self.workloads.containers {
+            for (key, value) in &mut container.env {
+                if value == REDACTED {
+                    let old = previous.workloads.containers.get(name).and_then(|c| c.env.get(key));
+                    restore(value, old, &format!("workloads.containers.{name}.env.{key}"))?;
+                }
+            }
+        }
+        for reg in &mut self.workloads.registries {
+            if let Some(value) = &mut reg.password
+                && value == REDACTED
+            {
+                let host = normalize_registry_host(&reg.host);
+                let mut matches = previous.workloads.registries.iter().filter(|r| {
+                    normalize_registry_host(&r.host) == host
+                        && r.kind.trim().eq_ignore_ascii_case(reg.kind.trim())
+                        && r.username == reg.username
+                });
+                let old = matches
+                    .next()
+                    .and_then(|r| r.password.as_ref())
+                    .filter(|p| !p.is_empty() && matches.all(|r| r.password.as_ref() == Some(*p)));
+                restore(value, old, &format!("workloads.registries[host={host}].password"))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1187,14 +1310,9 @@ fn validate_registries(registries: &[RegistryConfig], errors: &mut Vec<String>) 
         }
 
         for (m_idx, mirror) in reg.mirrors.iter().enumerate() {
-            let valid = !mirror.chars().any(|c| c.is_control() || c.is_whitespace())
-                && mirror
-                    .strip_prefix("https://")
-                    .or_else(|| mirror.strip_prefix("http://"))
-                    .is_some_and(|rest| !rest.trim_matches('/').is_empty());
-            if !valid {
+            if !registry_url_allowed(mirror, reg.allow_insecure_http) {
                 errors.push(format!(
-                    "{prefix}.mirrors[{m_idx}] '{mirror}' must start with https:// or http://"
+                    "{prefix}.mirrors[{m_idx}] must use HTTPS, loopback HTTP or explicitly allow_insecure_http"
                 ));
             }
         }
@@ -1656,6 +1774,7 @@ autostart = true
 host = "docker.io"
 kind = "dockerhub"
 mirrors = ["https://mirror.gcr.io", "http://10.42.0.5:5000"]
+allow_insecure_http = true
 username = "kiri-pull"
 password = "dckr_pat_super_secret"
 
@@ -1712,6 +1831,72 @@ mirrors = ["https://cache.internal.local"]
     }
 
     #[test]
+    fn restore_only_matching_credentials() {
+        let mut cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let secret = format!("test-cred-{}", std::process::id());
+        cfg.fleet.join_token = Some(secret.clone());
+        cfg.workloads.kubernetes.token = Some(secret.clone());
+        cfg.workloads.registries.push(RegistryConfig {
+            host: "docker.io".into(),
+            kind: "dockerhub".into(),
+            username: Some("puller".into()),
+            password: Some(secret),
+            ..Default::default()
+        });
+        let mut edit = cfg.redacted();
+        edit.restore_redacted_secrets(&cfg).unwrap();
+        assert!(edit == cfg);
+        for (kind, user, valid) in [
+            ("DockerHub", "puller", true),
+            ("custom", "puller", false),
+            ("dockerhub", "other", false),
+        ] {
+            let mut edit = cfg.redacted();
+            let reg = &mut edit.workloads.registries[0];
+            reg.host = "REGISTRY-1.DOCKER.IO".into();
+            reg.kind = kind.into();
+            reg.username = Some(user.into());
+            assert_eq!(edit.restore_redacted_secrets(&cfg).is_ok(), valid);
+            assert_eq!(
+                edit.workloads.registries[0].password == cfg.workloads.registries[0].password,
+                valid
+            );
+        }
+        let mut missing = cfg.clone();
+        missing.fleet.join_token = None;
+        assert!(cfg.redacted().restore_redacted_secrets(&missing).is_err());
+        let mut edit = cfg.redacted();
+        edit.workloads
+            .containers
+            .get_mut("ingress")
+            .unwrap()
+            .env
+            .insert("NEW_TOKEN".into(), REDACTED.into());
+        assert!(edit.restore_redacted_secrets(&cfg).is_err());
+    }
+
+    #[test]
+    fn http_mirrors_require_explicit_permission_outside_loopback() {
+        let mut cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        cfg.workloads.registries.push(RegistryConfig {
+            host: "*".into(),
+            ..Default::default()
+        });
+        for host in ["localhost", "127.0.0.1", "[::1]", "localhost:5000", "[::1]:5000"] {
+            cfg.workloads.registries[0].mirrors = vec![format!("http://{host}/cache")];
+            assert!(cfg.validate().is_ok());
+        }
+        for host in ["localhost.example.org", "localhost:5000@evil.example", "cache.lan:5000"] {
+            cfg.workloads.registries[0].mirrors = vec![format!("http://{host}")];
+            assert!(cfg.validate().is_err());
+        }
+        let before = cfg.clone();
+        cfg.workloads.registries[0].allow_insecure_http = true;
+        assert!(cfg.validate().is_ok());
+        assert!(!before.diff(&cfg).is_empty());
+    }
+
+    #[test]
     fn registries_validation_rejects_bad_host_kind_and_mirrors() {
         let mut cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
         cfg.workloads.registries = vec![
@@ -1721,6 +1906,7 @@ mirrors = ["https://cache.internal.local"]
                 mirrors: vec!["ftp://mirror.invalid".into(), "mirror.no-scheme.io".into(), "https://".into()],
                 username: None,
                 password: None,
+                allow_insecure_http: false,
                 ecr_region: None,
             },
             RegistryConfig {
@@ -1729,6 +1915,7 @@ mirrors = ["https://cache.internal.local"]
                 mirrors: vec!["https://ok.mirror.io".into()],
                 username: None,
                 password: None,
+                allow_insecure_http: false,
                 ecr_region: Some("eu\tcentral".into()),
             },
         ];

@@ -13,13 +13,12 @@
 use crate::commands::{CommandKind, CommandStatus, NewCommand, NodeCommand, VmCommandSpec};
 use crate::netboot;
 use crate::state::{FleetStore, now_epoch_secs};
-use kiri_node_config::{NodeConfig, REDACTED};
+use kiri_node_config::{NodeConfig, vm_address_cidr};
 use kiri_node_proto::Slot;
 use kiri_node_proto::fleet::{ClusterBackupRequest, ClusterRestoreRequest, EtcdClusterAction, MachineState};
 use kiri_node_proto::tls;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::net::IpAddr;
 
 const CONSOLE_TICKET_TTL_SECS: u64 = 60;
 /// Largest node config accepted, in lines. The diff is quadratic in this.
@@ -1064,8 +1063,11 @@ impl FleetStore {
         };
         let machine_id = validate_non_control(&req.machine_id, "machineId", 128)?;
         let ip_address = req.ip_address.trim().to_string();
-        if !ip_address.is_empty() && ip_address.parse::<IpAddr>().is_err() {
-            return Err((400, format!("ipAddress '{ip_address}' is not an IP address")));
+        if !ip_address.is_empty() && vm_address_cidr(&ip_address).is_none() {
+            return Err((
+                400,
+                format!("ipAddress '{ip_address}' is not an IP address with an optional prefix"),
+            ));
         }
         let user_data = check_user_data(req.cloud_init_user_data)?;
         let now = now_epoch_secs();
@@ -1951,6 +1953,16 @@ impl FleetStore {
     // 5. Declarative Machine Config with Diff & Dry-Run
     // ---------------------------------------------------------------------
 
+    fn require_config_revisions(&self) -> Result<(), (u16, String)> {
+        if self.db().is_postgres() {
+            return Err((
+                501,
+                "Machine config revisions require SQLite and are unavailable on PostgreSQL".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The config to edit. That is the last saved revision while it is still what the node is meant
     /// to run; after another change (a cluster join, a pushed TOML) it is the controller's current
     /// config instead, so saving never undoes that change by accident.
@@ -1958,6 +1970,7 @@ impl FleetStore {
         &self,
         machine_id: &str,
     ) -> Result<MachineConfigResponse, (u16, String)> {
+        self.require_config_revisions()?;
         let (current, desired, applied) = {
             let data = self.lock_state();
             let m = data
@@ -1983,7 +1996,7 @@ impl FleetStore {
                             id: r.get(0)?,
                             machine_id: r.get(1)?,
                             revision: r.get::<_, i64>(2)?.max(0) as u64,
-                            config_yaml: r.get(3)?,
+                            config_yaml: safe_revision(&r.get::<_, String>(3)?),
                             fleet_rev: r.get::<_, i64>(4)?.max(0) as u64,
                             actor: r.get(5)?,
                             created_at: r.get::<_, i64>(6)?.max(0) as u64,
@@ -1997,7 +2010,7 @@ impl FleetStore {
             .map_err(db_err)?;
 
         let config_yaml = match revisions.first() {
-            Some(latest) if latest.fleet_rev == desired => latest.config_yaml.clone(),
+            Some(latest) if latest.fleet_rev == desired && !latest.config_yaml.is_empty() => latest.config_yaml.clone(),
             _ => current.redacted().to_toml_string().map_err(|e| (500, e.to_string()))?,
         };
         let delivery = match desired {
@@ -2022,8 +2035,8 @@ impl FleetStore {
         candidate_yaml: &str,
     ) -> Result<DeclarativeConfigDiffResponse, (u16, String)> {
         let current = self.get_machine_declarative_config(machine_id)?;
-        let mut warnings = match parse_node_config(candidate_yaml) {
-            Ok((_, warnings)) => warnings,
+        let (candidate, mut warnings) = match parse_node_config(candidate_yaml) {
+            Ok(parsed) => parsed,
             Err(e) => {
                 return Ok(DeclarativeConfigDiffResponse {
                     valid: false,
@@ -2032,9 +2045,17 @@ impl FleetStore {
                 });
             }
         };
-        let diff_lines = compute_line_diff(&current.config_yaml, candidate_yaml);
+        let candidate_text = scrub_config_secrets(&candidate)?;
+        // Pretty-printing can expand inline TOML into many more lines.
+        if current.config_yaml.lines().count() > MAX_CONFIG_LINES || candidate_text.lines().count() > MAX_CONFIG_LINES {
+            return Err((
+                400,
+                format!("the rendered config exceeds the {MAX_CONFIG_LINES} line diff limit"),
+            ));
+        }
+        let diff_lines = compute_line_diff(&current.config_yaml, &candidate_text);
         if diff_lines.iter().all(|d| d.kind == "ctx") {
-            warnings.push("no changes detected relative to current config".into());
+            warnings.push("no visible changes relative to current config (secrets are hidden)".into());
         }
         Ok(DeclarativeConfigDiffResponse { valid: true, warnings, diff_lines })
     }
@@ -2048,35 +2069,27 @@ impl FleetStore {
         actor: &str,
     ) -> Result<PutMachineConfigResponse, (u16, String)> {
         let machine_id = validate_non_control(machine_id, "machine_id", 128)?;
-        let (mut config, warnings) = parse_node_config(&req.config_yaml).map_err(|e| (400, e))?;
-        let current = {
-            let data = self.lock_state();
-            let m = data
-                .machines
-                .get(&machine_id)
-                .ok_or_else(|| (404, format!("machine '{machine_id}' not found")))?;
-            m.current_config()
-        };
-        restore_redacted_secrets(&current, &mut config)?;
-        let stored_config_text = scrub_config_secrets(&req.config_yaml, &config);
-        let fleet_rev = self.push_node_config(&machine_id, config, actor)?.desired_fleet_rev;
-
+        self.require_config_revisions()?;
+        let (config, warnings) = parse_node_config(&req.config_yaml).map_err(|e| (400, e))?;
+        let stored_config_text = scrub_config_secrets(&config)?;
         let now = now_epoch_secs();
-        let revision = self
-            .db()
-            .with_sqlite(|conn| {
-                conn.query_row(
+        let mut revision = 0;
+        let machine = self.push_node_config(&machine_id, config, actor, |conn, fleet_rev| {
+            let conn = conn.ok_or_else(|| "machine config revisions require SQLite".to_string())?;
+            revision = conn
+                .query_row(
                     "INSERT INTO machine_config_revisions (
-                         machine_id, revision, config_yaml, fleet_rev, actor, created_at
-                     ) SELECT ?1, COALESCE(MAX(revision), 0) + 1, ?2, ?3, ?4, ?5
-                       FROM machine_config_revisions WHERE machine_id = ?1
-                     RETURNING revision",
+                     machine_id, revision, config_yaml, fleet_rev, actor, created_at
+                 ) SELECT ?1, COALESCE(MAX(revision), 0) + 1, ?2, ?3, ?4, ?5
+                   FROM machine_config_revisions WHERE machine_id = ?1
+                 RETURNING revision",
                     params![machine_id, stored_config_text, fleet_rev as i64, actor, now as i64],
-                    |r| r.get::<_, i64>(0),
+                    |r| r.get::<_, u64>(0),
                 )
-                .map_err(|e| e.to_string())
-            })
-            .map_err(db_err)? as u64;
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })?;
+        let fleet_rev = machine.desired_fleet_rev;
 
         Ok(PutMachineConfigResponse {
             machine_id,
@@ -2753,91 +2766,20 @@ fn unknown_settings(
     }
 }
 
-/// Replaces any plaintext secret values in stored config text with `<redacted>` while preserving
-/// the caller's original TOML/YAML formatting and comments.
-fn scrub_config_secrets(raw: &str, cfg: &NodeConfig) -> String {
-    let mut out = raw.to_string();
-    let mut secrets: Vec<&str> = Vec::new();
-    for opt in [
-        cfg.fleet.join_token.as_deref(),
-        cfg.network.wireguard.private_key.as_deref(),
-        cfg.workloads.kubernetes.token.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !opt.is_empty() && opt != REDACTED {
-            secrets.push(opt);
-        }
-    }
-    for reg in &cfg.workloads.registries {
-        if let Some(p) = reg.password.as_deref()
-            && !p.is_empty()
-            && p != REDACTED
-        {
-            secrets.push(p);
-        }
-    }
-    let redacted_cfg = cfg.redacted();
-    for (cname, c) in &cfg.workloads.containers {
-        if let Some(rc) = redacted_cfg.workloads.containers.get(cname) {
-            for (k, v) in &c.env {
-                if rc.env.get(k).map(String::as_str) == Some(REDACTED)
-                    && !v.is_empty()
-                    && v != REDACTED
-                {
-                    secrets.push(v.as_str());
-                }
-            }
-        }
-    }
-    // Replace longest secrets first so shorter substrings do not partially corrupt longer ones.
-    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for s in secrets {
-        out = out.replace(s, REDACTED);
-    }
-    out
+/// Store only typed, redacted settings. Comments, unknown values and original escaping
+/// must never reach revision history.
+fn scrub_config_secrets(cfg: &NodeConfig) -> Result<String, (u16, String)> {
+    cfg.redacted().to_toml_string().map_err(|e| (500, e.to_string()))
 }
 
-/// The editor shows secrets as `<redacted>`. Puts back the values the controller has for them.
-fn restore_redacted_secrets(current: &NodeConfig, next: &mut NodeConfig) -> Result<(), (u16, String)> {
-    let fix = |new: &mut Option<String>, old: &Option<String>| {
-        if new.as_deref() == Some(REDACTED) {
-            new.clone_from(old);
-        }
-    };
-    fix(&mut next.fleet.join_token, &current.fleet.join_token);
-    fix(&mut next.network.wireguard.private_key, &current.network.wireguard.private_key);
-    fix(&mut next.workloads.kubernetes.token, &current.workloads.kubernetes.token);
-    for (name, container) in &mut next.workloads.containers {
-        for (key, value) in container.env.iter_mut().filter(|(_, v)| *v == REDACTED) {
-            let old = current.workloads.containers.get(name).and_then(|c| c.env.get(key));
-            *value = old.cloned().ok_or_else(|| {
-                (400, format!("workloads.containers.{name}.env.{key} is {REDACTED}; enter its real value"))
-            })?;
-        }
-    }
-    for reg in &mut next.workloads.registries {
-        if reg.password.as_deref() == Some(REDACTED) {
-            let host_key = reg.host.trim().to_ascii_lowercase();
-            let old = current
-                .workloads
-                .registries
-                .iter()
-                .find(|r| r.host.trim().to_ascii_lowercase() == host_key)
-                .and_then(|r| r.password.clone());
-            reg.password = Some(old.ok_or_else(|| {
-                (
-                    400,
-                    format!(
-                        "workloads.registries[host={}].password is {REDACTED}; enter its real value",
-                        reg.host
-                    ),
-                )
-            })?);
-        }
-    }
-    Ok(())
+/// Older rows may contain plaintext or may predate today's validation rules. Never return
+/// their original text, even if the document is damaged or no longer understood.
+fn safe_revision(raw: &str) -> String {
+    toml::from_str::<NodeConfig>(raw)
+        .ok()
+        .or_else(|| serde_json::from_value(crate::yaml_lite::parse(raw).ok()?).ok())
+        .and_then(|cfg| scrub_config_secrets(&cfg).ok())
+        .unwrap_or_default()
 }
 
 /// Computes a clean line-by-line LCS diff returning `ctx`, `del`, and `add` entries.
@@ -3149,13 +3091,51 @@ username = "octocat"
 password = "ghp_secret_registry_pw"
 "#;
         let cfg = NodeConfig::parse_toml(raw).unwrap();
-        let scrubbed = scrub_config_secrets(raw, &cfg);
+        let scrubbed = scrub_config_secrets(&cfg).unwrap();
         assert!(scrubbed.contains("APP_MODE = \"prod\""));
         assert!(!scrubbed.contains("super-secret-db-pass"));
         assert!(!scrubbed.contains("tok_live_999"));
         assert!(!scrubbed.contains("ghp_secret_registry_pw"));
         assert!(scrubbed.contains("DB_PASSWORD = \"<redacted>\""));
         assert!(scrubbed.contains("password = \"<redacted>\""));
+    }
+
+    #[test]
+    fn revision_scrubbing_handles_escapes_duplicates_short_passwords_and_comments() {
+        let raw = r#"
+schema = "kiri.node/v1"
+# comment-only-secret
+ignored = "unknown-secret"
+[node]
+hostname = "alpha-1"
+image = "alpha:1"
+[[workloads.registries]]
+host = "alpha.example"
+password = "a\"b\\c"
+[[workloads.registries]]
+host = "beta.example"
+password = "a\"b\\c"
+[[workloads.registries]]
+host = "gamma.example"
+password = "a"
+[[workloads.registries]]
+host = "delta.example"
+password = "1"
+"#;
+        let cfg = NodeConfig::parse_toml(raw).unwrap();
+        let text = scrub_config_secrets(&cfg).unwrap();
+        assert!(!text.contains("comment-only-secret") && !text.contains("unknown-secret"));
+        let parsed = NodeConfig::parse_toml(&text).unwrap();
+        assert!(parsed == cfg.redacted());
+        assert_eq!(parsed.node.hostname, "alpha-1");
+        assert!(
+            parsed
+                .workloads
+                .registries
+                .iter()
+                .all(|r| r.password.as_deref() == Some(kiri_node_config::REDACTED))
+        );
+        assert!(safe_revision("unparseable private text").is_empty());
     }
 
     #[test]
