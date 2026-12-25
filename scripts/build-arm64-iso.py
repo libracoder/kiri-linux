@@ -188,6 +188,14 @@ ISO_MODULES = [
     "dm-mod",
     "dm-crypt",
     "dm-verity",
+    # KVM virtualization and VFIO GPU/PCI passthrough
+    "kvm",
+    "kvm_intel",
+    "kvm_amd",
+    "vhost_net",
+    "vfio",
+    "vfio_iommu_type1",
+    "vfio_pci",
 ]
 
 
@@ -436,6 +444,8 @@ def build_initramfs_gz(
     initd_bytes: bytes,
     modules: list[tuple[str, bytes]],
     os_version: str = "0.2.0-beta.5",
+    with_vm_runtime: bool = True,
+    with_gpu_drivers: bool = False,
 ) -> bytes:
     bb_apk = fetch_alpine_apk(bhi, cache, arch, index, "busybox-static")
     bb_found = bhi.extract_from_apk(bb_apk, lambda n, info: info.isfile() and n.endswith("busybox.static"))
@@ -499,10 +509,18 @@ def build_initramfs_gz(
     exec_mode = stat.S_IFREG | 0o755
     link_mode = stat.S_IFLNK | 0o777
 
+    def ensure_parents(path: str) -> None:
+        parts = Path(path).parts[:-1]
+        cur = ""
+        for part in parts:
+            cur = f"{cur}/{part}" if cur else part
+            add_entry(cur, dir_mode)
+
     for d in (
-        "bin", "sbin", "usr", "usr/bin", "usr/sbin", "usr/lib", "lib", "lib/modules",
-        "etc", "etc/kiri", "dev", "proc", "sys", "run", "tmp", "var", "var/lib",
-        "var/lib/kiri", "boot", "boot/kiri", "mnt", "root",
+        "bin", "sbin", "usr", "usr/bin", "usr/sbin", "usr/lib", "usr/share",
+        "lib", "lib/modules", "etc", "etc/kiri", "etc/modules-load.d",
+        "etc/modprobe.d", "dev", "proc", "sys", "run", "tmp", "var",
+        "var/lib", "var/lib/kiri", "boot", "boot/kiri", "mnt", "root",
     ):
         add_entry(d, dir_mode)
 
@@ -528,6 +546,28 @@ def build_initramfs_gz(
         add_entry("sbin/mkfs.vfat", link_mode, b"../usr/sbin/mkfs.vfat")
     if "usr/sbin/mkfs.ext4" in tool_files or "usr/sbin/mkfs.ext4" in tool_links:
         add_entry("sbin/mkfs.ext4", link_mode, b"../usr/sbin/mkfs.ext4")
+
+    add_entry("etc/modules-load.d/kiri-kvm.conf", file_mode, bhi.render_kvm_modules_conf(arch.alpine_arch))
+    add_entry("etc/modprobe.d/kiri-kvm.conf", file_mode, bhi.render_kvm_modprobe_conf(arch.alpine_arch))
+    add_entry("etc/kiri/gpu-drivers.conf", file_mode, bhi.render_gpu_drivers_conf(with_gpu_drivers))
+    if with_gpu_drivers:
+        add_entry("etc/modules-load.d/kiri-gpu.conf", file_mode, bhi.render_gpu_modules_conf())
+
+    if with_vm_runtime:
+        main_idx = bhi.load_alpine_index(cache, arch=arch.alpine_arch, repo="main")
+        vm_runtime_files = bhi.vm_files(
+            cache, main_idx, arch=arch.alpine_arch, with_gpu_drivers=with_gpu_drivers
+        )
+        for rel_path, mode, data, link_target in vm_runtime_files:
+            ensure_parents(rel_path)
+            if stat.S_ISLNK(mode):
+                add_entry(rel_path, link_mode, link_target.encode("utf-8"))
+            else:
+                add_entry(rel_path, mode, data)
+        bhi.log(
+            f"Bundled QEMU/KVM + UEFI VM runtime ({arch.alpine_arch}, gpu_drivers={with_gpu_drivers}): "
+            f"{len(vm_runtime_files)} files"
+        )
 
     load_order = "\n".join(fname for fname, _ in modules) + "\n"
     add_entry("lib/modules/load.order", file_mode, load_order.encode("utf-8"))
@@ -760,6 +800,16 @@ def main() -> int:
     parser.add_argument("--cloud-raw-name", default=None, help="Also emit a pre-partitioned GPT .raw.gz cloud disk image with this filename")
     parser.add_argument("--cloud-size-mib", type=int, default=1536, help="Total virtual disk size in MiB for --cloud-raw-name (default: 1536)")
     parser.add_argument("--build", action="store_true", help="Compile kiri-initd via cargo zigbuild")
+    parser.add_argument(
+        "--no-vm-runtime",
+        action="store_true",
+        help="Omit QEMU/KVM, qemu-img, and UEFI firmware from the initramfs (default: bundled)",
+    )
+    parser.add_argument(
+        "--with-gpu-drivers",
+        action="store_true",
+        help="Also bundle open GPU firmware and kernel module autoload hooks",
+    )
     parser.add_argument("--cmdline-extra", default="")
     args = parser.parse_args()
 
@@ -779,7 +829,17 @@ def main() -> int:
         initd_path = build_initd(bhi, arch, args.build)
     index = fetch_alpine_index(bhi, cache_dir, arch)
     boot_efi, extra_efi, vmlinuz, modules = ensure_secure_boot_chain(bhi, cache_dir, arch)
-    initramfs_gz = build_initramfs_gz(bhi, cache_dir, arch, index, initd_path.read_bytes(), modules, os_version=args.version)
+    initramfs_gz = build_initramfs_gz(
+        bhi,
+        cache_dir,
+        arch,
+        index,
+        initd_path.read_bytes(),
+        modules,
+        os_version=args.version,
+        with_vm_runtime=not args.no_vm_runtime,
+        with_gpu_drivers=args.with_gpu_drivers,
+    )
 
     iso_path = bhi.build_iso_image(
         out_dir=out_dir,

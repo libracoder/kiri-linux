@@ -86,7 +86,7 @@ DEFAULT_CNI_VERSION = "v1.5.1"
 OS_VERSIONS = ("0.2.0", "0.2.1")
 
 ALPINE_BASE = "https://dl-cdn.alpinelinux.org/alpine/v3.21"
-KVM_MODULES_COMMON = ["kvm", "vhost_net", "vfio_pci"]
+KVM_MODULES_COMMON = ["kvm", "vhost_net", "vfio", "vfio_iommu_type1", "vfio_pci"]
 KVM_MODULES_X86 = ["kvm_intel", "kvm_amd"]
 GPU_MODULES = ["nouveau", "amdgpu", "i915", "xe"]
 GPU_FIRMWARE = ["linux-firmware-nvidia", "linux-firmware-amdgpu", "linux-firmware-i915", "linux-firmware-xe"]
@@ -941,7 +941,7 @@ def vm_files(
 def render_kvm_modules_conf(arch: str = "x86_64") -> bytes:
     modules = list(KVM_MODULES_COMMON)
     if arch == "x86_64":
-        modules = ["kvm", *KVM_MODULES_X86, "vhost_net", "vfio_pci"]
+        modules = ["kvm", *KVM_MODULES_X86, "vhost_net", "vfio", "vfio_iommu_type1", "vfio_pci"]
     header = "# Autoload KVM virtualization and VFIO passthrough kernel modules\n"
     return (header + "\n".join(modules) + "\n").encode("utf-8")
 

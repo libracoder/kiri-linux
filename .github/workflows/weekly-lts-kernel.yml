@@ -135,6 +135,7 @@ jobs:
           import importlib.util
           import os
           import pathlib
+          import sys
 
           arch = os.environ["ALPINE_ARCH"]
           with_gpu = os.environ["GPU_DRIVERS"].lower() == "true"
@@ -144,6 +145,7 @@ jobs:
 
           spec = importlib.util.spec_from_file_location("bhi", "scripts/build-hetzner-image.py")
           bhi = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = bhi
           spec.loader.exec_module(bhi)
 
           index = bhi.load_alpine_index(cache, arch=arch, repo="main")
@@ -209,7 +211,7 @@ jobs:
             echo "manifest_path=$MANIFEST_PATH"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Run QEMU boot smoke check
+      - name: Run QEMU kernel, initd, and A/B disk attachment smoke check
         id: smoke
         env:
           ARCH: ${{ matrix.arch }}
@@ -227,12 +229,14 @@ jobs:
           import os
           import pathlib
           import stat
+          import sys
 
           arch = os.environ["ALPINE_ARCH"]
           rust_target = os.environ["RUST_TARGET"]
           out_dir = pathlib.Path("dist/weekly").resolve()
           spec = importlib.util.spec_from_file_location("bhi", "scripts/build-hetzner-image.py")
           bhi = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = bhi
           spec.loader.exec_module(bhi)
 
           initd = pathlib.Path(f"target/{rust_target}/release/kiri-initd").read_bytes()
@@ -376,9 +380,8 @@ jobs:
             exit 0
           fi
           if ! command -v cosign >/dev/null 2>&1; then
-            echo "Cosign binary not available; skipping keyless signing."
-            echo "status=skipped-no-cosign" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "Cosign binary missing while OIDC signing is enabled!" >&2
+            exit 1
           fi
           for target in "${SUMS_PATH}" "${MANIFEST_PATH}" "${ZST_PATH}"; do
             cosign sign-blob --yes --bundle "${target}.sigstore.json" "${target}"
@@ -387,7 +390,6 @@ jobs:
 
       - name: Attest build provenance with GitHub Artifact Attestations
         if: github.event_name != 'pull_request' && steps.sign.outputs.status == 'signed-keyless-oidc'
-        continue-on-error: true
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |

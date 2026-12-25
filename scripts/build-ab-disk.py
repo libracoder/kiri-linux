@@ -77,7 +77,7 @@ DEFAULT_ROOT_MIB = 64
 VM_RUNTIME_ROOT_MIB = 512
 VM_GPU_ROOT_MIB = 768
 
-KVM_MODULES_COMMON = ("kvm", "vhost_net", "vfio_pci")
+KVM_MODULES_COMMON = ("kvm", "vhost_net", "vfio", "vfio_iommu_type1", "vfio_pci")
 KVM_MODULES_X86 = ("kvm_intel", "kvm_amd")
 GPU_MODULES = ("nouveau", "amdgpu", "i915", "xe")
 GPU_FIRMWARE = (
@@ -271,7 +271,7 @@ def make_ext4(mkfs: str, image: Path, size_bytes: int, label: str, source: Path 
 
 def kvm_modules_for_arch(arch: str) -> list[str]:
     if arch == "x86_64":
-        return ["kvm", *KVM_MODULES_X86, "vhost_net", "vfio_pci"]
+        return ["kvm", *KVM_MODULES_X86, "vhost_net", "vfio", "vfio_iommu_type1", "vfio_pci"]
     return list(KVM_MODULES_COMMON)
 
 
@@ -734,7 +734,7 @@ def deep_check(
         if not release.startswith("SLOT=A\n"):
             raise BuildError("ROOT_A /etc/kiri-release does not say SLOT=A")
         kvm_conf = cat(root_a_path, "/etc/modules-load.d/kiri-kvm.conf").decode()
-        if "vfio_pci" not in kvm_conf or "vhost_net" not in kvm_conf:
+        if "vfio_pci" not in kvm_conf or "vfio_iommu_type1" not in kvm_conf or "vhost_net" not in kvm_conf:
             raise BuildError("ROOT_A /etc/modules-load.d/kiri-kvm.conf missing KVM/VFIO modules")
 
         results = [

@@ -58,12 +58,12 @@ RUN set -eux; \
       cp -a /lib/firmware /stage/lib/; \
     fi; \
     if [ "${TARGETARCH}" = "amd64" ]; then \
-      printf '# Autoload KVM virtualization and VFIO passthrough kernel modules\nkvm\nkvm_intel\nkvm_amd\nvhost_net\nvfio_pci\n' \
+      printf '# Autoload KVM virtualization and VFIO passthrough kernel modules\nkvm\nkvm_intel\nkvm_amd\nvhost_net\nvfio\nvfio_iommu_type1\nvfio_pci\n' \
         >/stage/etc/modules-load.d/kiri-kvm.conf; \
       printf '# KVM and VFIO defaults for Kiri Linux nodes\noptions kvm ignore_msrs=1 report_ignored_msrs=0\nsoftdep vfio_pci pre: vfio vfio_iommu_type1\n' \
         >/stage/etc/modprobe.d/kiri-kvm.conf; \
     else \
-      printf '# Autoload KVM virtualization and VFIO passthrough kernel modules\nkvm\nvhost_net\nvfio_pci\n' \
+      printf '# Autoload KVM virtualization and VFIO passthrough kernel modules\nkvm\nvhost_net\nvfio\nvfio_iommu_type1\nvfio_pci\n' \
         >/stage/etc/modules-load.d/kiri-kvm.conf; \
       printf '# KVM and VFIO defaults for Kiri Linux nodes\nsoftdep vfio_pci pre: vfio vfio_iommu_type1\n' \
         >/stage/etc/modprobe.d/kiri-kvm.conf; \
