@@ -3150,12 +3150,12 @@ password = "ghp_secret_registry_pw"
 "#;
         let cfg = NodeConfig::parse_toml(raw).unwrap();
         let scrubbed = scrub_config_secrets(raw, &cfg);
-        assert!(scrubbed.contains("APP_MODE = \"prod\""), "{scrubbed}");
-        assert!(!scrubbed.contains("super-secret-db-pass"), "{scrubbed}");
-        assert!(!scrubbed.contains("tok_live_999"), "{scrubbed}");
-        assert!(!scrubbed.contains("ghp_secret_registry_pw"), "{scrubbed}");
-        assert!(scrubbed.contains("DB_PASSWORD = \"<redacted>\""), "{scrubbed}");
-        assert!(scrubbed.contains("password = \"<redacted>\""), "{scrubbed}");
+        assert!(scrubbed.contains("APP_MODE = \"prod\""));
+        assert!(!scrubbed.contains("super-secret-db-pass"));
+        assert!(!scrubbed.contains("tok_live_999"));
+        assert!(!scrubbed.contains("ghp_secret_registry_pw"));
+        assert!(scrubbed.contains("DB_PASSWORD = \"<redacted>\""));
+        assert!(scrubbed.contains("password = \"<redacted>\""));
     }
 
     #[test]
