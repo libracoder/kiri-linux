@@ -211,6 +211,38 @@ jobs:
             echo "manifest_path=$MANIFEST_PATH"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Verify bundled VM runtime executes from ROOT_A
+        env:
+          ARCH: ${{ matrix.arch }}
+          ALPINE_ARCH: ${{ matrix.alpine_arch }}
+          QEMU_BIN: ${{ matrix.qemu_bin }}
+          IMG_PATH: ${{ steps.build_disk.outputs.img_path }}
+        run: |
+          ROOT_A_OFFSET="$(python3 - <<'PY'
+          import os, struct
+          with open(os.environ["IMG_PATH"], "rb") as fh:
+              hdr = fh.read(4096)
+          # GPT partition entry 1 (0-indexed) is ROOT_A; entry array starts at LBA 2 (offset 1024).
+          entry_off = 2 * 512 + 128
+          first_lba = struct.unpack_from("<Q", hdr, entry_off + 32)[0]
+          print(first_lba * 512)
+          PY
+          )"
+          MNT="$RUNNER_TEMP/root-a-verify"
+          mkdir -p "$MNT"
+          sudo mount -o "loop,ro,offset=${ROOT_A_OFFSET}" "${IMG_PATH}" "$MNT"
+          trap 'sudo umount "$MNT" 2>/dev/null || true' EXIT
+          LOADER="$MNT/lib/ld-musl-${ALPINE_ARCH}.so.1"
+          test -x "$LOADER"
+          "$LOADER" --library-path "$MNT/lib:$MNT/usr/lib" "$MNT/usr/bin/qemu-img" --version
+          "$LOADER" --library-path "$MNT/lib:$MNT/usr/lib" "$MNT/usr/bin/${QEMU_BIN}" --version
+          if [ "${ARCH}" = "x86_64" ]; then
+            test -s "$MNT/usr/share/OVMF/OVMF_CODE.fd"
+          else
+            test -s "$MNT/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
+          fi
+          echo "Verified packaged ${QEMU_BIN}, qemu-img, musl loader, and UEFI firmware in ROOT_A."
+
       - name: Run QEMU kernel, initd, and A/B disk attachment smoke check
         id: smoke
         env:

@@ -48,7 +48,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
        startsWith(github.event.workflow_run.head_branch, 'v'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Resolve tag
         id: tag
@@ -63,9 +63,10 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.tag.outputs.tag }}
+          persist-credentials: false
 
       - name: Fetch kiri-initd from the release
         env:
@@ -114,6 +115,7 @@ jobs:
           LATEST="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
           if [ "$LATEST" = "$TAG" ]; then TAGS="${TAGS},${IMAGE}:latest${SUFFIX}"; fi
           echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
+          echo "primary_tag=${TAG}${SUFFIX}" >> "$GITHUB_OUTPUT"
           echo "$TAGS"
 
       - uses: docker/setup-qemu-action@v3
@@ -124,7 +126,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: image/Containerfile
@@ -135,3 +138,42 @@ jobs:
             WITH_GPU_DRIVERS=${{ github.event.inputs.with_gpu_drivers || 'false' }}
           tags: ${{ steps.tags.outputs.tags }}
           push: true
+
+      - name: Record published node image digest for downstream conformance
+        env:
+          IMAGE: ${{ env.IMAGE }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          PRIMARY_TAG: ${{ steps.tags.outputs.primary_tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          WITH_GPU_DRIVERS: ${{ github.event.inputs.with_gpu_drivers || 'false' }}
+        run: |
+          mkdir -p node-image-ref
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          digest = os.environ["DIGEST"].strip()
+          if not digest.startswith("sha256:"):
+              raise SystemExit(f"unexpected build digest: {digest!r}")
+          payload = {
+              "image": os.environ["IMAGE"],
+              "release_tag": os.environ["RELEASE_TAG"],
+              "primary_tag": os.environ["PRIMARY_TAG"],
+              "digest": digest,
+              "image_ref": f"{os.environ['IMAGE']}@{digest}",
+              "with_gpu_drivers": os.environ["WITH_GPU_DRIVERS"].lower() == "true",
+              "git_sha": os.environ["GITHUB_SHA"],
+          }
+          pathlib.Path("node-image-ref/image.json").write_text(
+              json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+          )
+          print(json.dumps(payload, indent=2))
+          PY
+
+      - name: Upload published node image reference artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-image-ref
+          retention-days: 14
+          path: node-image-ref/image.json

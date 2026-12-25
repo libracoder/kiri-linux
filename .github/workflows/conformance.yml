@@ -41,6 +41,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   packages: read
 
 concurrency:
@@ -65,21 +66,27 @@ jobs:
           INPUT_SONOBUOY_VERSION: ${{ github.event.inputs.sonobuoy_version }}
           INPUT_NODE_IMAGE: ${{ github.event.inputs.node_image }}
           INPUT_TIMEOUT: ${{ github.event.inputs.timeout_seconds }}
-          WORKFLOW_RUN_EVENT: ${{ github.event.workflow_run.event }}
-          WORKFLOW_RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
           GH_TOKEN: ${{ github.token }}
         run: |
           RELEASE_TAG=""
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            RELEASE_TAG="${GITHUB_REF_NAME}"
-          elif [ "${GITHUB_EVENT_NAME}" = "workflow_run" ] && [ -n "${WORKFLOW_RUN_SHA}" ]; then
-            if [[ "${WORKFLOW_RUN_BRANCH}" == v* ]]; then
-              RELEASE_TAG="${WORKFLOW_RUN_BRANCH}"
-            else
-              RELEASE_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/v" \
-                --jq ".[] | select(.object.sha == \"${WORKFLOW_RUN_SHA}\") | .ref | sub(\"^refs/tags/\"; \"\")" 2>/dev/null | head -n 1 || true)"
+          ARTIFACT_IMAGE_REF=""
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_run" ]; then
+            if [ -z "${WORKFLOW_RUN_ID}" ]; then
+              echo "Missing upstream workflow_run.id." >&2
+              exit 1
             fi
+            mkdir -p "$RUNNER_TEMP/node-image-ref"
+            gh run download "${WORKFLOW_RUN_ID}" \
+              -R "${GITHUB_REPOSITORY}" \
+              -n node-image-ref \
+              -D "$RUNNER_TEMP/node-image-ref"
+            if [ ! -s "$RUNNER_TEMP/node-image-ref/image.json" ]; then
+              echo "Upstream Node image run ${WORKFLOW_RUN_ID} did not publish node-image-ref/image.json." >&2
+              exit 1
+            fi
+            ARTIFACT_IMAGE_REF="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image_ref"])' "$RUNNER_TEMP/node-image-ref/image.json")"
+            RELEASE_TAG="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("release_tag",""))' "$RUNNER_TEMP/node-image-ref/image.json")"
           fi
 
           if [ -n "$INPUT_MODE" ]; then
@@ -93,10 +100,8 @@ jobs:
           TIMEOUT_SECS="${INPUT_TIMEOUT:-10800}"
           if [ -n "$INPUT_NODE_IMAGE" ]; then
             NODE_IMAGE="$INPUT_NODE_IMAGE"
-          elif [ -n "$RELEASE_TAG" ]; then
-            NODE_IMAGE="ghcr.io/libracoder/kiri-linux:${RELEASE_TAG}"
-          elif [ -n "$WORKFLOW_RUN_SHA" ]; then
-            NODE_IMAGE="ghcr.io/libracoder/kiri-linux:sha-${WORKFLOW_RUN_SHA:0:7}"
+          elif [ -n "$ARTIFACT_IMAGE_REF" ]; then
+            NODE_IMAGE="$ARTIFACT_IMAGE_REF"
           else
             NODE_IMAGE="ghcr.io/libracoder/kiri-linux:latest"
           fi
@@ -195,12 +200,19 @@ jobs:
 
           kubectl --kubeconfig "${KUBECONFIG_PATH}" get nodes -o wide
           K8S_SERVER_VER="$(kubectl --kubeconfig "${KUBECONFIG_PATH}" version -o json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("serverVersion",{}).get("gitVersion","unknown"))')"
-          CRI_VERSION="$(kubectl --kubeconfig "${KUBECONFIG_PATH}" get nodes -o jsonpath='{.items[0].status.nodeInfo.containerRuntimeVersion}' 2>/dev/null || echo "unknown")"
+          ALL_CRIS="$(kubectl --kubeconfig "${KUBECONFIG_PATH}" get nodes -o jsonpath='{range .items[*]}{.metadata.name}={.status.nodeInfo.containerRuntimeVersion}{"\n"}{end}')"
+          echo "Observed cluster node CRI runtimes:"
+          echo "${ALL_CRIS}"
+          if [ -z "${ALL_CRIS}" ] || echo "${ALL_CRIS}" | grep -Eiv '=kiri' | grep -q '='; then
+            echo "Refusing to run Kiri Linux conformance against non-Kiri container runtime(s)." >&2
+            exit 1
+          fi
+          CRI_VERSION="$(kubectl --kubeconfig "${KUBECONFIG_PATH}" get nodes -o jsonpath='{.items[0].status.nodeInfo.containerRuntimeVersion}')"
           {
             echo "k8s_version=${K8S_SERVER_VER}"
             echo "cri_version=${CRI_VERSION}"
           } >> "$GITHUB_OUTPUT"
-          echo "Observed cluster CRI runtime: ${CRI_VERSION}"
+          echo "Verified Kiri CRI runtime: ${CRI_VERSION}"
 
       - name: Run CNCF Sonobuoy conformance suite
         id: sonobuoy_run

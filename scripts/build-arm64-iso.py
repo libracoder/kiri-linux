@@ -198,6 +198,15 @@ ISO_MODULES = [
     "vfio_pci",
 ]
 
+REQUIRED_VM_MODULES_COMMON = (
+    "kvm",
+    "vhost_net",
+    "vfio",
+    "vfio_iommu_type1",
+    "vfio_pci",
+)
+REQUIRED_VM_MODULES_AMD64_ONE_OF = ("kvm_intel", "kvm_amd")
+
 
 def load_base():
     spec = importlib.util.spec_from_file_location("kiri_hetzner_base", BASE_SCRIPT)
@@ -324,6 +333,8 @@ def ensure_secure_boot_chain(
     dep_p = kdir / "modules.dep"
     builtin_p = kdir / "modules.builtin"
     ver_p = kdir / "version"
+    req_p = kdir / "modules.requested"
+    expected_req = "\n".join(ISO_MODULES) + "\n"
 
     pkgs = None
     if not (shim_p.is_file() and grub_p.is_file() and mm_p.is_file()):
@@ -345,7 +356,19 @@ def ensure_secure_boot_chain(
             f"{arch.grub_efi_name} ({grub_p.stat().st_size:,} B) + {arch.mm_efi_name} ({mm_p.stat().st_size:,} B)"
         )
 
-    if not (vmlinuz_p.is_file() and dep_p.is_file() and builtin_p.is_file()):
+    cache_valid = (
+        vmlinuz_p.is_file()
+        and dep_p.is_file()
+        and builtin_p.is_file()
+        and req_p.is_file()
+        and req_p.read_text() == expected_req
+    )
+    if cache_valid:
+        cached_files, _ = bhi.parse_modules_dep(dep_p.read_text())
+        if not all((ko_dir / fname).is_file() for fname in cached_files.values()):
+            cache_valid = False
+
+    if not cache_valid:
         if pkgs is None:
             pkgs = _parse_deb_stanzas(bhi, cache, arch)
         meta = pkgs.get(arch.kernel_meta_pkg)
@@ -414,6 +437,7 @@ def ensure_secure_boot_chain(
         builtin_p.write_bytes(builtin_bytes)
         dep_p.write_text("\n".join(dep_lines) + "\n")
         ver_p.write_text(concrete + "\n")
+        req_p.write_text(expected_req)
     else:
         concrete = ver_p.read_text().strip() if ver_p.is_file() else arch.kernel_meta_pkg
 
@@ -421,6 +445,15 @@ def ensure_secure_boot_chain(
     builtin = {bhi.module_key(l.strip()) for l in builtin_p.read_text().splitlines() if l.strip()}
     order, missing, built_in = bhi.resolve_modules(ISO_MODULES, files, deps, builtin)
     modules = [(files[k], (ko_dir / files[k]).read_bytes()) for k in order if (ko_dir / files[k]).is_file()]
+    present_keys = {k for k in order if (ko_dir / files[k]).is_file()} | builtin
+    missing_req = [m for m in REQUIRED_VM_MODULES_COMMON if bhi.module_key(m) not in present_keys]
+    if not arch.is_arm64 and not any(bhi.module_key(m) in present_keys for m in REQUIRED_VM_MODULES_AMD64_ONE_OF):
+        missing_req.append("kvm_intel|kvm_amd")
+    if missing_req:
+        raise bhi.BuildError(
+            f"Secure Boot kernel ({concrete}) missing required KVM/VFIO modules for {arch.name}: "
+            f"{', '.join(missing_req)}"
+        )
     bhi.log(
         f"Secure Boot kernel ({concrete}): {len(modules)} signed .ko modules resolved, "
         f"{len(built_in)} built-in, skipped={missing}"
