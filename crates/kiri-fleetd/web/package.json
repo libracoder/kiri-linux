@@ -1,0 +1,29 @@
+{
+  "name": "kiri-fleet-console",
+  "private": true,
+  "version": "0.3.0-alpha.1",
+  "description": "Fleet Console for Kiri Linux: nodes, containers, virtual machines and Kubernetes in one place.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource/instrument-sans": "^5.3.1",
+    "@fontsource/jetbrains-mono": "^5.3.1",
+    "@phosphor-icons/react": "^2.1.10",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react-swc": "^4.0.0",
+    "typescript": "^7.1.2",
+    "vite": "^7.3.8"
+  }
+}

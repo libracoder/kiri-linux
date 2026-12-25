@@ -2,7 +2,7 @@
 //! namespaces, applies cgroup v2 limits, pivots into the unpacked rootfs, drops capabilities,
 //! installs a default seccomp filter, captures logs, and tracks live PIDs.
 
-use kiri_node_config::{ContainerWorkload, RestartPolicy};
+use kiri_node_config::{ContainerWorkload, RegistryConfig, RestartPolicy};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ pub struct ManagedContainer {
 #[derive(Debug)]
 pub struct ContainerManager {
     store_root: PathBuf,
+    registries: Vec<RegistryConfig>,
     containers: BTreeMap<String, ManagedContainer>,
     ebpf_guards: BTreeMap<String, ebpf::CgroupEbpfGuard>,
 }
@@ -32,9 +33,22 @@ impl ContainerManager {
     pub fn new(store_root: PathBuf) -> Self {
         Self {
             store_root,
+            registries: Vec::new(),
             containers: BTreeMap::new(),
             ebpf_guards: BTreeMap::new(),
         }
+    }
+
+    /// Updates the OCI registry mirror and authentication policies used for image pulls.
+    #[allow(dead_code)]
+    pub fn set_registries(&mut self, registries: &[RegistryConfig]) {
+        self.registries = registries.to_vec();
+    }
+
+    /// Returns the currently configured OCI registry mirror and authentication policies.
+    #[allow(dead_code)]
+    pub fn registries(&self) -> &[RegistryConfig] {
+        &self.registries
     }
 
     pub fn snapshot(&mut self) -> Vec<(String, String, String)> {
@@ -101,7 +115,7 @@ impl ContainerManager {
         for name in names {
             let Some(cur) = self.containers.get(&name).cloned() else { continue };
             let log_path = self.store_root.join("logs").join(format!("{name}.log"));
-            match spawn_linux_container(&self.store_root, &name, &cur.spec, &log_path) {
+            match spawn_linux_container(&self.store_root, &name, &cur.spec, &log_path, &self.registries) {
                 Ok((pid, guard)) => {
                     let restarts = cur.restarts.saturating_add(1);
                     eprintln!("supervisor: restarted {name} (pid={pid}, restarts={restarts})");
@@ -130,7 +144,7 @@ impl ContainerManager {
             if command.is_empty() {
                 return Err("empty break-glass command".into());
             }
-            let (rootfs, _) = crate::oci::ensure_image(&self.store_root, "busybox:latest")?;
+            let (rootfs, _) = crate::oci::ensure_image_with_registries(&self.store_root, "busybox:latest", &self.registries)?;
             let out = run_ephemeral_debug(&rootfs, command)?;
             Ok(out)
         }
@@ -139,6 +153,18 @@ impl ContainerManager {
             let _ = command;
             Err("break-glass execution requires Linux".into())
         }
+    }
+
+    /// Updates configured registry mirrors/auth and reconciles running containers against `desired`.
+    #[allow(dead_code)]
+    pub fn reconcile_with_registries(
+        &mut self,
+        desired: &BTreeMap<String, ContainerWorkload>,
+        registries: &[RegistryConfig],
+        execute: bool,
+    ) {
+        self.set_registries(registries);
+        self.reconcile(desired, execute);
     }
 
     /// Reconciles running containers against `desired` (only executes real Linux containers when running as PID 1 on Linux).
@@ -182,7 +208,7 @@ impl ContainerManager {
                 continue;
             }
 
-            match spawn_linux_container(&self.store_root, name, spec, &log_path) {
+            match spawn_linux_container(&self.store_root, name, spec, &log_path, &self.registries) {
                 Ok((pid, guard)) => {
                     let ebpf_msg = if guard.is_some() { ", ebpf=attached" } else { "" };
                     eprintln!("container: started {name} (pid={pid}, image={}{ebpf_msg})", spec.image);
@@ -296,11 +322,17 @@ fn build_init_plan(name: &str, rootfs: &Path, spec: &ContainerWorkload, argv: &[
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_linux_container(store_root: &Path, name: &str, spec: &ContainerWorkload, log_path: &Path) -> Result<(i32, Option<ebpf::CgroupEbpfGuard>), String> {
+fn spawn_linux_container(
+    store_root: &Path,
+    name: &str,
+    spec: &ContainerWorkload,
+    log_path: &Path,
+    registries: &[RegistryConfig],
+) -> Result<(i32, Option<ebpf::CgroupEbpfGuard>), String> {
     use crate::oci;
     use std::os::unix::io::IntoRawFd;
 
-    let (rootfs, img_cfg) = oci::ensure_image(store_root, &spec.image)?;
+    let (rootfs, img_cfg) = oci::ensure_image_with_registries(store_root, &spec.image, registries)?;
 
     if let Some(parent) = log_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -801,6 +833,56 @@ fn run_ephemeral_debug(rootfs: &Path, command: &[String]) -> Result<(i32, String
 }
 
 #[cfg(not(target_os = "linux"))]
-fn spawn_linux_container(_store_root: &Path, _name: &str, _spec: &ContainerWorkload, _log_path: &Path) -> Result<(i32, Option<ebpf::CgroupEbpfGuard>), String> {
+fn spawn_linux_container(
+    _store_root: &Path,
+    _name: &str,
+    _spec: &ContainerWorkload,
+    _log_path: &Path,
+    _registries: &[RegistryConfig],
+) -> Result<(i32, Option<ebpf::CgroupEbpfGuard>), String> {
     Err("container execution requires Linux".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_manager_tracks_registry_policies_and_reconciles() {
+        let mut mgr = ContainerManager::new(PathBuf::from("/tmp/kiri-test-store"));
+        assert!(mgr.registries().is_empty());
+
+        let regs = vec![RegistryConfig {
+            host: "docker.io".into(),
+            kind: "dockerhub".into(),
+            mirrors: vec!["https://mirror.gcr.io".into()],
+            username: Some("puller".into()),
+            password: Some("secret".into()),
+            ecr_region: None,
+        }];
+        let mut desired = BTreeMap::new();
+        desired.insert(
+            "web".into(),
+            ContainerWorkload {
+                image: "nginx:1.27".into(),
+                command: vec![],
+                ports: vec![],
+                env: BTreeMap::new(),
+                restart: RestartPolicy::Always,
+                memory_mib: None,
+                cpu_percent: None,
+                pids_max: None,
+                privileged: false,
+                read_only_rootfs: false,
+                network: Default::default(),
+            },
+        );
+
+        mgr.reconcile_with_registries(&desired, &regs, false);
+        assert_eq!(mgr.registries(), regs.as_slice());
+        let snap = mgr.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].0, "web");
+        assert_eq!(snap[0].1, "configured");
+    }
 }

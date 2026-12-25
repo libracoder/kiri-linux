@@ -33,6 +33,7 @@ mod storage;
 mod telemetry;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod verity;
+mod vm;
 mod x25519;
 
 use ab::AbManager;
@@ -102,6 +103,7 @@ impl NodeEngine {
     pub fn new(config: NodeConfig) -> Self {
         let store_root = PathBuf::from("/tmp/kiri");
         let mut containers = ContainerManager::new(store_root.clone());
+        containers.set_registries(&config.workloads.registries);
         containers.reconcile(&config.workloads.containers, false);
         let mut k3s = K3sManager::new(store_root.clone(), config.node.hostname.clone());
         k3s.reconcile_runtime_and_k3s(
@@ -168,6 +170,7 @@ impl NodeEngine {
         }
         self.ab = Some(ab);
         // Mark workloads configured immediately; actual pulls/starts run asynchronously after listeners bind.
+        self.containers.set_registries(&self.config.workloads.registries);
         self.containers.reconcile(&self.config.workloads.containers, false);
         self.k3s.reconcile_runtime_and_k3s(
             &self.config.workloads.runtime,
@@ -414,6 +417,7 @@ impl NodeEngine {
                     if self.execute_workloads && !self.config.storage.disks.is_empty() {
                         storage::reconcile_extra_disks(&self.config.storage);
                     }
+                    self.containers.set_registries(&self.config.workloads.registries);
                     self.containers.reconcile(&self.config.workloads.containers, self.execute_workloads);
                     self.k3s.reconcile_runtime_and_k3s(
                         &self.config.workloads.runtime,
@@ -990,6 +994,8 @@ fn main() {
                 let mut guard = sup.lock().unwrap();
                 let desired = guard.config.workloads.containers.clone();
                 let exec = guard.execute_workloads;
+                let regs = guard.config.workloads.registries.clone();
+                guard.containers.set_registries(&regs);
                 guard.containers.reconcile(&desired, exec);
                 let rt_spec = guard.config.workloads.runtime.clone();
                 let k8s_spec = guard.config.workloads.kubernetes.clone();

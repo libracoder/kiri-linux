@@ -65,7 +65,7 @@ pub fn build_overview(
             temp_count += 1;
         }
     }
-    let avg_gpu_temp_celsius = (temp_count > 0).then(|| temp_sum / (temp_count as f32));
+    let avg_gpu_temp_celsius = (temp_count > 0).then_some(temp_sum / (temp_count as f32));
     let total_vram_used_mib: u64 = latest_gpus
         .iter()
         .filter_map(|g| g.gpu.vram_used_mib)

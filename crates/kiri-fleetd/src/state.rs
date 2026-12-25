@@ -2,6 +2,7 @@
 //! (`<data-dir>/fleet-state.db`) with automatic migration from legacy `fleet-state.json`
 //! and an fsynced append-only `<data-dir>/audit.log`.
 
+use crate::commands::NodeCommand;
 use crate::db::{
     ClusterIndexRow, FleetDb, MachineIndexRow, SharedPkiRecord, StateWriteBatch, TokenIndexRow,
     UserIndexRow,
@@ -31,8 +32,8 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -147,25 +148,70 @@ impl StoredJoinToken {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredMachine {
-    machine: KiriMachine,
+pub(crate) struct StoredMachine {
+    pub(crate) machine: KiriMachine,
     token_hash: String,
     #[serde(default)]
-    desired_config: Option<NodeConfig>,
+    pub(crate) desired_config: Option<NodeConfig>,
     #[serde(default)]
     logs: BTreeMap<String, Vec<String>>,
+    /// Public certificate last issued to this node (never its key). `None` for nodes that joined
+    /// before the controller kept it.
+    #[serde(default)]
+    pub(crate) node_cert_pem: Option<String>,
+    #[serde(default)]
+    pub(crate) node_cert_rotated_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredCluster {
-    cluster: KiriCluster,
+pub(crate) struct StoredCluster {
+    pub(crate) cluster: KiriCluster,
     k3s_token: String,
     #[serde(default)]
     kubeconfig_pem: Option<String>,
     #[serde(default)]
-    etcd_snapshots: Vec<EtcdSnapshotInfo>,
+    pub(crate) etcd_snapshots: Vec<EtcdSnapshotInfo>,
     #[serde(default)]
-    pending_etcd_action: Option<EtcdClusterAction>,
+    pub(crate) pending_etcd_action: Option<EtcdClusterAction>,
+    #[serde(default)]
+    pub(crate) last_etcd_action: Option<EtcdActionOutcome>,
+}
+
+impl StoredMachine {
+    /// The config the controller last sent this node, or a minimal one when it never sent any.
+    pub(crate) fn current_config(&self) -> NodeConfig {
+        self.desired_config.clone().unwrap_or_else(|| NodeConfig {
+            schema: SCHEMA_V1.to_string(),
+            node: NodeMeta {
+                hostname: self.machine.hostname.clone(),
+                image: self.machine.os_image.clone(),
+                rollback_timeout_secs: 90,
+            },
+            fleet: Default::default(),
+            network: Default::default(),
+            security: Default::default(),
+            storage: Default::default(),
+            workloads: Default::default(),
+            observe: Default::default(),
+            debug: Default::default(),
+        })
+    }
+}
+
+/// What the control plane reported for the last etcd action it finished.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EtcdActionOutcome {
+    pub(crate) action: EtcdClusterAction,
+    pub(crate) error: Option<String>,
+    pub(crate) finished_at: u64,
+}
+
+/// The certificate the HTTPS listener is serving.
+#[derive(Debug, Clone)]
+pub(crate) struct ServerCertInfo {
+    pub(crate) cert_pem: String,
+    /// Issued by an ACME CA, which renews it on its own schedule.
+    pub(crate) acme: bool,
 }
 
 /// Role of an authenticated API principal.
@@ -248,19 +294,24 @@ struct ReleaseManifestFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct FleetStateData {
+pub(crate) struct FleetStateData {
     fleet_name: String,
     next_mesh_host: u32,
     #[serde(default)]
     tokens: BTreeMap<String, StoredJoinToken>,
     #[serde(default)]
-    machines: BTreeMap<String, StoredMachine>,
+    pub(crate) machines: BTreeMap<String, StoredMachine>,
     #[serde(default)]
-    clusters: BTreeMap<String, StoredCluster>,
+    pub(crate) clusters: BTreeMap<String, StoredCluster>,
     #[serde(default)]
     audit: Vec<AuditEvent>,
     #[serde(default)]
     users: Vec<TeamUserRecord>,
+    /// Commands for nodes, oldest first, with what became of them.
+    #[serde(default)]
+    pub(crate) commands: Vec<NodeCommand>,
+    #[serde(default)]
+    pub(crate) server_cert_rotated_at: Option<u64>,
 }
 
 impl FleetStateData {
@@ -273,6 +324,8 @@ impl FleetStateData {
             clusters: BTreeMap::new(),
             audit: Vec::new(),
             users: Vec::new(),
+            commands: Vec::new(),
+            server_cert_rotated_at: None,
         }
     }
 }
@@ -285,9 +338,18 @@ pub struct FleetStore {
     audit_path: PathBuf,
     controller_url: String,
     ca_cert_pem: String,
-    ca_key_pem: String,
+    pub(crate) ca_key_pem: String,
     ca_fingerprint: String,
+    server_sans: Vec<String>,
+    server_cert: RwLock<ServerCertInfo>,
     tls_server_config: RwLock<Arc<ServerConfig>>,
+    /// Handle to itself, for work that outlives a request.
+    pub(crate) this: Weak<FleetStore>,
+    /// TCP port of the mTLS node API (`kiri-initd`).
+    pub(crate) node_api_port: AtomicU16,
+    /// Nodes whose node API is being called right now.
+    pub(crate) dispatching: Mutex<HashSet<String>>,
+    boot_assets: Mutex<crate::netboot::BootAssetCache>,
     admin_token_hash: String,
     oidc: Option<OidcVerifier>,
     releases_dir: Option<PathBuf>,
@@ -442,17 +504,17 @@ impl FleetStore {
         // If an ACME-issued certificate exists on disk, prefer it for the HTTPS server config.
         let acme_cert_path = pki_dir.join("acme-server.crt");
         let acme_key_path = pki_dir.join("acme-server.key");
-        let active_tls_config = if acme_cert_path.exists() && acme_key_path.exists() {
-            match (fs::read_to_string(&acme_cert_path), fs::read_to_string(&acme_key_path)) {
-                (Ok(cert), Ok(key)) => tls::server_config_tls_chain_from_pem(&cert, &key)
-                    .unwrap_or(tls_server_config),
-                _ => tls_server_config,
-            }
-        } else {
-            tls_server_config
-        };
+        let acme = fs::read_to_string(&acme_cert_path)
+            .ok()
+            .zip(fs::read_to_string(&acme_key_path).ok())
+            .and_then(|(cert, key)| {
+                let config = tls::server_config_tls_chain_from_pem(&cert, &key).ok()?;
+                Some((config, ServerCertInfo { cert_pem: cert, acme: true }))
+            });
+        let (active_tls_config, server_cert) =
+            acme.unwrap_or((tls_server_config, ServerCertInfo { cert_pem: server_cert_pem, acme: false }));
 
-        let store = Arc::new(Self {
+        let store = Arc::new_cyclic(|this| Self {
             data_dir: cfg.data_dir,
             db,
             local_rev: AtomicU64::new(initial_rev),
@@ -461,7 +523,13 @@ impl FleetStore {
             ca_cert_pem,
             ca_key_pem,
             ca_fingerprint: ca_fingerprint.clone(),
+            server_sans: sans,
+            server_cert: RwLock::new(server_cert),
             tls_server_config: RwLock::new(active_tls_config),
+            this: this.clone(),
+            node_api_port: AtomicU16::new(crate::commands::NODE_API_PORT),
+            dispatching: Mutex::new(HashSet::new()),
+            boot_assets: Mutex::default(),
             admin_token_hash,
             oidc: cfg.oidc.map(OidcVerifier::new),
             releases_dir: cfg.releases_dir,
@@ -501,12 +569,80 @@ impl FleetStore {
     pub fn swap_tls_cert_pem(&self, cert_pem: &str, key_pem: &str) -> Result<(), String> {
         let next = tls::server_config_tls_chain_from_pem(cert_pem, key_pem)
             .map_err(|e| format!("invalid TLS cert/key PEM: {e}"))?;
-        let mut guard = self
-            .tls_server_config
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard = next;
+        self.install_server_cert(next, cert_pem, true);
         Ok(())
+    }
+
+    fn install_server_cert(&self, config: Arc<ServerConfig>, cert_pem: &str, acme: bool) {
+        *self.tls_server_config.write().unwrap_or_else(PoisonError::into_inner) = config;
+        *self.server_cert.write().unwrap_or_else(PoisonError::into_inner) =
+            ServerCertInfo { cert_pem: cert_pem.to_string(), acme };
+    }
+
+    pub(crate) fn server_cert(&self) -> ServerCertInfo {
+        self.server_cert.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Signs a new certificate for the HTTPS listener with the fleet CA and starts serving it.
+    /// Connections that are already open keep the old one.
+    pub(crate) fn rotate_server_cert(&self, actor: &str) -> Result<(), (u16, String)> {
+        if self.server_cert().acme {
+            return Err((409, "the controller certificate comes from ACME, which renews it by itself".into()));
+        }
+        let fail = |e: String| (500, format!("failed to renew the controller certificate: {e}"));
+        let mut data = self.lock_state();
+        let (cert, key) = tls::issue_node_cert(&self.ca_cert_pem, &self.ca_key_pem, "kiri-fleetd", &self.server_sans)
+            .map_err(|e| fail(e.to_string()))?;
+        let config = tls::server_config_tls_only_from_pem(&self.ca_cert_pem, &cert, &key)
+            .map_err(|e| fail(e.to_string()))?;
+        let pki = self.data_dir.join("pki");
+        write_atomic_bytes(&pki.join("server.key"), key.as_bytes(), true).map_err(|e| fail(e.to_string()))?;
+        write_atomic_bytes(&pki.join("server.crt"), cert.as_bytes(), false).map_err(|e| fail(e.to_string()))?;
+        self.install_server_cert(config, &cert, false);
+        data.server_cert_rotated_at = Some(now_epoch_secs());
+        self.append_audit_locked(
+            &mut data,
+            actor,
+            "CERT_ROTATE",
+            "cert-cp-server",
+            "Signed and installed a new controller certificate",
+        );
+        self.persist_locked(&data).map_err(|e| fail(e.to_string()))
+    }
+
+    /// Signs a node certificate naming the hostname, machine ID, mesh IP and LAN IP. Returns (cert, key).
+    pub(crate) fn issue_machine_cert(
+        &self,
+        machine_id: &str,
+        hostname: &str,
+        mesh_ip: &str,
+        lan_ip: Option<&str>,
+    ) -> Result<(String, String), (u16, String)> {
+        let mut sans = vec![
+            hostname.to_string(),
+            machine_id.to_string(),
+            mesh_ip.to_string(),
+            "127.0.0.1".to_string(),
+            "10.0.2.15".to_string(),
+        ];
+        if let Some(lan) = lan_ip.map(str::trim).filter(|s| !s.is_empty()) {
+            sans.push(lan.to_string());
+        }
+        tls::issue_node_cert(&self.ca_cert_pem, &self.ca_key_pem, hostname, &sans)
+            .map_err(|e| (500, format!("failed to mint machine certificate: {e}")))
+    }
+
+    pub(crate) fn releases_dir(&self) -> Option<&Path> {
+        self.releases_dir.as_deref()
+    }
+
+    /// Kernel or initramfs of the newest staged release.
+    pub(crate) fn boot_asset(&self, arch: &str, file: &'static str) -> Result<Vec<u8>, String> {
+        let dir = self.releases_dir().ok_or("no releases directory is configured")?;
+        self.boot_assets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .load(dir, arch, file)
     }
 
     pub fn controller_url(&self) -> &str {
@@ -519,6 +655,26 @@ impl FleetStore {
 
     pub fn ca_cert_pem(&self) -> &str {
         &self.ca_cert_pem
+    }
+
+    pub(crate) fn db(&self) -> &FleetDb {
+        &self.db
+    }
+
+    pub(crate) fn random_hex_string(&self, num_bytes: usize) -> Result<String, (u16, String)> {
+        random_hex(&self.rng, num_bytes).map_err(|_| (500, "random generator failure".into()))
+    }
+
+    /// Appends an audit event to SQLite, `audit.log`, and the in-memory ring buffer.
+    pub fn record_audit(
+        &self,
+        actor: &str,
+        action: &str,
+        target: &str,
+        detail: impl Into<String>,
+    ) {
+        let mut data = self.lock_state();
+        self.append_audit_locked(&mut data, actor, action, target, detail);
     }
 
     /// Constant-time verification of the admin bearer token.
@@ -772,7 +928,7 @@ impl FleetStore {
         out
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, FleetStateData> {
+    pub(crate) fn lock_state(&self) -> std::sync::MutexGuard<'_, FleetStateData> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if self.db.is_postgres() {
             self.sync_from_db_if_stale(&mut guard);
@@ -792,7 +948,7 @@ impl FleetStore {
         }
     }
 
-    fn persist_locked(&self, data: &FleetStateData) -> Result<(), FleetStoreError> {
+    pub(crate) fn persist_locked(&self, data: &FleetStateData) -> Result<(), FleetStoreError> {
         let snapshot_json = serde_json::to_string(data)?;
         let machines: Vec<MachineIndexRow> = data
             .machines
@@ -855,7 +1011,7 @@ impl FleetStore {
         Ok(())
     }
 
-    fn append_audit_locked(
+    pub(crate) fn append_audit_locked(
         &self,
         data: &mut FleetStateData,
         actor: &str,
@@ -1306,22 +1462,8 @@ impl FleetStore {
             allocate_mesh_ip(&mut data)?
         };
 
-        let mut sans = vec![
-            hostname.clone(),
-            req.machine_id.clone(),
-            mesh_ip.clone(),
-            "127.0.0.1".to_string(),
-            "10.0.2.15".to_string(),
-        ];
-        if let Some(lan) = &req.lan_ip
-            && !lan.trim().is_empty()
-        {
-            sans.push(lan.trim().to_string());
-        }
-
         let (node_cert_pem, node_key_pem) =
-            tls::issue_node_cert(&self.ca_cert_pem, &self.ca_key_pem, &hostname, &sans)
-                .map_err(|e| (500, format!("failed to mint machine certificate: {e}")))?;
+            self.issue_machine_cert(&req.machine_id, &hostname, &mesh_ip, req.lan_ip.as_deref())?;
 
         let machine_token = format!(
             "kmt_{}",
@@ -1440,6 +1582,8 @@ impl FleetStore {
                 token_hash: machine_token_hash,
                 desired_config: existing_desired_cfg,
                 logs: BTreeMap::new(),
+                node_cert_pem: Some(node_cert_pem.clone()),
+                node_cert_rotated_at: None,
             },
         );
 
@@ -1717,6 +1861,11 @@ impl FleetStore {
                     .is_some_and(|a| a.request_id() == done_id)
             {
                 let finished = sc.pending_etcd_action.take();
+                sc.last_etcd_action = finished.clone().map(|action| EtcdActionOutcome {
+                    action,
+                    error: req.etcd_action_error.clone(),
+                    finished_at: now,
+                });
                 let detail = match (&finished, req.etcd_action_error.as_deref()) {
                     (Some(act), None) => format!("Control plane {current_hostname} completed {act:?}"),
                     (Some(act), Some(err)) => format!("Control plane {current_hostname} failed {act:?}: {err}"),
@@ -2137,21 +2286,7 @@ impl FleetStore {
         if stored.machine.state == MachineState::Revoked {
             return Err((409, "cannot diff config for a revoked machine".into()));
         }
-        let baseline = stored.desired_config.clone().unwrap_or_else(|| NodeConfig {
-            schema: SCHEMA_V1.to_string(),
-            node: NodeMeta {
-                hostname: stored.machine.hostname.clone(),
-                image: stored.machine.os_image.clone(),
-                rollback_timeout_secs: 90,
-            },
-            fleet: Default::default(),
-            network: Default::default(),
-            security: Default::default(),
-            storage: Default::default(),
-            workloads: Default::default(),
-            observe: Default::default(),
-            debug: Default::default(),
-        });
+        let baseline = stored.current_config();
         let diff = baseline.diff(&desired);
         Ok((stored.machine.hostname.clone(), stored.machine.desired_fleet_rev, diff))
     }
@@ -2164,6 +2299,16 @@ impl FleetStore {
     ) -> Result<KiriMachine, (u16, String)> {
         let parsed = NodeConfig::parse_toml(config_toml)
             .map_err(|e| (400, format!("invalid node config TOML: {e}")))?;
+        self.push_node_config(id, parsed, actor)
+    }
+
+    /// Queues a validated config; the node gets it on its next sync (`desired_config_rev` goes up).
+    pub(crate) fn push_node_config(
+        &self,
+        id: &str,
+        parsed: NodeConfig,
+        actor: &str,
+    ) -> Result<KiriMachine, (u16, String)> {
         let now = now_epoch_secs();
         let mut data = self.lock_state();
         let (machine, hostname, rev) = {
@@ -2566,6 +2711,7 @@ impl FleetStore {
                 kubeconfig_pem: None,
                 etcd_snapshots: Vec::new(),
                 pending_etcd_action: None,
+                last_etcd_action: None,
             },
         );
 
@@ -3562,13 +3708,13 @@ fn extract_url_host(url: &str) -> Option<String> {
     }
 }
 
-fn random_hex(rng: &SystemRandom, num_bytes: usize) -> Result<String, FleetStoreError> {
+pub(crate) fn random_hex(rng: &SystemRandom, num_bytes: usize) -> Result<String, FleetStoreError> {
     let mut buf = vec![0u8; num_bytes];
     rng.fill(&mut buf).map_err(|_| FleetStoreError::Random)?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn now_epoch_secs() -> u64 {
+pub(crate) fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

@@ -448,11 +448,36 @@ pub struct WorkloadsConfig {
     #[serde(default)]
     pub runtime: RuntimeWorkload,
     #[serde(default)]
+    pub registries: Vec<RegistryConfig>,
+    #[serde(default)]
     pub containers: BTreeMap<String, ContainerWorkload>,
     #[serde(default)]
     pub vms: BTreeMap<String, VmWorkload>,
     #[serde(default)]
     pub kubernetes: KubernetesWorkload,
+}
+
+/// Container registry mirror and authentication configuration (`[[workloads.registries]]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryConfig {
+    /// Registry host (e.g. `"docker.io"`, `"registry-1.docker.io"`, `"ghcr.io"`,
+    /// `"123456789012.dkr.ecr.eu-central-1.amazonaws.com"`, or `"*"` wildcard).
+    pub host: String,
+    /// Optional registry kind: `"dockerhub"`, `"ghcr"`, `"ecr"`, `"mirror"`, `"custom"`, or `""`.
+    #[serde(default)]
+    pub kind: String,
+    /// Ordered pull-through cache / mirror base URLs (e.g. `"https://mirror.gcr.io"`).
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    /// Optional username for Basic auth or Bearer token exchange (e.g. `"AWS"` for ECR).
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Optional password, PAT, or ECR authorization token. Redacted in GetConfig and diffs.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional AWS ECR region (e.g. `"eu-central-1"`).
+    #[serde(default)]
+    pub ecr_region: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -658,6 +683,11 @@ impl NodeConfig {
         if out.workloads.kubernetes.token.is_some() {
             out.workloads.kubernetes.token = Some(REDACTED.to_string());
         }
+        for reg in &mut out.workloads.registries {
+            if reg.password.as_deref().is_some_and(|p| !p.is_empty()) {
+                reg.password = Some(REDACTED.to_string());
+            }
+        }
         for c in out.workloads.containers.values_mut() {
             for (k, v) in c.env.iter_mut() {
                 let upper = k.to_ascii_uppercase();
@@ -785,6 +815,7 @@ impl NodeConfig {
         validate_firewall(&self.network.firewall, &mut errors);
         validate_security(&self.security, &mut errors);
         validate_storage(&self.storage, &mut errors);
+        validate_registries(&self.workloads.registries, &mut errors);
         for (name, c) in &self.workloads.containers {
             if c.image.trim().is_empty() {
                 errors.push(format!("workloads.containers.{name}.image must not be empty"));
@@ -933,6 +964,18 @@ impl NodeConfig {
                 op: DiffOp::Change,
                 path: "workloads.runtime".into(),
                 summary,
+            });
+        }
+
+        if self.workloads.registries != desired.workloads.registries {
+            out.items.push(DiffItem {
+                op: DiffOp::Change,
+                path: "workloads.registries".into(),
+                summary: format!(
+                    "registries: {} -> {}",
+                    self.workloads.registries.len(),
+                    desired.workloads.registries.len(),
+                ),
             });
         }
 
@@ -1115,6 +1158,53 @@ fn validate_storage(storage: &StorageConfig, errors: &mut Vec<String>) {
                 || !lbl.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
         {
             errors.push(format!("{prefix}.label must be 1..=16 ASCII alphanumeric/-/_ chars"));
+        }
+    }
+}
+
+fn validate_registries(registries: &[RegistryConfig], errors: &mut Vec<String>) {
+    for (idx, reg) in registries.iter().enumerate() {
+        let prefix = format!("workloads.registries[{idx}]");
+        if reg.host.trim().is_empty() {
+            errors.push(format!("{prefix}.host must not be empty"));
+        } else if reg.host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            errors.push(format!(
+                "{prefix}.host must not contain control or whitespace characters"
+            ));
+        }
+
+        let kind = reg.kind.trim();
+        if !kind.is_empty()
+            && !matches!(
+                kind.to_ascii_lowercase().as_str(),
+                "dockerhub" | "ghcr" | "ecr" | "mirror" | "custom"
+            )
+        {
+            errors.push(format!(
+                "{prefix}.kind '{}' is invalid; expected one of \"dockerhub\", \"ghcr\", \"ecr\", \"mirror\", \"custom\", or \"\"",
+                reg.kind
+            ));
+        }
+
+        for (m_idx, mirror) in reg.mirrors.iter().enumerate() {
+            let valid = !mirror.chars().any(|c| c.is_control() || c.is_whitespace())
+                && mirror
+                    .strip_prefix("https://")
+                    .or_else(|| mirror.strip_prefix("http://"))
+                    .is_some_and(|rest| !rest.trim_matches('/').is_empty());
+            if !valid {
+                errors.push(format!(
+                    "{prefix}.mirrors[{m_idx}] '{mirror}' must start with https:// or http://"
+                ));
+            }
+        }
+
+        if let Some(region) = &reg.ecr_region
+            && region.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            errors.push(format!(
+                "{prefix}.ecr_region must not contain control or whitespace characters"
+            ));
         }
     }
 }
@@ -1556,5 +1646,100 @@ autostart = true
         assert!(err.contains("mount_point"), "{err}");
         assert!(err.contains("filesystem"), "{err}");
         assert!(err.contains("device"), "{err}");
+    }
+
+    #[test]
+    fn registries_parse_validate_redact_and_diff() {
+        let raw = format!(
+            r#"{SAMPLE}
+[[workloads.registries]]
+host = "docker.io"
+kind = "dockerhub"
+mirrors = ["https://mirror.gcr.io", "http://10.42.0.5:5000"]
+username = "kiri-pull"
+password = "dckr_pat_super_secret"
+
+[[workloads.registries]]
+host = "ghcr.io"
+kind = "ghcr"
+username = "octocat"
+password = "ghp_private_package_token"
+
+[[workloads.registries]]
+host = "123456789012.dkr.ecr.eu-central-1.amazonaws.com"
+kind = "ecr"
+username = "AWS"
+password = "eyJwYXlsb2FkIjoiZWNyLXRva2VuIn0="
+ecr_region = "eu-central-1"
+
+[[workloads.registries]]
+host = "*"
+kind = "mirror"
+mirrors = ["https://cache.internal.local"]
+"#
+        );
+
+        let cfg = NodeConfig::parse_toml(&raw).expect("valid registries config");
+        assert_eq!(cfg.workloads.registries.len(), 4);
+        assert_eq!(cfg.workloads.registries[0].host, "docker.io");
+        assert_eq!(
+            cfg.workloads.registries[0].mirrors,
+            vec!["https://mirror.gcr.io", "http://10.42.0.5:5000"]
+        );
+        assert_eq!(cfg.workloads.registries[1].kind, "ghcr");
+        assert_eq!(cfg.workloads.registries[2].ecr_region.as_deref(), Some("eu-central-1"));
+        assert_eq!(cfg.workloads.registries[3].host, "*");
+
+        // Non-empty passwords are redacted; empty or absent passwords stay untouched.
+        let mut with_empty = cfg.clone();
+        with_empty.workloads.registries[3].password = Some(String::new());
+        let safe = with_empty.redacted();
+        assert_eq!(safe.workloads.registries[0].password.as_deref(), Some(REDACTED));
+        assert_eq!(safe.workloads.registries[1].password.as_deref(), Some(REDACTED));
+        assert_eq!(safe.workloads.registries[2].password.as_deref(), Some(REDACTED));
+        assert_eq!(safe.workloads.registries[3].password.as_deref(), Some(""));
+
+        // Diff detects registry changes without exposing secrets.
+        let base = NodeConfig::parse_toml(SAMPLE).unwrap();
+        let diff = base.diff(&cfg);
+        let reg_diff = diff
+            .items
+            .iter()
+            .find(|i| i.path == "workloads.registries")
+            .expect("registries diff item");
+        assert!(reg_diff.summary.contains("0 -> 4"), "{}", reg_diff.summary);
+        assert!(!reg_diff.summary.contains("dckr_pat_super_secret"));
+    }
+
+    #[test]
+    fn registries_validation_rejects_bad_host_kind_and_mirrors() {
+        let mut cfg = NodeConfig::parse_toml(SAMPLE).unwrap();
+        cfg.workloads.registries = vec![
+            RegistryConfig {
+                host: "".into(),
+                kind: "".into(),
+                mirrors: vec!["ftp://mirror.invalid".into(), "mirror.no-scheme.io".into(), "https://".into()],
+                username: None,
+                password: None,
+                ecr_region: None,
+            },
+            RegistryConfig {
+                host: "bad\nhost".into(),
+                kind: "unknown-kind".into(),
+                mirrors: vec!["https://ok.mirror.io".into()],
+                username: None,
+                password: None,
+                ecr_region: Some("eu\tcentral".into()),
+            },
+        ];
+
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("workloads.registries[0].host must not be empty"), "{err}");
+        assert!(err.contains("workloads.registries[0].mirrors[0]"), "{err}");
+        assert!(err.contains("workloads.registries[0].mirrors[1]"), "{err}");
+        assert!(err.contains("workloads.registries[0].mirrors[2]"), "{err}");
+        assert!(err.contains("workloads.registries[1].host must not contain control"), "{err}");
+        assert!(err.contains("workloads.registries[1].kind 'unknown-kind' is invalid"), "{err}");
+        assert!(err.contains("workloads.registries[1].ecr_region"), "{err}");
     }
 }

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-density="comfortable">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Kiri Linux Fleet Console</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <script>
+      // Pick the theme before the first paint, so the page never flashes the wrong one.
+      (function () {
+        var t = "", p = {};
+        try {
+          t = localStorage.getItem("kiri_fleet_theme") || "";
+          p = JSON.parse(localStorage.getItem("kiri_fleet_prefs") || "{}") || {};
+        } catch (e) { /* storage blocked */ }
+        if (t === "system") t = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        document.documentElement.dataset.theme = t === "light" ? "light" : "dark";
+        document.documentElement.dataset.density = p.density === "compact" ? "compact" : "comfortable";
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

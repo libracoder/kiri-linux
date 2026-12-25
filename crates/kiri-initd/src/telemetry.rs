@@ -1,8 +1,11 @@
 //! Pure-Rust Linux host telemetry collector reading `/proc` and `/sys` directly (no external tools).
 
-use kiri_node_proto::{HostTelemetry, InterfaceTelemetry};
+use crate::hw;
+use kiri_node_proto::{HostTelemetry, InterfaceTelemetry, NodeStatus};
 use std::fs;
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub fn collect(state_disk_mounted: bool) -> HostTelemetry {
     let kernel_version = fs::read_to_string("/proc/sys/kernel/osrelease")
@@ -111,6 +114,105 @@ fn collect_interfaces(sys_net: &Path) -> Vec<InterfaceTelemetry> {
     out
 }
 
+/// TCP handshake time, excluding DNS. connect_timeout uses a nonblocking connect
+/// with a bounded wait. A refused connection or timeout has no RTT sample.
+pub fn measure_rtt_ms(target: SocketAddr, timeout: Duration) -> Option<f64> {
+    let start = Instant::now();
+    let _stream = TcpStream::connect_timeout(&target, timeout).ok()?;
+    Some(start.elapsed().as_secs_f64() * 1000.0)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct RttProbe {
+    pub name: String,
+    pub to: SocketAddr,
+    pub ms: Option<f64>,
+}
+
+fn probe_targets(targets: &[(&str, SocketAddr)]) -> Vec<RttProbe> {
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = targets
+            .iter()
+            .take(5)
+            .map(|&(name, to)| {
+                let job = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    measure_rtt_ms(to, Duration::from_millis(500))
+                });
+                (name, to, job)
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|(name, to, job)| RttProbe {
+                name: name.into(),
+                to,
+                ms: job.ok().and_then(|j| j.join().ok()).flatten(),
+            })
+            .collect()
+    })
+}
+
+/// JSON body for POST /api/v1/machines/{id}/telemetry.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostCockpitTelemetry {
+    pub cpu_pct: f64,
+    pub mem_used_mb: u64,
+    pub mem_total_mb: u64,
+    pub disk_used_gb: f64,
+    pub disk_total_gb: f64,
+    pub disk_used_pct: Option<f64>,
+    pub kernel_version: String,
+    pub slot_active: kiri_node_proto::Slot,
+    pub tpm_status: &'static str,
+    pub environment: String,
+    pub nics: Vec<hw::CockpitNic>,
+    pub drives: Vec<hw::CockpitDrive>,
+    pub cpu_temp_c: Option<f64>,
+    pub power_watts: Option<f64>,
+    pub rtt_probes: Vec<RttProbe>,
+}
+
+/// Call outside the engine lock with the sync snapshot and resolved peer addresses.
+pub fn collect_cockpit_telemetry(
+    status: &NodeStatus,
+    targets: &[(&str, SocketAddr)],
+) -> HostCockpitTelemetry {
+    collect_cockpit_at(Path::new("/"), status, targets)
+}
+
+fn collect_cockpit_at(
+    root: &Path,
+    status: &NodeStatus,
+    targets: &[(&str, SocketAddr)],
+) -> HostCockpitTelemetry {
+    let host = &status.telemetry;
+    let (drives, usage) = hw::cockpit_drives(root);
+    let (cpu_temp_c, power_watts) = hw::cockpit_thermals(root);
+    HostCockpitTelemetry {
+        // Use the same one-minute load per core as Fleet's existing CPU meter.
+        cpu_pct: (f64::from(host.load_avg[0]) * 100.0 / host.cpu_cores.max(1) as f64)
+            .clamp(0.0, 100.0),
+        mem_used_mb: host.mem_total_kib.saturating_sub(host.mem_available_kib) / 1024,
+        mem_total_mb: host.mem_total_kib / 1024,
+        disk_used_gb: usage.used_gb,
+        disk_total_gb: usage.total_gb,
+        disk_used_pct: usage.percent(),
+        kernel_version: host.kernel_version.clone(),
+        slot_active: status.active_slot,
+        tpm_status: if host.tpm2_present {
+            "present"
+        } else {
+            "unknown"
+        },
+        environment: hw::detect_node_environment(root).to_string(),
+        nics: hw::cockpit_nics(root),
+        drives,
+        cpu_temp_c,
+        power_watts,
+        rtt_probes: probe_targets(targets),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +223,73 @@ mod tests {
         assert_eq!(parse_loadavg("0.15 0.30 0.45 1/82 123\n"), Some([0.15, 0.30, 0.45]));
         let mem = "MemTotal:         512000 kB\nMemFree:          400000 kB\nMemAvailable:     450000 kB\n";
         assert_eq!(parse_meminfo(mem), (512000, 450000));
+    }
+}
+
+#[cfg(test)]
+mod cockpit_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_rtt_is_bounded_and_preserves_target_names() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(measure_rtt_ms(addr, Duration::from_secs(1)).unwrap() >= 0.0);
+        assert!(measure_rtt_ms(addr, Duration::ZERO).is_none());
+        let targets = ["ctrl", "peer-1", "peer-2", "etcd", "gw", "extra"].map(|name| (name, addr));
+        let probes = probe_targets(&targets);
+        assert_eq!(probes.len(), 5);
+        assert_eq!(probes[4].name, "gw");
+        assert!(probes.iter().all(|probe| probe.ms.is_some()));
+        drop(listener);
+        assert!(measure_rtt_ms(addr, Duration::from_millis(100)).is_none());
+    }
+
+    #[test]
+    fn cockpit_serializes_the_sync_snapshot_and_optional_readings() {
+        let status = NodeStatus {
+            hostname: "test".into(),
+            image: String::new(),
+            active_slot: kiri_node_proto::Slot::B,
+            boot_state: kiri_node_proto::BootState::Committed,
+            config_revision: 1,
+            ssh_enabled: false,
+            break_glass_available: false,
+            workloads: vec![],
+            telemetry: HostTelemetry {
+                kernel_version: "6.12".into(),
+                load_avg: [2.0, 0.0, 0.0],
+                cpu_cores: 4,
+                mem_total_kib: 4096,
+                mem_available_kib: 1024,
+                ..Default::default()
+            },
+        };
+        let payload = collect_cockpit_at(Path::new("/nonexistent/kiri-sensors"), &status, &[]);
+        let json = serde_json::to_value(payload).unwrap();
+        assert_eq!(json["slotActive"], "B");
+        assert_eq!(json["cpuPct"], 50.0);
+        assert_eq!(json["memUsedMb"], 3);
+        assert_eq!(json["kernelVersion"], "6.12");
+        assert!(matches!(
+            json["environment"].as_str(),
+            Some("bare-metal" | "docker")
+        ));
+        for key in ["diskUsedPct", "cpuTempC", "powerWatts"] {
+            assert_eq!(json.get(key), Some(&serde_json::Value::Null));
+        }
+        for key in ["nics", "drives", "rttProbes"] {
+            assert_eq!(json[key], serde_json::json!([]));
+        }
+
+        let docker_root =
+            std::env::temp_dir().join(format!("kiri-telem-docker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&docker_root);
+        fs::create_dir_all(&docker_root).unwrap();
+        fs::write(docker_root.join(".dockerenv"), "").unwrap();
+        let docker_payload = collect_cockpit_at(&docker_root, &status, &[]);
+        let docker_json = serde_json::to_value(docker_payload).unwrap();
+        assert_eq!(docker_json["environment"], "docker");
+        fs::remove_dir_all(&docker_root).unwrap();
     }
 }

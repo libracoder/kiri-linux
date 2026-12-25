@@ -14,6 +14,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/kiri-fleetd/web/package-lock.json
+      - name: Type-check and build Fleet Console
+        working-directory: crates/kiri-fleetd/web
+        run: npm ci && npx tsc --noEmit && npm run build
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -46,6 +54,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/kiri-fleetd/web/package-lock.json
+      - name: Build Fleet Console for embedding
+        working-directory: crates/kiri-fleetd/web
+        run: npm ci && npm run build
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
