@@ -203,7 +203,7 @@ jobs:
           ALL_CRIS="$(kubectl --kubeconfig "${KUBECONFIG_PATH}" get nodes -o jsonpath='{range .items[*]}{.metadata.name}={.status.nodeInfo.containerRuntimeVersion}{"\n"}{end}')"
           echo "Observed cluster node CRI runtimes:"
           echo "${ALL_CRIS}"
-          if [ -z "${ALL_CRIS}" ] || echo "${ALL_CRIS}" | grep -Eiv '=kiri' | grep -q '='; then
+          if [ -z "${ALL_CRIS}" ] || echo "${ALL_CRIS}" | grep -Ev '^[^=]+=kiri://[^[:space:]]+$' | grep -q '.'; then
             echo "Refusing to run Kiri Linux conformance against non-Kiri container runtime(s)." >&2
             exit 1
           fi
@@ -310,13 +310,16 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cleanup Sonobuoy resources and ephemeral cluster
-        if: always() && steps.cluster.outputs.kubeconfig != ''
+        if: always()
         env:
           KUBECONFIG: ${{ steps.cluster.outputs.kubeconfig }}
           CLUSTER_SOURCE: ${{ steps.cluster.outputs.cluster_source }}
+          SONOBUOY_OUTCOME: ${{ steps.sonobuoy_run.outcome }}
         run: |
           if [ "${CLUSTER_SOURCE}" = "external-secret" ]; then
-            sonobuoy delete --kubeconfig "${KUBECONFIG}" --wait || true
+            if [ "${SONOBUOY_OUTCOME}" != "skipped" ] && [ -n "${KUBECONFIG}" ]; then
+              sonobuoy delete --kubeconfig "${KUBECONFIG}" --wait || true
+            fi
           else
             docker rm -f kiri-conformance-node >/dev/null 2>&1 || true
           fi
