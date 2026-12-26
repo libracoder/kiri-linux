@@ -291,6 +291,7 @@ jobs:
               'rollback_timeout_secs = 90\n\n'
               '[network.interfaces.eth0]\n'
               'dhcp = false\n'
+              'addresses = ["10.0.2.15/24"]\n'
           ).encode("utf-8")
           entries.append(bhi.CpioEntry("etc/kiri/node.toml", file_mode, cfg))
           for item in sorted(ko_dir.iterdir()):
