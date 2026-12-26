@@ -20,6 +20,8 @@ ring = "0.17"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 flate2 = "1"
 tar = "0.4"
+base64 = "0.22"
+crc32fast = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 
 [workspace.lints.rust]

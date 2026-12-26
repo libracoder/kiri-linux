@@ -466,15 +466,24 @@ def main() -> int:
             )
             entry_count = build_generic_zero_pki_initramfs(arm64_init, generic_toml, generic_initrd)
 
+            imgbuild_bin = REPO / "target" / "release" / "kiri-imgbuild"
+            if not skip_build or not imgbuild_bin.is_file():
+                sh(
+                    ["cargo", "build", "--release", "--locked", "-p", "kiri-imgbuild", "--quiet"],
+                    timeout=300,
+                )
+
             for dpath in [disk_a, disk_b]:
                 sh(
                     [
-                        "python3",
-                        "scripts/build-ab-disk.py",
+                        str(imgbuild_bin),
+                        "ab-disk",
                         "--output",
                         str(dpath),
                         "--size-mib",
                         "1024",
+                        "--arch",
+                        "arm64",
                         "--init-bin",
                         str(arm64_init),
                         "--verify",

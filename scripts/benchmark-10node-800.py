@@ -262,17 +262,26 @@ def prepare_disks(node_count: int) -> list[Path]:
         dst.chmod(0o755)
         subprocess.run(
             [
-                sys.executable,
-                str(REPO_ROOT / "scripts" / "build-ab-disk.py"),
+                "cargo",
+                "run",
+                "--release",
+                "--locked",
+                "-p",
+                "kiri-imgbuild",
+                "--",
+                "ab-disk",
                 "--output",
                 str(base_img),
                 "--size-mib",
                 "2048",
+                "--arch",
+                "arm64",
                 "--image-tag",
                 "Kiri Linux 0.2.0",
                 "--state-dir",
                 seed,
             ],
+            cwd=REPO_ROOT,
             check=True,
         )
     disks: list[Path] = []

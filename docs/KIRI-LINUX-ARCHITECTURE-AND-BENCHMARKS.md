@@ -79,7 +79,7 @@ The entire system shares one Rust workspace (`kiri-linux`) so configuration sche
 | `crates/kiri-fleetd/src/{main,lib,state,http}.rs` | 4,611 | Plain-Rust Fleet controller: persistent JSON state + fsynced audit trail, SHA-256 hashed expiring join tokens, IPAM (`100.88.0.0/16`), cluster-scoped WireGuard peer generator, Kiri Config compiler, canary rolling A/B upgrade state machine, loopback kubeconfig rewriter, 25s offline liveness detection, machine logs endpoint, and HTTP/1.1 + TLS 1.3 server. |
 | `crates/kiri-fleetd/assets/fleet-console.html` | 1,838 | Single-file live Fleet Web Console embedded directly into `kiri-fleetd` via `include_str!`. Zero Node.js or external web server required. |
 | `crates/kiri-node-ctl/src/{lib,fleet_cli}.rs` | 1,816 | Unified `kirictl` CLI (and backward-compatible `kiri-node` alias) supporting direct mTLS machine ops, `kirictl fleet ...` control plane commands, `--json` output, and `KIRI_CONFIG` (`~/.kiri/config.toml`) context profiles. |
-| `scripts/*.py` (6 scripts) | 4,540 | GPT A/B disk builder (`build-ab-disk.py`), ThinkPad UEFI USB builder (`build-thinkpad-usb.py`), portable multi-arch join kit builder (`build-join-kit.py`), 8-suite Core conformance suite (`test-conformance.py`), 10-stage 2-VM Fleet parity suite (`test-fleet-parity.py`), and 10-node / 800-container scale benchmark (`benchmark-10node-800.py`). |
+| `crates/kiri-imgbuild/src/**/*.rs` & `scripts/*.py` | - | Pure-Rust image/ISO/disk builder (`kiri-imgbuild`: `ab-disk`, `secure-iso`, `hetzner`, `thinkpad-usb`, `join-kit`, `kernel-resolve`, `smoke-initramfs`, `gpt-offset`), plus Python test harnesses (`test-conformance.py`, `test-fleet-parity.py`, `benchmark-10node-800.py`). |
 
 ---
 
@@ -271,7 +271,7 @@ Because `kiri-initd`, `kiri`, `kiri-init`, WireGuard, and `k3s` are all multi-ar
 | **Apple M3 Max / M2 Max / M2 Pro** | `arm64` | Apple HVF (`qemu-system-aarch64 -accel hvf`) | `dist/join-kit/arm64/` (`Image` `21 MiB` + `kiri-linux-arm64.cpio` `25 MiB` + `join-mac.sh`) |
 | **Framework Desktop / x86_64 Server** | `amd64` | Linux KVM (`qemu-system-x86_64 -enable-kvm`) or Bare Metal (GRUB/UKI/USB) | `dist/join-kit/amd64/` (`vmlinuz-x86_64` `13 MiB` + `kiri-linux-amd64.cpio` `29 MiB` + `join-framework-kvm.sh`) |
 
-Generated via `scripts/build-join-kit.py` with full copy-paste commands in `dist/join-kit/README.md`.
+Generated via `kiri-imgbuild join-kit` (`crates/kiri-imgbuild`) with full copy-paste commands in `dist/join-kit/README.md`.
 
 ---
 
@@ -408,4 +408,4 @@ Running real VMs, chaos power cuts, `critest`, `kube-bench`, and the 10-node ben
 1. **Hardware Root of Trust:** TPM 2.0 sealing for `wg.key`, `node.key`, and LUKS2-encrypted `KIRI_STATE`; UEFI Secure Boot with signed UKI (`kernel + initramfs`) and `erofs` + `dm-verity` for `ROOT_A` / `ROOT_B`.
 2. **Declarative `[workloads.runtime]` Selector:** Expose `engine = "kiri" | "containerd" | "custom"` (`cri_endpoint`, `docker_api = true`) directly in `Kiri Config` and the Fleet Console so standalone Docker hosts and custom CRIs (`CRI-O`, `Kata`, `gVisor`) are configurable declaratively.
 3. **High-Availability `kiri-fleetd`:** Multi-replica controller state (SQLite/Postgres or Raft) + OIDC / Passkey team SSO login with per-user RBAC in the Fleet Console.
-4. **Interactive Ephemeral Diagnostics:** `kirictl debug <machine>` (ephemeral container over mTLS, zero SSH) and persistent `kiri` `--release` LTO builds integrated directly into `build-ab-disk.py` and `build-thinkpad-usb.py`.
+4. **Interactive Ephemeral Diagnostics:** `kirictl debug <machine>` (ephemeral container over mTLS, zero SSH) and persistent `kiri` `--release` LTO builds integrated directly into `kiri-imgbuild ab-disk` and `kiri-imgbuild thinkpad-usb` (`crates/kiri-imgbuild`).

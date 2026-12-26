@@ -70,7 +70,7 @@ fi
 
 if [ ! -f "$IMG" ] || [ "${REBUILD:-0}" = "1" ]; then
     echo "building $IMG"
-    python3 "$ROOT/scripts/build-thinkpad-usb.py" --output "$IMG" --verify
+    cargo run --manifest-path "$ROOT/Cargo.toml" --release --locked -p kiri-imgbuild -- thinkpad-usb --output "$IMG" --verify
 fi
 
 # OVMF keeps UEFI variables in a writable copy, so each run starts from the template.
