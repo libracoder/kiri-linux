@@ -26,29 +26,19 @@ export function Overview() {
         <div className="ck-main">
           {nodes.length > 0 && <Kpis nodes={nodes} />}
           {needs.length > 0 && (
-            <div className={cx("needs", needs.length > 1 && !all && "stacked")} role="group" aria-label="Needs attention">
-              {needs.length > 1 && !all ? (
-                <>
-                  <div className={cx("bn-deck", needs.length > 2 && "has3")}>
-                    <Callout key={needs[0]!.title} tone={needs[0]!.tone} icon={needs[0]!.icon} title={needs[0]!.title} text={needs[0]!.text} action={needs[0]!.action} onClick={needs[0]!.run} />
-                    <button type="button" className={cx("bn-peek", "p1", needs[1]!.tone)} aria-label={`Expand ${needs.length} notifications`} onClick={() => setAll(true)} />
-                    {needs.length > 2 && <button type="button" className={cx("bn-peek", "p2", needs[2]!.tone)} aria-label={`Expand ${needs.length} notifications`} onClick={() => setAll(true)} />}
-                  </div>
-                  <div className="bn-bar">
-                    <span className="bn-cnt">1 of {needs.length} notifications</span>
-                    <button type="button" className="bn-toggle" aria-expanded={false} onClick={() => setAll(true)}>Show all {needs.length}<Icon n="down" /></button>
-                  </div>
-                </>
-              ) : (
-                <>
-                  {needs.length > 1 && (
-                    <div className="bn-bar">
-                      <span className="bn-cnt">{needs.length} notifications</span>
-                      <button type="button" className="bn-toggle" aria-expanded={true} onClick={() => setAll(false)}>Collapse<Icon n="up" /></button>
-                    </div>
-                  )}
-                  {needs.map((n) => <Callout key={n.title} tone={n.tone} icon={n.icon} title={n.title} text={n.text} action={n.action} onClick={n.run} />)}
-                </>
+            <div className="needs" role="group" aria-label="Needs attention">
+              <div className={cx("bn-grid", needs.length > 1 && "many")}>
+                {(all ? needs : needs.slice(0, 4)).map((n) => (
+                  <Callout key={n.title} tone={n.tone} icon={n.icon} title={n.title} text={n.text} action={n.action} onClick={n.run} />
+                ))}
+              </div>
+              {needs.length > 4 && (
+                <div className="bn-bar">
+                  <span className="bn-cnt">{all ? `Showing all ${needs.length} alerts` : `Showing 4 of ${needs.length} alerts`}</span>
+                  <button type="button" className="bn-toggle" aria-expanded={all} onClick={() => setAll(!all)}>
+                    {all ? <>Show top 4<Icon n="up" /></> : <>Show all {needs.length}<Icon n="down" /></>}
+                  </button>
+                </div>
               )}
             </div>
           )}
