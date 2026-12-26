@@ -613,7 +613,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--skip-build",
         action="store_true",
-        help="skip cargo compilation and build-hetzner-image.py if artifacts already exist",
+        help="skip cargo compilation and kiri-imgbuild hetzner if artifacts already exist",
     )
     parser.add_argument(
         "--skip-hydrophone",
@@ -873,11 +873,12 @@ def main(argv: list[str] | None = None) -> int:
                 cleanup_test_servers(hcloud_token)
 
             if not args.skip_build:
-                log("compiling x86_64 musl binaries (kiri-initd, kiri-fleetd, kirictl) and host kirictl")
+                log("compiling x86_64 musl binaries (kiri-initd, kiri-fleetd, kirictl, kiri-imgbuild) and host kirictl/kiri-imgbuild")
                 run_local(
                     [
                         "cargo",
                         "zigbuild",
+                        "--locked",
                         "--target",
                         MUSL_TARGET,
                         "--bin",
@@ -886,18 +887,20 @@ def main(argv: list[str] | None = None) -> int:
                         "kiri-fleetd",
                         "--bin",
                         "kirictl",
+                        "--bin",
+                        "kiri-imgbuild",
                         "--release",
                     ],
                     timeout=600,
                 )
                 run_local(
-                    ["cargo", "build", "--bin", "kirictl", "--release"],
+                    ["cargo", "build", "--locked", "--bin", "kirictl", "--bin", "kiri-imgbuild", "--release"],
                     timeout=300,
                 )
                 run_local(
                     [
-                        sys.executable,
-                        str(REPO_ROOT / "scripts" / "build-hetzner-image.py"),
+                        str(REPO_ROOT / "target" / "release" / "kiri-imgbuild"),
+                        "hetzner",
                         "--out",
                         str(artifacts_dir),
                     ],
@@ -976,16 +979,17 @@ def main(argv: list[str] | None = None) -> int:
                 (p for p in (kiri_repo / "target/x86_64-unknown-linux-musl/fast/kiri-init", kiri_repo / "target/x86_64-unknown-linux-musl/release/kiri-init") if p.is_file()),
                 None,
             )
-            if initd_bin.is_file() and kiri_bin is not None and kiri_init_bin is not None:
+            linux_imgbuild = REPO_ROOT / "target" / "x86_64-unknown-linux-musl" / "release" / "kiri-imgbuild"
+            if initd_bin.is_file() and linux_imgbuild.is_file() and kiri_bin is not None and kiri_init_bin is not None:
                 import tarfile as _tf
                 payload_tgz = work_dir / "kiri-bins.tar.gz"
                 with _tf.open(payload_tgz, "w:gz") as tf:
                     tf.add(linux_fleetd, arcname="kiri-fleetd")
                     tf.add(linux_kirictl, arcname="kirictl")
+                    tf.add(linux_imgbuild, arcname="kiri-imgbuild")
                     tf.add(initd_bin, arcname="kiri-initd")
                     tf.add(kiri_bin, arcname="kiri")
                     tf.add(kiri_init_bin, arcname="kiri-init")
-                    tf.add(REPO_ROOT / "scripts" / "build-hetzner-image.py", arcname="build-hetzner-image.py")
                 sz_mib = payload_tgz.stat().st_size / (1024 * 1024)
                 log(f"    uploading compressed musl binary kit ({sz_mib:.1f} MiB) & building 0.2.0/0.2.1 bundles in Hetzner fsn1...")
                 scp_upload(ctrl_ip, ssh_identity, [payload_tgz], "/tmp/kiri-bins.tar.gz", timeout=300)
@@ -996,10 +1000,10 @@ def main(argv: list[str] | None = None) -> int:
                     "tar -xzf /tmp/kiri-bins.tar.gz -C /opt/kiri/bin\n"
                     "mv /opt/kiri/bin/kiri-fleetd /usr/local/bin/kiri-fleetd\n"
                     "mv /opt/kiri/bin/kirictl /usr/local/bin/kirictl\n"
-                    "mv /opt/kiri/bin/build-hetzner-image.py /opt/kiri/build-hetzner-image.py\n"
-                    "chmod 0755 /usr/local/bin/kiri-fleetd /usr/local/bin/kirictl /opt/kiri/bin/* /opt/kiri/build-hetzner-image.py\n"
+                    "mv /opt/kiri/bin/kiri-imgbuild /usr/local/bin/kiri-imgbuild\n"
+                    "chmod 0755 /usr/local/bin/kiri-fleetd /usr/local/bin/kirictl /usr/local/bin/kiri-imgbuild /opt/kiri/bin/*\n"
                     "command -v zstd >/dev/null 2>&1 || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd >/dev/null)\n"
-                    "python3 /opt/kiri/build-hetzner-image.py --skip-raw-image --bin-dir /opt/kiri/bin --cache-dir /opt/kiri/cache --out /opt/kiri\n"
+                    "/usr/local/bin/kiri-imgbuild hetzner --skip-raw-image --bin-dir /opt/kiri/bin --cache-dir /opt/kiri/cache --out /opt/kiri\n"
                     "rm -f /tmp/kiri-bins.tar.gz\n",
                     timeout=300,
                 )

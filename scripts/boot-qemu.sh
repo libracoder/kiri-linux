@@ -49,9 +49,10 @@ if [[ "$AB_DISK" == "1" ]]; then
   DISK_IMG="${KIRI_DISK_IMG:-$DIST/ab-disk.img}"
   if [[ ! -f "$DISK_IMG" ]]; then
     echo "==> Building 2048 MiB GPT A/B immutable disk ($DISK_IMG)"
-    python3 "$ROOT/scripts/build-ab-disk.py" \
+    cargo run --manifest-path "$ROOT/Cargo.toml" --release --locked -p kiri-imgbuild -- ab-disk \
       --output "$DISK_IMG" \
       --size-mib 2048 \
+      --arch arm64 \
       --init-bin "$ROOT/target/aarch64-unknown-linux-musl/release/kiri-initd" \
       --verify
   fi

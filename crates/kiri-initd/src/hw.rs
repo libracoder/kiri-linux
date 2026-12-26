@@ -12,7 +12,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// GPT partition labels written by `scripts/build-thinkpad-usb.py`.
+/// GPT partition labels written by `kiri-imgbuild`.
 pub const LABEL_BOOT: &str = "KIRI_BOOT";
 pub const LABEL_ROOT_A: &str = "ROOT_A";
 pub const LABEL_ROOT_B: &str = "ROOT_B";

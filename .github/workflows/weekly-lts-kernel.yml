@@ -112,18 +112,20 @@ jobs:
             build-essential \
             musl-tools \
             e2fsprogs \
+            xz-utils \
             zstd \
             qemu-utils \
             ${{ matrix.qemu_pkg }} \
             ${{ matrix.fw_pkg }}
 
-      - name: Build static musl kiri-initd
+      - name: Build static musl kiri-initd and host kiri-imgbuild
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           cargo build --release --locked --target ${{ matrix.rust_target }} -p kiri-initd
-          ls -lh "target/${{ matrix.rust_target }}/release/kiri-initd"
+          cargo build --release --locked -p kiri-imgbuild
+          ls -lh "target/${{ matrix.rust_target }}/release/kiri-initd" target/release/kiri-imgbuild
 
       - name: Resolve weekly Alpine linux-lts kernel and verify KVM/VFIO modules
         id: kernel
@@ -131,45 +133,16 @@ jobs:
           ALPINE_ARCH: ${{ matrix.alpine_arch }}
           GPU_DRIVERS: ${{ github.event.inputs.gpu_drivers || 'false' }}
         run: |
-          python3 - <<'PY'
-          import importlib.util
-          import os
-          import pathlib
-          import sys
-
-          arch = os.environ["ALPINE_ARCH"]
-          with_gpu = os.environ["GPU_DRIVERS"].lower() == "true"
-          cache = pathlib.Path(f"dist/cache-{arch}").resolve()
-          out_dir = pathlib.Path("dist/weekly").resolve()
-          out_dir.mkdir(parents=True, exist_ok=True)
-
-          spec = importlib.util.spec_from_file_location("bhi", "scripts/build-hetzner-image.py")
-          bhi = importlib.util.module_from_spec(spec)
-          sys.modules[spec.name] = bhi
-          spec.loader.exec_module(bhi)
-
-          index = bhi.load_alpine_index(cache, arch=arch, repo="main")
-          bundle = bhi.load_alpine_kernel(cache, index, arch=arch, with_gpu_drivers=with_gpu)
-          for note in bundle.notes:
-              print(note)
-
-          vmlinuz = out_dir / f"vmlinuz-lts-{arch}"
-          vmlinuz.write_bytes(bundle.vmlinuz)
-          ksha = bhi.sha256_file(vmlinuz)
-
-          ko_stage = out_dir / f"smoke-modules-{arch}"
-          ko_stage.mkdir(parents=True, exist_ok=True)
-          load_order = []
-          for fname, data in bundle.modules:
-              (ko_stage / fname).write_bytes(data)
-              load_order.append(fname)
-          (ko_stage / "load.order").write_text("\n".join(load_order) + "\n")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"version={bundle.version}\n")
-              fh.write(f"sha256={ksha}\n")
-              fh.write(f"module_count={len(bundle.modules)}\n")
-          PY
+          EXTRA_ARGS=()
+          if [ "$GPU_DRIVERS" = "true" ]; then
+            EXTRA_ARGS+=(--with-gpu-drivers)
+          fi
+          target/release/kiri-imgbuild kernel-resolve \
+            --arch "${ALPINE_ARCH}" \
+            --cache-dir "dist/cache-${ALPINE_ARCH}" \
+            --out-dir "dist/weekly" \
+            --github-output "${GITHUB_OUTPUT}" \
+            "${EXTRA_ARGS[@]}"
 
       - name: Build and verify A/B disk image with VM runtime
         id: build_disk
@@ -192,7 +165,7 @@ jobs:
           BASE="kiri-linux-lts-${STAMP}-${ARCH}${GPU_SUFFIX}"
           IMG_PATH="dist/weekly/${BASE}.img"
           MANIFEST_PATH="dist/weekly/${BASE}.manifest.json"
-          python3 scripts/build-ab-disk.py \
+          target/release/kiri-imgbuild ab-disk \
             --output "$IMG_PATH" \
             --size-mib "$SIZE_MIB" \
             --arch "$ARCH" \
@@ -218,16 +191,7 @@ jobs:
           QEMU_BIN: ${{ matrix.qemu_bin }}
           IMG_PATH: ${{ steps.build_disk.outputs.img_path }}
         run: |
-          ROOT_A_OFFSET="$(python3 - <<'PY'
-          import os, struct
-          with open(os.environ["IMG_PATH"], "rb") as fh:
-              hdr = fh.read(4096)
-          # GPT partition entry 1 (0-indexed) is ROOT_A; entry array starts at LBA 2 (offset 1024).
-          entry_off = 2 * 512 + 128
-          first_lba = struct.unpack_from("<Q", hdr, entry_off + 32)[0]
-          print(first_lba * 512)
-          PY
-          )"
+          ROOT_A_OFFSET="$(target/release/kiri-imgbuild gpt-offset --image "${IMG_PATH}" --partition 1)"
           MNT="$RUNNER_TEMP/root-a-verify"
           mkdir -p "$MNT"
           sudo mount -o "loop,ro,offset=${ROOT_A_OFFSET}" "${IMG_PATH}" "$MNT"
@@ -255,51 +219,11 @@ jobs:
           IMG_PATH: ${{ steps.build_disk.outputs.img_path }}
           BASE: ${{ steps.build_disk.outputs.base }}
         run: |
-          python3 - <<'PY'
-          import gzip
-          import importlib.util
-          import os
-          import pathlib
-          import stat
-          import sys
-
-          arch = os.environ["ALPINE_ARCH"]
-          rust_target = os.environ["RUST_TARGET"]
-          out_dir = pathlib.Path("dist/weekly").resolve()
-          spec = importlib.util.spec_from_file_location("bhi", "scripts/build-hetzner-image.py")
-          bhi = importlib.util.module_from_spec(spec)
-          sys.modules[spec.name] = bhi
-          spec.loader.exec_module(bhi)
-
-          initd = pathlib.Path(f"target/{rust_target}/release/kiri-initd").read_bytes()
-          ko_dir = out_dir / f"smoke-modules-{arch}"
-
-          dir_mode = stat.S_IFDIR | 0o755
-          file_mode = stat.S_IFREG | 0o644
-          exec_mode = stat.S_IFREG | 0o755
-
-          entries = [
-              bhi.CpioEntry(d, dir_mode)
-              for d in ("dev", "proc", "sys", "run", "tmp", "etc", "etc/kiri", "lib", "lib/modules", "var", "var/lib", "var/lib/kiri", "boot", "boot/kiri")
-          ]
-          entries.append(bhi.CpioEntry("init", exec_mode, initd))
-          cfg = (
-              'schema = "kiri.node/v1"\n\n'
-              '[node]\n'
-              f'hostname = "kiri-smoke-{arch}"\n'
-              'image = "Kiri Linux LTS smoke"\n'
-              'rollback_timeout_secs = 90\n\n'
-              '[network.interfaces.eth0]\n'
-              'dhcp = false\n'
-          ).encode("utf-8")
-          entries.append(bhi.CpioEntry("etc/kiri/node.toml", file_mode, cfg))
-          for item in sorted(ko_dir.iterdir()):
-              if item.is_file():
-                  entries.append(bhi.CpioEntry(f"lib/modules/{item.name}", file_mode, item.read_bytes()))
-
-          raw_cpio = bhi.cpio_newc(entries)
-          (out_dir / f"smoke-initramfs-{arch}.cpio.gz").write_bytes(gzip.compress(raw_cpio, compresslevel=6))
-          PY
+          target/release/kiri-imgbuild smoke-initramfs \
+            --arch "${ALPINE_ARCH}" \
+            --init-bin "target/${RUST_TARGET}/release/kiri-initd" \
+            --modules-dir "dist/weekly/smoke-modules-${ALPINE_ARCH}" \
+            --output "dist/weekly/smoke-initramfs-${ALPINE_ARCH}.cpio.gz"
 
           LOG_PATH="dist/weekly/${BASE}-qemu-smoke.log"
           ACCEL="tcg"

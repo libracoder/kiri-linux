@@ -42,10 +42,10 @@ jobs:
         run: |
           ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |f| YAML.safe_load_file(f); puts "YAML OK: #{f}" }'
           docker compose -f docker/docker-compose.fleet-test.yml config -q
-      - name: Guard against hardcoded fleet admin tokens
+      - name: Guard against hardcoded fleet admin and join tokens
         run: |
-          if git grep -nE 'kfa_[0-9a-f]{24,}' -- ':!crates/*/src/*test*' ':!crates/kiri-node-config/src/lib.rs' ':!crates/kiri-fleetd/src/http.rs' ':!crates/kiri-fleetd/src/console_api.rs' ':!crates/kiri-fleetd/web/src/api/demo/*'; then
-            echo "Hardcoded fleet admin token found outside test fixtures." >&2
+          if git grep -nE '(kfa_[0-9a-f]{24,}|kjt_[0-9a-f]{24,}|kiri_join_[A-Za-z0-9_-]{16,})' -- ':!crates/*/src/*test*' ':!crates/kiri-node-config/src/lib.rs' ':!crates/kiri-fleetd/src/http.rs' ':!crates/kiri-fleetd/src/console_api.rs' ':!crates/kiri-fleetd/web/src/api/demo/*'; then
+            echo "Hardcoded fleet admin or join token found outside test fixtures." >&2
             exit 1
           fi
 
@@ -138,7 +138,7 @@ jobs:
 
   mac:
     name: macOS check + fallback without web/dist
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.USE_HOSTED_MACOS != 'true' && fromJSON('["self-hosted", "macOS", "ARM64", "kiri-mac"]') || fromJSON('["macos-15"]') }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

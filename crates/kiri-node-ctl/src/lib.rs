@@ -412,6 +412,27 @@ fn run_release_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_pki_init(pki_dir: &Path, node_name: &str, sans: &[String], force: bool) -> Result<(), String> {
+    let ca_key = pki_dir.join("ca.key");
+    let ca_cert = pki_dir.join("ca.crt");
+    if !force && (ca_key.symlink_metadata().is_ok() || ca_cert.symlink_metadata().is_ok()) {
+        return Err(format!(
+            "refusing to overwrite existing CA in {} (ca.key or ca.crt already exists; pass --force to replace it)",
+            pki_dir.display()
+        ));
+    }
+    let bundle = tls::PkiBundle::generate(node_name, sans).map_err(|e| e.to_string())?;
+    bundle.write_to_dir(pki_dir).map_err(|e| e.to_string())?;
+    println!("Generated mTLS PKI in {} (node={node_name})", pki_dir.display());
+    println!("  CA:          {}/ca.crt", pki_dir.display());
+    println!("  Node:        {}/node.crt + node.key", pki_dir.display());
+    println!("  Admin:       {}/client.crt + client.key", pki_dir.display());
+    println!("  Viewer:      {}/viewer.crt + viewer.key", pki_dir.display());
+    println!("  Operator:    {}/operator.crt + operator.key", pki_dir.display());
+    println!("  Break-glass: {}/break-glass.crt + break-glass.key", pki_dir.display());
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -482,6 +503,8 @@ fn run() -> Result<(), String> {
     let mut socket_given = false;
     let mut addr: Option<String> = None;
     let mut pki_dir = defaults.pki_dir.clone().unwrap_or_else(|| PathBuf::from(".kiri-pki"));
+    let mut pki_dir_given = false;
+    let mut force = false;
     let mut cluster_ctx: Option<String> = None;
     let mut fleet_node_id: Option<String> = None;
     let mut force_fleet = false;
@@ -536,7 +559,12 @@ fn run() -> Result<(), String> {
             }
             "--pki-dir" | "--dir" if i + 1 < args.len() => {
                 pki_dir = PathBuf::from(&args[i + 1]);
+                pki_dir_given = true;
                 i += 2;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
             }
             "--role" if i + 1 < args.len() => {
                 let parsed = ClientRole::parse(&args[i + 1]).ok_or_else(|| {
@@ -657,20 +685,27 @@ fn run() -> Result<(), String> {
     }
 
     // Resolve local cluster context: explicit `-c`, else `active_cluster`, else sole local cluster.
-    let effective_ctx = cluster_ctx
-        .or_else(|| {
-            defaults
-                .active_cluster
-                .clone()
-                .filter(|c| !direct_given && k8s_cli::init_cluster_dir(c).ok().is_some_and(|d| d.join("kiri-config.toml").is_file()))
-        })
-        .or_else(|| {
-            if !direct_given && defaults.addr.is_none() {
-                cluster_cli::sole_local_cluster()
-            } else {
-                None
-            }
-        });
+    // `pki init` creates a fresh PKI and must never inherit a local cluster context or redirect
+    // into an existing cluster's PKI directory.
+    let is_pki_init = pos.as_slice() == ["pki", "init"];
+    let effective_ctx = if is_pki_init {
+        None
+    } else {
+        cluster_ctx
+            .or_else(|| {
+                defaults
+                    .active_cluster
+                    .clone()
+                    .filter(|c| !direct_given && k8s_cli::init_cluster_dir(c).ok().is_some_and(|d| d.join("kiri-config.toml").is_file()))
+            })
+            .or_else(|| {
+                if !direct_given && defaults.addr.is_none() {
+                    cluster_cli::sole_local_cluster()
+                } else {
+                    None
+                }
+            })
+    };
 
     if let Some(cname) = effective_ctx {
         let cfg_path = k8s_cli::init_cluster_dir(&cname)?.join("kiri-config.toml");
@@ -680,7 +715,9 @@ fn run() -> Result<(), String> {
         if addr.is_none() {
             addr = s.addr;
         }
-        if let Some(p) = s.pki_dir {
+        if !pki_dir_given
+            && let Some(p) = s.pki_dir
+        {
             pki_dir = p;
         }
         if role.is_none()
@@ -703,18 +740,7 @@ fn run() -> Result<(), String> {
     };
 
     match pos.as_slice() {
-        ["pki", "init"] => {
-            let bundle = tls::PkiBundle::generate(&node_name, &sans).map_err(|e| e.to_string())?;
-            bundle.write_to_dir(&pki_dir).map_err(|e| e.to_string())?;
-            println!("Generated mTLS PKI in {} (node={node_name})", pki_dir.display());
-            println!("  CA:          {}/ca.crt", pki_dir.display());
-            println!("  Node:        {}/node.crt + node.key", pki_dir.display());
-            println!("  Admin:       {}/client.crt + client.key", pki_dir.display());
-            println!("  Viewer:      {}/viewer.crt + viewer.key", pki_dir.display());
-            println!("  Operator:    {}/operator.crt + operator.key", pki_dir.display());
-            println!("  Break-glass: {}/break-glass.crt + break-glass.key", pki_dir.display());
-            Ok(())
-        }
+        ["pki", "init"] => run_pki_init(&pki_dir, &node_name, &sans, force),
         ["pki", "rotate"] => {
             let ca_cert = fs::read_to_string(pki_dir.join("ca.crt")).map_err(|e| format!("read ca.crt: {e}"))?;
             let ca_key = fs::read_to_string(pki_dir.join("ca.key")).map_err(|e| format!("read ca.key: {e}"))?;
@@ -889,6 +915,29 @@ mod tests {
     #[test]
     fn emit_response_returns_ok_on_success() {
         assert!(emit_response(&Response::CertsRotated).is_ok());
+    }
+
+    #[test]
+    fn pki_init_refuses_overwrite_without_force_and_replaces_with_force() {
+        let dir = std::env::temp_dir().join(format!("kiri-ctl-pki-init-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        run_pki_init(&dir, "node-a", &[], false).expect("initial pki init");
+        let original_ca_key = fs::read_to_string(dir.join("ca.key")).unwrap();
+        assert!(dir.join("ca.crt").is_file());
+
+        // Second init without --force must fail and preserve ca.key.
+        let err = run_pki_init(&dir, "node-a", &[], false).unwrap_err();
+        assert!(err.contains("--force"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(dir.join("ca.key")).unwrap(), original_ca_key);
+
+        // With --force, replacement succeeds and rotates ca.key.
+        run_pki_init(&dir, "node-a", &[], true).expect("forced pki init");
+        let replaced_ca_key = fs::read_to_string(dir.join("ca.key")).unwrap();
+        assert_ne!(replaced_ca_key, original_ca_key);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -152,12 +152,12 @@ def main() -> int:
             sh(["cargo", "zigbuild", "--target", "aarch64-unknown-linux-musl", "--bin", "kiri-initd", "--release", "--locked"])
             sh(["cargo", "zigbuild", "--target", "x86_64-unknown-linux-musl", "--bin", "kiri-initd", "--release", "--locked"])
             ab_img = work / "ab-test.img"
-            sh(["python3", "scripts/build-ab-disk.py", "--output", str(ab_img), "--size-mib", "512", "--init-bin", str(arm64_init), "--verify"])
+            sh(["cargo", "run", "--release", "--locked", "-p", "kiri-imgbuild", "--", "ab-disk", "--output", str(ab_img), "--size-mib", "512", "--arch", "arm64", "--init-bin", str(arm64_init), "--verify"])
             uefi_img = work / "uefi-test.img"
             uefi_pki = work / "pki-uefi"
             sh([str(ctl), "pki", "init", "--dir", str(uefi_pki), "--node", "kiri-thinkpad-01", "--san", "10.0.2.15", "--san", "127.0.0.1"])
             sh([
-                "python3", "scripts/build-thinkpad-usb.py",
+                "cargo", "run", "--release", "--locked", "-p", "kiri-imgbuild", "--", "thinkpad-usb",
                 "--output", str(uefi_img), "--size-mib", "1024",
                 "--init-bin", str(x86_init), "--pki-dir", str(uefi_pki), "--verify",
             ], timeout=180)
@@ -371,7 +371,7 @@ def main() -> int:
                 k3s_initrd = work / "k3s-initramfs.cpio"
                 build_arm64_initramfs(arm64_init, k3s_cfg, k3s_pki, k3s_initrd)
                 k3s_disk = work / "k3s-ab.img"
-                sh(["python3", "scripts/build-ab-disk.py", "--output", str(k3s_disk), "--size-mib", "1024", "--init-bin", str(arm64_init)])
+                sh(["cargo", "run", "--release", "--locked", "-p", "kiri-imgbuild", "--", "ab-disk", "--output", str(k3s_disk), "--size-mib", "1024", "--arch", "arm64", "--init-bin", str(arm64_init)])
                 mport, hport, kport = 27453, 28086, 26453
                 vm = start_arm64_vm(k3s_initrd, k3s_disk, mport, hport, kport, work / "k3s.log", ram="2048M")
                 try:

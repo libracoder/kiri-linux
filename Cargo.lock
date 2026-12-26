@@ -309,6 +309,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiri-imgbuild"
+version = "0.3.0-alpha.1"
+dependencies = [
+ "base64",
+ "crc32fast",
+ "flate2",
+ "ring",
+ "serde",
+ "serde_json",
+ "tar",
+ "thiserror",
+ "ureq",
+]
+
+[[package]]
 name = "kiri-initd"
 version = "0.3.0-alpha.1"
 dependencies = [
