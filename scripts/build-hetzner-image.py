@@ -85,8 +85,11 @@ DEFAULT_K3S_VERSION = "v1.31.4+k3s1"
 DEFAULT_CNI_VERSION = "v1.5.1"
 OS_VERSIONS = ("0.2.0", "0.2.1")
 
-ALPINE_INDEX_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz"
-ALPINE_PKG_BASE = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/"
+ALPINE_BASE = "https://dl-cdn.alpinelinux.org/alpine/v3.21"
+KVM_MODULES_COMMON = ["kvm", "vhost_net", "vfio", "vfio_iommu_type1", "vfio_pci"]
+KVM_MODULES_X86 = ["kvm_intel", "kvm_amd"]
+GPU_MODULES = ["nouveau", "amdgpu", "i915", "xe"]
+GPU_FIRMWARE = ["linux-firmware-nvidia", "linux-firmware-amdgpu", "linux-firmware-i915", "linux-firmware-xe"]
 
 DEBIAN_MIRROR_BASE = "https://deb.debian.org/debian/"
 DEBIAN_PACKAGES_URL = "https://deb.debian.org/debian/dists/bookworm/main/binary-amd64/Packages.gz"
@@ -414,10 +417,15 @@ class ApkRecord:
     version: str
     filename: str
     sha1_digest: bytes
+    base_url: str = ""
+    requires: tuple[str, ...] = ()
+    provides: tuple[str, ...] = ()
 
 
-def load_alpine_index(cache: Path) -> dict[str, ApkRecord]:
-    index_path = fetch(ALPINE_INDEX_URL, cache / "alpine" / "APKINDEX.tar.gz")
+def load_alpine_index(cache: Path, arch: str = "x86_64", repo: str = "main") -> dict[str, ApkRecord]:
+    base_url = f"{ALPINE_BASE}/{repo}/{arch}/"
+    filename = "APKINDEX.tar.gz" if (repo == "main" and arch == "x86_64") else f"{repo}-{arch}-APKINDEX.tar.gz"
+    index_path = fetch(base_url + "APKINDEX.tar.gz", cache / "alpine" / filename)
     index_text: str | None = None
     for member in gzip_members(index_path):
         with tarfile.open(fileobj=member, mode="r:") as tar:
@@ -443,6 +451,9 @@ def load_alpine_index(cache: Path) -> dict[str, ApkRecord]:
                 version=ver,
                 filename=f"{pkg}-{ver}.apk",
                 sha1_digest=base64.b64decode(chk[2:]),
+                base_url=base_url,
+                requires=tuple(fields.get("D", "").split()),
+                provides=tuple(fields.get("p", "").split()),
             )
     return records
 
@@ -466,8 +477,10 @@ def apk_control_sha1(apk: Path) -> bytes:
 def fetch_apk(cache: Path, index: dict[str, ApkRecord], pkg_name: str) -> Path:
     rec = index.get(pkg_name)
     if rec is None:
-        raise BuildError(f"package {pkg_name!r} not found in Alpine 3.21 x86_64 APKINDEX")
-    apk = fetch(ALPINE_PKG_BASE + rec.filename, cache / "alpine" / rec.filename)
+        raise BuildError(f"package {pkg_name!r} not found in Alpine APKINDEX")
+    base_url = rec.base_url or f"{ALPINE_BASE}/main/x86_64/"
+    apk_dir = cache / "alpine" / "aarch64" if "/aarch64/" in base_url else cache / "alpine"
+    apk = fetch(base_url + rec.filename, apk_dir / rec.filename)
     if apk_control_sha1(apk) != rec.sha1_digest:
         apk.unlink(missing_ok=True)
         raise BuildError(f"{rec.filename} failed APKINDEX SHA-1 verification")
@@ -577,14 +590,16 @@ def decompress_ko(name: str, data: bytes) -> bytes:
     return data
 
 
-def load_alpine_kernel(cache: Path, index: dict[str, ApkRecord]) -> KernelBundle:
+def load_alpine_kernel(
+    cache: Path, index: dict[str, ApkRecord], arch: str = "x86_64", with_gpu_drivers: bool = False,
+) -> KernelBundle:
     rec = index.get("linux-lts")
     if rec is None:
         raise BuildError("linux-lts missing from Alpine APKINDEX")
     apk = fetch_apk(cache, index, "linux-lts")
 
-    kdir = cache / "kernel"
-    ko_dir = kdir / "ko"
+    kdir = cache / "kernel" if arch == "x86_64" else cache / f"kernel-{arch}"
+    ko_dir = kdir / rec.version / "ko"
     ko_dir.mkdir(parents=True, exist_ok=True)
     vmlinuz_path = kdir / "vmlinuz-lts"
     dep_path = kdir / "modules.dep"
@@ -627,7 +642,17 @@ def load_alpine_kernel(cache: Path, index: dict[str, ApkRecord]) -> KernelBundle
         for line in builtin_path.read_text().splitlines()
         if line.strip()
     }
-    order, missing, built_in = resolve_modules(HETZNER_MODULES, files, deps, builtin)
+    # PID 1 reads load.order directly. ARM KVM is normally built into the kernel.
+    modules_vm = list(KVM_MODULES_COMMON)
+    if arch == "x86_64":
+        modules_vm += KVM_MODULES_X86
+    requested = HETZNER_MODULES + modules_vm + (GPU_MODULES if with_gpu_drivers else [])
+    order, missing, built_in = resolve_modules(requested, files, deps, builtin)
+    required = set(modules_vm)
+    if arch == "aarch64":
+        required.discard("kvm")
+    if required.intersection(missing):
+        raise BuildError(f"linux-lts lacks VM drivers: {sorted(required.intersection(missing))}")
 
     needed = {key for key in order if not (ko_dir / files[key]).is_file()}
     if needed:
@@ -841,6 +866,107 @@ class AlpineUserspace:
     busybox: bytes
     curl: bytes
     extra_files: list[tuple[str, int, bytes, str]]  # (path, mode, data, link_target)
+
+
+def vm_files(
+    cache: Path, index: dict[str, ApkRecord], arch: str = "x86_64", with_gpu_drivers: bool = False
+) -> list[tuple[str, int, bytes, str]]:
+    """Resolve Alpine's QEMU/KVM, qemu-img, and UEFI firmware packages with their musl library closure."""
+    community = load_alpine_index(cache, arch, "community")
+    merged = {**community, **index}
+    emulator = f"qemu-system-{arch}"
+    packages = [emulator, "qemu-img"]
+    if arch == "x86_64":
+        packages.append("ovmf")
+        firmware = "usr/share/OVMF/OVMF_CODE.fd"
+    else:
+        # Alpine aavmf provides AAVMF_CODE.fd and QEMU_EFI.fd (equivalent to Debian qemu-efi-aarch64).
+        packages += ["aavmf", "qemu-hw-display-virtio-gpu", "qemu-hw-display-virtio-gpu-pci"]
+        firmware = "usr/share/AAVMF/QEMU_EFI.fd"
+    if with_gpu_drivers:
+        packages += GPU_FIRMWARE
+
+    providers: dict[str, str] = {}
+    for source in (community, index):
+        for rec in source.values():
+            for prov in rec.provides:
+                if prov.startswith("so:"):
+                    providers[re.split(r"[=<>~]", prov, maxsplit=1)[0]] = rec.package
+
+    seen: set[str] = set()
+    files: dict[str, tuple[int, bytes, str]] = {}
+    binaries = {f"usr/bin/{emulator}", "usr/bin/qemu-img"}
+    while packages:
+        package = packages.pop()
+        if package in seen:
+            continue
+        seen.add(package)
+        apk = fetch_apk(cache, merged, package)
+        for dep in merged[package].requires:
+            base_dep = re.split(r"[=<>~]", dep, maxsplit=1)[0]
+            if base_dep.startswith("so:"):
+                if base_dep not in providers:
+                    raise BuildError(f"cannot resolve {dep} required by {package}")
+                packages.append(providers[base_dep])
+            elif base_dep == "qemu":
+                packages.append(base_dep)
+        members = extract_from_apk(
+            apk,
+            lambda n, info: (info.isfile() or info.issym()) and (
+                n in binaries
+                or n == firmware
+                or n.startswith((
+                    "usr/share/qemu/",
+                    "usr/share/OVMF/",
+                    "usr/share/AAVMF/",
+                    "usr/lib/qemu/",
+                    "lib/firmware/",
+                ))
+                or (n.startswith(("usr/lib/", "lib/")) and ".so" in n)
+            ),
+        )
+        for name, (info, data) in members.items():
+            if name.startswith("/") or ".." in Path(name).parts:
+                raise BuildError(f"unsafe APK path: {name}")
+            mode = 0o120777 if info.issym() else (0o100755 if info.mode & 0o111 else 0o100644)
+            files[name] = (mode, data, info.linkname)
+    for path in binaries | {firmware}:
+        if path not in files:
+            raise BuildError(f"missing VM runtime file: {path}")
+    if arch == "aarch64":
+        files["usr/share/qemu-efi-aarch64/QEMU_EFI.fd"] = (0o120777, b"", "../AAVMF/QEMU_EFI.fd")
+    return [(path, *entry) for path, entry in sorted(files.items())]
+
+
+def render_kvm_modules_conf(arch: str = "x86_64") -> bytes:
+    modules = list(KVM_MODULES_COMMON)
+    if arch == "x86_64":
+        modules = ["kvm", *KVM_MODULES_X86, "vhost_net", "vfio", "vfio_iommu_type1", "vfio_pci"]
+    header = "# Autoload KVM virtualization and VFIO passthrough kernel modules\n"
+    return (header + "\n".join(modules) + "\n").encode("utf-8")
+
+
+def render_kvm_modprobe_conf(arch: str = "x86_64") -> bytes:
+    lines = ["# KVM and VFIO defaults for Kiri Linux nodes"]
+    if arch == "x86_64":
+        lines.append("options kvm ignore_msrs=1 report_ignored_msrs=0")
+    lines.append("softdep vfio_pci pre: vfio vfio_iommu_type1")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def render_gpu_modules_conf() -> bytes:
+    header = "# Opt-in open GPU kernel modules for #observe/gpus telemetry and passthrough\n"
+    return (header + "\n".join(GPU_MODULES) + "\n").encode("utf-8")
+
+
+def render_gpu_drivers_conf(enabled: bool) -> bytes:
+    lines = [
+        "# Kiri Linux GPU driver hook metadata for #observe/gpus",
+        f"enabled={'true' if enabled else 'false'}",
+        f"modules={','.join(GPU_MODULES) if enabled else ''}",
+        f"firmware_packages={','.join(GPU_FIRMWARE) if enabled else ''}",
+    ]
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def ensure_alpine_userspace(cache: Path, index: dict[str, ApkRecord]) -> AlpineUserspace:
@@ -1236,6 +1362,8 @@ def build_version_initramfs_gz(
     userspace: AlpineUserspace,
     kernel: KernelBundle,
     initramfs_compress: str = "zstd",
+    arch: str = "x86_64",
+    with_gpu_drivers: bool = False,
 ) -> bytes:
     dir_mode = 0o040755
     file_mode = 0o100644
@@ -1308,6 +1436,11 @@ def build_version_initramfs_gz(
     add_file("etc/os-release", file_mode, render_os_release(version))
     add_file("etc/kiri/node.toml", file_mode, render_node_toml(version))
     add_file("etc/cni/net.d/10-kiri-bridge.conflist", file_mode, STANDALONE_CNI_CONFLIST.encode("utf-8"))
+    add_file("etc/modules-load.d/kiri-kvm.conf", file_mode, render_kvm_modules_conf(arch))
+    add_file("etc/modprobe.d/kiri-kvm.conf", file_mode, render_kvm_modprobe_conf(arch))
+    add_file("etc/kiri/gpu-drivers.conf", file_mode, render_gpu_drivers_conf(with_gpu_drivers))
+    if with_gpu_drivers:
+        add_file("etc/modules-load.d/kiri-gpu.conf", file_mode, render_gpu_modules_conf())
 
     # Core Kiri CRI + k3s binaries (strip debug symbols from Kiri Rust binaries; keep k3s untouched).
     add_file("usr/local/bin/kiri", exec_mode, maybe_strip_elf(kiri_bytes, unneeded_only=False))
@@ -2558,6 +2691,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_CACHE,
         help="cache directory for Alpine kernel, k3s, CNI, BusyBox, and GRUB (default: dist/x86_64-cache)",
     )
+    parser.add_argument("--with-gpu-drivers", action="store_true",
+                        help="include GPU firmware and Nouveau, AMDGPU and Intel DRM drivers")
     parser.add_argument(
         "--build",
         action="store_true",
@@ -2627,10 +2762,11 @@ def main(argv: list[str] | None = None) -> int:
         cni_plugins = ensure_cni_cached(cache_dir, args.cni_version)
 
         alpine_index = load_alpine_index(cache_dir)
-        kernel = load_alpine_kernel(cache_dir, alpine_index)
+        kernel = load_alpine_kernel(cache_dir, alpine_index, with_gpu_drivers=args.with_gpu_drivers)
         for note in kernel.notes:
             log(note)
         userspace = ensure_alpine_userspace(cache_dir, alpine_index)
+        userspace.extra_files.extend(vm_files(cache_dir, alpine_index, "x86_64", args.with_gpu_drivers))
 
         initd_bytes = initd_path.read_bytes()
         kiri_bytes = kiri_path.read_bytes()
@@ -2651,6 +2787,8 @@ def main(argv: list[str] | None = None) -> int:
                 userspace=userspace,
                 kernel=kernel,
                 initramfs_compress=args.initramfs_compress,
+                arch="x86_64",
+                with_gpu_drivers=args.with_gpu_drivers,
             )
             rel = package_release_bundle(out_dir, ver, kernel.vmlinuz, initramfs_gz)
             releases[ver] = rel
