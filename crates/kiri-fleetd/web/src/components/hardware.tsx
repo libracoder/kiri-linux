@@ -13,11 +13,11 @@ const f = (v: number): string => v.toFixed(1);
 /* The two metals the rack comes in. The lamps mean the same on both; on silver they sit in dark windows so they stay readable. */
 type Stops = [offset: number, color: string][];
 interface Finish {
-  face: Record<"ok" | "warn" | "bad", Stops>; lid: Stops; caddy: Stops;
+  face: Record<"ok" | "warn" | "bad", Stops>; lid: Stops; caddy: Stops; caddyBad: Stops;
   /** Outlines: blades, the folds at the ears, drive bays, the lid. */
-  edge: string; fold: string; bayEdge: string; lidEdge: string;
+  edge: string; edgeBad: string; fold: string; bayEdge: string; lidEdge: string;
   /** Light catching the top of a blade and the back of the lid. */
-  shine: string; lidShine: string;
+  shine: string; shineBad: string; lidShine: string;
   screw: string; screwEdge?: string; bay: string; slits: string; mesh: string; vents: string; link: string;
   mark: string; markEyes: string;
   slot: Record<"on" | "off", { fill: string; edge: string; text: string }>;
@@ -29,18 +29,18 @@ interface Finish {
 }
 const FINISH: Record<RackFinish, Finish> = {
   black: {
-    face: { ok: [[0, "#3A3A3A"], [0.18, "#282828"], [1, "#1A1A1A"]], bad: [[0, "#C2463C"], [0.18, "#99332B"], [1, "#6B231D"]], warn: [[0, "#C98526"], [0.18, "#9F671A"], [1, "#6F4711"]] },
-    lid: [[0, "#202020"], [1, "#363636"]], caddy: [[0, "#494949"], [1, "#2F2F2F"]],
-    edge: "#090909", fold: "#090909", bayEdge: "#080808", lidEdge: "#090909", shine: "#535353", lidShine: "#636363",
+    face: { ok: [[0, "#3A3A3A"], [0.18, "#282828"], [1, "#1A1A1A"]], bad: [[0, "#DF5248"], [0.2, "#B5352C"], [1, "#82201A"]], warn: [[0, "#C98526"], [0.18, "#9F671A"], [1, "#6F4711"]] },
+    lid: [[0, "#202020"], [1, "#363636"]], caddy: [[0, "#494949"], [1, "#2F2F2F"]], caddyBad: [[0, "#5C2E2B"], [1, "#3A1C1A"]],
+    edge: "#090909", edgeBad: "#F0655A", fold: "#090909", bayEdge: "#080808", lidEdge: "#090909", shine: "#535353", shineBad: "#FF9B93", lidShine: "#636363",
     screw: "#737373", bay: "#141414", slits: "#0E0E0E", mesh: "#080808", vents: "#0E0E0E", link: "#8F8F8F",
     mark: "#F5F5F5", markEyes: "#2B2B2B",
     slot: { on: { fill: "#FFFFFF", edge: "#FFFFFF", text: "#000000" }, off: { fill: "#0D0D0D", edge: "#404040", text: "#858585" } },
     port: "#070707", portEdge: "#5F5F5F", plug: "#D4D4D4", lampOff: "#404040",
   },
   silver: {
-    face: { ok: [[0, "#F2F3F4"], [0.18, "#D9DBDE"], [0.7, "#C3C6CA"], [1, "#A4A8AD"]], bad: [[0, "#F0968D"], [0.18, "#DD6A60"], [1, "#B5443A"]], warn: [[0, "#F6CE8E"], [0.18, "#E5AA52"], [1, "#BD7F27"]] },
-    lid: [[0, "#B9BCC0"], [1, "#E9EAEC"]], caddy: [[0, "#F4F5F6"], [0.5, "#DCDEE1"], [1, "#B9BCC1"]],
-    edge: "#666A6F", fold: "#8D9196", bayEdge: "#6C7075", lidEdge: "#777B80", shine: "#FFFFFF", lidShine: "#FFFFFF",
+    face: { ok: [[0, "#F2F3F4"], [0.18, "#D9DBDE"], [0.7, "#C3C6CA"], [1, "#A4A8AD"]], bad: [[0, "#D9574F"], [0.22, "#B9372F"], [0.75, "#942620"], [1, "#781C17"]], warn: [[0, "#F6CE8E"], [0.18, "#E5AA52"], [1, "#BD7F27"]] },
+    lid: [[0, "#B9BCC0"], [1, "#E9EAEC"]], caddy: [[0, "#F4F5F6"], [0.5, "#DCDEE1"], [1, "#B9BCC1"]], caddyBad: [[0, "#E3C7C5"], [0.5, "#C7A3A0"], [1, "#9E7875"]],
+    edge: "#666A6F", edgeBad: "#8E2620", fold: "#8D9196", bayEdge: "#6C7075", lidEdge: "#777B80", shine: "#FFFFFF", shineBad: "#F9B3AE", lidShine: "#FFFFFF",
     screw: "#B4B8BC", screwEdge: "#6C7075", bay: "#54585D", slits: "#5B5F64", mesh: "#36393D", vents: "#4B4F54", link: "#5F6368",
     mark: "#1D1F21", markEyes: "#E3E5E7",
     slot: { on: { fill: "#17191B", edge: "#17191B", text: "#FFFFFF" }, off: { fill: "#D3D5D8", edge: "#83878C", text: "#4A4E53" } },
@@ -50,22 +50,26 @@ const FINISH: Record<RackFinish, Finish> = {
 };
 
 function Blade({ m, i, y, H, picked, fin, onPick }: { m: Machine | undefined; i: number; y: number; H: number; picked: boolean; fin: Finish; onPick: (id: string) => void }) {
-  const t = tele(m), tone = m ? lamp(m) : "ok", c = m ? LAMP[tone] : fin.lampOff, on = !!m && tone !== "bad", drives = t?.drives.length ?? 0, ports = portsOf(m);
+  const t = tele(m), tone = m ? lamp(m) : "ok", c = m ? LAMP[tone] : fin.lampOff, on = !!m && tone !== "bad", bad = !!m && tone === "bad", drives = t?.drives.length ?? 0, ports = portsOf(m);
   const bh = H - 0.8, ch = Math.max(10, H - 8.5), cy = y + (bh - ch) / 2, mid = y + bh / 2;
   const body = (
     <>
-      <rect x="20" y={y} width="272" height={f(bh)} rx="1.6" fill={`url(#hw-face${m && tone !== "ok" ? `-${tone}` : ""})`} stroke={fin.edge} strokeWidth=".8" />
+      <rect x="20" y={y} width="272" height={f(bh)} rx="1.6" fill={`url(#hw-face${m && tone !== "ok" ? `-${tone}` : ""})`} stroke={bad ? fin.edgeBad : fin.edge} strokeWidth={bad ? ".95" : ".8"} />
+      {bad && fin.brushed && <>
+        <rect x="20.4" y={f(y + 0.4)} width="9.6" height={f(bh - 0.8)} rx="1.2" fill="url(#hw-face)" />
+        <rect x="282" y={f(y + 0.4)} width="9.6" height={f(bh - 0.8)} rx="1.2" fill="url(#hw-face)" />
+      </>}
       {fin.brushed && <><rect x="20.4" y={f(y + 0.4)} width="271.2" height={f(bh - 0.8)} rx="1.3" fill="url(#hw-grain)" /><rect x="20.4" y={f(y + 0.4)} width="271.2" height={f(bh - 0.8)} rx="1.3" fill="url(#hw-sheen)" /></>}
-      <path d={`M21 ${f(y + 0.9)}h270`} stroke={fin.shine} strokeWidth=".7" />
+      <path d={bad && fin.brushed ? `M30 ${f(y + 0.9)}h252` : `M21 ${f(y + 0.9)}h270`} stroke={bad ? fin.shineBad : fin.shine} strokeWidth=".7" />
       <path d={`M30 ${y + 1}v${f(H - 3)}M282 ${y + 1}v${f(H - 3)}`} stroke={fin.fold} />
       <circle cx="25" cy={f(mid)} r="1.8" fill={fin.screw} stroke={fin.screwEdge} strokeWidth={fin.screwEdge && ".6"} /><circle cx="287" cy={f(mid)} r="1.8" fill={fin.screw} stroke={fin.screwEdge} strokeWidth={fin.screwEdge && ".6"} />
       {fin.window && <circle cx="36.5" cy={mid} r="3.4" fill={fin.window} />}
-      <circle cx="36.5" cy={mid} r="4.32" fill={c} opacity=".22" /><circle cx="36.5" cy={mid} r="1.8" fill={c} />
+      <circle cx="36.5" cy={mid} r={bad ? "5.2" : "4.32"} fill={bad ? "#FF6B60" : c} opacity={bad ? ".38" : ".22"} /><circle cx="36.5" cy={mid} r={bad ? "2.05" : "1.8"} fill={bad ? "#FF7A70" : c} />
       {[0, 1, 2, 3].map((k) => {
         const x = 43 + k * 25, full = k < drives;
         return (
           <g key={k}>
-            <rect x={x} y={f(cy)} width="23" height={f(ch)} rx="1.2" fill={full ? "url(#hw-cad)" : fin.bay} stroke={fin.bayEdge} strokeWidth=".8" />
+            <rect x={x} y={f(cy)} width="23" height={f(ch)} rx="1.2" fill={full ? (bad ? "url(#hw-cad-bad)" : "url(#hw-cad)") : fin.bay} stroke={fin.bayEdge} strokeWidth=".8" />
             {full && <><path d={`M${x + 3} ${f(cy + ch * 0.28)}h9M${x + 3} ${f(cy + ch * 0.52)}h9M${x + 3} ${f(cy + ch * 0.76)}h9`} stroke={fin.slits} strokeWidth=".85" />
               {fin.window && <circle cx={x + 18.6} cy={f(mid)} r="2" fill={fin.window} />}
               <circle cx={x + 18.6} cy={f(mid)} r="1.05" fill={on ? "#F5F5F5" : fin.lampOff} className={on ? "blink" : undefined} style={{ animationDelay: `-${((i * 7 + k * 5) % 17) / 10}s` }} /></>}
@@ -110,7 +114,7 @@ export function RackArt({ nodes, picked, racked, finish, onPick }: { nodes: Mach
   return (
     <svg viewBox={`0 0 312 ${vh}`} role="group" aria-label={plural(nodes.length, "node")}>
       <defs>
-        {grad("hw-face", fin.face.ok)}{grad("hw-face-bad", fin.face.bad)}{grad("hw-face-warn", fin.face.warn)}{grad("hw-lid", fin.lid)}{grad("hw-cad", fin.caddy)}
+        {grad("hw-face", fin.face.ok)}{grad("hw-face-bad", fin.face.bad)}{grad("hw-face-warn", fin.face.warn)}{grad("hw-lid", fin.lid)}{grad("hw-cad", fin.caddy)}{grad("hw-cad-bad", fin.caddyBad)}
         {fin.brushed && <>
           <linearGradient id="hw-sheen"><stop stopColor="#fff" stopOpacity="0" /><stop offset=".3" stopColor="#fff" stopOpacity=".34" /><stop offset=".52" stopColor="#fff" stopOpacity="0" /><stop offset=".8" stopColor="#fff" stopOpacity=".26" /><stop offset="1" stopColor="#000" stopOpacity=".06" /></linearGradient>
           <pattern id="hw-grain" width="97" height="3.2" patternUnits="userSpaceOnUse"><path d="M0 .4h58M70 1.2h27M0 2h24M36 2.8h61" stroke="#000" strokeOpacity=".07" strokeWidth=".35" /><path d="M58 .4h39M0 1.2h64M30 2h67M0 2.8h30" stroke="#fff" strokeOpacity=".3" strokeWidth=".35" /></pattern>
