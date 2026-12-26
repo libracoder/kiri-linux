@@ -183,6 +183,29 @@ jobs:
         working-directory: crates/kiri-fleetd/web
         run: npm audit --audit-level=high
 
+  ui:
+    name: Playwright browser E2E (CSP, dark/light, mobile, RBAC)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/kiri-fleetd/web/package-lock.json
+      - name: Build Fleet Console and install Chromium
+        working-directory: crates/kiri-fleetd/web
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Run Playwright E2E suite against preview server with CSP
+        working-directory: crates/kiri-fleetd/web
+        run: npm run test:e2e
+
   supply-chain:
     name: Supply chain (cargo-deny)
     runs-on: ubuntu-24.04
@@ -244,7 +267,7 @@ jobs:
   check:
     name: check
     if: always()
-    needs: [lint, rust, musl, mac, web, supply-chain, fleet-smoke]
+    needs: [lint, rust, musl, mac, web, ui, supply-chain, fleet-smoke]
     runs-on: ubuntu-24.04
     steps:
       - name: Verify all required CI jobs passed
