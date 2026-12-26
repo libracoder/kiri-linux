@@ -1,7 +1,7 @@
 //! `kiri-fleetd`: Kiri Fleet control-plane daemon and embedded live Fleet Web Console.
 
 use kiri_fleetd::acme::{self, AcmeConfig};
-use kiri_fleetd::http;
+use kiri_fleetd::http::{self, HttpServerConfig};
 use kiri_fleetd::netboot::{self, NetbootConfig};
 use kiri_fleetd::oidc::OidcConfig;
 use kiri_fleetd::state::{FleetStore, FleetStoreConfig, TeamRole};
@@ -25,6 +25,7 @@ Options:
   --admin-token <tok>   Override admin bearer token instead of reading/creating admin.token
   --releases-dir <path> OS release artifacts: <path>/<version>/<arch>/manifest.json + bundle.tar.gz
                         (env: KIRI_RELEASES_DIR)
+  --web-dir <path>      Serve static Fleet Console assets from <path> (env: KIRI_WEB_DIR)
   --netboot             Enable Network Boot server (HTTP iPXE + ProxyDHCP UDP 67/4011 + TFTP UDP 69)
   --netboot-http <addr> Plain HTTP netboot listen address (default: 0.0.0.0:8080)
   --netboot-ip <ipv4>   LAN IPv4 advertised in ProxyDHCP and boot.ipxe (auto-detected if omitted)
@@ -64,6 +65,9 @@ fn run() -> Result<(), String> {
     let mut extra_sans: Vec<String> = Vec::new();
     let mut admin_token_override: Option<String> = None;
     let mut releases_dir: Option<PathBuf> = std::env::var_os("KIRI_RELEASES_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut web_dir: Option<PathBuf> = std::env::var_os("KIRI_WEB_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let mut database_url: Option<String> = std::env::var("KIRI_DATABASE_URL")
@@ -128,6 +132,10 @@ fn run() -> Result<(), String> {
             }
             "--releases-dir" if i + 1 < args.len() => {
                 releases_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--web-dir" if i + 1 < args.len() => {
+                web_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--netboot" => {
@@ -271,6 +279,10 @@ fn run() -> Result<(), String> {
     })
     .map_err(|e| format!("failed to initialize FleetStore: {e}"))?;
 
+    let http_cfg = HttpServerConfig {
+        web_dir: web_dir.clone(),
+    };
+
     if let Some(http_addr) = &http_listen {
         let plain_listener = TcpListener::bind(http_addr)
             .map_err(|e| format!("failed to bind HTTP preview listener on '{http_addr}': {e}"))?;
@@ -278,7 +290,10 @@ fn run() -> Result<(), String> {
             .local_addr()
             .map_err(|e| format!("failed to query HTTP preview local_addr: {e}"))?;
         let store_clone = Arc::clone(&startup.store);
-        std::thread::spawn(move || http::serve_plain_http(plain_listener, store_clone));
+        let plain_cfg = http_cfg.clone();
+        std::thread::spawn(move || {
+            http::serve_plain_http_with_config(plain_listener, store_clone, None, plain_cfg)
+        });
         println!("  HTTP preview : http://{plain_bound}/?token={}", startup.admin_token);
     }
 
@@ -293,6 +308,9 @@ fn run() -> Result<(), String> {
     }
     if let Some(dir) = &releases_dir {
         println!("  Releases dir : {}", dir.display());
+    }
+    if let Some(dir) = &web_dir {
+        println!("  Web dir      : {}", dir.display());
     }
     if !acme_domains.is_empty() {
         let http01_addr = acme::spawn_acme_manager(
@@ -333,6 +351,6 @@ fn run() -> Result<(), String> {
         startup.controller_url, startup.admin_token
     );
 
-    http::serve_tls(listener, startup.store);
+    http::serve_tls_with_config(listener, startup.store, None, http_cfg);
     Ok(())
 }

@@ -9,6 +9,10 @@
 //! pinned TLS 1.3, hot-installs its Fleet-signed per-machine mTLS cert, programs kernel `wg0`
 //! peers via pure-Rust `NETLINK_GENERIC`, and reconciles desired Kiri Configs & canary A/B
 //! upgrades with monotonic anti-rollback protection.
+//!
+//! Commands the controller queued for this node (`kiri-fleetd/src/commands.rs`) arrive with a sync
+//! and are reported back with the next ones, see [`CommandQueue`]. Host, kernel, Kubernetes and VM
+//! log lines go to the controller with [`LogShipper`], so nobody needs SSH to read them.
 
 use crate::netlink::{self, WgPeerConfig};
 use crate::observe::ObserveCollector;
@@ -17,6 +21,9 @@ use crate::console;
 use crate::{NodeEngine, k3s, x25519};
 use kiri_node_config::NodeConfig;
 use crate::ab;
+use crate::vm::{
+    self, CommandOutcome, QemuVmRuntime, VmCommandSpec, VmLiveState, VmManager, run_tool,
+};
 use kiri_node_proto::fleet::{
     MachineContainer, MachineJoinRequest, MachineJoinResponse, MachineSyncRequest,
     MachineSyncResponse, MeshPeer, ReleaseArtifact, pairing_code, sha256_hex,
@@ -24,14 +31,14 @@ use kiri_node_proto::fleet::{
 use kiri_node_proto::{ClientRole, Request, Slot, tls};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::{ClientConnection, StreamOwned};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use std::collections::BTreeMap;
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -599,7 +606,7 @@ fn derive_machine_id() -> Result<String, String> {
     Ok(format!("km-{}", &hex[..12]))
 }
 
-fn write_atomic_text(path: &Path, content: &str, secret: bool) -> Result<(), String> {
+pub(crate) fn write_atomic_text(path: &Path, content: &str, secret: bool) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -628,6 +635,17 @@ pub fn pinned_post_json<Req: Serialize, Resp: DeserializeOwned>(
     path: &str,
     payload: &Req,
 ) -> Result<(u16, Result<Resp, String>), String> {
+    pinned_post_json_with(controller_url, ca_fingerprint, path, &[], payload)
+}
+
+/// [`pinned_post_json`] with extra request headers.
+fn pinned_post_json_with<Req: Serialize, Resp: DeserializeOwned>(
+    controller_url: &str,
+    ca_fingerprint: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    payload: &Req,
+) -> Result<(u16, Result<Resp, String>), String> {
     let (host, _port, addr_str) = parse_controller_url(controller_url)?;
     let cli_cfg = tls::client_config_pinned_ca_fingerprint(ca_fingerprint).map_err(|e| e.to_string())?;
     let sni = tls::server_name_from_addr(&addr_str).map_err(|e| e.to_string())?;
@@ -645,8 +663,12 @@ pub fn pinned_post_json<Req: Serialize, Resp: DeserializeOwned>(
     let mut stream = StreamOwned::new(conn, tcp);
 
     let body = serde_json::to_vec(payload).map_err(|e| format!("serialize: {e}"))?;
+    let extra: String = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
     let req_head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
         body.len()
     );
     stream
@@ -737,6 +759,8 @@ pub fn spawn_agent(
     engine: Arc<Mutex<NodeEngine>>,
     hud: Arc<Mutex<Option<FleetHudState>>>,
 ) {
+    #[cfg(target_os = "linux")]
+    agent_log::capture();
     std::thread::spawn(move || {
         configure_optional_lan_nic(&boot);
 
@@ -822,6 +846,41 @@ pub fn spawn_agent(
         let flashed_marker = fleet_dir.join("flashed-upgrade");
         let failed_marker = fleet_dir.join("failed-upgrade");
         let drained_marker = fleet_dir.join("drained-for-upgrade");
+
+        let vms = Arc::new(VmManager::new(
+            &store_root,
+            Box::new(QemuVmRuntime::from_env()),
+            vm::STOP_GRACE,
+        ));
+        let host: Arc<dyn HostOps> = Arc::new(NodeHost {
+            store_root: store_root.clone(),
+            engine: Arc::clone(&engine),
+            vms: Arc::clone(&vms),
+        });
+        let lanes = Lanes::default();
+        let (queue, unfinished_vms) =
+            CommandQueue::load(fleet_dir.join("commands.json"), &read_boot_id());
+        let commands = Arc::new(Mutex::new(queue));
+        for id in unfinished_vms {
+            // The controller was told this create failed, so it will never ask to delete the VM.
+            if let Err(e) = vms.discard(&id) {
+                eprintln!("fleet: could not remove the unfinished VM {id}: {e}");
+            }
+        }
+        for spec in vms.to_resume() {
+            let vms = Arc::clone(&vms);
+            lanes.run(spec.vm_id.clone(), move || {
+                if let Err(e) = vms.execute("start", &spec) {
+                    eprintln!("fleet: could not start VM {} again: {e}", spec.vm_id);
+                }
+            });
+        }
+        let mut log_shipper = LogShipper::new(
+            &store_root,
+            fleet_dir.join("log-cursors.json"),
+            read_boot_id(),
+        );
+        let mut last_cockpit_push: Option<Instant> = None;
 
         // A bundle flashed before the last reboot that came back rolled back is not retried
         // automatically, or a broken release would flash and reboot the node forever.
@@ -1004,6 +1063,10 @@ pub fn spawn_agent(
                 None
             };
 
+            let command_results = lock(&commands).unsent();
+            // After the results: a state older than the result sent with it would undo that.
+            let vm_states = vms.live_states();
+            let mut flush_now = false;
             let sync_req = MachineSyncRequest {
                 machine_id: identity.machine_id.clone(),
                 machine_token: mtok,
@@ -1025,13 +1088,21 @@ pub fn spawn_agent(
                 observe,
             };
 
-            match pinned_post_json::<_, MachineSyncResponse>(
+            let sync_req = SyncRequestWithResults {
+                sync: sync_req,
+                command_results: &command_results,
+                vm_states: &vm_states,
+            };
+
+            match pinned_post_json::<_, serde_json::Value>(
                 &boot.controller_url,
                 &boot.ca_fingerprint,
                 "/v1/machines/sync",
                 &sync_req,
-            ) {
-                Ok((_, Ok(resp))) => {
+            )
+            .map(|(code, body)| (code, body.and_then(split_sync_response)))
+            {
+                Ok((_, Ok((resp, pending)))) => {
                     if resp.revoked {
                         eprintln!("fleet: machine revoked by controller; stripping all wg0 peers");
                         if let Some(ip_str) = &last_mesh_ip
@@ -1054,6 +1125,25 @@ pub fn spawn_agent(
                         }
                         std::thread::sleep(Duration::from_secs(5));
                         continue;
+                    }
+
+                    // Only an approved, successful sync acknowledges these results. On a
+                    // persistence failure the controller returns 500 and unsent() retries them.
+                    if resp.approved {
+                        let (ready, fresh) = {
+                            let mut queue = lock(&commands);
+                            let ready =
+                                queue.acknowledge(&command_results, crate::now_epoch_secs());
+                            (ready, queue.accept(pending, crate::now_epoch_secs()))
+                        };
+                        flush_now = fresh;
+                        for command in ready {
+                            let (commands, host, vms) =
+                                (Arc::clone(&commands), Arc::clone(&host), Arc::clone(&vms));
+                            lanes.run(command.lane(), move || {
+                                run_command(&command, &commands, &*host, &vms)
+                            });
+                        }
                     }
 
                     // Hot-update WireGuard wg0 peer table whenever membership or endpoints change.
@@ -1177,7 +1267,7 @@ pub fn spawn_agent(
                                             // API error during cordon/drain guarantees automatic uncordon
                                             // after reboot. Only remove it if k3s is not installed on this node.
                                             let _ = write_atomic_text(&drained_marker, &host, false);
-                                            if drain_node(&store_root, &host) == DrainOutcome::Skipped {
+                                            if matches!(drain_node(&store_root, &host), DrainOutcome::Skipped) {
                                                 let _ = fs::remove_file(&drained_marker);
                                             }
                                         }
@@ -1186,7 +1276,7 @@ pub fn spawn_agent(
                                             &artifact.sha256.to_ascii_lowercase()[..artifact.sha256.len().min(12)],
                                             ab::slot_letter(slot)
                                         );
-                                        reboot_into_new_slot();
+                                        reboot_into_new_slot(&vms);
                                     }
                                     Err(e) => {
                                         eprintln!("fleet: flashing {target_img} failed: {e} (retry in {}s)", FLASH_RETRY.as_secs());
@@ -1274,7 +1364,7 @@ pub fn spawn_agent(
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| engine.lock().unwrap().config.node.hostname.clone());
-                        if uncordon_node(&store_root, &host) {
+                        if uncordon_node(&store_root, &host).is_ok() {
                             let _ = fs::remove_file(&drained_marker);
                         }
                     }
@@ -1286,6 +1376,29 @@ pub fn spawn_agent(
                         h.peer_count = resp.peers.len();
                         h.cluster = resp.cluster_name;
                         h.last_error = None;
+                    }
+
+                    if resp.approved && !flush_now {
+                        log_shipper.tick(|batch| {
+                            push_logs(
+                                &boot,
+                                &identity.machine_id,
+                                machine_token.as_deref().unwrap_or_default(),
+                                batch,
+                            )
+                        });
+                        if last_cockpit_push
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+                        {
+                            last_cockpit_push = Some(Instant::now());
+                            push_cockpit_telemetry(
+                                &boot,
+                                &identity.machine_id,
+                                machine_token.as_deref().unwrap_or_default(),
+                                &sync_req.sync.status,
+                                last_peers.as_deref().unwrap_or(&[]),
+                            );
+                        }
                     }
                 }
                 Ok((code, Err(msg))) => {
@@ -1301,9 +1414,1024 @@ pub fn spawn_agent(
                 }
             }
 
-            std::thread::sleep(SYNC_INTERVAL);
+            // A command only starts once the controller knows it was accepted, so tell it right away.
+            if !flush_now {
+                std::thread::sleep(SYNC_INTERVAL);
+            }
         }
     });
+}
+
+// -------------------------------------------------------------------------
+// Controller commands
+// -------------------------------------------------------------------------
+
+/// How long VMs get to shut down before the node itself goes down.
+const HOST_VM_GRACE: Duration = Duration::from_secs(45);
+/// Commands remembered, so one that is sent again is not run again.
+const MAX_REMEMBERED_COMMANDS: usize = 200;
+
+/// These mirror `kiri-fleetd/src/commands.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommandKind {
+    Machine,
+    Vm,
+    CertRenew,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommandStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Expired,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingNodeCommand {
+    pub id: String,
+    pub kind: CommandKind,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<VmCommandSpec>,
+    pub expires_epoch_secs: u64,
+}
+
+impl PendingNodeCommand {
+    fn is_poweroff(&self) -> bool {
+        self.kind == CommandKind::Machine && self.action == "poweroff"
+    }
+
+    /// Commands in one lane run one after another: all for the node itself, and all for one VM.
+    fn lane(&self) -> String {
+        self.vm
+            .as_ref()
+            .map(|vm| vm.vm_id.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCommandResult {
+    pub id: String,
+    pub status: CommandStatus,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub ip_address: Option<String>,
+    #[serde(default)]
+    pub size_mb: Option<u64>,
+    /// Checksum of a backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SyncRequestWithResults<'a> {
+    #[serde(flatten)]
+    sync: MachineSyncRequest,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    command_results: &'a [NodeCommandResult],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    vm_states: &'a [VmLiveState],
+}
+
+/// Takes `pending_commands` out of a sync response. A command this agent cannot read is skipped,
+/// because it must not stop the node from syncing.
+fn split_sync_response(
+    mut body: serde_json::Value,
+) -> Result<(MachineSyncResponse, Vec<PendingNodeCommand>), String> {
+    let raw = body
+        .as_object_mut()
+        .and_then(|o| o.remove("pending_commands"));
+    let pending = raw
+        .as_ref()
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            serde_json::from_value(v.clone())
+                .inspect_err(|e| {
+                    eprintln!("fleet: skipping a command this agent does not understand: {e}")
+                })
+                .ok()
+        })
+        .collect();
+    let sync = serde_json::from_value(body).map_err(|e| format!("parse sync response: {e}"))?;
+    Ok((sync, pending))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Changes with every boot of the kernel. Empty where there is none.
+fn read_boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RememberedCommand {
+    command: PendingNodeCommand,
+    result: NodeCommandResult,
+    /// The controller has this result.
+    delivered: bool,
+    /// It was handed to a worker. Until then nothing has been done.
+    started: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct CommandLog {
+    boot_id: String,
+    commands: Vec<RememberedCommand>,
+}
+
+/// Commands this node was given and what became of them, kept in `<fleet_dir>/commands.json`.
+///
+/// Each command goes through the same steps: it is accepted as `running`, and only when a sync has
+/// delivered that does it start. So the controller always knows about work before it happens, which
+/// a power-off needs, and never sends it a second time. The final result is sent until it arrives.
+#[derive(Debug)]
+struct CommandQueue {
+    path: PathBuf,
+    log: CommandLog,
+    /// Expired commands already mentioned in the log.
+    ignored: BTreeSet<String>,
+}
+
+impl CommandQueue {
+    /// Reads the commands from before a restart and settles those it cut short. Also returns the
+    /// IDs of VMs whose `create` or `clone` was cut short.
+    fn load(path: PathBuf, boot_id: &str) -> (Self, Vec<String>) {
+        let mut log: CommandLog = match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|e| {
+                eprintln!(
+                    "fleet: {} is unreadable, starting a new one: {e}",
+                    path.display()
+                );
+                CommandLog::default()
+            }),
+            Err(_) => CommandLog::default(),
+        };
+        let rebooted = log.boot_id != boot_id;
+        let mut unfinished_vms = Vec::new();
+        for c in log
+            .commands
+            .iter_mut()
+            .filter(|c| c.result.status == CommandStatus::Running)
+        {
+            let (status, detail) = match (c.command.is_poweroff() && c.started, rebooted) {
+                (true, true) => (
+                    CommandStatus::Completed,
+                    "The node went down and has started again.",
+                ),
+                (true, false) => (
+                    CommandStatus::Failed,
+                    "The agent restarted, but the node never went down.",
+                ),
+                _ if c.started => (
+                    CommandStatus::Failed,
+                    "The node restarted before this was finished.",
+                ),
+                _ => (
+                    CommandStatus::Failed,
+                    "The node restarted before this was begun.",
+                ),
+            };
+            c.result.status = status;
+            c.result.detail = detail.into();
+            c.delivered = false;
+            let makes_vm = matches!(c.command.action.as_str(), "create" | "clone");
+            if c.started && c.command.kind == CommandKind::Vm && makes_vm {
+                unfinished_vms.extend(c.command.vm.as_ref().map(|vm| vm.vm_id.clone()));
+            }
+        }
+        log.boot_id = boot_id.to_string();
+        let queue = Self {
+            path,
+            log,
+            ignored: BTreeSet::new(),
+        };
+        queue.save();
+        (queue, unfinished_vms)
+    }
+
+    fn save(&self) {
+        let saved = serde_json::to_string(&self.log)
+            .map_err(|e| e.to_string())
+            .and_then(|text| write_atomic_text(&self.path, &text, true));
+        if let Err(e) = saved {
+            eprintln!("fleet: could not save the command log: {e}");
+        }
+    }
+
+    /// Results the controller does not have yet.
+    fn unsent(&self) -> Vec<NodeCommandResult> {
+        self.log
+            .commands
+            .iter()
+            .filter(|c| !c.delivered)
+            .map(|c| c.result.clone())
+            .collect()
+    }
+
+    /// Takes in what the controller sent. Returns true when there is something new to report.
+    fn accept(&mut self, pending: Vec<PendingNodeCommand>, now: u64) -> bool {
+        let (mut fresh, mut changed) = (false, false);
+        for command in pending {
+            if let Some(known) = self
+                .log
+                .commands
+                .iter_mut()
+                .find(|c| c.command.id == command.id)
+            {
+                // It is still queued there, so our answer got lost. Say it again, do not run it again.
+                changed |= known.delivered;
+                known.delivered = false;
+                continue;
+            }
+            if command.expires_epoch_secs <= now {
+                if self.ignored.insert(command.id.clone()) {
+                    eprintln!(
+                        "fleet: ignoring expired command {} ({})",
+                        command.id, command.action
+                    );
+                }
+                continue;
+            }
+            eprintln!(
+                "fleet: accepted command {} ({})",
+                command.id, command.action
+            );
+            self.log.commands.push(RememberedCommand {
+                result: NodeCommandResult {
+                    id: command.id.clone(),
+                    status: CommandStatus::Running,
+                    detail: "The node accepted it.".into(),
+                    ip_address: None,
+                    size_mb: None,
+                    sha256: None,
+                },
+                command,
+                delivered: false,
+                started: false,
+            });
+            fresh = true;
+        }
+        if fresh || changed {
+            let mut extra = self
+                .log
+                .commands
+                .len()
+                .saturating_sub(MAX_REMEMBERED_COMMANDS);
+            self.log.commands.retain(|c| {
+                let old = extra > 0 && c.delivered && c.result.status != CommandStatus::Running;
+                extra -= usize::from(old);
+                !old
+            });
+            self.save();
+        }
+        fresh
+    }
+
+    /// Marks results as delivered and returns the commands that may start now.
+    fn acknowledge(&mut self, sent: &[NodeCommandResult], now: u64) -> Vec<PendingNodeCommand> {
+        let mut ready = Vec::new();
+        for c in &mut self.log.commands {
+            // A command that finished while the sync was on its way has a newer result to send.
+            if c.delivered || !sent.contains(&c.result) {
+                continue;
+            }
+            c.delivered = true;
+            if c.result.status != CommandStatus::Running || c.started {
+                continue;
+            }
+            if c.command.expires_epoch_secs <= now {
+                // The controller may have given up on it before it heard from us.
+                c.result.status = CommandStatus::Failed;
+                c.result.detail = "It expired before the node could start it.".into();
+                c.delivered = false;
+                continue;
+            }
+            c.started = true;
+            ready.push(c.command.clone());
+        }
+        if !sent.is_empty() {
+            self.save();
+        }
+        ready
+    }
+
+    fn finish(&mut self, id: &str, result: Result<CommandOutcome, String>) {
+        let Some(c) = self.log.commands.iter_mut().find(|c| c.command.id == id) else {
+            return;
+        };
+        let (status, outcome) = match result {
+            Ok(outcome) => (CommandStatus::Completed, outcome),
+            Err(why) => (CommandStatus::Failed, CommandOutcome::new(why)),
+        };
+        eprintln!(
+            "fleet: command {id} ({}) {status:?}: {}",
+            c.command.action, outcome.detail
+        );
+        c.result.status = status;
+        c.result.detail = outcome.detail;
+        c.result.ip_address = outcome.ip_address;
+        c.result.size_mb = outcome.size_mb;
+        c.result.sha256 = outcome.sha256;
+        if let Some(vm) = &mut c.command.vm {
+            // It may hold passwords, and nothing needs it here any more.
+            vm.cloud_init_user_data = None;
+        }
+        c.delivered = false;
+        self.save();
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Runs jobs off the sync loop, which must keep going while a VM shuts down. Jobs in one lane run
+/// in order; lanes run side by side.
+#[derive(Clone, Default)]
+struct Lanes(Arc<Mutex<BTreeMap<String, VecDeque<Job>>>>);
+
+impl Lanes {
+    fn run(&self, lane: String, job: impl FnOnce() + Send + 'static) {
+        let mut lanes = lock(&self.0);
+        if let Some(waiting) = lanes.get_mut(&lane) {
+            waiting.push_back(Box::new(job));
+            return;
+        }
+        lanes.insert(lane.clone(), VecDeque::from([Box::new(job) as Job]));
+        let this = self.clone();
+        std::thread::spawn(move || {
+            loop {
+                let next = {
+                    let mut lanes = lock(&this.0);
+                    let next = lanes.get_mut(&lane).and_then(VecDeque::pop_front);
+                    if next.is_none() {
+                        lanes.remove(&lane);
+                    }
+                    next
+                };
+                match next {
+                    Some(job) => job(),
+                    None => return,
+                }
+            }
+        });
+    }
+}
+
+/// What a machine command does to this node.
+trait HostOps: Send + Sync {
+    fn cordon(&self) -> Result<(), String>;
+    fn uncordon(&self) -> Result<(), String>;
+    fn drain(&self) -> DrainOutcome;
+    /// `Ok` means the node is on its way down.
+    fn power_off(&self) -> Result<(), String>;
+}
+
+struct NodeHost {
+    store_root: PathBuf,
+    engine: Arc<Mutex<NodeEngine>>,
+    vms: Arc<VmManager>,
+}
+
+impl NodeHost {
+    fn name(&self) -> String {
+        lock(&self.engine).config.node.hostname.clone()
+    }
+}
+
+impl HostOps for NodeHost {
+    fn cordon(&self) -> Result<(), String> {
+        cordon_node(&self.store_root, &self.name())
+    }
+    fn uncordon(&self) -> Result<(), String> {
+        uncordon_node(&self.store_root, &self.name())
+    }
+    fn drain(&self) -> DrainOutcome {
+        drain_node(&self.store_root, &self.name())
+    }
+    fn power_off(&self) -> Result<(), String> {
+        if cfg!(test) || !cfg!(target_os = "linux") {
+            return Err("This node cannot power itself off, because it does not run Linux.".into());
+        }
+        eprintln!("fleet: powering off on request of the controller");
+        self.vms.shutdown_all(HOST_VM_GRACE);
+        power_off_linux()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn power_off_linux() -> Result<(), String> {
+    // SAFETY: sync(2) takes no arguments.
+    unsafe { libc::sync() };
+    if std::process::id() == 1 {
+        // SAFETY: RB_POWER_OFF is a valid reboot(2) command. It only returns when it was refused.
+        unsafe { libc::reboot(libc::RB_POWER_OFF) };
+        return Err(format!(
+            "The kernel refused to power off: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let out = run_tool(
+        &mut std::process::Command::new("/sbin/poweroff"),
+        KUBECTL_TIMEOUT,
+    )?;
+    if out.success {
+        Ok(())
+    } else {
+        Err(format!("/sbin/poweroff failed: {}", out.stderr))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn power_off_linux() -> Result<(), String> {
+    Err("Only a Linux node can power itself off.".into())
+}
+
+/// Runs a command and records what came of it.
+fn run_command(
+    command: &PendingNodeCommand,
+    queue: &Mutex<CommandQueue>,
+    host: &dyn HostOps,
+    vms: &VmManager,
+) {
+    let result = execute_command(command, host, vms);
+    if command.is_poweroff() && result.is_ok() {
+        // The node is going down. It says so itself when it is back, see `CommandQueue::load`.
+        return;
+    }
+    lock(queue).finish(&command.id, result);
+}
+
+fn execute_command(
+    command: &PendingNodeCommand,
+    host: &dyn HostOps,
+    vms: &VmManager,
+) -> Result<CommandOutcome, String> {
+    let done = |detail: &str| Ok(CommandOutcome::new(detail));
+    match (command.kind, command.action.as_str()) {
+        (CommandKind::Machine, "cordon") => {
+            host.cordon().map_err(|e| format!("Cordon failed: {e}"))?;
+            done("The node takes no new pods.")
+        }
+        (CommandKind::Machine, "uncordon") => {
+            host.uncordon()
+                .map_err(|e| format!("Uncordon failed: {e}"))?;
+            done("The node takes new pods again.")
+        }
+        (CommandKind::Machine, "drain") => match host.drain() {
+            DrainOutcome::Drained => {
+                done("The node takes no new pods, and its pods were moved away.")
+            }
+            DrainOutcome::Incomplete(e) => Err(format!(
+                "The node takes no new pods, but some pods are still on it: {e}"
+            )),
+            DrainOutcome::CordonFailed(e) => {
+                Err(format!("Cordon failed, so nothing was drained: {e}"))
+            }
+            DrainOutcome::Skipped => Err(NO_KUBERNETES.into()),
+        },
+        (CommandKind::Machine, "poweroff") => {
+            host.power_off()?;
+            done("The node is going down.")
+        }
+        (CommandKind::Vm, action) => {
+            let spec = command.vm.as_ref().ok_or("The command names no VM.")?;
+            vms.execute(action, spec)
+        }
+        // The controller delivers reboot, rollback and certificate renewal over the node API.
+        (_, action) => Err(format!(
+            "This node's agent does not run '{action}' on check-in."
+        )),
+    }
+}
+
+// -------------------------------------------------------------------------
+// Log shipping
+// -------------------------------------------------------------------------
+
+const LOG_PUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// Wait after a push that failed.
+const LOG_PUSH_RETRY: Duration = Duration::from_secs(30);
+/// The controller takes 1000 lines of 8192 bytes and 4 MiB in one request.
+const LOG_BATCH_LINES: usize = 400;
+const LOG_LINE_MAX_BYTES: usize = 4096;
+/// Lines kept while the controller cannot be reached. The oldest go first.
+const LOG_QUEUE_LINES: usize = 4000;
+/// Read from one file at a time. A file that grew by more is read from near its end.
+const LOG_READ_MAX_BYTES: u64 = 64 * 1024;
+/// A guest can write to its serial console without end, so its log starts over at this size.
+const SERIAL_LOG_MAX_BYTES: u64 = 8 << 20;
+
+/// One line in `POST /api/v1/machines/{id}/logs`. `unit` is `kiri-agent`, `dmesg`, `kubelet` or
+/// `hypervisor`; the controller refuses any other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct LogLine {
+    unit: &'static str,
+    level: &'static str,
+    message: String,
+    ts: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct LogBatch<'a> {
+    entries: &'a [LogLine],
+}
+
+#[derive(Debug)]
+enum PushError {
+    /// The controller will never take this batch.
+    Refused(String),
+    Retry(String),
+}
+
+fn push_cockpit_telemetry(
+    boot: &FleetBootstrap,
+    machine_id: &str,
+    token: &str,
+    status: &kiri_node_proto::NodeStatus,
+    peers: &[kiri_node_proto::fleet::MeshPeer],
+) {
+    let mut targets: Vec<(&str, std::net::SocketAddr)> = Vec::new();
+    if let Ok((host, port, _)) = parse_controller_url(&boot.controller_url)
+        && let Ok(mut addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
+        && let Some(addr) = addrs.next()
+    {
+        targets.push(("ctrl", addr));
+    }
+    let peer_labels = ["peer-1", "peer-2"];
+    for (idx, peer) in peers.iter().take(2).enumerate() {
+        if let Some(ep) = peer.endpoint.as_deref()
+            && let Ok(addr) = ep.parse::<std::net::SocketAddr>()
+        {
+            targets.push((peer_labels[idx], addr));
+        }
+    }
+    let payload = crate::telemetry::collect_cockpit_telemetry(status, &targets);
+    let bearer = format!("Bearer {token}");
+    if let Err(e) = pinned_post_json_with::<_, IgnoredAny>(
+        &boot.controller_url,
+        &boot.ca_fingerprint,
+        &format!("/api/v1/machines/{machine_id}/telemetry"),
+        &[
+            ("Authorization", &bearer),
+            ("X-Kiri-Machine-Id", machine_id),
+        ],
+        &payload,
+    ) {
+        eprintln!("fleet: cockpit telemetry push failed: {e}");
+    }
+}
+
+fn push_logs(
+    boot: &FleetBootstrap,
+    machine_id: &str,
+    token: &str,
+    entries: &[LogLine],
+) -> Result<(), PushError> {
+    let bearer = format!("Bearer {token}");
+    let answer = pinned_post_json_with::<_, IgnoredAny>(
+        &boot.controller_url,
+        &boot.ca_fingerprint,
+        &format!("/api/v1/machines/{machine_id}/logs"),
+        &[
+            ("Authorization", &bearer),
+            ("X-Kiri-Machine-Id", machine_id),
+        ],
+        &LogBatch { entries },
+    );
+    match answer {
+        Ok((200..300, _)) => Ok(()),
+        Ok((code @ (400 | 413), body)) => Err(PushError::Refused(format!(
+            "HTTP {code}: {}",
+            body.err().unwrap_or_default()
+        ))),
+        Ok((code, body)) => Err(PushError::Retry(format!(
+            "HTTP {code}: {}",
+            body.err().unwrap_or_default()
+        ))),
+        Err(e) => Err(PushError::Retry(e)),
+    }
+}
+
+/// How far each log has been read, kept across restarts so that nothing is sent twice.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct LogCursors {
+    #[serde(default)]
+    boot_id: String,
+    /// Next kernel message of this boot.
+    #[serde(default)]
+    kmsg_seq: u64,
+    /// Bytes read, by path below the store root.
+    #[serde(default)]
+    files: BTreeMap<String, u64>,
+}
+
+/// Collects new log lines and sends them to the controller.
+#[derive(Debug)]
+struct LogShipper {
+    store_root: PathBuf,
+    cursor_path: PathBuf,
+    cursors: LogCursors,
+    saved: LogCursors,
+    queue: VecDeque<LogLine>,
+    kmsg: Option<fs::File>,
+    next_push: Instant,
+    failing: bool,
+}
+
+impl LogShipper {
+    fn new(store_root: &Path, cursor_path: PathBuf, boot_id: String) -> Self {
+        let saved: LogCursors = fs::read_to_string(&cursor_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let mut cursors = saved.clone();
+        if cursors.boot_id != boot_id {
+            cursors.boot_id = boot_id;
+            cursors.kmsg_seq = 0;
+        }
+        Self {
+            store_root: store_root.to_path_buf(),
+            cursor_path,
+            cursors,
+            saved,
+            queue: VecDeque::new(),
+            kmsg: open_kmsg(),
+            next_push: Instant::now(),
+            failing: false,
+        }
+    }
+
+    /// Sends one batch when it is time to.
+    fn tick(&mut self, push: impl FnOnce(&[LogLine]) -> Result<(), PushError>) {
+        if Instant::now() < self.next_push {
+            return;
+        }
+        self.next_push = Instant::now() + LOG_PUSH_INTERVAL;
+        self.collect(crate::now_epoch_secs());
+        let count = self.queue.len().min(LOG_BATCH_LINES);
+        if count > 0 {
+            match push(&self.queue.make_contiguous()[..count]) {
+                Ok(()) => self.failing = false,
+                Err(PushError::Refused(why)) => {
+                    eprintln!(
+                        "fleet: the controller refused {count} log lines, dropping them: {why}"
+                    );
+                }
+                Err(PushError::Retry(why)) => {
+                    if !std::mem::replace(&mut self.failing, true) {
+                        eprintln!("fleet: could not send logs, will keep trying: {why}");
+                    }
+                    self.next_push = Instant::now() + LOG_PUSH_RETRY;
+                    return;
+                }
+            }
+            self.queue.drain(..count);
+        }
+        // Lines still in the queue are read again after a restart, not lost.
+        if self.queue.is_empty() && self.cursors != self.saved {
+            match serde_json::to_string(&self.cursors)
+                .map(|text| fs::write(&self.cursor_path, text))
+            {
+                Ok(Ok(())) => self.saved = self.cursors.clone(),
+                Ok(Err(e)) => eprintln!("fleet: could not save how far the logs were sent: {e}"),
+                Err(e) => eprintln!("fleet: could not save how far the logs were sent: {e}"),
+            }
+        }
+    }
+
+    fn collect(&mut self, now: u64) {
+        for (ts, line) in agent_log::take() {
+            self.add("kiri-agent", guess_level(&line), &line, ts);
+        }
+        self.collect_kmsg(now);
+        self.collect_file("kubelet", "logs/kubernetes.log", "", now);
+        self.collect_file("hypervisor", "logs/hypervisor.log", "", now);
+        let vms = fs::read_dir(self.store_root.join("vms"))
+            .into_iter()
+            .flatten()
+            .flatten();
+        let ids: BTreeSet<String> = vms
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        // Forget VMs that were deleted.
+        self.cursors.files.retain(|file, _| {
+            file.strip_prefix("vms/")
+                .is_none_or(|f| ids.contains(f.split('/').next().unwrap_or("")))
+        });
+        for id in &ids {
+            let file = format!("vms/{id}/serial.log");
+            // The console page looks for lines that name the VM.
+            self.collect_file("hypervisor", &file, &format!("{id} console: "), now);
+            let path = self.store_root.join(&file);
+            if fs::metadata(&path).is_ok_and(|m| m.len() > SERIAL_LOG_MAX_BYTES) {
+                // QEMU appends, so it goes on writing at the new end.
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|f| f.set_len(0));
+            }
+        }
+    }
+
+    fn add(&mut self, unit: &'static str, level: &'static str, message: &str, ts: u64) {
+        let message = clean_line(message);
+        if message.is_empty() {
+            return;
+        }
+        if self.queue.len() >= LOG_QUEUE_LINES {
+            self.queue.pop_front();
+        }
+        self.queue.push_back(LogLine {
+            unit,
+            level,
+            message,
+            ts,
+        });
+    }
+
+    fn collect_file(&mut self, unit: &'static str, file: &str, prefix: &str, now: u64) {
+        let mut offset = self.cursors.files.get(file).copied().unwrap_or(0);
+        let Ok(lines) = read_new_lines(&self.store_root.join(file), &mut offset) else {
+            return;
+        };
+        self.cursors.files.insert(file.to_string(), offset);
+        for line in lines
+            .iter()
+            .map(|l| clean_line(l))
+            .filter(|l| !l.is_empty())
+        {
+            self.add(unit, guess_level(&line), &format!("{prefix}{line}"), now);
+        }
+    }
+
+    fn collect_kmsg(&mut self, now: u64) {
+        let Some(mut kmsg) = self.kmsg.take() else {
+            return;
+        };
+        let uptime = fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split('.').next()?.parse::<u64>().ok())
+            .unwrap_or(0);
+        let booted = now.saturating_sub(uptime);
+        let mut buf = vec![0u8; 8192];
+        // Each read gives one message, and `WouldBlock` once there are no more.
+        for _ in 0..LOG_QUEUE_LINES {
+            match kmsg.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(m) = parse_kmsg(&String::from_utf8_lossy(&buf[..n]))
+                        && m.seq >= self.cursors.kmsg_seq
+                    {
+                        self.cursors.kmsg_seq = m.seq + 1;
+                        self.add("dmesg", m.level, m.text, booted + m.since_boot_secs);
+                    }
+                }
+                // Messages were overwritten before they were read. The next read goes on after them.
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(_) => break,
+            }
+        }
+        self.kmsg = Some(kmsg);
+    }
+}
+
+fn open_kmsg() -> Option<fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/kmsg")
+            .inspect_err(|e| eprintln!("fleet: kernel messages will not be sent: /dev/kmsg: {e}"))
+            .ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct KernelMessage<'a> {
+    level: &'static str,
+    seq: u64,
+    since_boot_secs: u64,
+    text: &'a str,
+}
+
+/// Parses `<priority>,<sequence>,<microseconds since boot>,<flags>;<text>`, which may be followed
+/// by lines with device details.
+fn parse_kmsg(raw: &str) -> Option<KernelMessage<'_>> {
+    let (head, rest) = raw.split_once(';')?;
+    let mut fields = head.split(',');
+    let priority: u32 = fields.next()?.parse().ok()?;
+    let seq = fields.next()?.parse().ok()?;
+    let micros: u64 = fields.next()?.parse().ok()?;
+    Some(KernelMessage {
+        level: match priority & 7 {
+            0..=3 => "error",
+            4 => "warn",
+            7 => "debug",
+            _ => "info",
+        },
+        seq,
+        since_boot_secs: micros / 1_000_000,
+        text: rest.lines().next()?,
+    })
+}
+
+/// Reads the complete lines added to a file since `offset`, and moves `offset` past them.
+fn read_new_lines(path: &Path, offset: &mut u64) -> std::io::Result<Vec<String>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < *offset {
+        // It was rotated or emptied.
+        *offset = 0;
+    }
+    let skipped = (len - *offset).saturating_sub(LOG_READ_MAX_BYTES);
+    *offset += skipped;
+    file.seek(SeekFrom::Start(*offset))?;
+    let mut data = Vec::new();
+    file.take(LOG_READ_MAX_BYTES).read_to_end(&mut data)?;
+    let complete = match data.iter().rposition(|b| *b == b'\n') {
+        Some(end) => end + 1,
+        // A line that is longer than anything we send does not need its end.
+        None if data.len() > LOG_LINE_MAX_BYTES => data.len(),
+        None => 0,
+    };
+    *offset += complete as u64;
+    let mut lines: Vec<String> = String::from_utf8_lossy(&data[..complete])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    if skipped > 0 && !lines.is_empty() {
+        // The first one is most likely cut.
+        lines[0] = format!("({skipped} bytes of this log were not sent)");
+    }
+    Ok(lines)
+}
+
+/// Drops terminal escapes and control characters, and cuts very long lines.
+fn clean_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len().min(LOG_LINE_MAX_BYTES));
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.next_if_eq(&'[').is_some() {
+                // Up to and including the letter that ends the sequence.
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let c = if c == '\t' { ' ' } else { c };
+        if c.is_control() {
+            continue;
+        }
+        if out.len() + c.len_utf8() > LOG_LINE_MAX_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
+/// The level a line gives itself: logfmt (`level=error`), klog (`E0102 ...`) or plain words.
+fn guess_level(line: &str) -> &'static str {
+    if let Some((_, rest)) = line.split_once("level=") {
+        let word = rest.trim_start_matches('"');
+        for (name, level) in [
+            ("err", "error"),
+            ("fatal", "error"),
+            ("panic", "error"),
+            ("warn", "warn"),
+            ("debug", "debug"),
+            ("info", "info"),
+        ] {
+            if word.starts_with(name) {
+                return level;
+            }
+        }
+    }
+    let b = line.as_bytes();
+    if b.len() > 5 && b[1..5].iter().all(u8::is_ascii_digit) {
+        match b[0] {
+            b'E' | b'F' => return "error",
+            b'W' => return "warn",
+            b'I' => return "info",
+            _ => {}
+        }
+    }
+    let lower = line.to_ascii_lowercase();
+    if ["error", "failed", "panicked"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        "error"
+    } else if lower.contains("warn") {
+        "warn"
+    } else {
+        "info"
+    }
+}
+
+/// What this process prints. PID 1 has only the console to print to, so its output is copied from
+/// there: stderr becomes a pipe, and a thread passes every line on to the console and keeps it.
+mod agent_log {
+    use super::{Mutex, VecDeque, lock};
+
+    const MAX_LINES: usize = 1000;
+    static LINES: Mutex<VecDeque<(u64, String)>> = Mutex::new(VecDeque::new());
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn keep(ts: u64, line: String) {
+        let mut lines = lock(&LINES);
+        if lines.len() >= MAX_LINES {
+            lines.pop_front();
+        }
+        lines.push_back((ts, line));
+    }
+
+    pub(super) fn take() -> VecDeque<(u64, String)> {
+        std::mem::take(&mut lock(&LINES))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn capture() {
+        if let Err(e) = try_capture() {
+            eprintln!("fleet: the agent's own log will not be sent: {e}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_capture() -> std::io::Result<()> {
+        use std::fs::File;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+
+        /// A longer line is passed on in pieces.
+        const MAX_PIECE: u64 = 8192;
+
+        let mut console = File::from(std::io::stderr().as_fd().try_clone_to_owned()?);
+        let last_words = console.try_clone()?;
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors pipe2(2) writes.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: pipe2(2) just opened both, and nothing else owns them.
+        let (reader, writer) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+
+        std::thread::Builder::new()
+            .name("agent-log".into())
+            .spawn(move || {
+                // Must never print to stderr or panic: it is what empties the pipe.
+                let mut reader = BufReader::new(File::from(reader));
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    match reader.by_ref().take(MAX_PIECE).read_until(b'\n', &mut line) {
+                        Ok(0) => return,
+                        Ok(_) => {
+                            let _ = console.write_all(&line);
+                            keep(
+                                crate::now_epoch_secs(),
+                                String::from_utf8_lossy(&line).trim_end().to_string(),
+                            );
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => return,
+                    }
+                }
+            })?;
+        // The process may end before the thread has read a panic message, so that skips the pipe.
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = writeln!(&mut &last_words, "kiri-initd: {info}");
+        }));
+        // SAFETY: both descriptors are open. Descriptor 2 is replaced in one step.
+        if unsafe { libc::dup2(writer.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 /// Controller connection details used to download a release bundle.
@@ -1580,11 +2708,12 @@ fn flash_release_bundle(
 
 /// Syncs and restarts the machine into the new slot. Only under PID 1, and not when
 /// `KIRI_AUTO_REBOOT` is `0`, `false` or `no`.
-fn reboot_into_new_slot() {
+fn reboot_into_new_slot(vms: &VmManager) {
     let disabled = std::env::var("KIRI_AUTO_REBOOT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"));
     if std::process::id() != 1 || disabled {
         eprintln!("fleet: auto-reboot skipped (not PID 1 or KIRI_AUTO_REBOOT disabled); reboot to boot the new slot");
     } else {
+        vms.shutdown_all(HOST_VM_GRACE);
         #[cfg(target_os = "linux")]
         {
             // SAFETY: sync(2) takes no arguments; RB_AUTOBOOT is a valid reboot(2) command for PID 1.
@@ -1625,101 +2754,85 @@ fn kubectl(store_root: &Path, args: &[&str]) -> Option<Result<String, String>> {
     let bin = k3s_binary(store_root)?;
     let mut cmd = std::process::Command::new(&bin);
     cmd.arg("kubectl").arg("--kubeconfig").arg(kubeconfig).args(args);
-    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return Some(Err(format!("spawn {}: {e}", bin.display()))),
-    };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() >= KUBECTL_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Some(Err(format!("timed out after {}s", KUBECTL_TIMEOUT.as_secs())));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
-            Err(e) => return Some(Err(e.to_string())),
-        }
-    }
-    let out = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => return Some(Err(e.to_string())),
-    };
-    if out.status.success() {
-        Some(Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()))
-    } else {
-        Some(Err(String::from_utf8_lossy(&out.stderr).trim().to_string()))
-    }
+    Some(run_tool(&mut cmd, KUBECTL_TIMEOUT).and_then(|out| if out.success { Ok(out.stdout) } else { Err(out.stderr) }))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const NO_KUBERNETES: &str = "Kubernetes is not set up on this node.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DrainOutcome {
     /// No k3s binary or kubeconfig on this node (e.g. standalone container host).
     Skipped,
-    /// `kubectl cordon` succeeded (and drain was attempted).
-    Cordoned,
+    /// Cordoned, and every pod that can leave has left.
+    Drained,
+    /// Cordoned, but `kubectl drain` did not finish.
+    Incomplete(String),
     /// `kubectl cordon` returned an error or timed out; the API server may still have applied
     /// the cordon patch, so the caller MUST retain the drain marker for post-reboot uncordon.
-    AttemptedError,
+    CordonFailed(String),
 }
 
-/// Best-effort `cordon` + `drain` before an upgrade reboot.
+/// Keeps new pods off this node.
+fn cordon_node(store_root: &Path, host: &str) -> Result<(), String> {
+    let out = kubectl(store_root, &["cordon", host]).ok_or(NO_KUBERNETES)??;
+    eprintln!("fleet: {out}");
+    Ok(())
+}
+
+/// Best-effort `cordon` + `drain`, before an upgrade reboot or when the controller asks.
 fn drain_node(store_root: &Path, host: &str) -> DrainOutcome {
-    match kubectl(store_root, &["cordon", host]) {
-        None => {
+    match cordon_node(store_root, host) {
+        Err(e) if e == NO_KUBERNETES => {
             eprintln!("fleet: drain skipped: no k3s kubeconfig or binary on this node");
-            DrainOutcome::Skipped
+            return DrainOutcome::Skipped;
+        }
+        Err(e) => {
+            eprintln!("fleet: cordon {host} failed: {e}");
+            return DrainOutcome::CordonFailed(e);
+        }
+        Ok(()) => {}
+    }
+    let args = [
+        "drain",
+        host,
+        "--ignore-daemonsets",
+        "--delete-emptydir-data",
+        "--force",
+        "--timeout=45s",
+    ];
+    match kubectl(store_root, &args) {
+        Some(Ok(_)) => {
+            eprintln!("fleet: drained {host}");
+            DrainOutcome::Drained
         }
         Some(Err(e)) => {
-            eprintln!("fleet: cordon {host} failed (keeping uncordon marker as safeguard): {e}");
-            DrainOutcome::AttemptedError
+            eprintln!("fleet: drain {host} incomplete: {e}");
+            DrainOutcome::Incomplete(e)
         }
-        Some(Ok(out)) => {
-            eprintln!("fleet: {out}");
-            match kubectl(
-                store_root,
-                &["drain", host, "--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=45s"],
-            ) {
-                Some(Ok(_)) => eprintln!("fleet: drained {host} before reboot"),
-                Some(Err(e)) => eprintln!("fleet: drain {host} incomplete, rebooting anyway: {e}"),
-                None => {}
-            }
-            DrainOutcome::Cordoned
-        }
+        None => DrainOutcome::Incomplete(NO_KUBERNETES.into()),
     }
 }
 
-/// Best-effort `uncordon`. Returns `true` only once `kubectl uncordon` succeeds AND the node
+/// Best-effort `uncordon`. Returns `Ok` only once `kubectl uncordon` succeeds AND the node
 /// object reports schedulable (`spec.unschedulable != true`), ensuring a node drained before an
 /// A/B reboot is never stranded `SchedulingDisabled`.
-fn uncordon_node(store_root: &Path, host: &str) -> bool {
-    match kubectl(store_root, &["uncordon", host]) {
-        None => {
-            eprintln!("fleet: uncordon {host} waiting for k3s kubeconfig");
-            false
-        }
-        Some(Ok(out)) => {
-            eprintln!("fleet: {out}");
-            match kubectl(store_root, &["get", "node", host, "-o", "jsonpath={.spec.unschedulable}"]) {
-                Some(Ok(val)) if val.trim() == "true" => {
-                    eprintln!("fleet: {host} still reports spec.unschedulable=true after uncordon; will retry");
-                    false
-                }
-                Some(Ok(_)) => true,
-                Some(Err(e)) => {
-                    eprintln!("fleet: verify schedulable state for {host} failed: {e}; will retry");
-                    false
-                }
-                None => false,
+fn uncordon_node(store_root: &Path, host: &str) -> Result<(), String> {
+    let run =
+        |args: &[&str]| kubectl(store_root, args).unwrap_or_else(|| Err(NO_KUBERNETES.into()));
+    let done = run(&["uncordon", host]).and_then(|out| {
+        eprintln!("fleet: {out}");
+        match run(&["get", "node", host, "-o", "jsonpath={.spec.unschedulable}"]) {
+            Ok(val) if val.trim() == "true" => {
+                Err("the node still reports spec.unschedulable=true".into())
             }
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("could not check that it is schedulable: {e}")),
         }
-        Some(Err(e)) => {
-            eprintln!("fleet: uncordon {host} not done yet: {e}");
-            false
-        }
+    });
+    if let Err(e) = &done {
+        eprintln!("fleet: uncordon {host} not done yet: {e}");
     }
+    done
 }
 
 fn current_lan_ip(boot: &FleetBootstrap) -> Option<String> {
@@ -2080,5 +3193,524 @@ mesh_port = 51821
         assert_eq!(params.get("kiri.fleet").map(String::as_str), Some("https://aws-fleet:8443"));
         assert_eq!(params.get("kiri.join").map(String::as_str), Some("kjt_aws1"));
         let _ = handle.join();
+    }
+
+    use crate::vm::tests::{FakeRuntime, TempDir, spec};
+    use serde_json::json;
+
+    #[derive(Default)]
+    struct FakeHost {
+        calls: Mutex<Vec<&'static str>>,
+        broken: bool,
+    }
+
+    impl FakeHost {
+        fn call(&self, name: &'static str) -> Result<(), String> {
+            lock(&self.calls).push(name);
+            if self.broken {
+                Err("no route to host".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl HostOps for FakeHost {
+        fn cordon(&self) -> Result<(), String> {
+            self.call("cordon")
+        }
+        fn uncordon(&self) -> Result<(), String> {
+            self.call("uncordon")
+        }
+        fn drain(&self) -> DrainOutcome {
+            self.call("drain")
+                .map_or_else(DrainOutcome::Incomplete, |()| DrainOutcome::Drained)
+        }
+        fn power_off(&self) -> Result<(), String> {
+            self.call("poweroff")
+        }
+    }
+
+    fn command(id: &str, kind: CommandKind, action: &str) -> PendingNodeCommand {
+        PendingNodeCommand {
+            id: id.into(),
+            kind,
+            action: action.into(),
+            vm: (kind == CommandKind::Vm).then(|| spec("vm_a")),
+            expires_epoch_secs: 1_000,
+        }
+    }
+
+    fn new_queue(dir: &TempDir, boot: &str) -> (CommandQueue, Vec<String>) {
+        CommandQueue::load(dir.0.join("commands.json"), boot)
+    }
+
+    fn fake_vms(dir: &TempDir) -> (FakeRuntime, VmManager) {
+        let fake = FakeRuntime::default();
+        let vms = VmManager::new(&dir.0, Box::new(fake.clone()), Duration::from_millis(20));
+        (fake, vms)
+    }
+
+    #[test]
+    fn command_wire_format_matches_the_controller() {
+        let body = json!({
+            "approved": true, "revoked": false, "pairing_code": "ABC123", "mesh_ip": "100.88.0.2",
+            "mesh_prefix": 16, "desired_config_rev": 3, "cluster_name": null, "cluster_role": null,
+            "pending_commands": [
+                { "id": "cmd_1", "kind": "machine", "action": "cordon", "expires_epoch_secs": 9 },
+                { "id": "cmd_2", "kind": "from-the-future", "action": "x", "expires_epoch_secs": 9 },
+                { "id": "cmd_3", "kind": "vm", "action": "snapshot", "expires_epoch_secs": 9, "vm": {
+                    "vm_id": "vm_a", "name": "a", "guest_os": "debian-12", "vcpus": 2,
+                    "memory_mb": 512, "disk_gb": 8, "ip_address": "", "snapshot_id": "snap_1",
+                    "snapshot_name": "s" } },
+                { "id": "cmd_4", "kind": "cert-renew", "action": "renew-certificate", "expires_epoch_secs": 9 }
+            ]
+        });
+        let (resp, pending) = split_sync_response(body).unwrap();
+        assert_eq!(resp.desired_config_rev, 3);
+        let ids: Vec<_> = pending.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["cmd_1", "cmd_3", "cmd_4"],
+            "an unknown kind does not break the sync"
+        );
+        assert_eq!(
+            pending[1].vm.as_ref().unwrap().snapshot_id.as_deref(),
+            Some("snap_1")
+        );
+
+        let result = NodeCommandResult {
+            id: "cmd_3".into(),
+            status: CommandStatus::Completed,
+            detail: "ok".into(),
+            ip_address: None,
+            size_mb: Some(7),
+            sha256: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            json!({ "id": "cmd_3", "status": "completed", "detail": "ok", "ip_address": null, "size_mb": 7 })
+        );
+
+        let clone: VmCommandSpec = serde_json::from_value(json!({
+            "vm_id": "vm_b", "name": "b", "guest_os": "x", "vcpus": 2, "memory_mb": 512, "disk_gb": 8,
+            "iso_url": "https://a.example/x.iso", "network_bridge": "vmbr0", "uefi": true,
+            "gpu_pci_bdf": "0000:01:00.0", "source_vm_id": "vm_a", "full_clone": true
+        }))
+        .unwrap();
+        assert_eq!(clone.source_vm_id.as_deref(), Some("vm_a"));
+        assert!(clone.full_clone && !clone.is_template && clone.uefi == Some(true));
+        let state = VmLiveState { vm_id: "vm_a".into(), running: true };
+        assert_eq!(serde_json::to_value(state).unwrap(), json!({ "vm_id": "vm_a", "running": true }));
+    }
+
+    #[test]
+    fn unacknowledged_completion_survives_a_failed_sync_and_restart() {
+        let dir = TempDir::new("sync-retry");
+        let (mut queue, _) = new_queue(&dir, "boot-1");
+        queue.accept(vec![command("cmd_retry", CommandKind::Machine, "cordon")], 10);
+        queue.acknowledge(&queue.unsent(), 11);
+        queue.finish("cmd_retry", Ok(CommandOutcome::new("cordoned")));
+        let sent = queue.unsent();
+        assert_eq!(sent[0].status, CommandStatus::Completed);
+        // A failed sync never reaches acknowledge().
+        drop(queue);
+        let (mut queue, _) = new_queue(&dir, "boot-1");
+        assert_eq!(queue.unsent(), sent);
+        queue.acknowledge(&sent, 12);
+        assert!(queue.unsent().is_empty());
+    }
+
+    #[test]
+    fn a_command_starts_only_after_the_controller_knows() {
+        let dir = TempDir::new("queue");
+        let (mut q, _) = new_queue(&dir, "boot-1");
+        let off = || command("cmd_off", CommandKind::Machine, "poweroff");
+        assert!(q.accept(vec![off()], 10));
+        let sent = q.unsent();
+        assert_eq!((sent.len(), sent[0].status), (1, CommandStatus::Running));
+
+        // That sync failed, so nothing was acknowledged. The controller sends it again.
+        assert!(!q.accept(vec![off()], 12), "already known");
+        assert_eq!(q.unsent(), sent);
+
+        let ready = q.acknowledge(&sent, 14);
+        assert_eq!(ready.len(), 1);
+        assert!(q.unsent().is_empty());
+        assert!(q.acknowledge(&sent, 15).is_empty(), "it starts once");
+        assert!(!q.accept(vec![off()], 16));
+        let again = q.unsent();
+        assert_eq!(again, sent, "the controller lost our answer");
+        assert!(
+            q.acknowledge(&again, 17).is_empty(),
+            "and still it starts once"
+        );
+    }
+
+    #[test]
+    fn finished_and_expired_commands_do_not_run() {
+        let dir = TempDir::new("dedupe");
+        let (mut q, _) = new_queue(&dir, "boot-1");
+        let cordon = || command("cmd_c", CommandKind::Machine, "cordon");
+        assert!(!q.accept(vec![cordon()], 1_000), "expired");
+        assert!(q.unsent().is_empty());
+
+        assert!(q.accept(vec![cordon()], 10));
+        let running = q.unsent();
+        assert_eq!(q.acknowledge(&running, 11).len(), 1);
+        q.finish("cmd_c", Ok(CommandOutcome::new("done")));
+        // An acknowledgement of the older `running` does not count for the result.
+        assert!(q.acknowledge(&running, 12).is_empty());
+        let finished = q.unsent();
+        assert_eq!(finished[0].status, CommandStatus::Completed);
+        q.acknowledge(&finished, 13);
+        assert!(q.unsent().is_empty());
+
+        // Also after a restart of the agent.
+        drop(q);
+        let (mut q, _) = new_queue(&dir, "boot-2");
+        assert!(q.unsent().is_empty());
+        assert!(!q.accept(vec![cordon()], 14));
+        assert_eq!(q.unsent(), finished);
+
+        // Accepted in time, but the controller heard of it too late.
+        q.accept(
+            vec![command("cmd_late", CommandKind::Machine, "poweroff")],
+            990,
+        );
+        let sent = q.unsent();
+        assert!(q.acknowledge(&sent, 1_000).is_empty());
+        assert_eq!(q.unsent()[0].status, CommandStatus::Failed);
+    }
+
+    #[test]
+    fn a_restart_settles_what_it_cut_short() {
+        let after_restart = |boot: &str, start: bool| {
+            let dir = TempDir::new("restart");
+            let (mut q, _) = new_queue(&dir, "boot-1");
+            q.accept(
+                vec![
+                    command("cmd_off", CommandKind::Machine, "poweroff"),
+                    command("cmd_vm", CommandKind::Vm, "create"),
+                ],
+                10,
+            );
+            if start {
+                q.acknowledge(&q.unsent(), 11);
+            }
+            let (q, unfinished) = new_queue(&dir, boot);
+            let status: Vec<_> = q.unsent().iter().map(|r| r.status).collect();
+            (status, unfinished)
+        };
+        use CommandStatus::{Completed, Failed};
+        assert_eq!(
+            after_restart("boot-2", true),
+            (vec![Completed, Failed], vec!["vm_a".to_string()])
+        );
+        assert_eq!(
+            after_restart("boot-1", true),
+            (vec![Failed, Failed], vec!["vm_a".to_string()])
+        );
+        assert_eq!(
+            after_restart("boot-2", false),
+            (vec![Failed, Failed], vec![])
+        );
+    }
+
+    #[test]
+    fn vm_details_are_reported_and_secrets_forgotten() {
+        let dir = TempDir::new("secrets");
+        let (mut q, _) = new_queue(&dir, "boot-1");
+        let mut create = command("cmd_vm", CommandKind::Vm, "clone");
+        create.vm.as_mut().unwrap().cloud_init_user_data = Some("password: hunter2".into());
+        q.accept(vec![create], 10);
+        q.acknowledge(&q.unsent(), 11);
+        let (_, unfinished) = new_queue(&dir, "boot-1");
+        assert_eq!(unfinished, ["vm_a"], "a clone that was cut short is removed");
+        let sha256 = Some("ab".repeat(32));
+        q.finish("cmd_vm", Ok(CommandOutcome { sha256: sha256.clone(), ..Default::default() }));
+        assert_eq!(q.unsent()[0].sha256, sha256);
+        let saved = fs::read_to_string(dir.0.join("commands.json")).unwrap();
+        assert!(!saved.contains("hunter2"));
+    }
+
+    #[test]
+    fn the_command_log_does_not_grow_without_end() {
+        let dir = TempDir::new("prune");
+        let (mut q, _) = new_queue(&dir, "b");
+        for n in 0..MAX_REMEMBERED_COMMANDS + 50 {
+            q.log.commands.push(RememberedCommand {
+                command: command(&format!("cmd_{n}"), CommandKind::Machine, "cordon"),
+                result: NodeCommandResult {
+                    id: format!("cmd_{n}"),
+                    status: if n == 0 {
+                        CommandStatus::Running
+                    } else {
+                        CommandStatus::Completed
+                    },
+                    detail: String::new(),
+                    ip_address: None,
+                    size_mb: None,
+                    sha256: None,
+                },
+                delivered: true,
+                started: true,
+            });
+        }
+        q.accept(vec![command("cmd_new", CommandKind::Machine, "cordon")], 10);
+        assert_eq!(q.log.commands.len(), MAX_REMEMBERED_COMMANDS);
+        assert_eq!(q.log.commands[0].command.id, "cmd_0", "still running");
+        assert_eq!(q.log.commands.last().unwrap().command.id, "cmd_new");
+    }
+
+    #[test]
+    fn commands_reach_the_host_and_the_vms() {
+        let dir = TempDir::new("dispatch");
+        let (fake, vms) = fake_vms(&dir);
+        let run = |host: &FakeHost, c: PendingNodeCommand| {
+            let store = TempDir::new("one");
+            let queue = Mutex::new(new_queue(&store, "b").0);
+            lock(&queue).accept(vec![c.clone()], 10);
+            let sent = lock(&queue).unsent();
+            assert_eq!(lock(&queue).acknowledge(&sent, 11).len(), 1);
+            run_command(&c, &queue, host, &vms);
+            lock(&queue).unsent().pop()
+        };
+        let machine = |action: &str| command("cmd", CommandKind::Machine, action);
+        let ok = FakeHost::default();
+        for action in ["cordon", "uncordon", "drain"] {
+            assert_eq!(
+                run(&ok, machine(action)).unwrap().status,
+                CommandStatus::Completed,
+                "{action}"
+            );
+        }
+        assert!(
+            run(&ok, machine("poweroff")).is_none(),
+            "it stays `running` while the node goes down"
+        );
+        assert_eq!(
+            *lock(&ok.calls),
+            ["cordon", "uncordon", "drain", "poweroff"]
+        );
+
+        let bad = FakeHost {
+            broken: true,
+            ..Default::default()
+        };
+        for action in ["cordon", "uncordon", "drain", "poweroff"] {
+            let result = run(&bad, machine(action)).unwrap();
+            assert_eq!(result.status, CommandStatus::Failed, "{action}");
+            assert!(result.detail.contains("no route to host"), "{result:?}");
+        }
+
+        for c in [
+            machine("reboot"),
+            machine("self-destruct"),
+            command("cmd", CommandKind::CertRenew, "renew-certificate"),
+            PendingNodeCommand {
+                vm: None,
+                ..command("cmd", CommandKind::Vm, "start")
+            },
+        ] {
+            assert_eq!(run(&ok, c).unwrap().status, CommandStatus::Failed);
+        }
+
+        let created = run(&ok, command("cmd", CommandKind::Vm, "create")).unwrap();
+        assert_eq!(created.status, CommandStatus::Completed);
+        assert_eq!(created.ip_address.as_deref(), Some("10.0.0.5"));
+        let mut snapshot = command("cmd", CommandKind::Vm, "snapshot");
+        snapshot.vm.as_mut().unwrap().snapshot_id = Some("snap_1".into());
+        assert_eq!(run(&ok, snapshot).unwrap().size_mb, Some(700));
+        fake.state().broken.insert("reset");
+        fake.state().broken.insert("terminate");
+        let failed = run(&ok, command("cmd", CommandKind::Vm, "reboot")).unwrap();
+        assert_eq!(failed.status, CommandStatus::Failed);
+    }
+
+    #[test]
+    fn kubernetes_actions_say_when_there_is_no_kubernetes() {
+        if KUBECONFIGS.iter().any(|p| Path::new(p).exists()) {
+            return;
+        }
+        let dir = TempDir::new("nok8s");
+        assert_eq!(cordon_node(&dir.0, "n").unwrap_err(), NO_KUBERNETES);
+        assert_eq!(uncordon_node(&dir.0, "n").unwrap_err(), NO_KUBERNETES);
+        assert_eq!(drain_node(&dir.0, "n"), DrainOutcome::Skipped);
+    }
+
+    #[test]
+    fn lanes_keep_order_and_do_not_wait_for_each_other() {
+        let lanes = Lanes::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        lanes.run("a".into(), move || {
+            let _ = blocked.recv();
+        });
+        for n in 0..5 {
+            let tx = tx.clone();
+            lanes.run("a".into(), move || tx.send(n).unwrap());
+        }
+        lanes.run("b".into(), move || tx.send(99).unwrap());
+        let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(next(), 99);
+        release.send(()).unwrap();
+        assert_eq!((0..5).map(|_| next()).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn log_files_are_read_once_and_survive_rotation() {
+        let dir = TempDir::new("tail");
+        let path = dir.0.join("x.log");
+        let append = |text: &str| {
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+        };
+        let mut at = 0;
+        assert!(read_new_lines(&path, &mut at).is_err());
+        append("one\ntwo\nthr");
+        assert_eq!(read_new_lines(&path, &mut at).unwrap(), ["one", "two"]);
+        assert!(read_new_lines(&path, &mut at).unwrap().is_empty());
+        append("ee\n");
+        assert_eq!(read_new_lines(&path, &mut at).unwrap(), ["three"]);
+        fs::write(&path, "new\n").unwrap();
+        assert_eq!(read_new_lines(&path, &mut at).unwrap(), ["new"]);
+
+        append(&"filler line\n".repeat(20_000));
+        append("last\n");
+        let lines = read_new_lines(&path, &mut at).unwrap();
+        assert!(lines[0].contains("were not sent"), "{}", lines[0]);
+        assert_eq!(lines.last().unwrap(), "last");
+        assert_eq!(at, fs::metadata(&path).unwrap().len());
+    }
+
+    #[test]
+    fn log_lines_are_cleaned_and_levelled() {
+        assert_eq!(clean_line("\x1b[1;31mred\x1b[0m\tx\r\0"), "red x");
+        assert_eq!(
+            clean_line(&"\u{e9}".repeat(5_000)).len(),
+            LOG_LINE_MAX_BYTES
+        );
+        for (line, level) in [
+            ("time=\"x\" level=error msg=\"boom\"", "error"),
+            ("time=\"x\" level=info msg=\"no error\"", "info"),
+            ("time=\"x\" level=warning msg=y", "warn"),
+            ("E1225 10:00:00.0 1 a.go:1] x", "error"),
+            ("W1225 10:00:00.0 1 a.go:1] x", "warn"),
+            ("fleet: flashing failed: x", "error"),
+            ("fleet: wg0 synced", "info"),
+        ] {
+            assert_eq!(guess_level(line), level, "{line}");
+        }
+        let m = parse_kmsg("4,1234,5000001,-;eth0: link down\n SUBSYSTEM=net\n").unwrap();
+        assert_eq!(
+            (m.level, m.seq, m.since_boot_secs, m.text),
+            ("warn", 1234, 5, "eth0: link down")
+        );
+        assert_eq!(
+            parse_kmsg("27,1,0,-;x").unwrap().level,
+            "error",
+            "facility 3, priority 3"
+        );
+        assert!(parse_kmsg("junk").is_none());
+    }
+
+    #[test]
+    fn logs_are_pushed_once_and_kept_when_the_controller_is_away() {
+        let dir = TempDir::new("ship");
+        fs::create_dir_all(dir.0.join("logs")).unwrap();
+        fs::create_dir_all(dir.0.join("vms/vm_a")).unwrap();
+        fs::write(dir.0.join("logs/kubernetes.log"), "level=error msg=k\n").unwrap();
+        fs::write(
+            dir.0.join("logs/hypervisor.log"),
+            "vm_a: create completed.\n",
+        )
+        .unwrap();
+        fs::write(dir.0.join("vms/vm_a/serial.log"), "Booting\n\n").unwrap();
+        // The host's own kernel and agent messages would make the result depend on the machine.
+        let shipper = || LogShipper {
+            kmsg: None,
+            ..LogShipper::new(&dir.0, dir.0.join("cursors.json"), "b".into())
+        };
+        let tick = |s: &mut LogShipper, answer: Result<(), PushError>| {
+            let mut got = None;
+            s.next_push = Instant::now();
+            s.tick(|lines| {
+                got = Some(
+                    lines
+                        .iter()
+                        .filter(|l| l.unit != "kiri-agent")
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                answer
+            });
+            got.unwrap_or_default()
+        };
+
+        let mut s = shipper();
+        let first = tick(&mut s, Err(PushError::Retry("away".into())));
+        let short: Vec<_> = first
+            .iter()
+            .map(|l| (l.unit, l.level, l.message.as_str()))
+            .collect();
+        assert_eq!(
+            short,
+            [
+                ("kubelet", "error", "level=error msg=k"),
+                ("hypervisor", "info", "vm_a: create completed."),
+                ("hypervisor", "info", "vm_a console: Booting"),
+            ]
+        );
+        assert!(
+            s.next_push > Instant::now() + LOG_PUSH_INTERVAL,
+            "it waits longer after a failure"
+        );
+        assert!(!dir.0.join("cursors.json").exists(), "nothing arrived yet");
+        assert_eq!(
+            tick(&mut shipper(), Err(PushError::Retry("away".into()))).len(),
+            3,
+            "a restart loses nothing"
+        );
+        assert_eq!(tick(&mut s, Ok(())), first);
+        assert!(tick(&mut s, Ok(())).is_empty());
+        assert!(
+            tick(&mut shipper(), Ok(())).is_empty(),
+            "nor does it send anything twice"
+        );
+
+        fs::write(
+            dir.0.join("logs/kubernetes.log"),
+            "level=error msg=k\nmore\n",
+        )
+        .unwrap();
+        assert_eq!(tick(&mut s, Err(PushError::Refused("bad".into()))).len(), 1);
+        assert!(
+            tick(&mut s, Ok(())).is_empty(),
+            "a refused batch does not block the rest"
+        );
+
+        // Many lines go in several requests, and the queue has an end.
+        for n in 0..LOG_QUEUE_LINES + 10 {
+            s.add("dmesg", "info", &format!("line {n}"), 1);
+        }
+        assert_eq!(s.queue.len(), LOG_QUEUE_LINES);
+        assert_eq!(tick(&mut s, Ok(()))[0].message, "line 10");
+        assert!(s.queue.len() >= LOG_QUEUE_LINES - LOG_BATCH_LINES);
+
+        let batch = LogBatch {
+            entries: &first[..1],
+        };
+        let body = serde_json::to_value(&batch).unwrap();
+        assert_eq!(body["entries"][0]["unit"], "kubelet");
+        assert!(body["entries"][0]["ts"].as_u64().is_some());
+
+        fs::remove_dir_all(dir.0.join("vms/vm_a")).unwrap();
+        s.collect(1);
+        assert!(!s.cursors.files.keys().any(|f| f.starts_with("vms/")));
     }
 }

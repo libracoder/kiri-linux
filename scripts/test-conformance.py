@@ -29,7 +29,7 @@ import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-KERNEL_ARM64 = Path(os.environ.get("KIRI_KERNEL", str(REPO_ROOT.parent / "kiri" / "guest" / "out" / "Image")))
+KERNEL_ARM64 = Path(os.environ.get("KIRI_KERNEL", str(REPO.parent / "kiri" / "guest" / "out" / "Image")))
 OVMF_CODE = Path("/opt/homebrew/share/qemu/edk2-x86_64-code.fd")
 OVMF_VARS = Path("/opt/homebrew/share/qemu/edk2-i386-vars.fd")
 

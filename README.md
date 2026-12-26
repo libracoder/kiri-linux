@@ -4,9 +4,9 @@
   <img src="assets/kiri-linux-logo.svg" alt="Kiri Linux" width="84">
 </p>
 
-<h1>Kiri Linux: secure Linux for containers and Kubernetes</h1>
+<h1>Kiri Linux: immutable Linux for containers, Kubernetes, and KVM VMs</h1>
 
-<p>Most servers run a full general-purpose distro with SSH, a package manager, and systemd to patch and babysit. Kiri Linux is a tiny, immutable OS written in Rust. You manage servers over an encrypted mTLS API, upgrades switch atomically between A/B slots, and anything that breaks rolls itself back.</p>
+<p>Most servers run a full general-purpose distro with SSH, a package manager, and systemd to patch and babysit. Kiri Linux is a tiny, immutable OS written in Rust with a free self-hosted Fleet Console. Run plain containers, HA Kubernetes, and KVM VMs side by side over an encrypted mTLS API, with atomic A/B upgrades and a 90-second automatic rollback watchdog.</p>
 
 <p align="center">
   <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.3.0-alpha.1"><img src="https://img.shields.io/github/v/release/libracoder/kiri-linux?include_prereleases&style=for-the-badge&label=release&color=0D6EFD" alt="Release v0.3.0-alpha.1"></a>
@@ -34,13 +34,13 @@
 
 ## What is Kiri Linux?
 
-Most container operating systems force a trade-off: run a mutable Linux distro with SSH and configuration drift, or commit to Kubernetes just to boot a server. Kiri Linux gives you one small immutable OS (under 100 MB) that runs **standalone containers** (Kiri CRI + Docker Engine API, no kubelet required) or **3-node HA Kubernetes** (`k3s` + embedded etcd over an encrypted WireGuard `wg0` mesh).
+Most server operating systems force a trade-off: run a mutable Linux distro with SSH and configuration drift (like traditional hypervisor hosts), or commit to Kubernetes-only nodes with a paywalled management UI. Kiri Linux gives you one small immutable OS and one free self-hosted Fleet Console that runs **standalone containers** (Kiri CRI + Docker Engine API, no kubelet required), **3-node HA Kubernetes** (`k3s` + embedded etcd over an encrypted WireGuard `wg0` mesh), and **multi-node fleet KVM VMs** (QEMU/KVM with pure-Rust cloud-init `seed.iso`, snapshots, disk resize, templates/clone, live QEMU backups with SHA-256 verification, and single-use console tickets).
 
 - **No SSH, no package manager, no systemd:** PID 1 is `kiri-initd`, a static Rust binary. The root filesystem runs in memory from a single verified image, so a reboot always brings back a clean system.
 - **Managed over encrypted mTLS:** Every host serves a mutual-TLS API on `:7443` with role-based client certificates (`viewer`, `operator`, `break-glass`, `admin`). Emergency debugging uses audited, reason-logged `kirictl exec --reason "..."` sessions.
 - **Atomic A/B upgrades with automatic rollback:** New versions flash to the inactive slot (`KIRI_BOOT`) and verify SHA-256 and optional Ed25519 signatures before reboot. A 90-second watchdog rolls back bad OS upgrades, network changes, or firewall rules automatically.
 - **Pure-text console & bare-metal installer:** Boot the UEFI Secure Boot ISO on bare metal, VirtualBox, or QEMU, install from the `/dev/tty0` ANSI TUI or the LAN Web Installer (`http://<ip>:8080`), and adjust networking (`F2`) or power (`F12`) directly from the console.
-- **Built-in Fleet controller (`kiri-fleetd`):** Start with one server, or connect a fleet to a self-hosted controller backed by crash-safe SQLite WAL or active-active PostgreSQL HA, with OIDC/JWKS SSO, automatic ACME / Let's Encrypt TLS, PXE / iPXE `--netboot`, 6-character pairing codes, encrypted `wg0` full mesh, Team RBAC, etcd snapshots, canary A/B rollouts, and **Kiri Observe & Runtime Security** (pure-Rust eBPF `cgroup_skb` flow telemetry, Falco-class runtime threat detection and optional enforcement, and Linux GPU metrics).
+- **Built-in Fleet Console & Controller (`kiri-fleetd`):** Start with one server, or connect a fleet to a self-hosted controller backed by crash-safe SQLite WAL or active-active PostgreSQL HA, with an embedded React + TypeScript + Vite Fleet Console (`--web-dir` override, `?demo=1` offline preview), OIDC/JWKS SSO, automatic ACME / Let's Encrypt TLS, PXE / iPXE `--netboot`, 6-character pairing codes, encrypted `wg0` full mesh, Team RBAC, declarative config diff/push, zero-SSH live node logs, live Cockpit hardware telemetry (NICs, NVMe/SMART, thermals, watts, RTT, 30-day health & disk history), etcd snapshots, canary A/B rollouts, and **Kiri Observe & Runtime Security** (pure-Rust eBPF `cgroup_skb` flow telemetry, Falco-class runtime threat detection and optional enforcement, and Linux GPU metrics).
 
 ---
 
@@ -75,7 +75,17 @@ Every release publishes SHA-256 verified artifacts on [GitHub Releases](https://
 
 ## Quick Start
 
-### 1. Try a local cluster on macOS or Linux (~5 seconds cached)
+### 1. Try a 4-node Fleet + Console in Docker (macOS, Windows, or Linux)
+
+```sh
+# Spins up kiri-fleetd (with the embedded React Fleet Console) + 4 real kiri-initd test nodes
+docker compose -f docker/docker-compose.fleet-test.yml up --build
+
+# Open the Fleet Console (Docker test nodes automatically show a "Docker" badge)
+open "http://127.0.0.1:4396/?token=kiri-fleet-dev-2026"
+```
+
+### 2. Try a local Kubernetes cluster on macOS or Linux (~5 seconds cached)
 
 ```sh
 brew install libracoder/kiri/kirictl
@@ -196,8 +206,8 @@ See [docs/KIRI-LINUX-ARCHITECTURE-AND-BENCHMARKS.md](docs/KIRI-LINUX-ARCHITECTUR
 | --- | --- |
 | `crates/kiri-node-config` | Versioned `kiri.node/v1` schema (`[network.firewall]`, `[security]`, `[storage.disks]`, workloads), validation, semantic diff engine, and secret redaction |
 | `crates/kiri-node-proto` | Transport-agnostic mTLS/Unix control protocol, RBAC matrix, offline Ed25519 release signing, and Fleet wire types |
-| `crates/kiri-initd` | Rust PID 1 daemon: hardware/disk discovery, pure-text TUI + `:8080` Web Installer, `F2`/`F12` DCUI, `rtnetlink`/DHCPv4/WireGuard, `nftables` firewall, LUKS2/TPM2 state unlock, extra disks, A/B slot flashing, drop-in service supervisor, Kiri CRI & HA `k3s` / etcd supervision |
-| `crates/kiri-fleetd` | Fleet controller: SQLite WAL or active-active PostgreSQL HA store, OIDC/JWKS SSO, ACME / Let's Encrypt TLS, PXE/iPXE `--netboot`, CA-pinned enrollment, IPAM, WireGuard mesh sync, HA config compiler, signed release server, Team RBAC, etcd backup/restore dispatch, and embedded Fleet Console UI |
+| `crates/kiri-initd` | Rust PID 1 daemon: hardware/disk/NIC/thermal/RTT discovery, pure-text TUI + `:8080` Web Installer, `F2`/`F12` DCUI, `rtnetlink`/DHCPv4/WireGuard, `nftables` firewall, LUKS2/TPM2 state unlock, extra disks, A/B slot flashing, drop-in service supervisor, Kiri CRI & HA `k3s` / etcd supervision, QEMU/KVM VM runner (`vm.rs`, cloud-init `seed.iso`, snapshots, resize, clone, live backups), and zero-SSH log shipping |
+| `crates/kiri-fleetd` | Fleet controller: SQLite WAL or active-active PostgreSQL HA store, OIDC/JWKS SSO, ACME / Let's Encrypt TLS, PXE/iPXE `--netboot`, CA-pinned enrollment, IPAM, WireGuard mesh sync, HA config compiler, signed release server, Team RBAC, etcd backup/restore dispatch, durable `pending_commands` queue, 30-day health/disk rollups, and embedded React + TypeScript + Vite Fleet Console (`crates/kiri-fleetd/web/`) |
 | `crates/kiri-node-ctl` | Unified `kirictl` CLI (and `kiri-node` alias) for local clusters, direct mTLS node ops, Ed25519 release signing, etcd ops, and Fleet management |
 
 ---
@@ -212,12 +222,19 @@ See [docs/KIRI-LINUX-ARCHITECTURE-AND-BENCHMARKS.md](docs/KIRI-LINUX-ARCHITECTUR
 
 ---
 
+## Kiri Linux vs. Kiri Metal
+
+- **Kiri Linux (this repo, Apache-2.0)**: Immutable A/B OS + free self-hosted Fleet Console running plain containers, Kubernetes, and multi-node fleet KVM VMs (local disks, host bridges, cloud-init, snapshots, resize, clone, live backups, console tickets) with built-in eBPF/GPU observability and 90-second anti-lockout rollback.
+- **Kiri Metal (Enterprise Private Cloud)**: Drops onto existing Kiri Linux nodes with zero migration to add clustered HA/DRS with Redfish BMC fencing, zero-downtime live VM migration, vSAN + KiriFS distributed storage, VXLAN VPC overlays & distributed nftables security groups, CBT backups, and Kiri AI GPU pools / sandboxes.
+
+---
+
 ## Roadmap to v1.0
 
-- Unified Kernel Image (UKI) signing and a full `dm-verity` block-image build target
+- Unified Kernel Image (UKI) signing and a full `dm-verity` block-image build target (automated weekly LTS kernel builds in `.github/workflows/weekly-lts-kernel.yml`)
 - WireGuard NAT relay fallback for symmetric-NAT edge sites
-- Full ~400-spec CNCF Kubernetes conformance (`hydrophone`)
-- Signed hardware and GPU extensions (NVIDIA / AMD / Intel via CDI)
+- Published full CNCF Kubernetes conformance results (`.github/workflows/conformance.yml`)
+- Signed hardware and GPU driver extensions (`--with-gpu-drivers` for NVIDIA / AMD / Intel via CDI)
 
 ---
 

@@ -349,7 +349,7 @@ impl FleetDb {
         }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS meta (
@@ -487,7 +487,100 @@ impl FleetDb {
                  acknowledged INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS idx_observe_alerts_epoch ON observe_security_alerts (epoch_secs);
-             CREATE INDEX IF NOT EXISTS idx_observe_alerts_sev_ack ON observe_security_alerts (severity, acknowledged);",
+             CREATE INDEX IF NOT EXISTS idx_observe_alerts_sev_ack ON observe_security_alerts (severity, acknowledged);
+             CREATE TABLE IF NOT EXISTS machine_telemetry (
+                 machine_id TEXT PRIMARY KEY,
+                 cpu_pct REAL NOT NULL DEFAULT 0.0,
+                 mem_used_mb INTEGER NOT NULL DEFAULT 0,
+                 mem_total_mb INTEGER NOT NULL DEFAULT 0,
+                 disk_used_gb REAL NOT NULL DEFAULT 0.0,
+                 disk_total_gb REAL NOT NULL DEFAULT 0.0,
+                 slot_active TEXT NOT NULL DEFAULT 'A',
+                 slot_staged TEXT,
+                 rootfs_sha256 TEXT NOT NULL DEFAULT '',
+                 kernel_version TEXT NOT NULL DEFAULT '',
+                 tpm_status TEXT NOT NULL DEFAULT 'unknown',
+                 nics_json TEXT NOT NULL DEFAULT '[]',
+                 drives_json TEXT NOT NULL DEFAULT '[]',
+                 cordoned INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS machine_health_daily (
+                 machine_id TEXT NOT NULL,
+                 day_utc TEXT NOT NULL,
+                 samples INTEGER NOT NULL,
+                 cpu_avg_pct REAL NOT NULL,
+                 mem_avg_pct REAL,
+                 disk_avg_pct REAL,
+                 ok_samples INTEGER NOT NULL,
+                 warn_samples INTEGER NOT NULL,
+                 crit_samples INTEGER NOT NULL,
+                 mem_samples INTEGER NOT NULL DEFAULT 0,
+                 disk_samples INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (machine_id, day_utc)
+             );
+             CREATE INDEX IF NOT EXISTS idx_machine_health_day ON machine_health_daily(day_utc);
+             CREATE TABLE IF NOT EXISTS hypervisor_vms (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 machine_id TEXT NOT NULL DEFAULT '',
+                 guest_os TEXT NOT NULL DEFAULT 'kiri-linux',
+                 vcpus INTEGER NOT NULL,
+                 memory_mb INTEGER NOT NULL,
+                 disk_gb INTEGER NOT NULL,
+                 ip_address TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL DEFAULT 'queued',
+                 status_detail TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS vm_snapshots (
+                 id TEXT PRIMARY KEY,
+                 vm_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 size_mb INTEGER,
+                 status TEXT NOT NULL DEFAULT 'queued',
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_vm_snapshots_vm ON vm_snapshots (vm_id, created_at);
+             CREATE TABLE IF NOT EXISTS vm_backups (
+                 id TEXT PRIMARY KEY,
+                 vm_id TEXT NOT NULL,
+                 machine_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'queued',
+                 size_mb INTEGER,
+                 sha256 TEXT,
+                 created_at INTEGER NOT NULL,
+                 detail TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_vm_backups_vm ON vm_backups (vm_id, created_at);
+             CREATE TABLE IF NOT EXISTS vm_console_tickets (
+                 ticket TEXT PRIMARY KEY,
+                 vm_id TEXT NOT NULL,
+                 actor TEXT NOT NULL,
+                 expires_at INTEGER NOT NULL,
+                 used INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS machine_logs (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 machine_id TEXT NOT NULL,
+                 unit TEXT NOT NULL,
+                 level TEXT NOT NULL,
+                 message TEXT NOT NULL,
+                 ts INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_machine_logs_machine_unit_ts ON machine_logs (machine_id, unit, ts);
+             CREATE TABLE IF NOT EXISTS machine_config_revisions (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 machine_id TEXT NOT NULL,
+                 revision INTEGER NOT NULL,
+                 config_yaml TEXT NOT NULL,
+                 fleet_rev INTEGER NOT NULL DEFAULT 0,
+                 actor TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_machine_cfg_rev ON machine_config_revisions (machine_id, revision);",
         )
         .map_err(|e| format!("init sqlite schema {}: {e}", path.display()))?;
         // Upgrade legacy v1 SQLite databases that predate the monotonic `rev` column.
@@ -495,6 +588,38 @@ impl FleetDb {
             "ALTER TABLE fleet_snapshot ADD COLUMN rev INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // Apply to both new installs and databases with existing rows.
+        for (table, column, kind) in [
+            ("machine_telemetry", "cpu_temp_c", "REAL"),
+            ("machine_telemetry", "power_watts", "REAL"),
+            ("machine_telemetry", "rtt_probes_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("machine_telemetry", "disk_used_pct", "REAL"),
+            ("hypervisor_vms", "image_url", "TEXT"),
+            ("hypervisor_vms", "iso_url", "TEXT"),
+            ("hypervisor_vms", "ssh_public_key", "TEXT"),
+            ("hypervisor_vms", "cloud_init_user_data", "TEXT"),
+            ("hypervisor_vms", "network_bridge", "TEXT"),
+            ("hypervisor_vms", "uefi", "INTEGER"),
+            ("hypervisor_vms", "gpu_pci_bdf", "TEXT"),
+            ("hypervisor_vms", "is_template", "INTEGER NOT NULL DEFAULT 0"),
+            ("hypervisor_vms", "template_id", "TEXT"),
+        ] {
+            if !conn
+                .column_exists(None, table, column)
+                .map_err(|e| format!("inspect {table}: {e}"))?
+            {
+                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"), [])
+                    .map_err(|e| format!("add {table}.{column}: {e}"))?;
+            }
+        }
+        // Columns added after the console tables were first created.
+        for add in [
+            "ALTER TABLE hypervisor_vms ADD COLUMN status_detail TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE vm_snapshots ADD COLUMN status TEXT NOT NULL DEFAULT 'queued'",
+            "ALTER TABLE machine_config_revisions ADD COLUMN fleet_rev INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let _ = conn.execute(add, []);
+        }
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -547,6 +672,22 @@ impl FleetDb {
         match &self.backend {
             DbBackend::Sqlite { path, .. } => Some(path),
             DbBackend::Postgres { .. } => None,
+        }
+    }
+
+    /// Runs a closure with exclusive access to the underlying SQLite connection.
+    pub(crate) fn with_sqlite<F, T>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, String>,
+    {
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                f(&mut guard)
+            }
+            DbBackend::Postgres { .. } => {
+                Err("operation requires embedded SQLite backend".to_string())
+            }
         }
     }
 
@@ -717,14 +858,37 @@ impl FleetDb {
     /// Atomically commits the full Fleet state snapshot and refreshes indexed projection tables
     /// in a single transaction, returning the new monotonic snapshot revision.
     pub fn save_state(&self, batch: &StateWriteBatch<'_>) -> Result<u64, String> {
+        self.save_state_with(batch, |_| Ok(()))
+    }
+
+    /// Run related writes in the snapshot transaction. On PostgreSQL the callback receives
+    /// no SQLite connection and can reject unsupported operations before any state is saved.
+    pub(crate) fn save_state_with(
+        &self,
+        batch: &StateWriteBatch<'_>,
+        related: impl FnOnce(Option<&Connection>) -> Result<(), String>,
+    ) -> Result<u64, String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         match &self.backend {
-            DbBackend::Sqlite { conn, .. } => save_state_sqlite(conn, now, batch),
-            DbBackend::Postgres { client, .. } => save_state_postgres(client, now, batch),
+            DbBackend::Sqlite { conn, .. } => save_state_sqlite(conn, now, batch, related),
+            DbBackend::Postgres { client, .. } => {
+                related(None)?;
+                save_state_postgres(client, now, batch)
+            }
         }
+    }
+
+    pub(crate) fn insert_audit_sqlite(conn: &Connection, ev: &AuditEvent) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO audit_events (epoch_secs, actor, action, target, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![ev.epoch_secs as i64, ev.actor, ev.action, ev.target, ev.detail],
+        )
+        .map_err(|e| format!("insert audit_event: {e}"))?;
+        Ok(())
     }
 
     /// Appends one audit event directly to the durable `audit_events` table.
@@ -732,13 +896,7 @@ impl FleetDb {
         match &self.backend {
             DbBackend::Sqlite { conn, .. } => {
                 let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
-                conn.execute(
-                    "INSERT INTO audit_events (epoch_secs, actor, action, target, detail)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![ev.epoch_secs as i64, ev.actor, ev.action, ev.target, ev.detail],
-                )
-                .map_err(|e| format!("insert audit_event: {e}"))?;
-                Ok(())
+                Self::insert_audit_sqlite(&conn, ev)
             }
             DbBackend::Postgres { client, .. } => {
                 let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2267,12 +2425,14 @@ fn save_state_sqlite(
     conn_mutex: &Mutex<Connection>,
     now: i64,
     batch: &StateWriteBatch<'_>,
+    related: impl FnOnce(Option<&Connection>) -> Result<(), String>,
 ) -> Result<u64, String> {
     let mut conn = conn_mutex.lock().unwrap_or_else(PoisonError::into_inner);
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("begin sqlite tx: {e}"))?;
 
+    related(Some(&tx))?;
     tx.execute(
         "INSERT INTO meta (key, value) VALUES ('fleet_name', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -2501,6 +2661,76 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn telemetry_upgrade_preserves_old_rows_and_full_sync() {
+        let dir = std::env::temp_dir().join(format!("kiri-db-upgrade-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fleet.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE machine_telemetry (machine_id TEXT PRIMARY KEY, cpu_pct REAL);
+             INSERT INTO machine_telemetry VALUES ('node', 42);",
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let db = FleetDb::open(path.clone()).unwrap();
+            db.with_sqlite(|conn| {
+                let old: f64 = conn.query_row(
+                    "SELECT cpu_pct FROM machine_telemetry WHERE machine_id = 'node' AND
+                     cpu_temp_c IS NULL AND power_watts IS NULL AND disk_used_pct IS NULL AND rtt_probes_json = '[]'",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(old, 42.0);
+                let synchronous: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0)).unwrap();
+                assert_eq!(synchronous, 2);
+                Ok(())
+            }).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vm_upgrade_keeps_old_vms() {
+        let dir = std::env::temp_dir().join(format!("kiri-db-vm-upgrade-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fleet.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE hypervisor_vms (
+                     id TEXT PRIMARY KEY, name TEXT NOT NULL, machine_id TEXT NOT NULL DEFAULT '',
+                     guest_os TEXT NOT NULL DEFAULT 'kiri-linux', vcpus INTEGER NOT NULL,
+                     memory_mb INTEGER NOT NULL, disk_gb INTEGER NOT NULL,
+                     ip_address TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'queued',
+                     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 INSERT INTO hypervisor_vms (id, name, vcpus, memory_mb, disk_gb, created_at, updated_at)
+                 VALUES ('vm_old', 'old', 2, 2048, 20, 1, 1);",
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let db = FleetDb::open(path.clone()).unwrap();
+            db.with_sqlite(|conn| {
+                let kept: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM hypervisor_vms WHERE id = 'vm_old' AND status_detail = ''
+                         AND is_template = 0 AND image_url IS NULL AND iso_url IS NULL AND uefi IS NULL
+                         AND ssh_public_key IS NULL AND cloud_init_user_data IS NULL
+                         AND network_bridge IS NULL AND gpu_pci_bdf IS NULL AND template_id IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(kept, 1);
+                let backups: i64 = conn.query_row("SELECT count(*) FROM vm_backups", [], |row| row.get(0)).unwrap();
+                assert_eq!(backups, 0);
+                Ok(())
+            })
+            .unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn sqlite_wal_persists_snapshot_projections_and_audit() {

@@ -1,0 +1,92 @@
+# syntax=docker/dockerfile:1
+# Multi-stage build for the Kiri Linux 4-node Docker Compose test fleet.
+# Targets:
+#   - controller: kiri-fleetd on :8443 (TLS) and :4396 (HTTP preview)
+#   - node:       Alpine 3.21 + kiri-initd + QEMU (arch-matched) + test-node entrypoint
+
+FROM node:22-alpine AS web-builder
+
+WORKDIR /web
+COPY crates/kiri-fleetd/web/package.json crates/kiri-fleetd/web/package-lock.json ./
+RUN npm ci
+COPY crates/kiri-fleetd/web ./
+RUN npm run build
+
+FROM rust:1.88-alpine AS builder
+
+RUN apk add --no-cache \
+      musl-dev \
+      gcc \
+      g++ \
+      make \
+      pkgconf \
+      perl
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY --from=web-builder /web/dist ./crates/kiri-fleetd/web/dist
+
+RUN cargo build --release --locked -p kiri-fleetd -p kiri-initd
+
+# ---------------------------------------------------------------------------
+# Target 1: Fleet Controller (kiri-fleetd)
+# ---------------------------------------------------------------------------
+FROM alpine:3.21 AS controller
+
+RUN apk add --no-cache \
+      ca-certificates \
+      curl \
+      jq \
+ && mkdir -p /var/lib/kiri-fleet /shared
+
+COPY --from=builder /src/target/release/kiri-fleetd /usr/local/bin/kiri-fleetd
+RUN chmod 0755 /usr/local/bin/kiri-fleetd
+
+EXPOSE 8443 4396
+
+ENTRYPOINT ["/usr/local/bin/kiri-fleetd"]
+CMD [ \
+  "--listen", "0.0.0.0:8443", \
+  "--http-listen", "0.0.0.0:4396", \
+  "--data-dir", "/var/lib/kiri-fleet", \
+  "--fleet-name", "Kiri Docker Test Fleet", \
+  "--public-url", "https://fleet-controller:8443", \
+  "--san", "fleet-controller", \
+  "--san", "localhost", \
+  "--san", "127.0.0.1", \
+  "--admin-token", "kiri-fleet-dev-2026" \
+]
+
+# ---------------------------------------------------------------------------
+# Target 2: Docker Test Node (kiri-initd + QEMU)
+# ---------------------------------------------------------------------------
+FROM alpine:3.21 AS node
+
+ARG TARGETARCH
+
+RUN set -eux; \
+    ARCH="${TARGETARCH:-$(uname -m)}"; \
+    case "${ARCH}" in \
+      arm64|aarch64) QEMU_PKG="qemu-system-aarch64" ;; \
+      *) QEMU_PKG="qemu-system-x86_64" ;; \
+    esac; \
+    apk add --no-cache \
+      ca-certificates \
+      curl \
+      jq \
+      qemu-img \
+      "${QEMU_PKG}"
+
+COPY --from=builder /src/target/release/kiri-initd /usr/local/bin/kiri-initd
+COPY docker/entrypoint-test-node.sh /usr/local/bin/entrypoint-test-node.sh
+
+RUN chmod 0755 /usr/local/bin/kiri-initd /usr/local/bin/entrypoint-test-node.sh \
+ && mkdir -p /etc/kiri/pki /var/lib/kiri /tmp/kiri/fleet /tmp/kiri/logs /shared \
+ && printf 'Kiri Linux docker-test\n' >/etc/kiri/os-version
+
+ENV KIRI_NODE_RUNTIME=docker
+
+EXPOSE 7443
+
+ENTRYPOINT ["/usr/local/bin/entrypoint-test-node.sh"]

@@ -33,6 +33,7 @@ mod storage;
 mod telemetry;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod verity;
+mod vm;
 mod x25519;
 
 use ab::AbManager;
@@ -102,6 +103,7 @@ impl NodeEngine {
     pub fn new(config: NodeConfig) -> Self {
         let store_root = PathBuf::from("/tmp/kiri");
         let mut containers = ContainerManager::new(store_root.clone());
+        containers.set_registries(&config.workloads.registries);
         containers.reconcile(&config.workloads.containers, false);
         let mut k3s = K3sManager::new(store_root.clone(), config.node.hostname.clone());
         k3s.reconcile_runtime_and_k3s(
@@ -168,6 +170,7 @@ impl NodeEngine {
         }
         self.ab = Some(ab);
         // Mark workloads configured immediately; actual pulls/starts run asynchronously after listeners bind.
+        self.containers.set_registries(&self.config.workloads.registries);
         self.containers.reconcile(&self.config.workloads.containers, false);
         self.k3s.reconcile_runtime_and_k3s(
             &self.config.workloads.runtime,
@@ -358,14 +361,18 @@ impl NodeEngine {
             Request::GetStatus => Response::Status(self.status()),
             Request::GetConfig => Response::Config(self.config.redacted()),
             Request::DiffConfig { mut desired } => {
-                preserve_redacted_secrets(&self.config, &mut desired);
+                if let Err(e) = desired.restore_redacted_secrets(&self.config) {
+                    return Response::Error { message: e.to_string() };
+                }
                 match desired.validate() {
                     Ok(()) => Response::Diff(self.config.diff(&desired)),
                     Err(e) => Response::Error { message: e.to_string() },
                 }
             }
             Request::ApplyConfig { mut desired, dry_run } => {
-                preserve_redacted_secrets(&self.config, &mut desired);
+                if let Err(e) = desired.restore_redacted_secrets(&self.config) {
+                    return Response::Error { message: e.to_string() };
+                }
                 if let Err(e) = desired.validate() {
                     return Response::Error { message: e.to_string() };
                 }
@@ -414,6 +421,7 @@ impl NodeEngine {
                     if self.execute_workloads && !self.config.storage.disks.is_empty() {
                         storage::reconcile_extra_disks(&self.config.storage);
                     }
+                    self.containers.set_registries(&self.config.workloads.registries);
                     self.containers.reconcile(&self.config.workloads.containers, self.execute_workloads);
                     self.k3s.reconcile_runtime_and_k3s(
                         &self.config.workloads.runtime,
@@ -990,6 +998,8 @@ fn main() {
                 let mut guard = sup.lock().unwrap();
                 let desired = guard.config.workloads.containers.clone();
                 let exec = guard.execute_workloads;
+                let regs = guard.config.workloads.registries.clone();
+                guard.containers.set_registries(&regs);
                 guard.containers.reconcile(&desired, exec);
                 let rt_spec = guard.config.workloads.runtime.clone();
                 let k8s_spec = guard.config.workloads.kubernetes.clone();
@@ -1074,20 +1084,6 @@ fn main() {
 
     for h in handles {
         let _ = h.join();
-    }
-}
-
-/// Keeps existing live secrets when a client starts from `GetConfig` (which redacts secrets)
-/// and sends an updated config back via `ApplyConfig` or `DiffConfig`.
-fn preserve_redacted_secrets(current: &NodeConfig, desired: &mut NodeConfig) {
-    if desired.network.wireguard.private_key.as_deref() == Some(kiri_node_config::REDACTED) {
-        desired.network.wireguard.private_key = current.network.wireguard.private_key.clone();
-    }
-    if desired.fleet.join_token.as_deref() == Some(kiri_node_config::REDACTED) {
-        desired.fleet.join_token = current.fleet.join_token.clone();
-    }
-    if desired.workloads.kubernetes.token.as_deref() == Some(kiri_node_config::REDACTED) {
-        desired.workloads.kubernetes.token = current.workloads.kubernetes.token.clone();
     }
 }
 
@@ -1316,6 +1312,18 @@ image = "nginx:alpine"
         cfg.network.wireguard.private_key = Some("wg-secret-123".into());
         cfg.fleet.join_token = Some("kjt_secret_456".into());
         cfg.workloads.kubernetes.token = Some("k3s-secret-789".into());
+        let secret = format!("test-cred-{}", std::process::id());
+        cfg.workloads
+            .containers
+            .get_mut("web")
+            .unwrap()
+            .env
+            .insert("API_KEY".into(), secret.clone());
+        cfg.workloads.registries.push(kiri_node_config::RegistryConfig {
+            host: "ghcr.io".into(),
+            password: Some(secret.clone()),
+            ..Default::default()
+        });
         let mut engine = NodeEngine::new(cfg);
 
         let mut desired = match engine.handle(Request::GetConfig) {
@@ -1333,6 +1341,16 @@ image = "nginx:alpine"
         assert_eq!(engine.config.network.wireguard.private_key.as_deref(), Some("wg-secret-123"));
         assert_eq!(engine.config.fleet.join_token.as_deref(), Some("kjt_secret_456"));
         assert_eq!(engine.config.workloads.kubernetes.token.as_deref(), Some("k3s-secret-789"));
+        assert!(engine.config.workloads.registries[0].password.as_ref() == Some(&secret));
+        assert!(engine.config.workloads.containers["web"].env["API_KEY"] == secret);
+        let mut desired = engine.config.redacted();
+        desired.workloads.registries[0].username = Some("different".into());
+        let resp = engine.handle(Request::ApplyConfig {
+            desired,
+            dry_run: false,
+        });
+        assert!(matches!(resp, Response::Error { .. }));
+        assert!(engine.config.workloads.registries[0].username.is_none());
     }
 
     #[test]

@@ -12,12 +12,12 @@
 //!   images (`undionly.kpxe`, `ipxe-x86_64.efi`, `ipxe-arm64.efi`).
 
 use flate2::read::GzDecoder;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tar::Archive;
 
@@ -48,6 +48,52 @@ pub struct NetbootStatus {
     pub proxy_dhcp_bound: bool,
     pub tftp_bound: bool,
     pub active_release: Option<String>,
+}
+
+/// Base URLs (`http://ip:port`) of the netboot servers running in this process, by fleet CA fingerprint.
+static NETBOOT_BASES: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// Base URL machines can netboot from, when this fleet's plain-HTTP netboot server is running.
+pub fn advertised_base(ca_fingerprint: &str) -> Option<String> {
+    NETBOOT_BASES.lock().unwrap_or_else(PoisonError::into_inner).get(ca_fingerprint).cloned()
+}
+
+/// Resolves a request path to the `(arch, file)` it serves, or `None` when it is not a boot asset.
+pub fn boot_asset_for_path(path: &str) -> Option<(&'static str, &'static str)> {
+    let (arch, file) = match path.strip_prefix("/netboot/")?.split_once('/') {
+        Some(("x86_64", file)) => ("x86_64", file),
+        Some(("arm64", file)) => ("arm64", file),
+        Some(_) => return None,
+        None => ("x86_64", path.strip_prefix("/netboot/")?),
+    };
+    match file {
+        "vmlinuz" => Some((arch, "vmlinuz")),
+        "initramfs.cpio.gz" => Some((arch, "initramfs.cpio.gz")),
+        _ => None,
+    }
+}
+
+/// Boot assets already read by the controller's own HTTP server, keyed by release directory and file.
+#[derive(Debug, Default)]
+pub struct BootAssetCache {
+    files: HashMap<(PathBuf, &'static str), Vec<u8>>,
+}
+
+impl BootAssetCache {
+    /// Reads an asset of the newest staged release, unpacking its bundle at most once per release.
+    pub fn load(&mut self, releases_dir: &Path, arch: &str, file: &'static str) -> Result<Vec<u8>, String> {
+        let (_, dir) = find_latest_release_dir(releases_dir, arch)
+            .ok_or_else(|| format!("no staged release for {arch}"))?;
+        let key = (dir, file);
+        if let Some(bytes) = self.files.get(&key) {
+            return Ok(bytes.clone());
+        }
+        let bytes = load_boot_asset(releases_dir, arch, file)?;
+        // An older release of the same architecture is not asked for again.
+        self.files.retain(|(dir, _), _| dir.file_name() != key.0.file_name() || *dir == key.0);
+        self.files.insert(key, bytes.clone());
+        Ok(bytes)
+    }
 }
 
 /// Cache of extracted kernel/initramfs bytes keyed by `(arch, asset_name)`.
@@ -608,20 +654,7 @@ fn handle_netboot_http_conn(
         return;
     }
 
-    let asset_req: Option<(&str, &str)> = match path {
-        "/netboot/vmlinuz" => Some(("x86_64", "vmlinuz")),
-        "/netboot/initramfs.cpio.gz" => Some(("x86_64", "initramfs.cpio.gz")),
-        other => other.strip_prefix("/netboot/").and_then(|rest| {
-            let (arch, file) = rest.split_once('/')?;
-            if matches!(arch, "x86_64" | "arm64") && matches!(file, "vmlinuz" | "initramfs.cpio.gz") {
-                Some((arch, file))
-            } else {
-                None
-            }
-        }),
-    };
-
-    if let Some((arch, file)) = asset_req {
+    if let Some((arch, file)) = boot_asset_for_path(path) {
         let Some(rel_dir) = cfg.releases_dir.as_deref() else {
             write_http_response(
                 &mut stream,
@@ -693,6 +726,11 @@ pub fn spawn_netboot(mut cfg: NetbootConfig) -> Result<NetbootStatus, String> {
         tftp_bound,
         active_release,
     };
+
+    NETBOOT_BASES.lock().unwrap_or_else(PoisonError::into_inner).insert(
+        cfg.ca_fingerprint.trim().to_string(),
+        format!("http://{}:{}", cfg.advertise_ip, cfg.http_port),
+    );
 
     let cfg_arc = Arc::new(cfg);
     let cache = Arc::new(Mutex::new(AssetCache::default()));

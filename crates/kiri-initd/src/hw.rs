@@ -469,6 +469,422 @@ fn init_module_image(image: &[u8], params: &std::ffi::CStr) -> std::io::Result<(
     if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+/// Device counters remain cumulative so consumers can compute rates across samples.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CockpitNic {
+    pub name: String,
+    pub mac: Option<String>,
+    pub model: Option<String>,
+    pub driver: Option<String>,
+    /// Link speed in Mbps.
+    pub speed: Option<u32>,
+    pub state: Option<String>,
+    pub up: Option<bool>,
+    pub rx_bytes: Option<u64>,
+    pub tx_bytes: Option<u64>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CockpitDrive {
+    pub name: String,
+    pub model: Option<String>,
+    pub gb: Option<f64>,
+    pub read_sectors: Option<u64>,
+    pub write_sectors: Option<u64>,
+    pub temp: Option<f64>,
+    pub life: Option<u8>,
+    pub mount: Option<String>,
+    pub used: Option<f64>,
+}
+
+fn attribute(path: impl AsRef<Path>) -> Option<String> {
+    let value = fs::read_to_string(path).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn number<T: std::str::FromStr>(path: impl AsRef<Path>) -> Option<T> {
+    attribute(path)?.parse().ok()
+}
+
+fn directories(parent: &Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// The root contains sys/ and proc/. Allow fixture trees even on non-Linux hosts.
+pub fn cockpit_nics(root: &Path) -> Vec<CockpitNic> {
+    let mut nics = Vec::new();
+    for dir in directories(&root.join("sys/class/net"), "") {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == "lo" {
+            continue;
+        }
+        let device = dir.join("device");
+        let uevent = attribute(device.join("uevent")).unwrap_or_default();
+        let field = |key: &str| {
+            uevent
+                .lines()
+                .find_map(|s| s.strip_prefix(key))
+                .map(str::to_owned)
+        };
+        let driver = field("DRIVER=").or_else(|| {
+            let path = fs::read_link(device.join("driver")).ok()?;
+            Some(path.file_name()?.to_string_lossy().into_owned())
+        });
+        let state = attribute(dir.join("operstate"));
+        let up = match state.as_deref() {
+            Some("up") => Some(true),
+            Some("down" | "lowerlayerdown" | "notpresent" | "dormant") => Some(false),
+            _ => number::<u8>(dir.join("carrier")).map(|c| c == 1),
+        };
+        nics.push(CockpitNic {
+            name: name.into(),
+            mac: attribute(dir.join("address")),
+            model: attribute(device.join("model"))
+                .or_else(|| field("MODEL="))
+                .or_else(|| driver.clone())
+                .or_else(|| field("PCI_ID=")),
+            driver,
+            speed: number::<u32>(dir.join("speed")).filter(|s| *s != 0 && *s != u32::MAX),
+            state,
+            up,
+            rx_bytes: number(dir.join("statistics/rx_bytes")),
+            tx_bytes: number(dir.join("statistics/tx_bytes")),
+        });
+    }
+    nics
+}
+
+fn temperature(path: &Path) -> Option<f64> {
+    number::<i64>(path)
+        .filter(|t| (-100_000..=200_000).contains(t))
+        .map(|t| t as f64 / 1000.0)
+}
+
+fn drive_sensors(device: &Path, controller: Option<&Path>) -> (Option<f64>, Option<u8>) {
+    let mut paths = vec![device.to_owned()];
+    if let Some(ctrl) = controller {
+        paths.push(ctrl.to_owned());
+    }
+    for dir in std::iter::once(device)
+        .chain(controller)
+        .flat_map(|dir| directories(dir, "hwmon"))
+    {
+        if dir.ends_with("hwmon") {
+            paths.extend(directories(&dir, "hwmon"));
+        }
+        paths.push(dir);
+    }
+    let temp = paths.iter().find_map(|p| {
+        temperature(&p.join("temp1_input")).or_else(|| temperature(&p.join("temperature")))
+    });
+    let life = paths.iter().find_map(|p| {
+        number::<u8>(p.join("life_remaining"))
+            .or_else(|| number(p.join("life_left")))
+            .filter(|v| *v <= 100)
+            .or_else(|| {
+                // NVMe Percentage Used can exceed 100 after rated endurance.
+                let wear = number::<u8>(p.join("percentage_used"))
+                    .or_else(|| number(p.join("percent_used")))?;
+                Some(100u8.saturating_sub(wear))
+            })
+    });
+    (temp, life)
+}
+
+#[derive(Debug, Default)]
+pub struct DiskUsage {
+    pub used_gb: f64,
+    pub total_gb: f64,
+}
+
+impl DiskUsage {
+    pub fn percent(&self) -> Option<f64> {
+        (self.total_gb > 0.0).then_some(100.0 * self.used_gb / self.total_gb)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn filesystem_usage(path: &Path) -> Option<DiskUsage> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: name is NUL-terminated and buf is writable for the entire call.
+    if unsafe { libc::statvfs(name.as_ptr(), buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: statvfs initialized the structure on success.
+    let stat = unsafe { buf.assume_init() };
+    let gb = stat.f_frsize as f64 / 1_000_000_000.0;
+    Some(DiskUsage {
+        total_gb: stat.f_blocks as f64 * gb,
+        used_gb: stat.f_blocks.saturating_sub(stat.f_bfree) as f64 * gb,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn filesystem_usage(_: &Path) -> Option<DiskUsage> {
+    None
+}
+
+fn virtual_disk(name: &str) -> bool {
+    ["loop", "ram", "zram"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn belongs_to_disk(source: &str, disk: &str) -> bool {
+    let Some(mut suffix) = source.strip_prefix(disk) else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return true;
+    }
+    if disk.ends_with(|c: char| c.is_ascii_digit()) {
+        let Some(part) = suffix.strip_prefix('p') else {
+            return false;
+        };
+        suffix = part;
+    }
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn unescape_mount(path: &str) -> String {
+    path.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// Prefer the writable state volume to the immutable system partition. Count each
+/// filesystem once for host usage even when it has multiple bind mounts.
+pub fn cockpit_drives(root: &Path) -> (Vec<CockpitDrive>, DiskUsage) {
+    use std::collections::BTreeMap;
+    let stats = attribute(root.join("proc/diskstats")).unwrap_or_default();
+    let counters: BTreeMap<_, _> = stats
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let name = fields.nth(2)?;
+            let read = fields.nth(2)?.parse::<u64>().ok()?;
+            let written = fields.nth(3)?.parse::<u64>().ok()?;
+            Some((name, (read, written)))
+        })
+        .collect();
+    let mounts = attribute(root.join("proc/mounts")).unwrap_or_default();
+    let mut volumes = BTreeMap::new();
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(dev) = fields.next().and_then(|s| s.strip_prefix("/dev/")) else {
+            continue;
+        };
+        let Some(mount) = fields.next() else { continue };
+        let mount = unescape_mount(mount);
+        let source = fs::canonicalize(root.join("dev").join(dev))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| dev.to_owned());
+        if !virtual_disk(&source) {
+            volumes.entry(source).or_insert(mount);
+        }
+    }
+
+    let mut usage = DiskUsage::default();
+    let mut mounted = Vec::new();
+    for (source, mount) in volumes {
+        let fs_usage =
+            filesystem_usage(&root.join(mount.trim_start_matches('/'))).unwrap_or_default();
+        usage.used_gb += fs_usage.used_gb;
+        usage.total_gb += fs_usage.total_gb;
+        let mut devices = vec![source.clone()];
+        if source.starts_with("dm-") {
+            // Kiri's encrypted state disk is mounted through a device mapper.
+            for slave in directories(&root.join("sys/block").join(&source).join("slaves"), "") {
+                if let Some(name) = slave.file_name() {
+                    devices.push(name.to_string_lossy().into_owned());
+                }
+            }
+        }
+        mounted.push((devices, mount, fs_usage));
+    }
+    mounted.sort_by(|(_, ma, a), (_, mb, b)| {
+        (mb == "/var/lib/kiri")
+            .cmp(&(ma == "/var/lib/kiri"))
+            .then_with(|| b.total_gb.total_cmp(&a.total_gb))
+    });
+
+    let mut drives = Vec::new();
+    for dir in directories(&root.join("sys/block"), "") {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if virtual_disk(name) || name.starts_with("dm-") {
+            continue;
+        }
+        let device = dir.join("device");
+        // nvme0n1 is a namespace, while model and wear can live on nvme0.
+        let controller = name
+            .strip_prefix("nvme")
+            .and_then(|s| s.split_once('n'))
+            .map(|(id, _)| root.join(format!("sys/class/nvme/nvme{id}")));
+        let (temp, life) = drive_sensors(&device, controller.as_deref());
+        let volume = mounted
+            .iter()
+            .find(|(devs, _, _)| devs.iter().any(|s| belongs_to_disk(s, name)));
+        let io = counters.get(name);
+        drives.push(CockpitDrive {
+            name: name.into(),
+            model: attribute(device.join("model")).or_else(|| attribute(controller?.join("model"))),
+            gb: number::<u64>(dir.join("size")).map(|n| n as f64 * 512.0 / 1_000_000_000.0),
+            read_sectors: io.map(|c| c.0),
+            write_sectors: io.map(|c| c.1),
+            temp,
+            life,
+            mount: volume.map(|(_, path, _)| path.clone()),
+            used: volume.and_then(|(_, _, u)| u.percent()),
+        });
+    }
+    (drives, usage)
+}
+
+fn rapl_delta(start: u64, end: u64, range: Option<u64>) -> Option<u64> {
+    end.checked_sub(start)
+        .or_else(|| range?.checked_sub(start)?.checked_add(end))
+}
+
+fn rapl_watts(root: &Path) -> Option<f64> {
+    let cap = root.join("sys/class/powercap");
+    let (package, start) = ["intel-rapl:0", "amd-rapl:0"].iter().find_map(|name| {
+        let dir = cap.join(name);
+        let energy = number::<u64>(dir.join("energy_uj"))?;
+        Some((dir, energy))
+    })?;
+    let at = std::time::Instant::now();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let end = number(package.join("energy_uj"))?;
+    let elapsed = at.elapsed().as_secs_f64();
+    let delta = rapl_delta(start, end, number(package.join("max_energy_range_uj")))?;
+    Some(delta as f64 / 1_000_000.0 / elapsed)
+}
+
+/// Report only CPU-labelled thermal sensors. GPU and drive sensors frequently
+/// appear earlier than the package in the hwmon directory.
+pub fn cockpit_thermals(root: &Path) -> (Option<f64>, Option<f64>) {
+    let mut temp = directories(&root.join("sys/class/thermal"), "thermal_zone")
+        .iter()
+        .find_map(|dir| {
+            let kind = attribute(dir.join("type"))?.to_ascii_lowercase();
+            if kind.contains("cpu") || kind.contains("pkg_temp") || kind.contains("package") {
+                temperature(&dir.join("temp"))
+            } else {
+                None
+            }
+        });
+    let mut watts = None;
+    for dir in directories(&root.join("sys/class/hwmon"), "hwmon") {
+        let name = attribute(dir.join("name")).unwrap_or_default();
+        let label = attribute(dir.join("temp1_label")).unwrap_or_default();
+        if name == "coretemp"
+            || name == "k10temp"
+            || name == "zenpower"
+            || name.contains("cpu")
+            || label.starts_with("Package")
+            || label.starts_with("CPU")
+        {
+            temp = temp.or_else(|| temperature(&dir.join("temp1_input")));
+        }
+        if !matches!(
+            name.as_str(),
+            "amdgpu" | "nouveau" | "i915" | "xe" | "nvme" | "drivetemp"
+        ) {
+            watts = watts.or_else(|| {
+                let uw = number::<u64>(dir.join("power1_average"))
+                    .or_else(|| number(dir.join("power1_input")))?;
+                Some(uw as f64 / 1_000_000.0)
+            });
+        }
+    }
+    (temp, watts.or_else(|| rapl_watts(root)))
+}
+
+const CONTAINER_CGROUP_MARKERS: &[&str] = &["docker", "containerd", "kubepods", "podman"];
+
+const VM_DMI_MARKERS: &[&str] = &[
+    "qemu",
+    "kvm",
+    "vmware",
+    "virtualbox",
+    "hyper-v",
+    "virtual machine",
+    "hetzner",
+    "amazon",
+    "aws",
+    "ec2",
+    "google compute engine",
+    "gcp",
+    "xen",
+    "bochs",
+    "bhyve",
+    "parallels",
+    "openstack",
+];
+
+fn detect_node_environment_with_override(
+    root: &Path,
+    runtime_override: Option<&str>,
+) -> &'static str {
+    if runtime_override.is_some_and(|v| v.trim().eq_ignore_ascii_case("docker")) {
+        return "docker";
+    }
+    if root.join(".dockerenv").exists() {
+        return "docker";
+    }
+    if let Ok(cgroup) = fs::read_to_string(root.join("proc/1/cgroup")) {
+        let lower = cgroup.to_ascii_lowercase();
+        if CONTAINER_CGROUP_MARKERS.iter().any(|m| lower.contains(m)) {
+            return "docker";
+        }
+    }
+    for rel in [
+        "sys/class/dmi/id/product_name",
+        "sys/class/dmi/id/sys_vendor",
+    ] {
+        if let Some(val) = attribute(root.join(rel)) {
+            let lower = val.to_ascii_lowercase();
+            if VM_DMI_MARKERS.iter().any(|m| lower.contains(m)) {
+                return "vm";
+            }
+        }
+    }
+    if let Ok(cpuinfo) = fs::read_to_string(root.join("proc/cpuinfo"))
+        && cpuinfo.to_ascii_lowercase().contains("hypervisor")
+    {
+        return "vm";
+    }
+    "bare-metal"
+}
+
+/// Classifies the node runtime environment (`"docker"`, `"vm"`, or `"bare-metal"`)
+/// by inspecting container markers, DMI product/vendor strings, and CPU flags under `root`.
+pub fn detect_node_environment(root: &Path) -> &'static str {
+    let runtime_override = std::env::var("KIRI_NODE_RUNTIME").ok();
+    detect_node_environment_with_override(root, runtime_override.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,5 +1123,215 @@ mod tests {
         assert!(index.contains_key("nls_iso8859_1"));
         assert_eq!(load_named_modules(Path::new("/nonexistent/kiri-modules"), CLOUD_MODULES), 0);
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cockpit_tests {
+    use super::*;
+
+    #[test]
+    fn reads_linux_device_tree_and_proc_counters() {
+        let root = std::env::temp_dir().join(format!("kiri-sensors-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (name, value) in [
+            ("sys/class/net/lo/operstate", "unknown"),
+            (
+                "sys/class/net/eth0/device/uevent",
+                "DRIVER=virtio_net\nPCI_ID=1AF4:1000\n",
+            ),
+            ("sys/class/net/eth0/address", "00:11:22:33:44:55\n"),
+            ("sys/class/net/eth0/speed", "25000"),
+            ("sys/class/net/eth0/operstate", "up"),
+            ("sys/class/net/eth0/statistics/rx_bytes", "4294967297"),
+            ("sys/class/net/eth0/statistics/tx_bytes", "12345"),
+            ("sys/class/net/eth1/speed", "-1"),
+            ("sys/class/net/eth1/carrier", "0"),
+            ("sys/block/loop0/size", "1"),
+            ("sys/block/ram1/size", "1"),
+            ("sys/block/dm-0/size", "1"),
+            ("sys/block/nvme0n1/size", "1953125000"),
+            ("sys/block/nvme0n1/device/model", "Fast SSD\n"),
+            ("sys/block/nvme0n1/device/hwmon/hwmon5/temp1_input", "35500"),
+            ("sys/class/nvme/nvme0/percentage_used", "7"),
+            ("sys/block/sda/size", "bad"),
+            (
+                "proc/diskstats",
+                "259 0 nvme0n1 10 11 12 13 14 15 16 17 18 19 20\n8 0 sda 0",
+            ),
+            (
+                "proc/mounts",
+                "/dev/nvme0n10p1 /other ext4 rw 0 0\n/dev/nvme0n1p2 /mnt/a\\040b ext4 rw 0 0\n",
+            ),
+            ("sys/class/thermal/thermal_zone0/type", "acpitz"),
+            ("sys/class/thermal/thermal_zone0/temp", "99000"),
+            ("sys/class/thermal/thermal_zone1/type", "x86_pkg_temp"),
+            ("sys/class/thermal/thermal_zone1/temp", "49750"),
+            ("sys/class/hwmon/hwmon0/name", "amdgpu"),
+            ("sys/class/hwmon/hwmon0/power1_input", "300000000"),
+            ("sys/class/hwmon/hwmon1/name", "coretemp"),
+            ("sys/class/hwmon/hwmon1/temp1_input", "51000"),
+            ("sys/class/hwmon/hwmon1/power1_average", "31250000"),
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, value).unwrap();
+        }
+        fs::create_dir_all(root.join("mnt/a b")).unwrap();
+        fs::create_dir_all(root.join("sys/class/net/eth1/device")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../drivers/igc",
+            root.join("sys/class/net/eth1/device/driver"),
+        )
+        .unwrap();
+        let nics = cockpit_nics(&root);
+        assert_eq!(nics.len(), 2);
+        let first = serde_json::to_value(&nics[0]).unwrap();
+        assert_eq!(first["name"], "eth0");
+        assert_eq!(first["mac"], "00:11:22:33:44:55");
+        assert_eq!(first["model"], "virtio_net");
+        assert_eq!(first["speed"], 25000);
+        assert_eq!(first["up"], true);
+        assert_eq!(first["rxBytes"], 4294967297u64);
+        assert_eq!(first["txBytes"], 12345);
+        assert_eq!(nics[1].driver.as_deref(), Some("igc"));
+        assert_eq!((nics[1].up, nics[1].speed), (Some(false), None));
+
+        let (drives, usage) = cockpit_drives(&root);
+        assert_eq!(drives.len(), 2);
+        let nvme = &drives[0];
+        assert_eq!(nvme.model.as_deref(), Some("Fast SSD"));
+        assert_eq!(nvme.gb, Some(1000.0));
+        assert_eq!(
+            (nvme.read_sectors, nvme.write_sectors),
+            (Some(12), Some(16))
+        );
+        assert_eq!((nvme.temp, nvme.life), (Some(35.5), Some(93)));
+        assert_eq!(nvme.mount.as_deref(), Some("/mnt/a b"));
+        assert_eq!(nvme.used, usage.percent());
+        #[cfg(target_os = "linux")]
+        assert!((0.0..=100.0).contains(&nvme.used.unwrap()));
+        assert_eq!(
+            (drives[1].gb, drives[1].temp, drives[1].read_sectors),
+            (None, None, None)
+        );
+
+        fs::create_dir_all(root.join("sys/block/dm-0/slaves/nvme0n1p4")).unwrap();
+        fs::create_dir_all(root.join("var/lib/kiri")).unwrap();
+        fs::write(
+            root.join("proc/mounts"),
+            "/dev/nvme0n1p1 / erofs ro 0 0\n/dev/dm-0 /var/lib/kiri ext4 rw 0 0\n",
+        )
+        .unwrap();
+        let (encrypted, _) = cockpit_drives(&root);
+        assert_eq!(encrypted[0].mount.as_deref(), Some("/var/lib/kiri"));
+        assert_eq!(cockpit_thermals(&root), (Some(49.75), Some(31.25)));
+        fs::remove_dir_all(root.join("sys/class/thermal")).unwrap();
+        assert_eq!(cockpit_thermals(&root), (Some(51.0), Some(31.25)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rapl_energy_counter_can_wrap() {
+        assert_eq!(rapl_delta(20, 40, None), Some(20));
+        assert_eq!(rapl_delta(90, 10, Some(100)), Some(20));
+        assert_eq!(rapl_delta(90, 10, None), None);
+    }
+
+    #[test]
+    fn detect_node_environment_classifies_docker_vm_and_bare_metal() {
+        let base = std::env::temp_dir().join(format!("kiri-env-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let write_fixture = |case: &str, files: &[(&str, &str)]| -> PathBuf {
+            let root = base.join(case);
+            fs::create_dir_all(&root).unwrap();
+            for (rel, body) in files {
+                let p = root.join(rel);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, body).unwrap();
+            }
+            root
+        };
+
+        // Bare-metal fallback: empty tree and physical server DMI without hypervisor flag.
+        let bare = write_fixture(
+            "bare",
+            &[
+                ("sys/class/dmi/id/sys_vendor", "LENOVO\n"),
+                ("sys/class/dmi/id/product_name", "20WNS1F800\n"),
+                ("proc/cpuinfo", "flags\t\t: fpu vme de pse tsc msr pae\n"),
+            ],
+        );
+        assert_eq!(detect_node_environment_with_override(&bare, None), "bare-metal");
+        assert_eq!(
+            detect_node_environment_with_override(&bare, Some("docker")),
+            "docker"
+        );
+
+        // Docker via .dockerenv file.
+        let docker_file = write_fixture("docker-file", &[(".dockerenv", "")]);
+        assert_eq!(
+            detect_node_environment_with_override(&docker_file, None),
+            "docker"
+        );
+        assert_eq!(detect_node_environment(&docker_file), "docker");
+
+        // Docker via /proc/1/cgroup markers.
+        for (tag, cgroup) in [
+            ("cg-docker", "0::/docker/abcdef123456\n"),
+            ("cg-containerd", "1:name=systemd:/system.slice/containerd.service\n"),
+            ("cg-kubepods", "0::/kubepods.slice/kubepods-burstable.slice\n"),
+            ("cg-podman", "0::/machine.slice/libpod-podman-123.scope\n"),
+        ] {
+            let root = write_fixture(tag, &[("proc/1/cgroup", cgroup)]);
+            assert_eq!(
+                detect_node_environment_with_override(&root, None),
+                "docker",
+                "{tag}"
+            );
+        }
+
+        // VM via DMI product_name or sys_vendor.
+        for (tag, rel, val) in [
+            ("vm-qemu", "sys/class/dmi/id/sys_vendor", "QEMU\n"),
+            ("vm-kvm", "sys/class/dmi/id/product_name", "KVM\n"),
+            ("vm-vmware", "sys/class/dmi/id/sys_vendor", "VMware, Inc.\n"),
+            ("vm-vbox", "sys/class/dmi/id/product_name", "VirtualBox\n"),
+            ("vm-hyperv", "sys/class/dmi/id/product_name", "Virtual Machine\n"),
+            ("vm-hetzner", "sys/class/dmi/id/sys_vendor", "Hetzner\n"),
+            ("vm-aws", "sys/class/dmi/id/sys_vendor", "Amazon EC2\n"),
+            ("vm-gcp", "sys/class/dmi/id/product_name", "Google Compute Engine\n"),
+            ("vm-xen", "sys/class/dmi/id/sys_vendor", "Xen\n"),
+        ] {
+            let root = write_fixture(tag, &[(rel, val)]);
+            assert_eq!(
+                detect_node_environment_with_override(&root, None),
+                "vm",
+                "{tag}"
+            );
+        }
+
+        // VM via /proc/cpuinfo hypervisor flag.
+        let vm_cpu = write_fixture(
+            "vm-cpuinfo",
+            &[("proc/cpuinfo", "flags\t\t: fpu vme hypervisor avx2\n")],
+        );
+        assert_eq!(detect_node_environment_with_override(&vm_cpu, None), "vm");
+
+        // Docker takes priority over VM DMI (e.g. Docker running inside a Linux VM).
+        let docker_in_vm = write_fixture(
+            "docker-in-vm",
+            &[
+                (".dockerenv", ""),
+                ("sys/class/dmi/id/sys_vendor", "QEMU\n"),
+                ("proc/cpuinfo", "flags : hypervisor\n"),
+            ],
+        );
+        assert_eq!(
+            detect_node_environment_with_override(&docker_in_vm, None),
+            "docker"
+        );
+
+        fs::remove_dir_all(&base).unwrap();
     }
 }

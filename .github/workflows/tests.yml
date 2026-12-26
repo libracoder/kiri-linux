@@ -1,0 +1,255 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint scripts, YAML, compose, and style
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Shell syntax and ShellCheck
+        run: |
+          shopt -s nullglob
+          for f in scripts/*.sh; do bash -n "$f"; done
+          for f in docker/*.sh; do sh -n "$f"; done
+          shellcheck -S warning scripts/*.sh docker/*.sh
+      - name: Python syntax and undefined-name check (py_compile + ruff)
+        run: |
+          python3 -m py_compile scripts/*.py scripts/ci/*.py
+          if command -v uvx >/dev/null 2>&1; then
+            uvx ruff check --select E9,F63,F7,F82 scripts
+          else
+            python3 -m pip install --quiet ruff
+            ruff check --select E9,F63,F7,F82 scripts
+          fi
+      - name: Disallowed em-dash check
+        run: python3 scripts/ci/check-em-dash.py
+      - name: Validate workflow YAML and Docker Compose config
+        run: |
+          ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |f| YAML.safe_load_file(f); puts "YAML OK: #{f}" }'
+          docker compose -f docker/docker-compose.fleet-test.yml config -q
+      - name: Guard against hardcoded fleet admin tokens
+        run: |
+          if git grep -nE 'kfa_[0-9a-f]{24,}' -- ':!crates/*/src/*test*' ':!crates/kiri-node-config/src/lib.rs' ':!crates/kiri-fleetd/src/http.rs' ':!crates/kiri-fleetd/src/console_api.rs' ':!crates/kiri-fleetd/web/src/api/demo/*'; then
+            echo "Hardcoded fleet admin token found outside test fixtures." >&2
+            exit 1
+          fi
+
+  rust:
+    name: Rust test + clippy + real QEMU (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: ubuntu-24.04
+            qemu_pkgs: qemu-system-x86 qemu-utils ovmf
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            qemu_pkgs: qemu-system-arm qemu-utils qemu-efi-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/kiri-fleetd/web/package-lock.json
+      - name: Build Fleet Console for compile-time embedding
+        working-directory: crates/kiri-fleetd/web
+        run: npm ci --ignore-scripts && npm run build
+      - name: Install QEMU and UEFI firmware for real VM tests
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ${{ matrix.qemu_pkgs }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Workspace tests (including real QEMU VM lifecycle tests)
+        run: cargo test --workspace --locked
+
+  musl:
+    name: Static musl build + readelf (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-amd64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/kiri-fleetd/web/package-lock.json
+      - name: Build Fleet Console for embedding
+        working-directory: crates/kiri-fleetd/web
+        run: npm ci --ignore-scripts && npm run build
+      - name: Install musl-tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test kiri-initd on musl and build static release binaries
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo test --locked --target ${{ matrix.target }} -p kiri-initd
+          cargo build --locked --release --target ${{ matrix.target }} -p kiri-initd -p kiri-fleetd -p kiri-node-ctl
+      - name: Verify static linkage (no dynamic INTERP)
+        run: |
+          for bin in kiri-initd kiri-fleetd kirictl; do
+            p="target/${{ matrix.target }}/release/${bin}"
+            test -x "$p"
+            if readelf -l "$p" | grep -q INTERP; then
+              echo "Binary ${p} is dynamically linked (INTERP present)." >&2
+              exit 1
+            fi
+          done
+
+  mac:
+    name: macOS check + fallback without web/dist
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Verify kiri-fleetd builds and passes tests without web/dist
+        run: |
+          test ! -e crates/kiri-fleetd/web/dist
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo check --locked --target x86_64-apple-darwin -p kiri-node-ctl -p kiri-fleetd
+
+  web:
+    name: Web typecheck, build, bundle budget, and licenses
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/kiri-fleetd/web/package-lock.json
+      - name: Install, typecheck, and build
+        working-directory: crates/kiri-fleetd/web
+        run: |
+          npm ci --ignore-scripts
+          npx tsc --noEmit
+          npm run build
+      - name: Enforce bundle size budget
+        run: node scripts/ci/check-bundle-budget.mjs
+      - name: Enforce permissive npm licenses
+        run: node scripts/ci/check-web-licenses.mjs
+      - name: npm audit (high+)
+        working-directory: crates/kiri-fleetd/web
+        run: npm audit --audit-level=high
+
+  supply-chain:
+    name: Supply chain (cargo-deny)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+  fleet-smoke:
+    name: 4-node Docker Compose fleet smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Boot 4-node fleet and verify enrollment, embedded UI, auth, and telemetry
+        run: |
+          set -euo pipefail
+          F=docker/docker-compose.fleet-test.yml
+          U=http://127.0.0.1:4396
+          AUTH="Authorization: Bearer kiri-fleet-dev-2026"
+          docker compose -f "$F" up -d --build
+
+          # Wait for controller healthz.
+          timeout 120 sh -c "until curl -fsS '$U/healthz' >/dev/null 2>&1; do sleep 2; done"
+
+          # Unauthenticated API call must be rejected with 401.
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$U/api/v1/machines")
+          test "$code" = "401"
+
+          # Root HTML must serve the embedded Vite Fleet Console bundle.
+          curl -fsS "$U/" | grep -q '/assets/index-'
+
+          # Wait for all 4 Docker test nodes to enroll and report environment=docker.
+          timeout 180 sh -c "until curl -fsS -H '$AUTH' '$U/api/v1/machines' | jq -e 'length == 4 and all(.[]; (.state == \"free\" or .state == \"running\") and (.labels.environment == \"docker\"))' >/dev/null; do sleep 2; done"
+
+          # Verify overview, telemetry, and logs endpoints respond cleanly.
+          curl -fsS -H "$AUTH" "$U/api/v1/overview" | jq -e '.total_machines == 4' >/dev/null
+          first_id=$(curl -fsS -H "$AUTH" "$U/api/v1/machines" | jq -r '.[0].id')
+          curl -fsS -H "$AUTH" "$U/api/v1/machines/${first_id}/telemetry" | jq -e '.environment == "docker"' >/dev/null
+          curl -fsS -H "$AUTH" "$U/api/v1/machines/${first_id}/logs?limit=10" >/dev/null
+          echo "4-node fleet smoke test passed (first node: ${first_id})."
+      - name: Capture fleet logs on failure
+        if: failure()
+        run: docker compose -f docker/docker-compose.fleet-test.yml logs --no-color > fleet-smoke.log || true
+      - name: Upload fleet logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fleet-smoke-logs
+          path: fleet-smoke.log
+      - name: Tear down test fleet
+        if: always()
+        run: docker compose -f docker/docker-compose.fleet-test.yml down -v || true
+
+  check:
+    name: check
+    if: always()
+    needs: [lint, rust, musl, mac, web, supply-chain, fleet-smoke]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify all required CI jobs passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq '.'
+          jq -e 'all(.[]; .result == "success")' <<<"$RESULTS"
