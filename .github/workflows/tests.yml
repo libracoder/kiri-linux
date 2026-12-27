@@ -29,13 +29,15 @@ jobs:
           shellcheck -S warning scripts/*.sh docker/*.sh
       - name: Python syntax and undefined-name check (py_compile + ruff)
         run: |
-          python3 -m py_compile scripts/*.py scripts/ci/*.py
+          python3 -m py_compile scripts/*.py scripts/ci/*.py tests/lib/*.py
           if command -v uvx >/dev/null 2>&1; then
-            uvx ruff check --select E9,F63,F7,F82 scripts
+            uvx ruff check --select E9,F63,F7,F82 scripts tests/lib
           else
             python3 -m pip install --quiet ruff
-            ruff check --select E9,F63,F7,F82 scripts
+            ruff check --select E9,F63,F7,F82 scripts tests/lib
           fi
+      - name: Regression ledger check
+        run: python3 tests/lib/check-regressions.py
       - name: Disallowed em-dash check
         run: python3 scripts/ci/check-em-dash.py
       - name: Validate workflow YAML and Docker Compose config
