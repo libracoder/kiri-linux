@@ -1,0 +1,27 @@
+# Image, ISO, Secure Boot, GPT/FAT32, archive, and join-kit builder (kiri-imgbuild) regression checks (sorted by check name).
+# Format: crates/kiri-imgbuild/.../<file>.rs::<test_fn><tab><#PR|commit><tab>what broke
+crates/kiri-imgbuild/src/alpine.rs::apkindex_rejects_tampered_bytes_and_wrong_stream_count	#7	Alpine APKINDEX verification accepted unauthenticated indexes or unexpected gzip stream counts
+crates/kiri-imgbuild/src/alpine.rs::gpu_modules_truthful_for_arm64	#7	arm64 GPU driver manifest claimed x86-only i915 and xe modules that are absent in Alpine arm64 linux-lts
+crates/kiri-imgbuild/src/archive.rs::apk_rejects_datahash_mismatch_and_extra_stream	#7	APK extraction verified only control stream SHA-1 and ignored compressed payload datahash SHA-256 and trailing gzip streams
+crates/kiri-imgbuild/src/archive.rs::decompression_bomb_limits_enforced	#7	unbounded gzip and archive decompression allowed memory exhaustion from crafted compression bombs
+crates/kiri-imgbuild/src/archive.rs::symlink_confinement_and_two_pass_staging	#7	archive symlinks materialized during extraction could redirect subsequent writes outside the staging root
+crates/kiri-imgbuild/src/archive.rs::tar_rejects_fifo_and_escaping_hardlink	#7	tar extraction did not reject device/FIFO special entries or hardlinks escaping the staging directory
+crates/kiri-imgbuild/src/cmd/ab_disk.rs::ab_disk_overlay_blocks_escaping_symlinks	#7	A/B disk rootfs overlay copy followed or preserved symlinks escaping the overlay root
+crates/kiri-imgbuild/src/cmd/ab_disk.rs::ab_disk_rejects_size_mib_overflow	#7	oversized --size-mib wrapped disk sector arithmetic and failed after external mkfs.ext4 lookup instead of failing upfront
+crates/kiri-imgbuild/src/cmd/hetzner.rs::smoke_initramfs_contains_static_ip_for_kiri_initd_validation	#7	weekly LTS QEMU smoke initramfs wrote dhcp = false without a static CIDR address, failing kiri-node-config validation at boot
+crates/kiri-imgbuild/src/cmd/join_kit.rs::join_kit_rejects_missing_builders_or_kernels_and_protects_secrets	#7	join-kit silently succeeded when builder binaries or kernels were missing and leaked join tokens into README and 0755 scripts
+crates/kiri-imgbuild/src/cmd/join_kit.rs::join_kit_rejects_missing_credentials	#7	join-kit fell back to hardcoded fleet URL, CA fingerprint, and join token defaults instead of requiring runtime credentials
+crates/kiri-imgbuild/src/cmd/join_kit.rs::join_kit_validates_builder_binary_arch_trims_ca_fp_and_gives_arm_kernel_cmd	#7	join-kit accepted wrong-architecture builder binaries, wrote untrimmed CA fingerprints, and printed an invalid ARM kernel build command
+crates/kiri-imgbuild/src/cmd/secure_iso.rs::secure_iso_gpu_module_selection_and_config_truthfulness	#7	secure-iso --with-gpu-drivers failed to request architecture-specific GPU modules or accurately report bundled modules and firmware
+crates/kiri-imgbuild/src/cmd/thinkpad_usb.rs::relative_pki_dir_resolves_against_caller_cwd_not_repo_root	#7	thinkpad-usb resolved a relative --pki-dir against the repo root instead of the caller working directory before spawning kiri-node
+crates/kiri-imgbuild/src/debian.rs::cross_arch_secure_boot_cache_isolation_and_stamp_invalidation	#7	Debian Secure Boot kernel cache was shared across amd64 and arm64, letting an arm64 ISO embed an amd64 kernel
+crates/kiri-imgbuild/src/debian.rs::efi_and_grub_cache_validators_reject_tampered_package_provenance	#7	Debian EFI and GRUB cache validators ignored recorded source package names and .deb SHA-256 provenance
+crates/kiri-imgbuild/src/debian.rs::kernel_arch_header_validation_detects_cross_arch	#7	Debian kernel extraction did not verify PE/COFF or bzImage/ARM64 architecture headers before packaging
+crates/kiri-imgbuild/src/debian.rs::parse_release_sha256_and_reject_tampered_openpgp	#7	Debian Bookworm Release metadata was accepted without OpenPGP v4 RSA signature verification
+crates/kiri-imgbuild/src/fat32.rs::fat32_rejects_undersized_fat_and_invalid_or_truncated_file_chains	#7	Fat32Reader accepted undersized FAT tables, invalid starting clusters (0, 1, 0xffffffff), cycles, and truncated cluster chains
+crates/kiri-imgbuild/src/fat32.rs::malformed_fat32_bpb_rejected_without_panic	#7	malformed FAT32 BIOS parameter blocks could trigger division-by-zero or out-of-bounds panics
+crates/kiri-imgbuild/src/gpt.rs::malformed_gpt_table_bounds_rejected	#7	GPT parser accepted out-of-bounds partition entry counts and offsets without bounds checks
+crates/kiri-imgbuild/src/gpt.rs::size_mib_overflow_rejected_never_wraps	#7	GPT layout arithmetic could overflow u64 sector calculations on extreme disk sizes
+crates/kiri-imgbuild/src/lib.rs::archive_path_validation_rejects_traversal_and_absolute	#7	archive entry paths with .. segments or leading slashes were not rejected before staging
+crates/kiri-imgbuild/src/lib.rs::repo_root_resolves_workspace_via_manifest_dir	#7	running kiri-imgbuild via cargo run --manifest-path outside the repo failed to locate default repo assets
+crates/kiri-imgbuild/src/lib.rs::tempdir_0700_sensitive_0600_and_atomic_ignores_partial_symlink	#7	temporary staging directories were created 0755 instead of 0700 and atomic file writes risked following pre-existing partial symlinks

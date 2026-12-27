@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Verify that the regression ledger (tests/regressions.tsv or
-tests/regressions/*.tsv) names only checks that CI actually executes.
+"""Verify that the regression ledger (tests/regressions/*.tsv or
+tests/regressions.tsv) names only checks that CI actually executes.
 
 Each non-comment line has three tab-separated columns:
     CHECK_NAME<tab>REF<tab>WHAT_BROKE
