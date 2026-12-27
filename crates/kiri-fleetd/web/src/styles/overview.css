@@ -9,17 +9,14 @@
 .ck-h>span{font-size:12.5px;color:var(--fg-muted)}
 .ck-h>.end{margin-left:auto;align-items:center}
 .needs{display:grid;gap:6px}
-.bn-grid{display:grid;gap:8px;grid-template-columns:minmax(0,1fr)}
-.bn-grid.many{grid-template-columns:repeat(2,minmax(0,1fr))}
-.bn-grid.many .bn{min-height:38px;padding:6px 8px 6px 10px;gap:10px}
-.bn-grid.many .bn .bn-t{flex-direction:column;gap:1px}
-.bn-grid.many .bn .bn-t span{font-size:11.5px}
-@media (max-width:1100px){.bn-grid.many{grid-template-columns:minmax(0,1fr)}}
-.bn-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 2px;font-size:12px;color:var(--fg-muted)}
-.bn-cnt{font-family:var(--f-mono);font-size:11.5px;color:var(--fg-muted)}
-.bn-toggle{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;color:var(--fg-muted);font-size:12px;font-weight:500;padding:2px 4px;border-radius:var(--r);cursor:pointer}
-.bn-toggle:hover{color:var(--fg);background:var(--subtle)}
-.bn-toggle svg{width:12px;height:12px}
+.bn-grid{display:grid;gap:6px;grid-template-columns:minmax(0,1fr)}
+.bn-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:22px}
+.bn-h{display:flex;align-items:baseline;gap:8px;min-width:0}
+.bn-bar h3{margin:0;font-size:13.5px;font-weight:600;color:var(--fg)}
+.bn-cnt{font-size:12px;color:var(--fg-muted)}
+.bn-toggle{display:inline-flex;align-items:center;gap:4px;border:0;background:transparent;color:var(--accent-text);font-size:12.5px;font-weight:500;padding:2px 4px;border-radius:var(--r);cursor:pointer;white-space:nowrap}
+.bn-toggle:hover{text-decoration:underline;text-underline-offset:3px}
+.bn-toggle svg{width:13px;height:13px}
 .bn{--bt:var(--accent);display:flex;align-items:center;gap:12px;width:100%;min-height:40px;padding:7px 8px 7px 12px;border:1px solid color-mix(in srgb,var(--bt) 34%,var(--line));border-left:3px solid var(--bt);border-radius:var(--r);background:color-mix(in srgb,var(--bt) 8%,var(--panel));color:var(--fg);font:400 12.5px/1.35 var(--f-text);text-align:left}
 button.bn{cursor:pointer}button.bn:hover{background:color-mix(in srgb,var(--bt) 13%,var(--panel));border-color:color-mix(in srgb,var(--bt) 55%,var(--line))}
 .bn.crit{--bt:var(--crit)}.bn.high{--bt:var(--high)}.bn.warn{--bt:var(--warn)}.bn.ok{--bt:var(--ok)}
