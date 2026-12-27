@@ -4,10 +4,11 @@ import type { AlertAnswer, Gpu, GpuAnswer, MetricPoint, SecAlert, Severity } fro
 import { Flows, nodeOptions } from "../components/Flows";
 import { Icon, type IconName } from "../components/icons";
 import { NodeLink } from "../components/node";
-import { Banner, Btn, Check, cx, Empty, IconBtn, Link, Meter, Mono, Muted, opts, Pager, Row, Search, Seg, Select, St, Sub, Table, Tabs, usePaged } from "../components/ui";
+import { Banner, Btn, Callout, Check, cx, Empty, IconBtn, Link, Meter, Mono, Muted, opts, Pager, Row, Search, Seg, Select, St, Sub, Table, Tabs, usePaged } from "../components/ui";
 import { level, machineOf } from "../lib/fleet";
 import { fmtAgo, fmtClock, fmtDay, fmtTime, now, plural, sum } from "../lib/format";
 import { hostSeries, type HostSeries, type Line } from "../lib/hostSeries";
+import { fleetNeeds } from "../lib/needs";
 import { getRoute, go, navigate, openDrawer, setQuery, useRoute } from "../state/router";
 import { change, refresh, useStore } from "../state/store";
 import { useApi, useLoad } from "../state/useApi";
@@ -80,15 +81,35 @@ function Metrics({ q }: { q: Record<string, string> }) {
 /* ---- Runtime alerts ---- */
 function Alerts({ q }: { q: Record<string, string> }) {
   const { data, error, reload } = useApi<AlertAnswer>(`/api/v1/observe/alerts${query({ machine: q.node, severity: q.severity, rule: q.rule, unacked: q.open === "1", limit: 200 })}`, 4000), rows = data?.alerts ?? [];
+  const fleetIssues = fleetNeeds().filter((n) => n.icon !== "access" && n.tone !== "done");
+  const [allIssues, setAllIssues] = useState(false);
   const [per, setPer] = useState(15);
   const { page, setPage, shown } = usePaged(rows, per, `${q.node ?? ""}|${q.severity ?? ""}|${q.rule ?? ""}|${q.open ?? ""}|${per}`);
   const ack = async (a: SecAlert): Promise<void> => { if (await change("Acknowledge", () => api("POST", `/api/v1/observe/alerts/${enc(a.id)}/ack`), () => `${a.rule_id} on ${a.hostname} acknowledged`)) reload(); };
   return (
-    <div className="card"><div className="card-h"><h3>What the guard caught</h3><span>{data && `${data.total_open} open · ${data.total_blocked} blocked · ${rows.length} shown`}</span></div>
-      <div className="toolbar"><NodePick q={q} label="Filter alerts by node" /><Select label="Filter alerts by severity" value={q.severity ?? ""} onChange={(v) => setQuery({ severity: v })} options={opts(["", "All severities"], ["critical", "Critical"], ["high", "High"], ["medium", "Medium"], ["low", "Low"])} /><Search value={q.rule ?? ""} onChange={(v) => setQuery({ rule: v })} placeholder="Filter by rule" label="Filter by rule" /><Check checked={q.open === "1"} onChange={(v) => setQuery({ open: v ? "1" : "" })}>Unacknowledged only</Check></div>
-      <Table cols={["Severity", "~Action", "Rule", "~Node", "~Process", "What happened", "~When", { label: "", right: true }]} empty={error ? `Could not load alerts: ${error}` : data ? "No alerts match this filter." : "Loading runtime security alerts..."}>{shown.map((a) => (
-        <tr key={a.id}><td><Sev s={a.severity} /></td><td className="lo"><Act a={a.action} /></td><td><b className="mono nw">{a.rule_id}</b><Sub>{a.syscall}</Sub></td><td className="lo"><NodeLink id={a.machine_id} name={a.hostname} />{a.container_id && <Sub className="mono">{a.container_id.slice(0, 18)}</Sub>}</td><td className="lo"><b>{a.comm}</b> <Muted>pid {a.pid}, uid {a.uid}</Muted>{(a.cmdline || a.exe) && <span className="muted mono cmd-cell" style={{ fontSize: 12 }} title={a.cmdline || a.exe}>{a.cmdline || a.exe}</span>}</td><td>{a.detail}{a.target_path && <Sub className="mono wrap">{a.target_path}</Sub>}</td><td className="lo muted nw" title={new Date(a.epoch_secs * 1000).toLocaleString()}>{fmtAgo(a.epoch_secs)}</td><td className="r">{a.acknowledged ? <span className="tag">Acknowledged</span> : <Btn small edit icon="check" onClick={() => void ack(a)}>Acknowledge</Btn>}</td></tr>))}</Table>
-      <div className="pgfoot"><Select value={String(per)} onChange={(v) => setPer(Number(v))} label="Alerts per page" options={opts(["15", "15 per page"], ["25", "25 per page"], ["50", "50 per page"], ["100", "100 per page"])} /><Pager page={page} per={per} total={rows.length} noun="alerts" onPage={setPage} /></div></div>
+    <>
+      {fleetIssues.length > 0 && (
+        <div className="card">
+          <div className="card-h">
+            <span className="bn-h">
+              <h3>Fleet issues</h3>
+              <span className="bn-cnt">{fleetIssues.length > 2 && !allIssues ? `Showing 2 of ${fleetIssues.length}` : `${plural(fleetIssues.length, "item")} needing attention`}</span>
+            </span>
+            {fleetIssues.length > 2 && (
+              <button type="button" className="bn-toggle" aria-expanded={allIssues} onClick={() => setAllIssues(!allIssues)}>
+                {allIssues ? "Show top 2" : `Show all ${fleetIssues.length}`}
+              </button>
+            )}
+          </div>
+          <div className="card-b"><div className="bn-grid">{(allIssues ? fleetIssues : fleetIssues.slice(0, 2)).map((n) => <Callout key={n.title} tone={n.tone} icon={n.icon} title={n.title} text={n.text} action={n.action} onClick={n.run} />)}</div></div>
+        </div>
+      )}
+      <div className="card"><div className="card-h"><h3>What the guard caught</h3><span>{data && `${data.total_open} open · ${data.total_blocked} blocked · ${rows.length} shown`}</span></div>
+        <div className="toolbar"><NodePick q={q} label="Filter alerts by node" /><Select label="Filter alerts by severity" value={q.severity ?? ""} onChange={(v) => setQuery({ severity: v })} options={opts(["", "All severities"], ["critical", "Critical"], ["high", "High"], ["medium", "Medium"], ["low", "Low"])} /><Search value={q.rule ?? ""} onChange={(v) => setQuery({ rule: v })} placeholder="Filter by rule" label="Filter by rule" /><Check checked={q.open === "1"} onChange={(v) => setQuery({ open: v ? "1" : "" })}>Unacknowledged only</Check></div>
+        <Table cols={["Severity", "~Action", "Rule", "~Node", "~Process", "What happened", "~When", { label: "", right: true }]} empty={error ? `Could not load alerts: ${error}` : data ? "No alerts match this filter." : "Loading runtime security alerts..."}>{shown.map((a) => (
+          <tr key={a.id}><td><Sev s={a.severity} /></td><td className="lo"><Act a={a.action} /></td><td><b className="mono nw">{a.rule_id}</b><Sub>{a.syscall}</Sub></td><td className="lo"><NodeLink id={a.machine_id} name={a.hostname} />{a.container_id && <Sub className="mono">{a.container_id.slice(0, 18)}</Sub>}</td><td className="lo"><b>{a.comm}</b> <Muted>pid {a.pid}, uid {a.uid}</Muted>{(a.cmdline || a.exe) && <span className="muted mono cmd-cell" style={{ fontSize: 12 }} title={a.cmdline || a.exe}>{a.cmdline || a.exe}</span>}</td><td>{a.detail}{a.target_path && <Sub className="mono wrap">{a.target_path}</Sub>}</td><td className="lo muted nw" title={new Date(a.epoch_secs * 1000).toLocaleString()}>{fmtAgo(a.epoch_secs)}</td><td className="r">{a.acknowledged ? <span className="tag">Acknowledged</span> : <Btn small edit icon="check" onClick={() => void ack(a)}>Acknowledge</Btn>}</td></tr>))}</Table>
+        <div className="pgfoot"><Select value={String(per)} onChange={(v) => setPer(Number(v))} label="Alerts per page" options={opts(["15", "15 per page"], ["25", "25 per page"], ["50", "50 per page"], ["100", "100 per page"])} /><Pager page={page} per={per} total={rows.length} noun="alerts" onPage={setPage} /></div></div>
+    </>
   );
 }
 

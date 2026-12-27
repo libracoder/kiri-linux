@@ -13,7 +13,7 @@ import { getRoute, go, navigate, openDrawer, setQuery, useRoute } from "../state
 import { S, setRackFinish, useStore, watchNode } from "../state/store";
 
 export function Overview() {
-  const s = useStore(), { tab, q } = useRoute(), { history, error } = useHistory(), nodes = realNodes(), sel = nodes.find((m) => m.id === q.sel), [all, setAll] = useState(false), needs = fleetNeeds();
+  const s = useStore(), { tab, q } = useRoute(), { history, error } = useHistory(), nodes = realNodes(), sel = nodes.find((m) => m.id === q.sel), needs = fleetNeeds();
   const rough = nodes.filter((m) => stateTone(m) !== "ok"), side = useRef<HTMLElement>(null);
   const pick = (id: string): void => {
     const next = getRoute().q.sel === id ? "" : id;
@@ -27,19 +27,22 @@ export function Overview() {
           {nodes.length > 0 && <Kpis nodes={nodes} />}
           {needs.length > 0 && (
             <div className="needs" role="group" aria-label="Needs attention">
-              <div className={cx("bn-grid", needs.length > 1 && "many")}>
-                {(all ? needs : needs.slice(0, 4)).map((n) => (
-                  <Callout key={n.title} tone={n.tone} icon={n.icon} title={n.title} text={n.text} action={n.action} onClick={n.run} />
-                ))}
-              </div>
-              {needs.length > 4 && (
+              {needs.length > 2 && (
                 <div className="bn-bar">
-                  <span className="bn-cnt">{all ? `Showing all ${needs.length} alerts` : `Showing 4 of ${needs.length} alerts`}</span>
-                  <button type="button" className="bn-toggle" aria-expanded={all} onClick={() => setAll(!all)}>
-                    {all ? <>Show top 4<Icon n="up" /></> : <>Show all {needs.length}<Icon n="down" /></>}
+                  <span className="bn-h">
+                    <h3>Needs attention</h3>
+                    <span className="bn-cnt">Showing 2 of {needs.length}</span>
+                  </span>
+                  <button type="button" className="bn-toggle" onClick={() => go("observe", { tab: "alerts" })}>
+                    View all {needs.length} issues<Icon n="ext" />
                   </button>
                 </div>
               )}
+              <div className="bn-grid">
+                {needs.slice(0, 2).map((n) => (
+                  <Callout key={n.title} tone={n.tone} icon={n.icon} title={n.title} text={n.text} action={n.action} onClick={n.run} />
+                ))}
+              </div>
             </div>
           )}
           <Health history={history} error={error} audit={s.audit} />
