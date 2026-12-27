@@ -192,15 +192,15 @@ button.al:hover{background:var(--subtle)}.al:focus-visible{outline-offset:-2px}
 @keyframes flow{to{stroke-dashoffset:-90}}
 .blink{animation:blink 1.7s steps(2,jump-none) infinite}
 @keyframes blink{from{opacity:1}to{opacity:.35}}
-.rack-nav{display:flex;align-items:center;justify-content:center;gap:7px;margin:-4px 0 5px}
+.rack-nav{display:flex;align-items:center;justify-content:center;gap:7px;margin:2px 0 5px}
 .rack-nav button{display:inline-grid;place-items:center;width:22px;height:22px;padding:0;border:1px solid var(--line);border-radius:5px;background:var(--canvas);color:var(--fg-muted)}
 .rack-nav button svg{width:11px;height:11px}
 .rack-nav button:hover{color:var(--fg);border-color:var(--line-strong);background:var(--subtle)}
 .rack-nav span{font:400 11.5px/1 var(--f-mono);color:var(--fg-muted);white-space:nowrap}
 .rack-nav b{font-weight:500;color:var(--fg)}
 .up b{font-weight:500;color:var(--fg)}
-/* Rack finish: 12px metal dots inside 20px buttons, so they stay small to look at and easy to hit */
-.fin{display:inline-flex;margin-left:8px;vertical-align:middle}
+/* Rack finish: 12px metal dots inside 20px buttons, tucked cleanly right under the server stack */
+.fin{position:relative;z-index:1;display:flex;align-items:center;justify-content:center;gap:4px;margin:-22px 0 10px}
 .fin button{display:inline-grid;place-items:center;width:20px;height:20px;padding:0;border:0;border-radius:50%;background:none}
 .fin button::before{content:"";width:12px;height:12px;border-radius:50%;box-shadow:inset 0 0 0 1px rgb(0 0 0 / .35),inset 0 1px 1px rgb(255 255 255 / .3)}
 .fin .black::before{background:linear-gradient(#4A4A4A,#1A1A1A);box-shadow:inset 0 0 0 1px rgb(255 255 255 / .24)}
