@@ -232,8 +232,9 @@ function FleetPanel({ history, onPick }: { history: History | null; onPick: (id:
   return (
     <div id="fp">
       <div className="hero"><RackArt nodes={fr?.nodes ?? []} picked={null} racked={!!fr?.rack} finish={s.prefs.rackFinish} onPick={onPick} />
+        <FinishDots at={s.prefs.rackFinish} />
         {fr && frames.length > 1 && <div className="rack-nav"><button type="button" aria-label="Previous group" onClick={() => { setAuto(false); setStep(at - 1); }}><Icon n="left" /></button><span>{fr.rack ? <>Rack <b>{fr.rack}</b></> : <b>{fr.name || "All nodes"}</b>}{fr.total > 8 ? ` · ${fr.from + 1}-${fr.from + fr.nodes.length} of ${fr.total}` : `${fr.region ? ` · ${fr.region}` : ""} (${fr.total})`} · {at + 1}/{frames.length}</span><button type="button" aria-label="Next group" onClick={() => { setAuto(false); setStep(at + 1); }}><Icon n="right" /></button></div>}</div>
-      <div className="up">{nodes.length ? <><span title="Longest-running node">Up <b>{fmtUptime(Math.max(0, ...nodes.filter(isUp).map((m) => m.uptime_secs)))}</b></span> · {c.up}/{nodes.length} online</> : "No nodes yet"}<FinishDots at={s.prefs.rackFinish} /></div>
+      <div className="up">{nodes.length ? <><span title="Longest-running node">Up <b>{fmtUptime(Math.max(0, ...nodes.filter(isUp).map((m) => m.uptime_secs)))}</b></span> · {c.up}/{nodes.length} online</> : "No nodes yet"}</div>
       <div className="four"><button type="button" onClick={() => go("machines")}><b>{c.up}/{nodes.length}</b> nodes</button><button type="button" onClick={() => go("vms")}><b>{s.vms.length}</b> {s.vms.length === 1 ? "VM" : "VMs"}</button><button type="button" onClick={() => go("clusters")}><b>{s.clusters.length}</b> {s.clusters.length === 1 ? "cluster" : "clusters"}</button><button type="button" className={alerts ? "hot" : ""} onClick={() => go("observe", { tab: "alerts" })}><b>{alerts}</b> {alerts === 1 ? "alert" : "alerts"}</button></div>
       <Two at={tab} onPick={setTab} items={[{ id: "mesh", label: "Mesh and fleet" }, { id: "k8s", label: "Kubernetes" }]} />
       <div className="two-box">
