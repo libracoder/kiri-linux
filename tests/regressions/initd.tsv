@@ -1,0 +1,24 @@
+# Node PID 1 (kiri-initd) A/B upgrades, eBPF, seccomp, services, OCI, firewall, verity, and VM runtime regression checks (sorted by check name).
+# Format: crates/kiri-initd/.../<file>.rs::<test_fn><tab><#PR|commit><tab>what broke
+crates/kiri-initd/src/ab.rs::install_bundle_rejects_path_traversal_absolute_and_nested_entries	32a7438	A/B upgrade bundle unpacker must reject path traversal, absolute paths, and nested entries
+crates/kiri-initd/src/ab.rs::install_bundle_rejects_symlinks_and_missing_kernel	32a7438	A/B upgrade bundle unpacker must reject symlink entries and bundles missing a kernel image
+crates/kiri-initd/src/ab.rs::install_bundle_rejects_wrong_sha_and_leaves_slot_untouched	32a7438	mismatched A/B bundle SHA-256 digest must leave the inactive boot slot untouched
+crates/kiri-initd/src/ebpf.rs::cgroup_skb_deny_with_flow_map_passes_static_checks_and_uses_atomics	f6057d7	cgroup_skb flow counter updates used non-atomic stores and failed kernel eBPF verifier checks
+crates/kiri-initd/src/ebpf.rs::flow_tracker_skips_ports_on_non_initial_ipv4_fragments_and_keeps_df_and_first_fragment	f6057d7	eBPF flow tracker misread transport ports on non-initial IPv4 fragments or dropped DF-flagged first fragments
+crates/kiri-initd/src/ebpf.rs::interpreter_rejects_uninitialized_flow_key_padding_bytes	f6057d7	eBPF flow key struct padding bytes could be left uninitialized before map lookup
+crates/kiri-initd/src/firewall.rs::rejects_injection_in_interface_or_comment	de6360d	nftables and iptables rule rendering must reject newline or syntax injection in interface names and comments
+crates/kiri-initd/src/fleet.rs::unacknowledged_completion_survives_a_failed_sync_and_restart	#5	command completion was lost if fleet sync failed or the node restarted before controller acknowledgement
+crates/kiri-initd/src/main.rs::apply_config_preserves_redacted_secrets_from_get_config	#5	applying a redacted config snapshot returned by get_config could overwrite live node secrets with placeholder strings
+crates/kiri-initd/src/main.rs::watchdog_ignores_wall_clock_sntp_jump	32a7438	A/B upgrade rollback watchdog used wall-clock time instead of monotonic time and could misfire after an SNTP clock jump
+crates/kiri-initd/src/oci.rs::credentials_require_trusted_https_token_realms	#5	OCI bearer token auth could leak registry credentials to untrusted or plain-HTTP token realms
+crates/kiri-initd/src/oci.rs::untrusted_challenge_never_contacts_the_token_server	#5	OCI pull contacted untrusted WWW-Authenticate realm hosts before rejecting the challenge
+crates/kiri-initd/src/oci.rs::wildcard_credentials_are_scoped_to_explicit_secure_mirrors	#5	wildcard OCI registry credentials could be forwarded to arbitrary mirrors instead of explicit secure mirror destinations
+crates/kiri-initd/src/pid1.rs::reaper_registry_delivers_status_both_before_and_after_register	287c97a	PID 1 child reaper could drop exit status when a short-lived child exited before its waiter registered
+crates/kiri-initd/src/seccomp.rs::container_filter_blocks_clone_namespaces_clone3_and_modern_mount_syscalls	f6057d7	container seccomp filter allowed clone namespace creation, clone3, and modern mount API syscalls (open_tree, move_mount, fsopen, fsmount)
+crates/kiri-initd/src/services.rs::expands_all_template_variables_without_double_expansion	287c97a	services.d template substitution could double-expand values containing template markers
+crates/kiri-initd/src/services.rs::rejects_relative_and_traversal_exec_paths	287c97a	services.d supervisor accepted relative or traversal executable paths
+crates/kiri-initd/src/services.rs::writable_spec_mode_checks_ownership_and_write_bits	287c97a	services.d supervisor loaded drop-in unit specs writable by non-root users or groups
+crates/kiri-initd/src/verity.rs::enforce_without_root_hash_fails_closed_and_builds_veritysetup_args	00454ef	dm-verity enforcement must fail closed when no root hash is configured
+crates/kiri-initd/src/vm.rs::a_pid_file_of_another_process_is_not_ours	#5	VM stop and cleanup could signal an unrelated recycled PID if the QEMU PID file no longer belonged to our VM
+crates/kiri-initd/src/vm.rs::ids_cannot_leave_the_vm_directory	#5	VM ID validation must reject path traversal escaping the VM state directory
+crates/kiri-initd/src/vm.rs::static_ip_alone_seeds_nocloud_network_config	#5	VM NoCloud seed ISO omitted network-config when only a static IPv4 or IPv6 CIDR was set without gateway or DNS

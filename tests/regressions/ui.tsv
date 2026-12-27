@@ -1,0 +1,7 @@
+# Fleet Console Playwright browser E2E regression checks (sorted by check name).
+# Format: crates/kiri-fleetd/web/tests/<file>.spec.ts::<test_title><tab><#PR|commit><tab>what broke
+crates/kiri-fleetd/web/tests/console.spec.ts::create VM view lists Linux guests only without Windows presets	#9	Create VM view showed unsupported Windows guest presets instead of Linux-only KVM templates
+crates/kiri-fleetd/web/tests/console.spec.ts::mobile 390px viewport has zero overflow and zero errors	#9	mobile 390px layout could overflow horizontally or trigger runtime and CSP errors across console views
+crates/kiri-fleetd/web/tests/console.spec.ts::overview shows top 2 full-width alerts with out-link to alerts and persists Silver/Black rack finish	#10	Overview alert strip hid alerts in a 1-of-4 deck or cramped 2x2 grid instead of top-2 full-width rows with an out-link to #observe/alerts and persistent Black/Silver rack finish
+crates/kiri-fleetd/web/tests/console.spec.ts::run container form enforces explicit consent for non-loopback plain HTTP registries	#9	Run Container form could submit a non-loopback plain HTTP custom registry without an explicit unchecked consent checkbox
+crates/kiri-fleetd/web/tests/console.spec.ts::viewer role hides or disables admin mutation controls	#9	viewer role could still see enabled Create VM or Pair node mutation controls

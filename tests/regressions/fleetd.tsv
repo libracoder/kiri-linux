@@ -1,0 +1,15 @@
+# Fleet controller (kiri-fleetd) API, persistence, auth, and secret redaction regression checks (sorted by check name).
+# Format: crates/kiri-fleetd/.../<file>.rs::<test_fn><tab><#PR|commit><tab>what broke
+crates/kiri-fleetd/src/console_api.rs::revision_scrubbing_handles_escapes_duplicates_short_passwords_and_comments	#5	string-based config redaction missed escaped quotes, duplicate or short passwords, and inline TOML comments when scrubbing historical config revisions
+crates/kiri-fleetd/src/console_api.rs::scrub_config_secrets_redacts_container_env_and_registry_passwords	#5	Fleet Console config inspection exposed container env secrets and OCI registry passwords instead of redacting them structurally
+crates/kiri-fleetd/src/db.rs::telemetry_upgrade_preserves_old_rows_and_full_sync	#5	upgrading the SQLite telemetry schema risked losing historical node telemetry rows or breaking full telemetry sync
+crates/kiri-fleetd/src/http.rs::certificates_are_the_real_ones_and_the_root_ca_cannot_be_rotated	#5	Fleet Console certificate API risked serving synthetic certs or allowing root CA rotation over the control API
+crates/kiri-fleetd/src/http.rs::command_inventory_failure_is_retryable_over_sync	#5	failing to persist inventory updates after a node command could drop the completion instead of keeping it retryable on the next sync
+crates/kiri-fleetd/src/http.rs::config_history_redacts_legacy_rows_for_viewers_and_admins	#5	legacy unredacted config revision rows stored in SQLite leaked plaintext secrets through the config history API
+crates/kiri-fleetd/src/http.rs::failure_to_insert_revision_does_not_queue_config	#5	failing to record a new config revision still queued the config push to the node instead of rolling back atomically
+crates/kiri-fleetd/src/http.rs::release_bundle_streams_with_exact_length_and_rejects_traversal	#5	release bundle HTTP download lacked path traversal rejection and exact Content-Length streaming
+crates/kiri-fleetd/src/http.rs::retries_certificate_result_without_resending_the_request	#5	retrying an unacknowledged certificate renewal result re-sent the renewal request to the node instead of deduplicating by command ID
+crates/kiri-fleetd/src/http.rs::web_dir_serves_static_assets_spa_fallback_and_rejects_traversal	#5	custom --web-dir static asset handler risked serving files outside the configured directory via path traversal
+crates/kiri-fleetd/src/http.rs::websocket_upgrade_requires_connection_upgrade_empty_body_and_passes_auth_context	287c97a	WebSocket upgrade handler did not require Connection: Upgrade and an empty request body or forward authenticated context
+crates/kiri-fleetd/src/state.rs::failed_enqueue_leaves_no_command_or_audit_entry	#5	failed command enqueue left orphaned command or audit rows instead of rolling back inside a single database transaction
+crates/kiri-fleetd/src/state.rs::push_machine_config_validates_bumps_persists_and_never_delivers_stale_revs	#5	pushing machine config risked delivering stale revisions or persisting unvalidated node config
