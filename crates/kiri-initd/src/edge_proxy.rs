@@ -1880,9 +1880,7 @@ mod tests {
                     b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny",
                 );
                 // RFC 9112 lingering close so unread request bytes do not trigger TCP RST.
-                let _ = s.shutdown(Shutdown::Write);
-                let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
-                let _ = s.read(&mut buf);
+                lingering_close(&s);
             }
         });
 
@@ -1985,9 +1983,9 @@ mod tests {
                 let _ = s.write_all(
                     b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny",
                 );
-                let _ = s.shutdown(Shutdown::Write);
-                let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
-                let _ = s.read(&mut buf);
+                // Drain unread upload bytes cleanly so the mock backend does not TCP RST the
+                // proxy before it reads the 401 under load.
+                lingering_close(&s);
             }
         });
 
