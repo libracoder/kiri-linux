@@ -167,12 +167,12 @@ pub trait FleetExtension: Send + Sync + 'static {
 }
 
 #[derive(Debug)]
-struct HttpRequest {
-    method: String,
-    path: String,
-    query: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
+pub(crate) struct HttpRequest {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) query: String,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) body: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -680,6 +680,11 @@ fn dispatch(
             query_opt(&params, "ticket").unwrap_or_default(),
             viewer.as_deref(),
         );
+    }
+
+    // Machine-authenticated Kiri Stacks worker sync.
+    if req.path == "/v1/stacks/worker/sync" {
+        return crate::stacks_http::dispatch_stacks_worker_sync(store, req, bearer_token(req));
     }
 
     // OS release artifacts (authenticated machine or operator/admin bearer token).
@@ -1228,6 +1233,11 @@ fn dispatch_admin(
     let actor = principal.name.as_str();
 
     if let Err(resp) = authorize(principal, req.method.as_str(), &seg_refs) {
+        return resp;
+    }
+
+    if let Some(resp) = crate::stacks_http::dispatch_stacks_admin(store, req, &seg_refs, principal)
+    {
         return resp;
     }
 

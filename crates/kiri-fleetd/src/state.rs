@@ -312,6 +312,9 @@ pub(crate) struct FleetStateData {
     pub(crate) commands: Vec<NodeCommand>,
     #[serde(default)]
     pub(crate) server_cert_rotated_at: Option<u64>,
+    /// Kiri Stacks control-plane state, encrypted secrets, and worker outboxes.
+    #[serde(default)]
+    pub(crate) stacks: crate::stacks::StacksRuntimeState,
 }
 
 impl FleetStateData {
@@ -326,6 +329,7 @@ impl FleetStateData {
             users: Vec::new(),
             commands: Vec::new(),
             server_cert_rotated_at: None,
+            stacks: crate::stacks::StacksRuntimeState::default(),
         }
     }
 }
@@ -353,7 +357,7 @@ pub struct FleetStore {
     admin_token_hash: String,
     oidc: Option<OidcVerifier>,
     releases_dir: Option<PathBuf>,
-    rng: SystemRandom,
+    pub(crate) rng: SystemRandom,
     state: Mutex<FleetStateData>,
 }
 
@@ -500,6 +504,7 @@ impl FleetStore {
         if name_changed {
             state_data.fleet_name = cfg.fleet_name;
         }
+        let epoch_bumped = state_data.stacks.bump_epoch_on_restart();
 
         // If an ACME-issued certificate exists on disk, prefer it for the HTTPS server config.
         let acme_cert_path = pki_dir.join("acme-server.crt");
@@ -537,8 +542,8 @@ impl FleetStore {
             state: Mutex::new(state_data),
         });
 
-        // Commit initial (or migrated legacy JSON / renamed) state immediately.
-        if needs_initial_persist || name_changed {
+        // Commit initial (or migrated legacy JSON / renamed / epoch-bumped) state immediately.
+        if needs_initial_persist || name_changed || epoch_bumped {
             let guard = store.state.lock().unwrap_or_else(PoisonError::into_inner);
             store.persist_locked(&guard)?;
         }
@@ -725,6 +730,17 @@ impl FleetStore {
         data.machines.get(machine_id).is_some_and(|stored| {
             stored.machine.state != MachineState::Revoked
                 && ct_eq(stored.token_hash.as_bytes(), incoming_hash.as_bytes())
+        })
+    }
+
+    /// True if `machine_id` exists in Fleet, has been approved, and has not been revoked/rejected.
+    pub fn is_machine_approved_active(&self, machine_id: &str) -> bool {
+        let data = self.lock_state();
+        data.machines.get(machine_id).is_some_and(|stored| {
+            matches!(
+                stored.machine.state,
+                MachineState::Free | MachineState::Running | MachineState::Upgrading
+            )
         })
     }
 

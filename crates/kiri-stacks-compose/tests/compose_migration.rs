@@ -140,6 +140,7 @@ secrets:
         &TranslateOptions {
             stack_name: None,
             env,
+            ..TranslateOptions::default()
         },
     )
     .expect("valid compose should translate cleanly");
@@ -220,6 +221,7 @@ secrets:
         &TranslateOptions {
             stack_name: None,
             env: BTreeMap::from([("KEEP_ME".to_owned(), "SHOULD_NOT_EXPAND".to_owned())]),
+            ..TranslateOptions::default()
         },
     )
     .expect("rendered compose YAML must round-trip cleanly");
@@ -360,6 +362,7 @@ services:
         &TranslateOptions {
             stack_name: None,
             env,
+            ..TranslateOptions::default()
         },
     )
     .unwrap();
@@ -450,6 +453,7 @@ services:
         &TranslateOptions {
             stack_name: None,
             env,
+            ..TranslateOptions::default()
         },
     )
     .unwrap();
@@ -473,6 +477,7 @@ services:
         &TranslateOptions {
             stack_name: None,
             env: BTreeMap::from([("EMPTY".to_owned(), String::new())]),
+            ..TranslateOptions::default()
         },
     )
     .unwrap_err();
@@ -591,6 +596,7 @@ fn v2_dos_defenses_block_sequence_overflow_and_large_scalar_alias_bomb() {
         &TranslateOptions {
             stack_name: None,
             env,
+            ..TranslateOptions::default()
         },
     )
     .unwrap_err();
@@ -724,6 +730,7 @@ volumes:
         &TranslateOptions {
             stack_name: None,
             env,
+            ..TranslateOptions::default()
         },
     )
     .expect("typed interpolation and escaped braced defaults should translate cleanly");
@@ -1142,6 +1149,7 @@ fn v3_memory_and_key_bounds_prevent_passthrough_and_diag_amplification() {
             &TranslateOptions {
                 stack_name: None,
                 env: big_env.clone(),
+                ..TranslateOptions::default()
             },
         )
         .unwrap_err();
@@ -1164,6 +1172,7 @@ fn v3_memory_and_key_bounds_prevent_passthrough_and_diag_amplification() {
         &TranslateOptions {
             stack_name: None,
             env: med_env,
+            ..TranslateOptions::default()
         },
     )
     .unwrap_err();
@@ -1495,6 +1504,7 @@ fn v4_bare_key_bounds_strict_yaml_tags_project_name_precedence_and_hc_order() {
         &TranslateOptions {
             stack_name: None,
             env: BTreeMap::from([(long_key.clone(), "val".to_owned())]),
+            ..TranslateOptions::default()
         },
     )
     .unwrap_err();
@@ -1543,6 +1553,7 @@ services:
         &TranslateOptions {
             stack_name: Some("qa".to_owned()),
             env: BTreeMap::from([("COMPOSE_PROJECT_NAME".to_owned(), "foo".to_owned())]),
+            ..TranslateOptions::default()
         },
     )
     .unwrap();
@@ -1555,6 +1566,7 @@ services:
         &TranslateOptions {
             stack_name: None,
             env: BTreeMap::from([("COMPOSE_PROJECT_NAME".to_owned(), "foo".to_owned())]),
+            ..TranslateOptions::default()
         },
     )
     .unwrap();
@@ -1567,6 +1579,7 @@ services:
         &TranslateOptions {
             stack_name: None,
             env: BTreeMap::from([("COMPOSE_PROJECT_NAME".to_owned(), String::new())]),
+            ..TranslateOptions::default()
         },
     )
     .unwrap();
@@ -1584,6 +1597,7 @@ services:
         &TranslateOptions {
             stack_name: None,
             env: BTreeMap::from([("COMPOSE_PROJECT_NAME".to_owned(), "foo".to_owned())]),
+            ..TranslateOptions::default()
         },
     )
     .unwrap();
@@ -1619,4 +1633,97 @@ services:
                 .any(|d| d.code == "healthcheck_disabled_note")
         );
     }
+}
+
+#[test]
+fn supports_profiles_links_tmpfs_extra_hosts_and_resource_limits() {
+    let yaml = r#"
+name: everyday
+services:
+  api:
+    image: ghcr.io/acme/api:1.0
+    links:
+      - db
+      - db:legacy-db
+    tmpfs:
+      - /run/cache
+    volumes:
+      - type: tmpfs
+        target: /tmp/scratch
+    extra_hosts:
+      - "internal.corp:10.0.0.5"
+      - "ipv6.corp=[fd00::1]"
+    deploy:
+      resources:
+        reservations:
+          cpus: "0.5"
+          memory: 256M
+        limits:
+          cpus: "1.5"
+          memory: 1G
+  db:
+    image: postgres:16-alpine
+  debugger:
+    image: alpine:3.20
+    profiles: ["debug"]
+"#;
+    // Without `--profile debug`, `debugger` is skipped cleanly with info note.
+    let res = translate_compose(yaml, &TranslateOptions::default()).unwrap();
+    assert_eq!(res.spec.services.len(), 2);
+    assert!(!res.spec.services.contains_key("debugger"));
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "service_skipped_by_profile")
+    );
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "links_mesh_dns_automatic")
+    );
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "links_custom_alias_ignored")
+    );
+
+    let api = &res.spec.services["api"];
+    assert_eq!(api.tmpfs, vec!["/run/cache", "/tmp/scratch"]);
+    assert_eq!(
+        api.extra_hosts,
+        vec!["internal.corp:10.0.0.5", "ipv6.corp:fd00::1"]
+    );
+    assert_eq!(api.resources.cpu_millicores, Some(500));
+    assert_eq!(api.resources.memory_mib, Some(256));
+    assert_eq!(api.resources.cpu_limit_millicores, Some(1500));
+    assert_eq!(api.resources.memory_limit_mib, Some(1024));
+
+    // Round-trip preserves tmpfs, extra_hosts, and resource limits cleanly.
+    let rendered = render_compose_yaml(&res.spec);
+    let rt = translate_compose(&rendered, &TranslateOptions::default()).unwrap();
+    assert_eq!(rt.spec, res.spec);
+
+    // With `--profile debug`, `debugger` is included.
+    let mut opts = TranslateOptions::default();
+    opts.profiles.insert("debug".to_owned());
+    let with_debug = translate_compose(yaml, &opts).unwrap();
+    assert!(with_debug.spec.services.contains_key("debugger"));
+
+    // Reject limits smaller than reservations.
+    let bad_limits = r#"
+name: bad-lim
+services:
+  api:
+    image: nginx:1.27
+    deploy:
+      resources:
+        reservations:
+          cpus: "2"
+          memory: 1G
+        limits:
+          cpus: "1"
+          memory: 512M
+"#;
+    let err = translate_compose(bad_limits, &TranslateOptions::default()).unwrap_err();
+    assert!(matches!(err, ComposeError::Unsupported { .. }));
 }

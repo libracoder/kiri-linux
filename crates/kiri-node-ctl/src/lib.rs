@@ -4,6 +4,7 @@ mod cluster_cli;
 mod deploy_cli;
 mod fleet_cli;
 mod k8s_cli;
+mod stack_cli;
 
 use kiri_node_config::{DiffOp, NodeConfig};
 use kiri_node_proto::{ClientRole, Request, Response, read_frame, tls, write_frame};
@@ -101,6 +102,7 @@ Day-2 Operations (target with -c <cluster>, -n <node>, --addr + --pki-dir, or --
   kirictl observe [overview|flows|alerts|ack|gpus|metrics|audit] [args...]
 
 Admin (when logged into Kiri Fleet):
+  kirictl stack migrate|plan|deploy|ls|ps|scale|rollback|rm|nodes|cordon|uncordon|fence|routes|secret
   kirictl token create|ls|revoke [args...]              (alias: tokens)
   kirictl user ls|create|revoke [args...]               (alias: users)
   kirictl release ls|keygen|sign|verify [args...]       (alias: releases)
@@ -449,6 +451,7 @@ fn run() -> Result<(), String> {
         "whoami" => return fleet_cli::run_whoami(&args[1..]),
         "use" => return fleet_cli::run_use(&args[1..]),
         "cluster" => return cluster_cli::run(&args[1..]),
+        "stack" | "stacks" => return stack_cli::run(&args[1..]),
         "deploy" => return deploy_cli::run(&args[1..]),
         "node" | "nodes" => return run_node(&args[1..]),
         "token" | "tokens" => return run_token(&args[1..]),

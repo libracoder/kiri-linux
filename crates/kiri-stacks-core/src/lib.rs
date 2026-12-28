@@ -75,10 +75,17 @@ impl InMemoryStateMachine {
     }
 
     /// Restores a state machine from a persisted [`ClusterSnapshot`], validating its
-    /// protocol version and incrementing `epoch`.
+    /// protocol version and incrementing `epoch` (use on controller startup / restart).
     pub fn try_from_snapshot(mut snapshot: ClusterSnapshot) -> Result<Self, ApplyError> {
         check_protocol_version(snapshot.protocol_version)?;
         snapshot.epoch = snapshot.epoch.saturating_add(1);
+        Ok(Self { state: snapshot })
+    }
+
+    /// Restores a state machine from an in-process [`ClusterSnapshot`] without incrementing
+    /// `epoch` (use when applying commands inside a running controller instance).
+    pub fn from_snapshot_same_epoch(snapshot: ClusterSnapshot) -> Result<Self, ApplyError> {
+        check_protocol_version(snapshot.protocol_version)?;
         Ok(Self { state: snapshot })
     }
 

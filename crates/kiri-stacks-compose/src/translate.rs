@@ -15,9 +15,10 @@ use crate::parse_values::{
     normalize_stack_name, parse_duration_secs, parse_platform_arch, shell_quote,
 };
 use crate::service_fields::{
-    parse_argv, parse_compose_healthcheck, parse_environment, parse_expose, parse_labels,
-    parse_ports, parse_service_secrets, parse_service_volumes, require_bool_interp,
-    require_scalar_interp, require_u32_interp,
+    parse_argv, parse_compose_healthcheck, parse_environment, parse_expose, parse_extra_hosts,
+    parse_labels, parse_links, parse_ports, parse_profiles, parse_service_secrets,
+    parse_service_volumes, parse_tmpfs, require_bool_interp, require_scalar_interp,
+    require_u32_interp,
 };
 use crate::x_kiri::apply_service_x_kiri;
 use crate::yaml_util::{Node, load_compose_yaml};
@@ -240,19 +241,35 @@ fn analyze_migration_inner(
                         "Add at least one service under `services:`.",
                     ));
                 }
+                let mut skipped_by_profile = 0usize;
                 for (svc_name, svc_node) in smap {
-                    if let Some(svc) = translate_service(
+                    match translate_service(
                         svc_name,
                         svc_node,
                         &declared_volumes,
                         &declared_secrets,
+                        &opts.profiles,
                         effective_env,
                         &mut budget,
                         &mut diags,
                         &mut secret_candidates,
                     )? {
-                        services.insert(svc_name.clone(), svc);
+                        ServiceOutcome::Included(svc) => {
+                            services.insert(svc_name.clone(), *svc);
+                        }
+                        ServiceOutcome::SkippedByProfile => {
+                            skipped_by_profile += 1;
+                        }
+                        ServiceOutcome::Failed => {}
                     }
+                }
+                if services.is_empty() && skipped_by_profile > 0 {
+                    diags.push(Diagnostic::error(
+                        "services",
+                        "no_services_matched_profiles",
+                        "all services declare `profiles:` and none matched the active profile selection",
+                        "Pass `--profile <name>` matching one of the declared service profiles.",
+                    ));
                 }
             } else {
                 diags.push(Diagnostic::error(
@@ -661,17 +678,24 @@ fn parse_top_secrets(
     Ok(())
 }
 
+enum ServiceOutcome {
+    Included(Box<ServiceSpec>),
+    SkippedByProfile,
+    Failed,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn translate_service(
     svc_name: &str,
     node: &Node,
     declared_volumes: &BTreeSet<String>,
     declared_secrets: &BTreeSet<String>,
+    active_profiles: &BTreeSet<String>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
     diags: &mut DiagSink,
     secret_candidates: &mut Vec<SecretCandidate>,
-) -> Result<Option<ServiceSpec>, ComposeError> {
+) -> Result<ServiceOutcome, ComposeError> {
     let base = format!("services.{svc_name}");
     let Some(map) = node.as_map() else {
         diags.push(Diagnostic::error(
@@ -680,8 +704,27 @@ fn translate_service(
             "service definition must be a mapping",
             "Provide at least `image:` under this service.",
         ));
-        return Ok(None);
+        return Ok(ServiceOutcome::Failed);
     };
+
+    // Check `profiles:` first (matching Docker Compose: inactive profile services are skipped
+    // without failing validation on their remaining keys).
+    if let Some(prof_node) = node.get("profiles") {
+        let profiles_path = format!("{base}.profiles");
+        let svc_profiles = parse_profiles(&profiles_path, prof_node, env, budget, diags)?;
+        if !svc_profiles.is_empty() && !svc_profiles.iter().any(|p| active_profiles.contains(p)) {
+            diags.push(Diagnostic::info(
+                profiles_path,
+                "service_skipped_by_profile",
+                format!(
+                    "service {svc_name:?} skipped because none of its profiles ({}) is active",
+                    svc_profiles.join(", ")
+                ),
+                Some("Pass `--profile <name>` to include this service.".to_owned()),
+            ));
+            return Ok(ServiceOutcome::SkippedByProfile);
+        }
+    }
 
     let mut image: Option<String> = None;
     let mut saw_image_key = false;
@@ -691,6 +734,8 @@ fn translate_service(
     let mut expose_set = BTreeSet::new();
     let mut secrets = Vec::new();
     let mut volumes = Vec::new();
+    let mut tmpfs = Vec::new();
+    let mut extra_hosts = Vec::new();
     let mut labels = BTreeMap::new();
     let mut scale_replicas: Option<u32> = None;
     let mut deploy_replicas: Option<u32> = None;
@@ -748,10 +793,15 @@ fn translate_service(
                 val,
                 declared_volumes,
                 &mut volumes,
+                &mut tmpfs,
                 env,
                 budget,
                 diags,
             )?,
+            "tmpfs" => parse_tmpfs(&path, val, &mut tmpfs, env, budget, diags)?,
+            "extra_hosts" => parse_extra_hosts(&path, val, &mut extra_hosts, env, budget, diags)?,
+            "links" => parse_links(&path, val, env, budget, diags)?,
+            "profiles" => {}
             "secrets" => parse_service_secrets(
                 &path,
                 val,
@@ -968,7 +1018,7 @@ fn translate_service(
                     "Bake immutable config files into the image or use `environment:` / `secrets:`.",
                 ));
             }
-            "extends" | "profiles" | "links" | "external_links" | "extra_hosts" => {
+            "extends" | "external_links" => {
                 diags.push(Diagnostic::error(
                     path,
                     "unsupported_compose_feature",
@@ -1025,6 +1075,8 @@ fn translate_service(
         expose: expose_set.into_iter().collect(),
         secrets,
         volumes,
+        tmpfs,
+        extra_hosts,
         labels,
         replicas,
         domains: Vec::new(),
@@ -1065,5 +1117,5 @@ fn translate_service(
         ));
     }
 
-    Ok(Some(spec))
+    Ok(ServiceOutcome::Included(Box::new(spec)))
 }

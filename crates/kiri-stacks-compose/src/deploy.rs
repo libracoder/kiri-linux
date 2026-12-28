@@ -237,12 +237,78 @@ fn parse_deploy_resources(
                 }
             }
             "limits" => {
-                diags.push(Diagnostic::warning(
-                    kpath,
-                    "resource_limits_warning",
-                    "`deploy.resources.limits` is noted; Kiri Stacks schedules strictly on `reservations`",
-                    Some("Set `deploy.resources.reservations.{cpus, memory}` to reserve capacity on worker nodes.".to_owned()),
-                ));
+                let Some(lmap) = v.as_map() else {
+                    diags.push(Diagnostic::error(
+                        kpath,
+                        "invalid_resources",
+                        "`limits` must be a mapping",
+                        "Supported keys are cpus and memory.",
+                    ));
+                    continue;
+                };
+                for (lk, lv) in lmap {
+                    let lpath = format!("{kpath}.{lk}");
+                    match lk.as_str() {
+                        "cpus" => {
+                            if let Some(s) = require_scalar_interp(
+                                lv,
+                                env,
+                                &lpath,
+                                "invalid_cpu",
+                                "`limits.cpus` must be a scalar CPU value",
+                                "Example: `cpus: \"2.0\"`.",
+                                budget,
+                                diags,
+                            )? {
+                                match parse_cpu_millicores(&s) {
+                                    Ok(m) => resources.cpu_limit_millicores = Some(m),
+                                    Err(msg) => diags.push(Diagnostic::error(
+                                        lpath,
+                                        "invalid_cpu",
+                                        msg,
+                                        "Example: `cpus: \"2.0\"`.",
+                                    )),
+                                }
+                            }
+                        }
+                        "memory" => {
+                            if let Some(s) = require_scalar_interp(
+                                lv,
+                                env,
+                                &lpath,
+                                "invalid_memory",
+                                "`limits.memory` must be a scalar memory size",
+                                "Example: `memory: 1G`.",
+                                budget,
+                                diags,
+                            )? {
+                                match parse_memory_mib(&s) {
+                                    Ok(m) => resources.memory_limit_mib = Some(m),
+                                    Err(msg) => diags.push(Diagnostic::error(
+                                        lpath,
+                                        "invalid_memory",
+                                        msg,
+                                        "Example: `memory: 1G`.",
+                                    )),
+                                }
+                            }
+                        }
+                        "pids" => {
+                            diags.push(Diagnostic::warning(
+                                lpath,
+                                "resource_limit_pids_ignored",
+                                "`limits.pids` is ignored; Kiri enforces default worker PID limits",
+                                None,
+                            ));
+                        }
+                        other => diags.push(Diagnostic::error(
+                            lpath,
+                            "unknown_limit_key",
+                            format!("unknown `limits` key {other:?}"),
+                            "Supported keys are cpus and memory.",
+                        )),
+                    }
+                }
             }
             other => diags.push(Diagnostic::error(
                 kpath,

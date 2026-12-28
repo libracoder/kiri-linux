@@ -351,6 +351,8 @@ fn run() -> Result<(), String> {
         startup.controller_url, startup.admin_token
     );
 
+    kiri_fleetd::stacks::spawn_stacks_tick_loop(Arc::clone(&startup.store));
+
     http::serve_tls_with_config(listener, startup.store, None, http_cfg);
     Ok(())
 }

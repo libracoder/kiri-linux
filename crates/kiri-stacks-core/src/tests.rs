@@ -37,6 +37,8 @@ fn api_service(image: &str, replicas: u32) -> ServiceSpec {
         expose: vec![8080],
         secrets: Vec::new(),
         volumes: Vec::new(),
+        tmpfs: Vec::new(),
+        extra_hosts: Vec::new(),
         labels: BTreeMap::new(),
         replicas,
         domains: vec![DomainSpec {
@@ -67,6 +69,8 @@ fn api_service(image: &str, replicas: u32) -> ServiceSpec {
         resources: ResourceSpec {
             cpu_millicores: Some(500),
             memory_mib: Some(512),
+            cpu_limit_millicores: None,
+            memory_limit_mib: None,
         },
         arch: Some("amd64".to_owned()),
     }
@@ -795,4 +799,120 @@ fn scheduled_cron_job_fires_once_per_minute_and_honors_concurrency() {
         !e4.iter()
             .any(|e| matches!(e, Effect::DispatchAssignment { .. }))
     );
+}
+
+#[test]
+fn delete_secret_blocks_while_in_use_and_succeeds_after_task_stops() {
+    let mut sm = InMemoryStateMachine::new(1);
+    sm.apply(1_000, Command::UpsertNode(worker("km-a", &[], Vec::new())))
+        .unwrap();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    sm.apply(
+        1_000,
+        Command::PutSecret {
+            name: "db_pass".to_owned(),
+            digest,
+        },
+    )
+    .unwrap();
+
+    let mut svc = api_service("ghcr.io/shop/api:1.0", 1);
+    svc.domains.clear();
+    svc.secrets = vec!["db_pass".to_owned()];
+    let mut spec = stack_with("shop", "api", svc);
+    spec.secrets.insert("db_pass".to_owned());
+
+    sm.apply(
+        1_100,
+        Command::DeployStack {
+            idempotency_key: "d1".to_owned(),
+            expected_revision: None,
+            spec,
+        },
+    )
+    .unwrap();
+
+    let err = sm
+        .apply(
+            1_200,
+            Command::DeleteSecret {
+                name: "db_pass".to_owned(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ApplyError::SecretInUse {
+            secret: "db_pass".to_owned(),
+            stack: "shop".to_owned(),
+        }
+    );
+
+    sm.apply(
+        1_300,
+        Command::RemoveStack {
+            idempotency_key: "rm1".to_owned(),
+            stack: "shop".to_owned(),
+        },
+    )
+    .unwrap();
+
+    // Active task still holds pinned secret until worker confirms Stopped.
+    let err2 = sm
+        .apply(
+            1_350,
+            Command::DeleteSecret {
+                name: "db_pass".to_owned(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err2, ApplyError::SecretInUse { .. }));
+
+    let t = sm.state().tasks.values().next().unwrap().clone();
+    sm.apply(
+        1_400,
+        Command::ReportObservation {
+            machine_id: "km-a".to_owned(),
+            observation: TaskObservation {
+                task_id: t.task_id,
+                attempt_id: t.attempt_id,
+                generation: t.generation,
+                container_id: Some("c1".to_owned()),
+                mesh_ip: None,
+                state: TaskState::Stopped,
+                health: HealthState::Unknown,
+                exit_code: Some(0),
+                oom_killed: false,
+                error: None,
+                last_logs: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+
+    sm.apply(
+        1_500,
+        Command::DeleteSecret {
+            name: "db_pass".to_owned(),
+        },
+    )
+    .unwrap();
+    assert!(!sm.state().secrets.contains_key("db_pass"));
+
+    let missing = sm
+        .apply(
+            1_600,
+            Command::DeleteSecret {
+                name: "db_pass".to_owned(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(missing, ApplyError::SecretNotFound("db_pass".to_owned()));
+
+    // Verify from_snapshot_same_epoch preserves epoch while try_from_snapshot increments it.
+    let snap = sm.snapshot();
+    let same = InMemoryStateMachine::from_snapshot_same_epoch(snap.clone()).unwrap();
+    assert_eq!(same.state().epoch, snap.epoch);
+    let bumped = InMemoryStateMachine::try_from_snapshot(snap.clone()).unwrap();
+    assert_eq!(bumped.state().epoch, snap.epoch + 1);
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kiri_stacks_proto::{StackSpec, ValidationError};
 use serde::{Deserialize, Serialize};
@@ -188,6 +188,9 @@ pub struct TranslateOptions {
     pub stack_name: Option<String>,
     /// Environment variables available for `${VAR}` interpolation (from `.env` or shell).
     pub env: BTreeMap<String, String>,
+    /// Active Docker Compose profiles (`--profile`). Services declaring `profiles:` are only
+    /// included when at least one of their profile names is present here.
+    pub profiles: BTreeSet<String>,
 }
 
 /// Successful result of translating a Compose file into a validated [`StackSpec`].

@@ -1,0 +1,1192 @@
+//! `kirictl stack ...`: declarative Compose-first Kiri Stacks CLI.
+//!
+//! - `migrate` runs offline via `kiri-stacks-compose` (no controller connection required).
+//! - `plan`, `deploy`, `ls`, `ps`, `scale`, `rollback`, `rm`, `nodes`, `cordon`, `uncordon`,
+//!   `fence`, `routes`, and `secret` talk to `kiri-fleetd` over CA-pinned TLS.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use kiri_stacks_compose::{
+    Diagnostic, DiagnosticSeverity, SecretCandidate, TranslateOptions, analyze_migration,
+    parse_dotenv, render_compose_yaml,
+};
+use serde_json::{Value, json};
+
+use crate::fleet_cli::{
+    FleetClient, apply_env, encode_segment, load_default_settings, render_table,
+};
+
+/// Maximum Compose file or `.env` file size accepted by the CLI (1 MiB, matching translator cap).
+const MAX_LOCAL_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum secret payload size read from file or stdin (64 KiB, matching server cap).
+const MAX_SECRET_BYTES: usize = 64 * 1024;
+
+fn print_usage() {
+    println!(
+        "Kiri Stacks commands (Compose-first declarative orchestration):
+  kirictl stack migrate -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--write <out.yml>] [--json]
+  kirictl stack plan    -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--json]
+  kirictl stack deploy  -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--expected-revision <r>] [--idempotency-key <k>] [--json]
+  kirictl stack ls [--json]
+  kirictl stack ps <stack> [--json]
+  kirictl stack scale <stack> <service>=<replicas> [--idempotency-key <k>] [--json]
+  kirictl stack rollback <stack> [--to <rev>] [--idempotency-key <k>] [--json]
+  kirictl stack rm <stack> [--idempotency-key <k>] [--json]
+  kirictl stack nodes [--json]
+  kirictl stack cordon <machine-id> [--json]
+  kirictl stack uncordon <machine-id> [--json]
+  kirictl stack fence <machine-id> [--json]
+  kirictl stack routes [--json]
+  kirictl stack secret ls [--json]
+  kirictl stack secret set <name> (--from-file <path> | --from-stdin) [--json]
+  kirictl stack secret rm <name> [--json]
+
+Fleet connection flags (override ~/.kiri/config.toml and KIRI_FLEET/KIRI_CA_FP/KIRI_ADMIN_TOKEN):
+  --fleet <https://host:8443> --ca-fp <sha256> --token <key>"
+    );
+}
+
+#[derive(Default)]
+struct ConnectionOverrides {
+    fleet_url: Option<String>,
+    ca_fp: Option<String>,
+    admin_token: Option<String>,
+}
+
+impl ConnectionOverrides {
+    fn build_client(&self) -> Result<FleetClient, String> {
+        let mut s = load_default_settings()?;
+        let env = |k: &str| std::env::var(k).ok();
+        apply_env(&mut s, &env);
+        if let Some(v) = &self.fleet_url {
+            s.fleet_url = Some(v.clone());
+        }
+        if let Some(v) = &self.ca_fp {
+            s.ca_fp = Some(v.clone());
+        }
+        if let Some(v) = &self.admin_token {
+            s.admin_token = Some(v.clone());
+        }
+        FleetClient::from_settings(&s)
+    }
+
+    fn try_consume(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
+        match args[*i].as_str() {
+            "--fleet" | "--url" => {
+                let v = args
+                    .get(*i + 1)
+                    .ok_or_else(|| format!("{} requires a value", args[*i]))?;
+                self.fleet_url = Some(v.clone());
+                *i += 2;
+                Ok(true)
+            }
+            "--ca-fp" => {
+                let v = args.get(*i + 1).ok_or("--ca-fp requires a value")?;
+                self.ca_fp = Some(v.clone());
+                *i += 2;
+                Ok(true)
+            }
+            "--token" | "--admin-token" => {
+                let v = args
+                    .get(*i + 1)
+                    .ok_or_else(|| format!("{} requires a value", args[*i]))?;
+                self.admin_token = Some(v.clone());
+                *i += 2;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+struct ComposeFileArgs {
+    file: PathBuf,
+    stack_name: Option<String>,
+    env_files: Vec<PathBuf>,
+    no_dotenv: bool,
+    profiles: BTreeSet<String>,
+    write_path: Option<PathBuf>,
+    expected_revision: Option<u64>,
+    idempotency_key: Option<String>,
+    json_out: bool,
+    conn: ConnectionOverrides,
+}
+
+fn parse_compose_args(
+    args: &[String],
+    allow_write: bool,
+    allow_deploy: bool,
+) -> Result<ComposeFileArgs, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut stack_name = None;
+    let mut env_files = Vec::new();
+    let mut no_dotenv = false;
+    let mut profiles = BTreeSet::new();
+    let mut write_path = None;
+    let mut expected_revision = None;
+    let mut idempotency_key = None;
+    let mut json_out = false;
+    let mut conn = ConnectionOverrides::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        if conn.try_consume(args, &mut i)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "-f" | "--file" => {
+                let v = args.get(i + 1).ok_or("-f/--file requires a path")?;
+                file = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--name" => {
+                let v = args.get(i + 1).ok_or("--name requires a value")?;
+                stack_name = Some(v.clone());
+                i += 2;
+            }
+            "--env-file" => {
+                let v = args.get(i + 1).ok_or("--env-file requires a path")?;
+                env_files.push(PathBuf::from(v));
+                i += 2;
+            }
+            "--no-dotenv" => {
+                no_dotenv = true;
+                i += 1;
+            }
+            "--profile" | "-p" => {
+                let v = args.get(i + 1).ok_or("--profile requires a profile name")?;
+                profiles.insert(v.clone());
+                i += 2;
+            }
+            "--write" if allow_write => {
+                let v = args.get(i + 1).ok_or("--write requires an output path")?;
+                write_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--expected-revision" if allow_deploy => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--expected-revision requires a revision number")?;
+                let rev = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --expected-revision '{v}': expected integer"))?;
+                expected_revision = Some(rev);
+                i += 2;
+            }
+            "--idempotency-key" if allow_deploy => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--idempotency-key requires a non-empty value")?;
+                idempotency_key = Some(v.clone());
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && file.is_none() => {
+                file = Some(PathBuf::from(other));
+                i += 1;
+            }
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+    }
+
+    let file = file.unwrap_or_else(|| PathBuf::from("compose.yml"));
+    Ok(ComposeFileArgs {
+        file,
+        stack_name,
+        env_files,
+        no_dotenv,
+        profiles,
+        write_path,
+        expected_revision,
+        idempotency_key,
+        json_out,
+        conn,
+    })
+}
+
+fn read_bounded_text(path: &Path) -> Result<String, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if meta.len() > MAX_LOCAL_FILE_BYTES {
+        return Err(format!(
+            "{} exceeds maximum allowed size of {} bytes",
+            path.display(),
+            MAX_LOCAL_FILE_BYTES
+        ));
+    }
+    fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))
+}
+
+fn load_compose_and_env(
+    cfg: &ComposeFileArgs,
+) -> Result<(String, BTreeMap<String, String>), String> {
+    let compose_yaml = read_bounded_text(&cfg.file)?;
+    let mut env = BTreeMap::new();
+
+    if !cfg.no_dotenv {
+        let dotenv_path = cfg
+            .file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from(".env"), |dir| dir.join(".env"));
+        if dotenv_path.is_file() {
+            let raw = read_bounded_text(&dotenv_path)?;
+            let parsed = parse_dotenv(&raw)
+                .map_err(|e| format!("failed to parse {}: {e}", dotenv_path.display()))?;
+            for (k, v) in parsed {
+                env.insert(k, v);
+            }
+        }
+    }
+
+    for env_path in &cfg.env_files {
+        let raw = read_bounded_text(env_path)?;
+        let parsed = parse_dotenv(&raw)
+            .map_err(|e| format!("failed to parse {}: {e}", env_path.display()))?;
+        for (k, v) in parsed {
+            env.insert(k, v);
+        }
+    }
+
+    Ok((compose_yaml, env))
+}
+
+fn print_diagnostics(diags: &[Diagnostic], secret_candidates: &[SecretCandidate]) {
+    for d in diags {
+        let tag = match d.severity {
+            DiagnosticSeverity::Error => "ERROR",
+            DiagnosticSeverity::Warning => "WARN ",
+            DiagnosticSeverity::Info => "INFO ",
+        };
+        println!("  [{tag}] {} ({}): {}", d.path, d.code, d.message);
+        if let Some(hint) = d.hint.as_deref().filter(|h| !h.is_empty()) {
+            println!("          hint: {hint}");
+        }
+    }
+    if !secret_candidates.is_empty() {
+        println!("\nSecret upload candidates:");
+        for sc in secret_candidates {
+            println!(
+                "  - {} ({}.environment.{})",
+                sc.suggested_secret, sc.service, sc.env_key
+            );
+            println!(
+                "    upload: kirictl stack secret set {} --from-stdin",
+                sc.suggested_secret
+            );
+        }
+    }
+}
+
+fn run_migrate(args: &[String]) -> Result<(), String> {
+    let cfg = parse_compose_args(args, true, false)?;
+    let (compose_yaml, env) = load_compose_and_env(&cfg)?;
+    let opts = TranslateOptions {
+        stack_name: cfg.stack_name.clone(),
+        env,
+        profiles: cfg.profiles.clone(),
+    };
+    let report = analyze_migration(&compose_yaml, &opts);
+    let deployable = report.is_deployable();
+    let rendered = report.spec.as_ref().map(render_compose_yaml);
+
+    if let Some(out_path) = &cfg.write_path {
+        let Some(yaml) = &rendered else {
+            return Err("cannot write migrated Compose file while blocking errors remain".into());
+        };
+        fs::write(out_path, yaml)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    }
+
+    if cfg.json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "deployable": deployable,
+                "spec": report.spec,
+                "diagnostics": report.diagnostics,
+                "secret_candidates": report.secret_candidates,
+                "written_to": cfg.write_path.as_ref().map(|p| p.display().to_string()),
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        if let Some(spec) = &report.spec {
+            println!(
+                "Stack '{}' is ready to deploy ({} service(s), {} secret(s)).",
+                spec.name,
+                spec.services.len(),
+                spec.secrets.len()
+            );
+            if let Some(out_path) = &cfg.write_path {
+                println!("Wrote normalized Compose file to {}.", out_path.display());
+            }
+        } else {
+            println!("Compose file is not yet deployable to Kiri Stacks:");
+        }
+        print_diagnostics(&report.diagnostics, &report.secret_candidates);
+    }
+
+    if !deployable {
+        let errs = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .count();
+        return Err(format!("migration found {errs} blocking error(s)"));
+    }
+    Ok(())
+}
+
+fn run_plan(args: &[String]) -> Result<(), String> {
+    let cfg = parse_compose_args(args, false, false)?;
+    let (compose_yaml, env) = load_compose_and_env(&cfg)?;
+    let client = cfg.conn.build_client()?;
+    let payload = serde_json::to_vec(&json!({
+        "compose_yaml": compose_yaml,
+        "stack_name": cfg.stack_name,
+        "env": env,
+        "profiles": cfg.profiles,
+    }))
+    .map_err(|e| e.to_string())?;
+    let reply = client.call("POST", "stacks/plan", Some(&payload))?;
+    if cfg.json_out {
+        println!("{}", reply.body_text());
+        let val: Value = reply.json()?;
+        if !val
+            .get("deployable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Err("stack plan reported blocking diagnostics".into());
+        }
+        return Ok(());
+    }
+    let val: Value = reply.json()?;
+    let deployable = val
+        .get("deployable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(plan) = val.get("plan").filter(|v| !v.is_null()) {
+        let stack = plan.get("stack").and_then(Value::as_str).unwrap_or("-");
+        let cur = plan
+            .get("current_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let next = plan
+            .get("next_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        println!("Plan for stack '{stack}': revision {cur} -> {next}");
+        if let Some(svcs) = plan.get("services").and_then(Value::as_object) {
+            let rows: Vec<Vec<String>> = svcs
+                .iter()
+                .map(|(k, v)| vec![k.clone(), v.as_str().unwrap_or("-").to_owned()])
+                .collect();
+            print!("{}", render_table(&["SERVICE", "ACTION"], &rows));
+        }
+    }
+    let diags: Vec<Diagnostic> = val
+        .get("diagnostics")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let secrets: Vec<SecretCandidate> = val
+        .get("secret_candidates")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    if !diags.is_empty() || !secrets.is_empty() {
+        print_diagnostics(&diags, &secrets);
+    }
+    if !deployable {
+        return Err("stack plan reported blocking diagnostics".into());
+    }
+    Ok(())
+}
+
+fn run_deploy(args: &[String]) -> Result<(), String> {
+    let cfg = parse_compose_args(args, false, true)?;
+    let (compose_yaml, env) = load_compose_and_env(&cfg)?;
+    let client = cfg.conn.build_client()?;
+    let payload = serde_json::to_vec(&json!({
+        "compose_yaml": compose_yaml,
+        "stack_name": cfg.stack_name,
+        "env": env,
+        "profiles": cfg.profiles,
+        "expected_revision": cfg.expected_revision,
+        "idempotency_key": cfg.idempotency_key,
+    }))
+    .map_err(|e| e.to_string())?;
+    let reply = client.call("POST", "stacks", Some(&payload))?;
+    if cfg.json_out {
+        println!("{}", reply.body_text());
+        return Ok(());
+    }
+    let val: Value = reply.json()?;
+    let stack = val.get("stack").unwrap_or(&Value::Null);
+    let name = stack.get("name").and_then(Value::as_str).unwrap_or("-");
+    let active = stack
+        .get("active_revision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let rolling = stack
+        .get("rolling_revision")
+        .and_then(Value::as_u64)
+        .map_or_else(|| "-".to_owned(), |r| r.to_string());
+    let status = stack.get("status").and_then(Value::as_str).unwrap_or("-");
+    let tasks = val
+        .get("tasks")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    println!(
+        "Deployed stack '{name}' (status={status}, active_rev={active}, rolling_rev={rolling}, tasks={tasks})."
+    );
+    let diags: Vec<Diagnostic> = val
+        .get("diagnostics")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let secrets: Vec<SecretCandidate> = val
+        .get("secret_candidates")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    if !diags.is_empty() || !secrets.is_empty() {
+        print_diagnostics(&diags, &secrets);
+    }
+    Ok(())
+}
+
+struct SimpleArgs {
+    pos: Vec<String>,
+    json_out: bool,
+    idempotency_key: Option<String>,
+    target_revision: Option<u64>,
+    conn: ConnectionOverrides,
+}
+
+fn parse_simple_args(args: &[String]) -> Result<SimpleArgs, String> {
+    let mut pos = Vec::new();
+    let mut json_out = false;
+    let mut idempotency_key = None;
+    let mut target_revision = None;
+    let mut conn = ConnectionOverrides::default();
+    let mut i = 0;
+    while i < args.len() {
+        if conn.try_consume(args, &mut i)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--idempotency-key" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--idempotency-key requires a value")?;
+                idempotency_key = Some(v.clone());
+                i += 2;
+            }
+            "--to" | "--target-revision" => {
+                let v = args.get(i + 1).ok_or("--to requires a revision number")?;
+                let r = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid revision '{v}': expected integer"))?;
+                target_revision = Some(r);
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                pos.push(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+    }
+    Ok(SimpleArgs {
+        pos,
+        json_out,
+        idempotency_key,
+        target_revision,
+        conn,
+    })
+}
+
+fn run_ls(args: &[String]) -> Result<(), String> {
+    let parsed = parse_simple_args(args)?;
+    let client = parsed.conn.build_client()?;
+    let reply = client.call("GET", "stacks", None)?;
+    if parsed.json_out {
+        println!("{}", reply.body_text());
+        return Ok(());
+    }
+    let val: Value = reply.json()?;
+    let stacks = val
+        .get("stacks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if stacks.is_empty() {
+        println!("No stacks deployed.");
+        return Ok(());
+    }
+    let rows: Vec<Vec<String>> = stacks
+        .iter()
+        .map(|s| {
+            let domains = s
+                .get("domains")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| "-".to_owned());
+            vec![
+                s.get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+                    .to_owned(),
+                s.get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+                    .to_owned(),
+                s.get("active_revision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .to_string(),
+                format!(
+                    "{}/{}",
+                    s.get("running_tasks").and_then(Value::as_u64).unwrap_or(0),
+                    s.get("desired_replicas")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                ),
+                domains,
+            ]
+        })
+        .collect();
+    print!(
+        "{}",
+        render_table(&["NAME", "STATUS", "REV", "TASKS", "DOMAINS"], &rows)
+    );
+    Ok(())
+}
+
+fn run_ps(args: &[String]) -> Result<(), String> {
+    let parsed = parse_simple_args(args)?;
+    let name = parsed
+        .pos
+        .first()
+        .ok_or("usage: kirictl stack ps <stack> [--json]")?;
+    let client = parsed.conn.build_client()?;
+    let reply = client.call("GET", &format!("stacks/{}", encode_segment(name)), None)?;
+    if parsed.json_out {
+        println!("{}", reply.body_text());
+        return Ok(());
+    }
+    let val: Value = reply.json()?;
+    let stack = val.get("stack").unwrap_or(&Value::Null);
+    println!(
+        "Stack: {}  Status: {}  Active rev: {}",
+        stack.get("name").and_then(Value::as_str).unwrap_or(name),
+        stack.get("status").and_then(Value::as_str).unwrap_or("-"),
+        stack
+            .get("active_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    );
+    let tasks = val
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let rows: Vec<Vec<String>> = tasks
+        .iter()
+        .map(|t| {
+            vec![
+                t.get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+                    .to_owned(),
+                t.get("service")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+                    .to_owned(),
+                t.get("revision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .to_string(),
+                t.get("machine_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+                    .to_owned(),
+                t.get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+                    .to_owned(),
+                t.get("health")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+                    .to_owned(),
+                t.get("mesh_ip")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+                    .to_owned(),
+            ]
+        })
+        .collect();
+    print!(
+        "{}",
+        render_table(
+            &[
+                "TASK", "SERVICE", "REV", "NODE", "STATE", "HEALTH", "MESH IP"
+            ],
+            &rows
+        )
+    );
+    Ok(())
+}
+
+fn run_scale(args: &[String]) -> Result<(), String> {
+    let parsed = parse_simple_args(args)?;
+    if parsed.pos.len() < 2 {
+        return Err("usage: kirictl stack scale <stack> <service>=<replicas> [--json]".into());
+    }
+    let stack = &parsed.pos[0];
+    let (service, replicas_raw) = parsed.pos[1]
+        .split_once('=')
+        .ok_or("expected <service>=<replicas>, for example api=3")?;
+    let replicas = replicas_raw.parse::<u32>().map_err(|_| {
+        format!("invalid replica count '{replicas_raw}': expected non-negative integer")
+    })?;
+    let client = parsed.conn.build_client()?;
+    let payload = serde_json::to_vec(&json!({
+        "service": service,
+        "replicas": replicas,
+        "idempotency_key": parsed.idempotency_key,
+    }))
+    .map_err(|e| e.to_string())?;
+    let reply = client.call(
+        "POST",
+        &format!("stacks/{}/scale", encode_segment(stack)),
+        Some(&payload),
+    )?;
+    if parsed.json_out {
+        println!("{}", reply.body_text());
+    } else {
+        println!("Scaled {stack}/{service} to {replicas} replica(s).");
+    }
+    Ok(())
+}
+
+fn run_rollback(args: &[String]) -> Result<(), String> {
+    let parsed = parse_simple_args(args)?;
+    let stack = parsed
+        .pos
+        .first()
+        .ok_or("usage: kirictl stack rollback <stack> [--to <rev>] [--json]")?;
+    let client = parsed.conn.build_client()?;
+    let payload = serde_json::to_vec(&json!({
+        "target_revision": parsed.target_revision,
+        "idempotency_key": parsed.idempotency_key,
+    }))
+    .map_err(|e| e.to_string())?;
+    let reply = client.call(
+        "POST",
+        &format!("stacks/{}/rollback", encode_segment(stack)),
+        Some(&payload),
+    )?;
+    if parsed.json_out {
+        println!("{}", reply.body_text());
+    } else {
+        println!("Rollback initiated for stack '{stack}'.");
+    }
+    Ok(())
+}
+
+fn run_rm(args: &[String]) -> Result<(), String> {
+    let parsed = parse_simple_args(args)?;
+    let stack = parsed
+        .pos
+        .first()
+        .ok_or("usage: kirictl stack rm <stack> [--json]")?;
+    let client = parsed.conn.build_client()?;
+    let path = match parsed.idempotency_key {
+        Some(k) if !k.trim().is_empty() => format!(
+            "stacks/{}?idempotency_key={}",
+            encode_segment(stack),
+            encode_segment(k.trim())
+        ),
+        _ => format!("stacks/{}", encode_segment(stack)),
+    };
+    let reply = client.call("DELETE", &path, None)?;
+    if parsed.json_out {
+        println!("{}", reply.body_text());
+    } else {
+        println!("Removed stack '{stack}'.");
+    }
+    Ok(())
+}
+
+fn run_nodes(args: &[String]) -> Result<(), String> {
+    let parsed = parse_simple_args(args)?;
+    let client = parsed.conn.build_client()?;
+    let reply = client.call("GET", "stack-nodes", None)?;
+    if parsed.json_out {
+        println!("{}", reply.body_text());
+        return Ok(());
+    }
+    let nodes: Vec<Value> = reply.json()?;
+    if nodes.is_empty() {
+        println!("No stack worker nodes registered.");
+        return Ok(());
+    }
+    let rows: Vec<Vec<String>> = nodes
+        .iter()
+        .map(|n| {
+            let gpus = n.get("gpus").and_then(Value::as_array).map_or(0, Vec::len);
+            vec![
+                n.get("machine_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+                    .to_owned(),
+                n.get("arch")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+                    .to_owned(),
+                if n.get("healthy").and_then(Value::as_bool).unwrap_or(false) {
+                    "healthy".to_owned()
+                } else {
+                    "unhealthy".to_owned()
+                },
+                if n.get("cordoned").and_then(Value::as_bool).unwrap_or(false) {
+                    "yes".to_owned()
+                } else {
+                    "no".to_owned()
+                },
+                format!(
+                    "{}m",
+                    n.get("cpu_millicores_total")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                ),
+                format!(
+                    "{}MiB",
+                    n.get("memory_mib_total")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                ),
+                gpus.to_string(),
+            ]
+        })
+        .collect();
+    print!(
+        "{}",
+        render_table(
+            &[
+                "NODE", "ARCH", "HEALTH", "CORDONED", "CPU", "MEMORY", "GPUS"
+            ],
+            &rows
+        )
+    );
+    Ok(())
+}
+
+fn run_node_action(action: &str, args: &[String]) -> Result<(), String> {
+    let parsed = parse_simple_args(args)?;
+    let machine_id = parsed
+        .pos
+        .first()
+        .ok_or_else(|| format!("usage: kirictl stack {action} <machine-id> [--json]"))?;
+    let client = parsed.conn.build_client()?;
+    let reply = client.call(
+        "POST",
+        &format!("stack-nodes/{}/{action}", encode_segment(machine_id)),
+        None,
+    )?;
+    if parsed.json_out {
+        println!("{}", reply.body_text());
+    } else {
+        println!("Node '{machine_id}': {action} applied.");
+    }
+    Ok(())
+}
+
+fn run_routes(args: &[String]) -> Result<(), String> {
+    let parsed = parse_simple_args(args)?;
+    let client = parsed.conn.build_client()?;
+    let reply = client.call("GET", "stack-routes", None)?;
+    if parsed.json_out {
+        println!("{}", reply.body_text());
+        return Ok(());
+    }
+    let val: Value = reply.json()?;
+    let gen_num = val.get("generation").and_then(Value::as_u64).unwrap_or(0);
+    let acked = val
+        .get("acked_generation")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    println!("Route generation: {gen_num} (acked: {acked})");
+    let routes = val
+        .get("routes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if routes.is_empty() {
+        println!("No public routes published.");
+        return Ok(());
+    }
+    let rows: Vec<Vec<String>> = routes
+        .iter()
+        .map(|r| {
+            let host = r
+                .pointer("/domain/host")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let backends = r
+                .get("backends")
+                .and_then(Value::as_array)
+                .map(|b| {
+                    b.iter()
+                        .filter_map(|x| {
+                            let addr = x.get("address")?.as_str()?;
+                            let port = x.get("port")?.as_u64()?;
+                            Some(format!("{addr}:{port}"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "(none)".to_owned());
+            vec![
+                host.to_owned(),
+                format!(
+                    "{}/{}",
+                    r.get("stack").and_then(Value::as_str).unwrap_or("-"),
+                    r.get("service").and_then(Value::as_str).unwrap_or("-")
+                ),
+                backends,
+            ]
+        })
+        .collect();
+    print!("{}", render_table(&["HOST", "TARGET", "BACKENDS"], &rows));
+    Ok(())
+}
+
+fn run_secret(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        println!(
+            "Secret commands (encrypted AES-256-GCM at rest on kiri-fleetd):\n  \
+             kirictl stack secret ls [--json]\n  \
+             kirictl stack secret set <name> (--from-file <path> | --from-stdin) [--json]\n  \
+             kirictl stack secret rm <name> [--json]"
+        );
+        return Ok(());
+    }
+    match args[0].as_str() {
+        "ls" | "list" => {
+            let parsed = parse_simple_args(&args[1..])?;
+            let client = parsed.conn.build_client()?;
+            let reply = client.call("GET", "secrets", None)?;
+            if parsed.json_out {
+                println!("{}", reply.body_text());
+                return Ok(());
+            }
+            let secrets: Vec<Value> = reply.json()?;
+            if secrets.is_empty() {
+                println!("No secrets defined.");
+                return Ok(());
+            }
+            let rows: Vec<Vec<String>> = secrets
+                .iter()
+                .map(|s| {
+                    vec![
+                        s.get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-")
+                            .to_owned(),
+                        format!("v{}", s.get("version").and_then(Value::as_u64).unwrap_or(0)),
+                        format!(
+                            "{}B",
+                            s.get("byte_len").and_then(Value::as_u64).unwrap_or(0)
+                        ),
+                        s.get("digest")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-")
+                            .chars()
+                            .take(23)
+                            .collect(),
+                    ]
+                })
+                .collect();
+            print!(
+                "{}",
+                render_table(&["NAME", "VERSION", "SIZE", "DIGEST"], &rows)
+            );
+            Ok(())
+        }
+        "set" | "put" => {
+            let rest = &args[1..];
+            let mut name: Option<String> = None;
+            let mut from_file: Option<PathBuf> = None;
+            let mut from_stdin = false;
+            let mut json_out = false;
+            let mut conn = ConnectionOverrides::default();
+            let mut i = 0;
+            while i < rest.len() {
+                if conn.try_consume(rest, &mut i)? {
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--from-file" => {
+                        let v = rest.get(i + 1).ok_or("--from-file requires a path")?;
+                        from_file = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--from-stdin" => {
+                        from_stdin = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    other if !other.starts_with('-') && name.is_none() => {
+                        name = Some(other.to_owned());
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown argument '{other}'")),
+                }
+            }
+            let name = name.ok_or(
+                "usage: kirictl stack secret set <name> (--from-file <path> | --from-stdin)",
+            )?;
+            let bytes = match (from_file, from_stdin) {
+                (Some(_), true) => {
+                    return Err("pass either --from-file or --from-stdin, not both".into());
+                }
+                (Some(path), false) => {
+                    let meta = fs::metadata(&path)
+                        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                    if meta.len() > MAX_SECRET_BYTES as u64 {
+                        return Err(format!(
+                            "secret file exceeds maximum size of {MAX_SECRET_BYTES} bytes"
+                        ));
+                    }
+                    fs::read(&path)
+                        .map_err(|e| format!("failed to read {}: {e}", path.display()))?
+                }
+                (None, true) => {
+                    let mut buf = Vec::new();
+                    let mut limited = io::stdin().take((MAX_SECRET_BYTES + 1) as u64);
+                    limited
+                        .read_to_end(&mut buf)
+                        .map_err(|e| format!("failed to read secret from stdin: {e}"))?;
+                    if buf.len() > MAX_SECRET_BYTES {
+                        return Err(format!(
+                            "secret input exceeds maximum size of {MAX_SECRET_BYTES} bytes"
+                        ));
+                    }
+                    buf
+                }
+                (None, false) => {
+                    return Err(
+                        "secret value must come from --from-file <path> or --from-stdin (never passed in argv)"
+                            .into(),
+                    );
+                }
+            };
+            if bytes.is_empty() {
+                return Err("secret value must not be empty".into());
+            }
+            let client = conn.build_client()?;
+            let payload = serde_json::to_vec(&json!({
+                "value_b64": B64.encode(&bytes),
+            }))
+            .map_err(|e| e.to_string())?;
+            let reply = client.call(
+                "PUT",
+                &format!("secrets/{}", encode_segment(&name)),
+                Some(&payload),
+            )?;
+            if json_out {
+                println!("{}", reply.body_text());
+            } else {
+                let meta: Value = reply.json()?;
+                let ver = meta.get("version").and_then(Value::as_u64).unwrap_or(1);
+                println!("Set secret '{name}' (v{ver}, {} bytes).", bytes.len());
+            }
+            Ok(())
+        }
+        "rm" | "delete" => {
+            let parsed = parse_simple_args(&args[1..])?;
+            let name = parsed
+                .pos
+                .first()
+                .ok_or("usage: kirictl stack secret rm <name> [--json]")?;
+            let client = parsed.conn.build_client()?;
+            let reply =
+                client.call("DELETE", &format!("secrets/{}", encode_segment(name)), None)?;
+            if parsed.json_out {
+                println!("{}", reply.body_text());
+            } else {
+                println!("Deleted secret '{name}'.");
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `kirictl stack secret` subcommand '{other}' (expected ls|set|rm)"
+        )),
+    }
+}
+
+/// Dispatches `kirictl stack <subcommand> ...`.
+pub(crate) fn run(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return Ok(());
+    }
+    match args[0].as_str() {
+        "migrate" => run_migrate(&args[1..]),
+        "plan" => run_plan(&args[1..]),
+        "deploy" => run_deploy(&args[1..]),
+        "ls" | "list" => run_ls(&args[1..]),
+        "ps" | "inspect" | "status" => run_ps(&args[1..]),
+        "scale" => run_scale(&args[1..]),
+        "rollback" => run_rollback(&args[1..]),
+        "rm" | "remove" | "delete" => run_rm(&args[1..]),
+        "nodes" => run_nodes(&args[1..]),
+        "cordon" => run_node_action("cordon", &args[1..]),
+        "uncordon" => run_node_action("uncordon", &args[1..]),
+        "fence" => run_node_action("fence", &args[1..]),
+        "routes" => run_routes(&args[1..]),
+        "secret" | "secrets" => run_secret(&args[1..]),
+        other => Err(format!(
+            "unknown `kirictl stack` subcommand '{other}' (run `kirictl stack --help`)"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_migrate_loads_dotenv_filters_profiles_and_writes_normalized_yaml() {
+        let dir =
+            std::env::temp_dir().join(format!("kiri-stack-cli-migrate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join(".env"), "TAG=2.4.0\nAPP_HOST=shop.example.com\n").unwrap();
+        let compose_path = dir.join("compose.yml");
+        fs::write(
+            &compose_path,
+            r#"
+name: shop
+services:
+  api:
+    image: ghcr.io/acme/api:${TAG}
+    tmpfs:
+      - /tmp
+    extra_hosts:
+      - "legacy.internal:10.0.0.5"
+    deploy:
+      replicas: 2
+      resources:
+        reservations:
+          cpus: "0.5"
+          memory: 256M
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    x-kiri:
+      domains:
+        - host: ${APP_HOST}
+          port: 8080
+  debug-tools:
+    image: alpine:3.20
+    profiles:
+      - debug
+"#,
+        )
+        .unwrap();
+
+        let out_path = dir.join("normalized.yml");
+        run(&[
+            "migrate".into(),
+            "-f".into(),
+            compose_path.display().to_string(),
+            "--write".into(),
+            out_path.display().to_string(),
+            "--json".into(),
+        ])
+        .expect("migrate succeeds without debug profile");
+
+        let rendered = fs::read_to_string(&out_path).unwrap();
+        assert!(rendered.contains("ghcr.io/acme/api:2.4.0"));
+        assert!(rendered.contains("shop.example.com"));
+        assert!(rendered.contains("/tmp"));
+        assert!(rendered.contains("legacy.internal:10.0.0.5"));
+        assert!(!rendered.contains("debug-tools"));
+
+        // Passing --profile debug includes debug-tools too.
+        let out_debug = dir.join("normalized-debug.yml");
+        run(&[
+            "migrate".into(),
+            "-f".into(),
+            compose_path.display().to_string(),
+            "--profile".into(),
+            "debug".into(),
+            "--write".into(),
+            out_debug.display().to_string(),
+        ])
+        .expect("migrate succeeds with debug profile");
+        let rendered_debug = fs::read_to_string(&out_debug).unwrap();
+        assert!(rendered_debug.contains("debug-tools"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_migrate_fails_on_blocking_error_without_writing_output() {
+        let dir =
+            std::env::temp_dir().join(format!("kiri-stack-cli-migrate-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let compose_path = dir.join("compose.yml");
+        fs::write(
+            &compose_path,
+            r#"
+name: bad
+services:
+  app:
+    image: nginx:1.27
+    privileged: true
+"#,
+        )
+        .unwrap();
+        let out_path = dir.join("should-not-exist.yml");
+        let err = run(&[
+            "migrate".into(),
+            "-f".into(),
+            compose_path.display().to_string(),
+            "--write".into(),
+            out_path.display().to_string(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("blocking error"));
+        assert!(!out_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
