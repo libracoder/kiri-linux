@@ -8,11 +8,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kiri_stacks_proto::{
-    Assignment, ConcurrencyPolicy, DeploymentEvent, EventKind, FailureAction, GpuRequirement,
-    HealthState, MAX_REPLICAS, NodeInfo, PROTOCOL_VERSION, PublishedRoute, RouteBackend, SecretRef,
-    ServiceSpec, SpreadStrategy, StackSpec, TaskObservation, TaskState, UpdateOrder,
-    ValidationError, check_protocol_version, cron_matches_utc_minute, default_protocol_version,
-    is_specific_gpu_cdi_id, validate_secret_digest, validate_secret_name,
+    Assignment, ConcurrencyPolicy, DeploymentEvent, DomainSpec, EventKind, FailureAction,
+    GpuRequirement, HealthState, MAX_REPLICAS, NodeInfo, PROTOCOL_VERSION, PublishedRoute,
+    RouteBackend, SecretRef, ServiceSpec, SpreadStrategy, StackSpec, TaskObservation, TaskState,
+    UpdateOrder, ValidationError, check_protocol_version, cron_matches_utc_minute,
+    default_protocol_version, is_specific_gpu_cdi_id, validate_secret_digest, validate_secret_name,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -52,6 +52,9 @@ pub struct CrashBackoffState {
     pub next_allowed_spawn_ms: u64,
     /// Timestamp (epoch ms) of the most recent steady-state failure.
     pub last_failure_at_ms: u64,
+    /// Timestamp (epoch ms) when the service continuously reached full desired ready capacity.
+    #[serde(default)]
+    pub stable_since_ms: Option<u64>,
 }
 
 /// Error returned when a command cannot be applied to the state machine.
@@ -388,6 +391,9 @@ pub struct TaskRecord {
     pub mesh_ip: Option<String>,
     /// True once a stop command has been emitted for this task.
     pub stop_requested: bool,
+    /// True when this task must be stopped as soon as edge routes drain (persists across heartbeats).
+    #[serde(default)]
+    pub stop_pending_drain: bool,
     /// True once a `Lost` task's termination or node fencing has been confirmed.
     #[serde(default)]
     pub fenced: bool,
@@ -416,9 +422,9 @@ impl TaskRecord {
         self.is_active() || (matches!(self.state, TaskState::Lost) && !self.fenced)
     }
 
-    /// True if this task is running, not draining, and passing its readiness probe.
+    /// True if this task is running, not draining/pending-drain, and passing its readiness probe.
     pub fn is_ready(&self, has_healthcheck: bool) -> bool {
-        if self.state != TaskState::Running || self.stop_requested {
+        if self.state != TaskState::Running || self.stop_requested || self.stop_pending_drain {
             return false;
         }
         if has_healthcheck {
@@ -1151,6 +1157,7 @@ impl InMemoryStateMachine {
             health: HealthState::Unknown,
             mesh_ip: None,
             stop_requested: false,
+            stop_pending_drain: false,
             fenced: false,
         };
 
@@ -1340,16 +1347,25 @@ impl InMemoryStateMachine {
             .flat_map(ServiceSpec::writable_volume_names)
             .collect();
 
-        // Any active obsolete task holding a writable volume needed by a service in target_spec.
+        let has_stop_first_service = target_spec
+            .services
+            .values()
+            .any(|s| s.schedule.is_none() && s.update.order == UpdateOrder::StopFirst);
+
+        // Any active obsolete task holding a writable volume needed by a service in target_spec,
+        // or belonging to a removed/renamed service while target_spec has a StopFirst service
+        // that may depend on its freed GPU/node capacity.
         for t in self.state.tasks.values() {
             if t.stack == stack.name
                 && t.is_active()
                 && !t.stop_requested
                 && !t.scheduled_run
                 && !self.task_matches_service_revision(&stack.name, &t.service, target_rev, t)
-                && t.writable_volumes
+                && (t
+                    .writable_volumes
                     .iter()
                     .any(|v| target_writable_vols.contains(v))
+                    || (has_stop_first_service && !target_spec.services.contains_key(&t.service)))
             {
                 to_drain.insert(t.task_id.clone());
             }
@@ -1476,6 +1492,12 @@ impl InMemoryStateMachine {
                         continue;
                     }
 
+                    let domain_host_compatible = |candidate: &DomainSpec| {
+                        candidate.host == domain.host
+                            && candidate.tls == domain.tls
+                            && candidate.proxy_protocol == domain.proxy_protocol
+                    };
+
                     let mut chosen: Vec<&TaskRecord> = if desired == 0 {
                         Vec::new()
                     } else {
@@ -1509,7 +1531,7 @@ impl InMemoryStateMachine {
                                 .revisions
                                 .get(&rolling_rev)
                                 .and_then(|s| s.services.get(svc_name))
-                                .filter(|rs| rs.domains.contains(domain));
+                                .filter(|rs| rs.domains.iter().any(&domain_host_compatible));
 
                             let mut old_only: Vec<&TaskRecord> = self
                                 .state
@@ -1530,7 +1552,7 @@ impl InMemoryStateMachine {
                                             .get(&t.revision)
                                             .and_then(|s| s.services.get(svc_name))
                                             .is_some_and(|task_svc| {
-                                                task_svc.domains.contains(domain)
+                                                task_svc.domains.iter().any(&domain_host_compatible)
                                                     && t.is_routable(task_svc.healthcheck.is_some())
                                             })
                                 })
@@ -1576,17 +1598,17 @@ impl InMemoryStateMachine {
                                 blended.extend(new_ready.into_iter().take(blend_cap));
                                 blended
                             } else {
-                                // Rolling revision changed or removed this domain; keep healthy
-                                // tasks from active and superseded revisions serving this exact
-                                // domain until full cutover.
+                                // Rolling revision changed TLS/proxy-protocol or removed this host;
+                                // keep healthy tasks from active and superseded revisions serving
+                                // until full cutover.
                                 old_only.into_iter().rev().take(desired).collect()
                             }
                         } else if stack.status == RolloutStatus::RolledBack
                             && target_ready.len() < desired
                         {
                             // During rollback recovery, keep healthy non-draining tasks from other
-                            // revisions serving ONLY if their own revision declared this exact
-                            // domain (matching host/port/tls) and passes their own healthcheck.
+                            // revisions serving when their own revision declared a compatible host
+                            // (each backend uses its own revision's port) and passes its own probe.
                             let mut fallback_healthy: Vec<&TaskRecord> = self
                                 .state
                                 .tasks
@@ -1606,7 +1628,7 @@ impl InMemoryStateMachine {
                                             .get(&t.revision)
                                             .and_then(|s| s.services.get(svc_name))
                                             .is_some_and(|task_svc| {
-                                                task_svc.domains.contains(domain)
+                                                task_svc.domains.iter().any(&domain_host_compatible)
                                                     && t.is_routable(task_svc.healthcheck.is_some())
                                             })
                                 })
@@ -1642,11 +1664,19 @@ impl InMemoryStateMachine {
                     let backends = chosen
                         .iter()
                         .filter_map(|t| {
+                            let backend_port = stack
+                                .revisions
+                                .get(&t.revision)
+                                .and_then(|s| s.services.get(svc_name))
+                                .and_then(|ts| {
+                                    ts.domains.iter().find(|d| domain_host_compatible(d))
+                                })
+                                .map_or(domain.port, |d| d.port);
                             t.mesh_ip.as_ref().map(|ip| RouteBackend {
                                 task_id: t.task_id.clone(),
                                 machine_id: t.machine_id.clone(),
                                 address: ip.clone(),
-                                port: domain.port,
+                                port: backend_port,
                             })
                         })
                         .collect();
@@ -1790,8 +1820,9 @@ impl InMemoryStateMachine {
                         t.stack == stack_name
                             && t.is_active()
                             && !t.stop_requested
-                            && t.state == TaskState::Running
-                            && t.health == HealthState::Unhealthy
+                            && (t.stop_pending_drain
+                                || (t.state == TaskState::Running
+                                    && t.health == HealthState::Unhealthy))
                             && !self.task_still_routed_by_edge(&t.task_id)
                     })
                     .map(|t| {
@@ -1812,16 +1843,9 @@ impl InMemoryStateMachine {
                     }
                     let desired =
                         stack.effective_replicas(stack.active_revision, svc_name) as usize;
-                    let backoff_key = format!("{stack_name}/{svc_name}");
-                    let in_crash_backoff = self
-                        .state
-                        .service_crash_backoff
-                        .get(&backoff_key)
-                        .is_some_and(|b| now_ms < b.next_allowed_spawn_ms);
-                    if in_crash_backoff {
-                        continue;
-                    }
-                    let active_live = self
+                    let has_hc = svc_spec.healthcheck.is_some();
+                    let requires_mesh = !svc_spec.domains.is_empty();
+                    let active_live_ids: Vec<String> = self
                         .state
                         .tasks
                         .values()
@@ -1833,15 +1857,89 @@ impl InMemoryStateMachine {
                                 t,
                             ) && t.is_active()
                                 && !t.stop_requested
+                                && !t.stop_pending_drain
                                 && t.health != HealthState::Unhealthy
                         })
-                        .count();
+                        .map(|t| t.task_id.clone())
+                        .collect();
+
+                    // Honor manual scale-down while Paused (including scale-to-0).
+                    if desired == 0 {
+                        let all_service_active: Vec<String> = self
+                            .state
+                            .tasks
+                            .values()
+                            .filter(|t| {
+                                t.stack == stack_name
+                                    && t.service == *svc_name
+                                    && t.is_active()
+                                    && !t.stop_requested
+                                    && !t.scheduled_run
+                                    && !self.task_still_routed_by_edge(&t.task_id)
+                            })
+                            .map(|t| t.task_id.clone())
+                            .collect();
+                        for id in all_service_active {
+                            self.emit_stop_for_task(
+                                &id,
+                                svc_spec.update.drain_timeout_secs,
+                                effects,
+                            );
+                        }
+                        continue;
+                    }
+                    if active_live_ids.len() > desired {
+                        let excess = active_live_ids.len() - desired;
+                        let to_stop = self.pick_tasks_to_stop(
+                            stack_name,
+                            svc_name,
+                            stack.active_revision,
+                            has_hc,
+                            excess,
+                        );
+                        for id in to_stop {
+                            if !requires_mesh || !self.task_still_routed_by_edge(&id) {
+                                self.emit_stop_for_task(
+                                    &id,
+                                    svc_spec.update.drain_timeout_secs,
+                                    effects,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
+                    let backoff_key = format!("{stack_name}/{svc_name}");
+                    let in_crash_backoff = self
+                        .state
+                        .service_crash_backoff
+                        .get(&backoff_key)
+                        .is_some_and(|b| now_ms < b.next_allowed_spawn_ms);
+                    if in_crash_backoff {
+                        continue;
+                    }
+                    let active_live = active_live_ids.len();
                     let rolling_healthy = stack.rolling_revision.map_or(0, |r| {
-                        let rolling_hc = stack
+                        let Some(rolling_svc) = stack
                             .revisions
                             .get(&r)
                             .and_then(|s| s.services.get(svc_name))
-                            .is_some_and(|s| s.healthcheck.is_some());
+                        else {
+                            return 0;
+                        };
+                        // Only count rolling tasks as serving capacity if they can serve all
+                        // active_revision domains (matching host, TLS, and proxy protocol).
+                        let domains_compatible = svc_spec.domains.iter().all(|ad| {
+                            rolling_svc.domains.iter().any(|rd| {
+                                rd.host == ad.host
+                                    && rd.tls == ad.tls
+                                    && rd.proxy_protocol == ad.proxy_protocol
+                            })
+                        });
+                        if !domains_compatible {
+                            return 0;
+                        }
+                        let rolling_hc = rolling_svc.healthcheck.is_some();
                         self.state
                             .tasks
                             .values()
@@ -2025,30 +2123,31 @@ impl InMemoryStateMachine {
                     self.task_matches_service_revision(stack_name, svc_name, target_rev, t)
                         && t.is_active()
                         && !t.stop_requested
+                        && !t.stop_pending_drain
                         && t.health != HealthState::Unhealthy
                 })
                 .map(|t| t.task_id.clone())
                 .collect();
 
-            // Stop any steady-state unhealthy running tasks once edge routes have drained.
-            if !is_rolling {
-                let unhealthy_running: Vec<String> = self
-                    .state
-                    .tasks
-                    .values()
-                    .filter(|t| {
-                        self.task_matches_service_revision(stack_name, svc_name, target_rev, t)
-                            && t.is_active()
-                            && !t.stop_requested
-                            && t.state == TaskState::Running
-                            && t.health == HealthState::Unhealthy
-                            && !self.task_still_routed_by_edge(&t.task_id)
-                    })
-                    .map(|t| t.task_id.clone())
-                    .collect();
-                for id in unhealthy_running {
-                    self.emit_stop_for_task(&id, svc_spec.update.drain_timeout_secs, effects);
-                }
+            // Stop any unhealthy or pending-drain tasks (including carry-over tasks during a
+            // sibling service rollout) as soon as edge routes no longer reference them.
+            let pending_or_unhealthy: Vec<String> = self
+                .state
+                .tasks
+                .values()
+                .filter(|t| {
+                    self.task_matches_service_revision(stack_name, svc_name, target_rev, t)
+                        && t.is_active()
+                        && !t.stop_requested
+                        && (t.stop_pending_drain
+                            || (t.state == TaskState::Running
+                                && t.health == HealthState::Unhealthy))
+                        && !self.task_still_routed_by_edge(&t.task_id)
+                })
+                .map(|t| t.task_id.clone())
+                .collect();
+            for id in pending_or_unhealthy {
+                self.emit_stop_for_task(&id, svc_spec.update.drain_timeout_secs, effects);
             }
 
             let old_active_same_svc: Vec<String> = self
@@ -3127,7 +3226,11 @@ impl InMemoryStateMachine {
                     .tasks
                     .values()
                     .filter_map(|t| {
-                        if !t.is_active() || t.stop_requested || t.scheduled_run {
+                        if !t.is_active()
+                            || t.stop_requested
+                            || t.stop_pending_drain
+                            || t.scheduled_run
+                        {
                             return None;
                         }
                         let stack = self.state.stacks.get(&t.stack)?;
@@ -3178,21 +3281,28 @@ impl InMemoryStateMachine {
                     })
                     .collect();
 
+                // Mark EVERY timed-out task `stop_pending_drain = true` first so later Unknown
+                // heartbeats cannot revive it and simultaneous timeouts all drain cleanly once
+                // unrouted (never emitting StopTask while kiri-edge still references the task).
+                for (task_id, _, _, _) in &timed_out {
+                    if let Some(t) = self.state.tasks.get_mut(task_id) {
+                        t.stop_pending_drain = true;
+                        if t.state == TaskState::Running {
+                            t.health = HealthState::Unhealthy;
+                        }
+                    }
+                }
+
                 for (task_id, stack_name, svc_name, rolling_rev) in timed_out {
                     let still_rolling = self.state.stacks.get(&stack_name).is_some_and(|s| {
                         s.status == RolloutStatus::RollingOut
                             && s.rolling_revision == Some(rolling_rev)
                     });
                     if !still_rolling {
+                        if !self.task_still_routed_by_edge(&task_id) {
+                            self.emit_stop_for_task(&task_id, 5, &mut effects);
+                        }
                         continue;
-                    }
-                    // Mark the timed-out task unhealthy so route withdrawal drops it immediately;
-                    // trigger_auto_rollback / reconcile_stack will emit StopTask ONLY once
-                    // kiri-edge no longer references the task (keeping volume/GPU locks held).
-                    if let Some(t) = self.state.tasks.get_mut(&task_id)
-                        && t.state == TaskState::Running
-                    {
-                        t.health = HealthState::Unhealthy;
                     }
                     let synthetic_obs = TaskObservation {
                         task_id,
@@ -3715,13 +3825,17 @@ impl InMemoryStateMachine {
                                 consecutive_failures: next_count,
                                 next_allowed_spawn_ms: now_ms.saturating_add(delay_ms),
                                 last_failure_at_ms: now_ms,
+                                stable_since_ms: None,
                             },
                         );
                     }
 
-                    // Withdraw unhealthy task from routes FIRST so routed backends wait for edge
-                    // acknowledgement before stopping, preventing mid-request drops.
+                    // Mark pending-drain and withdraw unhealthy task from routes FIRST so routed
+                    // backends wait for edge acknowledgement before stopping, preventing drops.
                     if observation.state == TaskState::Running {
+                        if let Some(t) = self.state.tasks.get_mut(&observation.task_id) {
+                            t.stop_pending_drain = true;
+                        }
                         self.sync_routes(now_ms, &stack_name, task_rev, &mut effects);
                         if !self.task_still_routed_by_edge(&observation.task_id) {
                             self.emit_stop_for_task(&observation.task_id, 5, &mut effects);
@@ -3767,6 +3881,7 @@ impl InMemoryStateMachine {
                     });
                 }
                 if route_generation > self.state.acked_route_generation {
+                    let prev_acked_gen = self.state.acked_route_generation;
                     let prev_acked = self.state.acked_routes.clone();
                     self.state.acked_route_generation = route_generation;
                     if let Some(table) = self.state.unacked_route_tables.remove(&route_generation) {
@@ -3775,21 +3890,27 @@ impl InMemoryStateMachine {
                     self.state
                         .unacked_route_tables
                         .retain(|&g, _| g > route_generation);
-                    // Only advance a rolling stack's stall timer if THIS stack's pending route
-                    // generation was satisfied or THIS stack's acknowledged routes actually changed.
+                    // Only advance a rolling stack's stall timer if THIS ack first crossed its
+                    // pending route generation or THIS stack's acknowledged routes actually changed.
                     let new_acked = &self.state.acked_routes;
                     for rec in self.state.stacks.values_mut() {
+                        let crossed_pending = rec
+                            .pending_route_generation
+                            .is_some_and(|pg| pg > prev_acked_gen && pg <= route_generation);
+                        if rec
+                            .pending_route_generation
+                            .is_some_and(|pg| pg <= route_generation)
+                        {
+                            rec.pending_route_generation = None;
+                        }
                         if rec.status != RolloutStatus::RollingOut {
                             continue;
                         }
-                        let pending_satisfied = rec
-                            .pending_route_generation
-                            .is_some_and(|pg| pg <= route_generation);
                         let routes_changed = prev_acked
                             .iter()
                             .filter(|r| r.stack == rec.name)
                             .ne(new_acked.iter().filter(|r| r.stack == rec.name));
-                        if pending_satisfied || routes_changed {
+                        if crossed_pending || routes_changed {
                             rec.rollout_started_at_ms = Some(now_ms);
                         }
                     }
@@ -3803,14 +3924,7 @@ impl InMemoryStateMachine {
 
     fn maybe_clear_service_backoff(&mut self, now_ms: u64, stack_name: &str, svc_name: &str) {
         let key = format!("{stack_name}/{svc_name}");
-        let Some(&backoff) = self.state.service_crash_backoff.get(&key) else {
-            return;
-        };
-        if now_ms
-            < backoff
-                .last_failure_at_ms
-                .saturating_add(CRASH_BACKOFF_RESET_STABLE_MS)
-        {
+        if !self.state.service_crash_backoff.contains_key(&key) {
             return;
         }
         let Some(stack) = self.state.stacks.get(stack_name) else {
@@ -3844,7 +3958,24 @@ impl InMemoryStateMachine {
                     && t.is_ready(has_hc)
             })
             .count();
-        if ready_count >= desired {
+        if ready_count < desired {
+            if let Some(b) = self.state.service_crash_backoff.get_mut(&key) {
+                b.stable_since_ms = None;
+            }
+            return;
+        }
+        let should_clear = if let Some(b) = self.state.service_crash_backoff.get_mut(&key) {
+            match b.stable_since_ms {
+                None => {
+                    b.stable_since_ms = Some(now_ms);
+                    false
+                }
+                Some(since) => now_ms >= since.saturating_add(CRASH_BACKOFF_RESET_STABLE_MS),
+            }
+        } else {
+            false
+        };
+        if should_clear {
             self.state.service_crash_backoff.remove(&key);
         }
     }
@@ -3896,11 +4027,25 @@ fn sanitize_logs(lines: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Best-effort defense-in-depth sanitizer for container diagnostic log lines and errors.
+/// Strips ANSI escape sequences and control characters, redacts common credential patterns
+/// in O(1) stack space, and truncates to `MAX_EVENT_LINE_BYTES` at a UTF-8 char boundary.
 fn sanitize_diagnostic_line(raw: &str) -> String {
     const MAX_REDACTION_SCAN_BYTES: usize = 64 * 1024;
     let mut cleaned = String::with_capacity(raw.len().min(MAX_EVENT_LINE_BYTES * 2));
-    for ch in raw.chars() {
-        if ch.is_control() {
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        // Strip ANSI CSI escape sequences such as `\x1b[31m`.
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
             cleaned.push(' ');
         } else {
             cleaned.push(ch);
@@ -3929,7 +4074,7 @@ fn is_sensitive_key(raw: &str) -> bool {
         .trim_matches(|c: char| {
             matches!(
                 c,
-                '"' | '\'' | '\\' | '-' | '{' | '}' | '[' | ']' | '(' | ')' | ',' | ':' | ';'
+                '"' | '\'' | '`' | '\\' | '-' | '{' | '}' | '[' | ']' | '(' | ')' | ',' | ':' | ';'
             )
         })
         .to_ascii_lowercase();
@@ -3938,26 +4083,38 @@ fn is_sensitive_key(raw: &str) -> bool {
     }
     trimmed.contains("password")
         || trimmed.contains("passwd")
+        || trimmed.contains("passphrase")
         || trimmed.contains("secret")
         || trimmed.contains("token")
         || trimmed.contains("api_key")
         || trimmed.contains("apikey")
         || trimmed.contains("api-key")
+        || trimmed.contains("auth_key")
+        || trimmed.contains("auth-key")
         || trimmed.contains("credential")
         || trimmed.contains("private_key")
         || trimmed.contains("private-key")
         || trimmed.contains("access_key")
         || trimmed.contains("access-key")
+        || trimmed.ends_with("_pass")
+        || trimmed.ends_with("-pass")
+        || trimmed == "pass"
+        || trimmed == "pwd"
+        || trimmed.ends_with("_pwd")
+        || trimmed.ends_with("-pwd")
         || trimmed == "authorization"
+        || trimmed == "proxy-authorization"
+        || trimmed == "cookie"
+        || trimmed == "set-cookie"
         || trimmed == "auth"
 }
 
 fn is_auth_scheme(raw: &str) -> bool {
     matches!(
-        raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '\\'))
+        raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '\\'))
             .to_ascii_lowercase()
             .as_str(),
-        "bearer" | "basic" | "token"
+        "bearer" | "basic" | "token" | "digest"
     )
 }
 
@@ -3968,47 +4125,121 @@ fn redact_url_credentials(input: &str) -> String {
         let authority_start = scheme_pos + 3;
         out.push_str(&rest[..authority_start]);
         let after = &rest[authority_start..];
-        let authority_end = after
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '/' | '?' | '#' | '"' | '\'' | ',' | ')' | ']' | '}')
-            })
+        let token_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}'))
             .unwrap_or(after.len());
-        let authority = &after[..authority_end];
+        let url_body = &after[..token_end];
+        let authority_end = url_body.find(['/', '?', '#']).unwrap_or(url_body.len());
+        let authority = &url_body[..authority_end];
         if let Some(at_pos) = authority.rfind('@') {
             out.push_str("[REDACTED]@");
-            out.push_str(&authority[at_pos + 1..]);
+            out.push_str(&url_body[at_pos + 1..]);
+        } else if let Some(at_pos) = url_body.rfind('@')
+            && !url_body[..at_pos].contains('?')
+            && url_body[..at_pos].contains(':')
+        {
+            // Also handles raw `/` or `#` inside URL passwords (`postgres://user:p/secret@host/db`).
+            out.push_str("[REDACTED]@");
+            out.push_str(&url_body[at_pos + 1..]);
         } else {
-            out.push_str(authority);
+            out.push_str(url_body);
         }
-        rest = &after[authority_end..];
+        rest = &after[token_end..];
     }
     out.push_str(rest);
     out
 }
 
-/// Consumes one secret value starting at `s[start..]` (quoted, escaped-quoted, or unquoted),
-/// appends its redacted form to `out`, and returns the byte index after the consumed value.
-fn consume_and_redact_value(s: &str, start: usize, out: &mut String) -> usize {
+/// Scans an optional `(` / `{` / `[` delimited or quote-delimited secret value iteratively
+/// (strictly O(1) stack space) and emits `[REDACTED]` into `out`.
+fn consume_and_redact_value(
+    s: &str,
+    mut start: usize,
+    out: &mut String,
+    structured_ctx: bool,
+) -> usize {
     let bytes = s.as_bytes();
     if start >= bytes.len() {
         return start;
     }
-    // Escaped-quote string: `\"...\"` (including unterminated).
-    if bytes[start] == b'\\' && start + 1 < bytes.len() && bytes[start + 1] == b'"' {
-        let mut k = start + 2;
-        while k < bytes.len() {
-            if bytes[k] == b'\\' && k + 1 < bytes.len() && bytes[k + 1] == b'"' {
-                out.push_str("\\\"[REDACTED]\\\"");
-                return k + 2;
-            }
-            k += 1;
+
+    // Iteratively peel leading auth-scheme keywords (e.g. `Bearer`, `Basic`, `Token`, `Digest`)
+    // without recursion so untrusted input cannot trigger stack overflow.
+    loop {
+        if start >= bytes.len() {
+            return start;
         }
-        out.push_str("\\\"[REDACTED]");
-        return bytes.len();
+        if is_key_char(bytes[start]) {
+            let mut word_end = start;
+            while word_end < bytes.len() && is_key_char(bytes[word_end]) {
+                word_end += 1;
+            }
+            let word = &s[start..word_end];
+            if is_auth_scheme(word) {
+                let mut ws_end = word_end;
+                while ws_end < bytes.len() && bytes[ws_end].is_ascii_whitespace() {
+                    ws_end += 1;
+                }
+                if ws_end > word_end && ws_end < bytes.len() {
+                    out.push_str(word);
+                    out.push_str(&s[word_end..ws_end]);
+                    // For `Digest ...` header parameters, redact the remainder of the header.
+                    if word.eq_ignore_ascii_case("digest") {
+                        out.push_str("[REDACTED]");
+                        return bytes.len();
+                    }
+                    start = ws_end;
+                    continue;
+                }
+            }
+        }
+        break;
     }
-    // Standard single- or double-quoted string (including unterminated).
-    if bytes[start] == b'"' || bytes[start] == b'\'' {
+
+    if start >= bytes.len() {
+        return start;
+    }
+
+    // 1. Escaped quotes with 1+ backslashes (e.g. `\"...\"` or `\\\"...\\\"`, including escaped
+    //    quotes inside the value and unterminated strings).
+    if bytes[start] == b'\\' {
+        let mut bs = 0usize;
+        while start + bs < bytes.len() && bytes[start + bs] == b'\\' {
+            bs += 1;
+        }
+        if start + bs < bytes.len() && bytes[start + bs] == b'"' {
+            let open_delim = &s[start..start + bs + 1];
+            let mut k = start + bs + 1;
+            while k < bytes.len() {
+                if bytes[k] == b'\\' {
+                    let mut run = 0usize;
+                    while k + run < bytes.len() && bytes[k + run] == b'\\' {
+                        run += 1;
+                    }
+                    if k + run < bytes.len() && bytes[k + run] == b'"' {
+                        if run == bs {
+                            out.push_str(open_delim);
+                            out.push_str("[REDACTED]");
+                            out.push_str(open_delim);
+                            return k + run + 1;
+                        }
+                        k += run + 1;
+                        continue;
+                    }
+                    k += run;
+                    continue;
+                }
+                k += 1;
+            }
+            out.push_str(open_delim);
+            out.push_str("[REDACTED]");
+            return bytes.len();
+        }
+    }
+
+    // 2. Standard quoted strings (`"..."`, `'...'`, `` `...` ``), including doubled quotes
+    //    (`'it''secret'`), trailing glued tokens (`""secret`), and unterminated quotes.
+    if matches!(bytes[start], b'"' | b'\'' | b'`') {
         let quote = bytes[start];
         let mut k = start + 1;
         let mut escaped = false;
@@ -4018,10 +4249,19 @@ fn consume_and_redact_value(s: &str, start: usize, out: &mut String) -> usize {
             } else if bytes[k] == b'\\' {
                 escaped = true;
             } else if bytes[k] == quote {
+                let next = k + 1;
+                if next < bytes.len()
+                    && !bytes[next].is_ascii_whitespace()
+                    && !matches!(bytes[next], b',' | b'}' | b']' | b')' | b';' | b'&')
+                {
+                    // Continue consuming glued/doubled-quote suffix (`'it''x'`, `""x`).
+                    k = next;
+                    continue;
+                }
                 out.push(quote as char);
                 out.push_str("[REDACTED]");
                 out.push(quote as char);
-                return k + 1;
+                return next;
             }
             k += 1;
         }
@@ -4029,30 +4269,106 @@ fn consume_and_redact_value(s: &str, start: usize, out: &mut String) -> usize {
         out.push_str("[REDACTED]");
         return bytes.len();
     }
-    // Unquoted value: check for auth scheme prefix (e.g. `Bearer <val>` or `Token <val>`).
+
+    // 3. Nested structured values (`[...]`, `{...}`, `$(...)`, `(...)`) consumed iteratively.
+    let bracket_start =
+        if bytes[start] == b'$' && start + 1 < bytes.len() && bytes[start + 1] == b'(' {
+            Some((start + 1, b'(', b')'))
+        } else if bytes[start] == b'[' {
+            Some((start, b'[', b']'))
+        } else if bytes[start] == b'{' {
+            Some((start, b'{', b'}'))
+        } else if bytes[start] == b'(' {
+            Some((start, b'(', b')'))
+        } else {
+            None
+        };
+    if let Some((b_idx, open_b, close_b)) = bracket_start {
+        let mut depth = 1usize;
+        let mut k = b_idx + 1;
+        let mut in_quote: Option<u8> = None;
+        let mut escaped = false;
+        while k < bytes.len() && depth > 0 {
+            let b = bytes[k];
+            if let Some(q) = in_quote {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    in_quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                in_quote = Some(b);
+            } else if b == open_b {
+                depth += 1;
+            } else if b == close_b {
+                depth -= 1;
+            }
+            k += 1;
+        }
+        out.push_str("[REDACTED]");
+        return k;
+    }
+
+    // 4. Unquoted scalar value: in structured JSON/dict contexts stop at `,` / `}` / `]`, while
+    //    in bare `key=val` tokens keep `,` / `;` / `)` inside the value so `password=abc,secret`
+    //    and `password=)secret` are redacted in full.
     let end = s[start..]
         .find(|c: char| {
-            c.is_whitespace() || matches!(c, '&' | ',' | '}' | ']' | ')' | ';' | '"' | '\'' | '\\')
+            c.is_whitespace()
+                || if structured_ctx {
+                    matches!(c, '&' | ',' | '}' | ']' | ')' | ';' | '"' | '\'' | '\\')
+                } else {
+                    matches!(c, '&' | '}' | ']' | '"' | '\'' | '\\')
+                }
         })
         .map_or(bytes.len(), |rel| start + rel);
-    let word = &s[start..end];
-    if is_auth_scheme(word) {
-        let mut ws_end = end;
-        while ws_end < bytes.len() && bytes[ws_end].is_ascii_whitespace() {
-            ws_end += 1;
-        }
-        if ws_end > end && ws_end < bytes.len() {
-            out.push_str(word);
-            out.push_str(&s[end..ws_end]);
-            return consume_and_redact_value(s, ws_end, out);
-        }
-    }
     out.push_str("[REDACTED]");
     end
 }
 
 fn is_key_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+/// Scans an optional separator (`=`, `:`, `=>`, `:=`, `: =>`) starting at `s[pos..]`.
+/// Returns the byte index after the separator and any trailing whitespace, if present.
+fn consume_key_value_separator(s: &str, mut j: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j >= bytes.len() {
+        return None;
+    }
+    let mut consumed = false;
+    if bytes[j] == b':' {
+        j += 1;
+        consumed = true;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'=' {
+            j += 1;
+            if j < bytes.len() && bytes[j] == b'>' {
+                j += 1;
+            }
+        }
+    } else if bytes[j] == b'=' {
+        j += 1;
+        consumed = true;
+        if j < bytes.len() && bytes[j] == b'>' {
+            j += 1;
+        }
+    }
+    if !consumed {
+        return None;
+    }
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    Some(j)
 }
 
 fn redact_secret_patterns(input: &str) -> String {
@@ -4062,51 +4378,56 @@ fn redact_secret_patterns(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        // 1. Escaped-JSON key: `\"key\"` followed by optional spaces + `:` or `=` + optional spaces.
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-            let mut k = i + 2;
-            while k + 1 < bytes.len() && !(bytes[k] == b'\\' && bytes[k + 1] == b'"') {
-                k += 1;
+        // 1. Escaped-JSON key with 1+ backslashes: `\"key\"` or `\\\"key\\\"`.
+        if bytes[i] == b'\\' {
+            let mut bs = 0usize;
+            while i + bs < bytes.len() && bytes[i + bs] == b'\\' {
+                bs += 1;
             }
-            if k + 1 < bytes.len() && bytes[k] == b'\\' && bytes[k + 1] == b'"' {
-                let key = &s[i + 2..k];
-                if is_sensitive_key(key) {
-                    let mut j = k + 2;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if j < bytes.len() && (bytes[j] == b':' || bytes[j] == b'=') {
-                        j += 1;
-                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                            j += 1;
+            if i + bs < bytes.len() && bytes[i + bs] == b'"' {
+                let key_start = i + bs + 1;
+                let mut k = key_start;
+                let mut found_end = None;
+                while k < bytes.len() {
+                    if bytes[k] == b'\\' {
+                        let mut run = 0usize;
+                        while k + run < bytes.len() && bytes[k + run] == b'\\' {
+                            run += 1;
                         }
-                        out.push_str(&s[i..j]);
-                        i = consume_and_redact_value(&s, j, &mut out);
+                        if run == bs && k + run < bytes.len() && bytes[k + run] == b'"' {
+                            found_end = Some((k, k + run + 1));
+                            break;
+                        }
+                        k += run;
+                        continue;
+                    }
+                    k += 1;
+                }
+                if let Some((key_end, after_key)) = found_end {
+                    let key = &s[key_start..key_end];
+                    if is_sensitive_key(key)
+                        && let Some(val_start) = consume_key_value_separator(&s, after_key)
+                    {
+                        out.push_str(&s[i..val_start]);
+                        i = consume_and_redact_value(&s, val_start, &mut out, true);
                         continue;
                     }
                 }
             }
         }
 
-        // 2. Quoted JSON key: `"key"` followed by optional spaces + `:` or `=` + optional spaces.
-        if bytes[i] == b'"'
-            && let Some(rel_end) = s[i + 1..].find('"')
-        {
-            let key_start = i + 1;
-            let key_end = key_start + rel_end;
-            let key = &s[key_start..key_end];
-            if is_sensitive_key(key) {
-                let mut j = key_end + 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && (bytes[j] == b':' || bytes[j] == b'=') {
-                    j += 1;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    out.push_str(&s[i..j]);
-                    i = consume_and_redact_value(&s, j, &mut out);
+        // 2. Quoted key (`"key"`, `'key'`, or `` `key` ``) followed by `:`, `=`, `=>`, or `:=`.
+        if matches!(bytes[i], b'"' | b'\'' | b'`') {
+            let q = bytes[i] as char;
+            if let Some(rel_end) = s[i + 1..].find(q) {
+                let key_start = i + 1;
+                let key_end = key_start + rel_end;
+                let key = &s[key_start..key_end];
+                if is_sensitive_key(key)
+                    && let Some(val_start) = consume_key_value_separator(&s, key_end + 1)
+                {
+                    out.push_str(&s[i..val_start]);
+                    i = consume_and_redact_value(&s, val_start, &mut out, true);
                     continue;
                 }
             }
@@ -4122,38 +4443,60 @@ fn redact_secret_patterns(input: &str) -> String {
             let word = &s[i..end];
             let lower = word.to_ascii_lowercase();
 
-            // Known standalone token prefixes (sk-, ghp_, xoxb-).
-            if lower.starts_with("sk-") || lower.starts_with("ghp_") || lower.starts_with("xoxb-") {
+            // Known standalone token prefixes (sk-, ghp_, github_pat_, xoxb-).
+            if lower.starts_with("sk-")
+                || lower.starts_with("ghp_")
+                || lower.starts_with("github_pat_")
+                || lower.starts_with("xoxb-")
+            {
                 out.push_str("[REDACTED]");
                 i = end;
                 continue;
             }
 
-            // Key followed by optional spaces + `=` or `:` (e.g. `password:x`, `password = x`,
-            // `Authorization:Bearer x`, `?user=bob&password=x`, `PASSWORD="a b"`).
+            // Key followed by separator (`=`, `:`, `=>`, `:=`), braces (`AuthToken{secret}`),
+            // or whitespace value (`--password "two words"`, `passwd secret`).
             if is_sensitive_key(word) {
+                if let Some(val_start) = consume_key_value_separator(&s, end) {
+                    out.push_str(&s[i..val_start]);
+                    if matches!(
+                        lower.as_str(),
+                        "cookie" | "set-cookie" | "authorization" | "proxy-authorization"
+                    ) && val_start < bytes.len()
+                        && !is_auth_scheme(
+                            s[val_start..]
+                                .split(|c: char| c.is_whitespace() || c == ':')
+                                .next()
+                                .unwrap_or(""),
+                        )
+                    {
+                        out.push_str("[REDACTED]");
+                        i = bytes.len();
+                    } else {
+                        i = consume_and_redact_value(&s, val_start, &mut out, false);
+                    }
+                    continue;
+                }
+                if end < bytes.len() && matches!(bytes[end], b'{' | b'[' | b'(') {
+                    out.push_str(word);
+                    i = consume_and_redact_value(&s, end, &mut out, true);
+                    continue;
+                }
                 let mut j = end;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') {
-                    j += 1;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
+                if (word.starts_with('-') || matches!(lower.as_str(), "passwd" | "password"))
+                    && j > end
+                    && j < bytes.len()
+                {
                     out.push_str(&s[i..j]);
-                    i = consume_and_redact_value(&s, j, &mut out);
-                    continue;
-                }
-                // CLI flag followed by whitespace + value (e.g. `--password "two words"`).
-                if word.starts_with('-') && j > end && j < bytes.len() {
-                    out.push_str(&s[i..j]);
-                    i = consume_and_redact_value(&s, j, &mut out);
+                    i = consume_and_redact_value(&s, j, &mut out, false);
                     continue;
                 }
             }
 
-            // Auth scheme followed by `:` or whitespace + credential (e.g. `Bearer  x`, `Token x`).
+            // Auth scheme followed by `:` or whitespace + credential (`Bearer  x`, `Token x`).
             if is_auth_scheme(word) {
                 let mut j = end;
                 if j < bytes.len() && bytes[j] == b':' {
@@ -4162,7 +4505,7 @@ fn redact_secret_patterns(input: &str) -> String {
                         j += 1;
                     }
                     out.push_str(&s[i..j]);
-                    i = consume_and_redact_value(&s, j, &mut out);
+                    i = consume_and_redact_value(&s, j, &mut out, false);
                     continue;
                 }
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
@@ -4170,7 +4513,12 @@ fn redact_secret_patterns(input: &str) -> String {
                 }
                 if j > end && j < bytes.len() {
                     out.push_str(&s[i..j]);
-                    i = consume_and_redact_value(&s, j, &mut out);
+                    if lower == "digest" {
+                        out.push_str("[REDACTED]");
+                        i = bytes.len();
+                    } else {
+                        i = consume_and_redact_value(&s, j, &mut out, false);
+                    }
                     continue;
                 }
             }

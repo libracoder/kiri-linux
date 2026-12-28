@@ -3313,3 +3313,350 @@ fn v5_tick_never_stops_routed_task_cross_stack_ack_isolated_rename_gpu_and_redac
         }
     }
 }
+
+#[test]
+fn v6_continuous_backoff_stability_reaches_60s_cap_and_iterative_redaction_dos_safe() {
+    let mut sm = InMemoryStateMachine::new(1);
+    let mut n = node("a");
+    n.lease_expires_at_ms = 10_000_000;
+    sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+    // 1. Crash 7 times to reach 32s delay; wait 32s, run 1ms, crash -> must escalate to 60s cap!
+    let mut no_hc = svc("app:1", 1, None);
+    no_hc.healthcheck = None;
+    dep(&mut sm, 1000, "1", stack("s", vec![("w", no_hc)])).unwrap();
+    let t0 = live(&sm, "s", "w")[0].task_id.clone();
+    obs(&mut sm, 1100, &t0, TaskState::Running, HealthState::Unknown).unwrap();
+
+    let mut now = 2000u64;
+    for expected_delay in [0u64, 1000, 2000, 4000, 8000, 16_000, 32_000] {
+        let cur = live(&sm, "s", "w")[0].task_id.clone();
+        obs(&mut sm, now, &cur, TaskState::Failed, HealthState::Unknown).unwrap();
+        let b = sm.state().service_crash_backoff["s/w"];
+        assert_eq!(b.next_allowed_spawn_ms, now + expected_delay);
+        if expected_delay > 0 {
+            now += expected_delay;
+            sm.apply(now, Command::Tick).unwrap();
+        }
+        let next = live(&sm, "s", "w")[0].task_id.clone();
+        now += 1;
+        obs(
+            &mut sm,
+            now,
+            &next,
+            TaskState::Running,
+            HealthState::Unknown,
+        )
+        .unwrap();
+        now += 1;
+    }
+    // 8th failure right after 32s sleep + 1ms Running must NOT have reset counter -> 60s delay!
+    let cur = live(&sm, "s", "w")[0].task_id.clone();
+    obs(&mut sm, now, &cur, TaskState::Failed, HealthState::Unknown).unwrap();
+    let b = sm.state().service_crash_backoff["s/w"];
+    assert_eq!(b.consecutive_failures, 8);
+    assert_eq!(b.next_allowed_spawn_ms, now + 60_000);
+
+    // After 60s wait + 30s continuous Running stability, backoff clears cleanly.
+    now += 60_000;
+    sm.apply(now, Command::Tick).unwrap();
+    let stable = live(&sm, "s", "w")[0].task_id.clone();
+    obs(
+        &mut sm,
+        now + 10,
+        &stable,
+        TaskState::Running,
+        HealthState::Unknown,
+    )
+    .unwrap();
+    assert!(sm.state().service_crash_backoff.contains_key("s/w"));
+    sm.apply(now + 30_010, Command::Tick).unwrap();
+    assert!(!sm.state().service_crash_backoff.contains_key("s/w"));
+
+    // 2. O(1) stack iterative redactor survives 10,900 repeated auth-scheme tokens without overflow
+    //    and redacts Python dict, Ruby rocket, nested JSON, ANSI, and raw `/` URL passwords.
+    let dos_line = format!("Authorization: {}hunter2", "token ".repeat(10_900));
+    let rec = sm.state().tasks[&stable].clone();
+    let e = sm
+        .apply(
+            now + 31_000,
+            Command::ReportObservation {
+                machine_id: rec.machine_id,
+                observation: TaskObservation {
+                    task_id: rec.task_id,
+                    attempt_id: rec.attempt_id,
+                    generation: rec.generation,
+                    container_id: None,
+                    mesh_ip: None,
+                    state: TaskState::Failed,
+                    health: HealthState::Unhealthy,
+                    exit_code: Some(1),
+                    oom_killed: false,
+                    error: Some(dos_line),
+                    last_logs: vec![
+                        "{'password': 'hunter2'}".into(),
+                        "\"password\"=>\"hunter2\"".into(),
+                        "password := \"hunter2\"".into(),
+                        "{\"tokens\":[\"hunter2\"]}".into(),
+                        "{\"password\":{\"value\":\"hunter2\"}}".into(),
+                        "password=abc,hunter2".into(),
+                        "password=abc;hunter2".into(),
+                        "{\\\\\\\"password\\\\\\\":\\\\\\\"hunter2\\\\\\\"}".into(),
+                        "postgres://user:p/hunter2@host/db".into(),
+                        "postgres://user:p#hunter2@host/db".into(),
+                        "DB_PASS=hunter2".into(),
+                        "Cookie: session=hunter2".into(),
+                        "\u{1b}[31mpassword\u{1b}[0m=hunter2".into(),
+                        "github_pat_hunter2".into(),
+                    ],
+                },
+            },
+        )
+        .unwrap();
+    for eff in e {
+        if let Effect::EmitEvent(ev) = eff {
+            assert!(!ev.message.contains("hunter2"));
+            assert!(ev.message.len() <= 512);
+            for line in ev.last_logs {
+                assert!(!line.contains("hunter2"), "leaked: {line}");
+                assert!(line.len() <= 512);
+            }
+        }
+    }
+}
+
+#[test]
+fn v6_stopfirst_port_change_routed_gpu_rename_pending_ack_paused_scale_and_unknown_timeout() {
+    let mut sm = InMemoryStateMachine::new(1);
+    for id in ["a", "b"] {
+        let mut n = node(id);
+        n.lease_expires_at_ms = 20_000_000;
+        if id == "a" {
+            n.gpus = vec![gpu(0)];
+        }
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+    }
+
+    // 1. StopFirst port change (8080 -> 9090) keeps >= 3 backends throughout with per-rev ports.
+    let mk_sfp = |img: &str, port: u16| {
+        let mut s = svc(img, 4, Some("sfp.example.com"));
+        s.update.order = UpdateOrder::StopFirst;
+        s.domains[0].port = port;
+        stack("sfp", vec![("w", s)])
+    };
+    dep(&mut sm, 1000, "sfp1", mk_sfp("w:1", 8080)).unwrap();
+    all_ok(&mut sm, 1100, "sfp", "w");
+    dep(&mut sm, 2000, "sfp2", mk_sfp("w:2", 9090)).unwrap();
+    let mut t = 2000u64;
+    for _ in 0..30 {
+        t += 1000;
+        for x in live(&sm, "sfp", "w") {
+            if x.stop_requested {
+                obs(
+                    &mut sm,
+                    t,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else if x.revision == 1 || t >= x.created_at_ms + 3000 {
+                ok(&mut sm, t, &x.task_id);
+            } else {
+                obs(
+                    &mut sm,
+                    t,
+                    &x.task_id,
+                    TaskState::Running,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            }
+        }
+        ack(&mut sm, t);
+        sm.apply(t, Command::Tick).unwrap();
+        let route = sm
+            .state()
+            .published_routes
+            .iter()
+            .find(|r| r.domain.host == "sfp.example.com")
+            .unwrap();
+        assert!(route.backends.len() >= 3);
+        for b in &route.backends {
+            let exp_port = if b.task_id.contains("-r2-") {
+                9090
+            } else {
+                8080
+            };
+            assert_eq!(b.port, exp_port);
+        }
+    }
+    assert_eq!(sm.state().stacks["sfp"].active_revision, 2);
+
+    // 2. Routed StopFirst 1-GPU rename (`old` -> `new`) drains route, stops `old`, converges `new`.
+    let mk_gpu = |name: &str, img: &str| {
+        let mut s = svc(img, 1, Some("gpu.example.com"));
+        s.update.order = UpdateOrder::StopFirst;
+        s.gpu = Some(GpuRequirement {
+            vendor: GpuVendor::Nvidia,
+            model: None,
+            min_vram_mib: None,
+            count: 1,
+        });
+        stack("g", vec![(name, s)])
+    };
+    dep(&mut sm, 40_000, "g1", mk_gpu("old", "llm:1")).unwrap();
+    all_ok(&mut sm, 40_100, "g", "old");
+    dep(&mut sm, 41_000, "g2", mk_gpu("new", "llm:2")).unwrap();
+    let mut gt = 41_000u64;
+    for _ in 0..10 {
+        gt += 1000;
+        let ids: Vec<TaskRecord> = sm
+            .state()
+            .tasks
+            .values()
+            .filter(|x| x.stack == "g" && x.is_active())
+            .cloned()
+            .collect();
+        for x in ids {
+            if x.stop_requested {
+                obs(
+                    &mut sm,
+                    gt,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else {
+                ok(&mut sm, gt, &x.task_id);
+            }
+        }
+        ack(&mut sm, gt);
+        sm.apply(gt, Command::Tick).unwrap();
+    }
+    assert_eq!(sm.state().stacks["g"].active_revision, 2);
+    assert_eq!(sm.state().stacks["g"].status, RolloutStatus::Steady);
+
+    // 3. Scaling a Paused stack down to 0 stops all active tasks.
+    let mk_p = |img: &str| {
+        let mut s = svc(img, 3, None);
+        s.update.failure_action = FailureAction::Pause;
+        stack("ps", vec![("w", s)])
+    };
+    dep(&mut sm, 60_000, "p1", mk_p("w:1")).unwrap();
+    all_ok(&mut sm, 60_100, "ps", "w");
+    dep(&mut sm, 60_200, "p2", mk_p("w:2")).unwrap();
+    let p2 = live(&sm, "ps", "w")
+        .into_iter()
+        .find(|x| x.revision == 2)
+        .unwrap()
+        .task_id;
+    obs(
+        &mut sm,
+        60_300,
+        &p2,
+        TaskState::Failed,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
+    assert_eq!(sm.state().stacks["ps"].status, RolloutStatus::Paused);
+    scale(&mut sm, 60_400, "p0", "ps", "w", 0).unwrap();
+    for x in live(&sm, "ps", "w") {
+        if x.stop_requested {
+            obs(
+                &mut sm,
+                60_500,
+                &x.task_id,
+                TaskState::Stopped,
+                HealthState::Unknown,
+            )
+            .unwrap();
+        }
+    }
+    assert!(live(&sm, "ps", "w").is_empty());
+
+    // 4. Two unchanged carry-over routed tasks stuck in Unknown past deadline both recover after
+    //    rollback + edge ack (persistent `stop_pending_drain` cannot be erased by Unknown HBs).
+    let mk_unk = |v: u8| {
+        stack(
+            "unk",
+            vec![
+                ("w", svc("w:1", 2, Some("unk.example.com"))),
+                ("x", svc(&format!("x:{v}"), 1, None)),
+            ],
+        )
+    };
+    dep(&mut sm, 100_000, "u1", mk_unk(1)).unwrap();
+    all_ok(&mut sm, 100_100, "unk", "w");
+    all_ok(&mut sm, 100_100, "unk", "x");
+    dep(&mut sm, 101_000, "u2", mk_unk(2)).unwrap();
+    let olds = live(&sm, "unk", "w");
+    for x in &olds {
+        obs(
+            &mut sm,
+            101_100,
+            &x.task_id,
+            TaskState::Running,
+            HealthState::Unknown,
+        )
+        .unwrap();
+    }
+    sm.apply(170_000, Command::Tick).unwrap();
+    assert_eq!(sm.state().stacks["unk"].status, RolloutStatus::RolledBack);
+    // Late Unknown heartbeats before ack must not revive timed-out tasks!
+    for x in &olds {
+        obs(
+            &mut sm,
+            170_100,
+            &x.task_id,
+            TaskState::Running,
+            HealthState::Unknown,
+        )
+        .unwrap();
+    }
+    ack(&mut sm, 170_200);
+    let mut ut = 171_000u64;
+    for _ in 0..10 {
+        ut += 1000;
+        let ids: Vec<TaskRecord> = sm
+            .state()
+            .tasks
+            .values()
+            .filter(|x| x.stack == "unk" && x.is_active())
+            .cloned()
+            .collect();
+        for x in ids {
+            if x.stop_requested {
+                obs(
+                    &mut sm,
+                    ut,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else if olds.iter().any(|o| o.task_id == x.task_id) {
+                obs(
+                    &mut sm,
+                    ut,
+                    &x.task_id,
+                    TaskState::Running,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else {
+                ok(&mut sm, ut, &x.task_id);
+            }
+        }
+        ack(&mut sm, ut);
+        sm.apply(ut, Command::Tick).unwrap();
+    }
+    let unk_backends = sm
+        .state()
+        .published_routes
+        .iter()
+        .find(|r| r.domain.host == "unk.example.com")
+        .map_or(0, |r| r.backends.len());
+    assert_eq!(unk_backends, 2);
+}
