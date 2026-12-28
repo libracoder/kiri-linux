@@ -3963,3 +3963,263 @@ fn v7_linear_redaction_stopfirst_sibling_rename_paused_scaledown_and_pending_dra
         1
     );
 }
+
+#[test]
+fn v8_paused_no_spawn_kill_churn_initial_pause_scale_surgical_stopfirst_and_long_keys() {
+    // 1. Paused stack with domain-incompatible or unready rolling task must NOT spawn-kill loop.
+    for mode in [0u8, 1u8] {
+        let mut sm = InMemoryStateMachine::new(1);
+        for id in ["a", "b", "c"] {
+            let mut n = node(id);
+            n.lease_expires_at_ms = 20_000_000;
+            sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        }
+        let mk = |img: &str, h: Option<&str>| {
+            let mut s = svc(img, 2, h);
+            s.update.order = UpdateOrder::StopFirst;
+            s.update.failure_action = FailureAction::Pause;
+            s
+        };
+        let mks = |img: &str| {
+            let mut s = svc(img, 1, None);
+            s.update.failure_action = FailureAction::Pause;
+            s
+        };
+        let (h1, h2) = if mode == 0 {
+            (Some("one.example.com"), Some("two.example.com"))
+        } else {
+            (None, None)
+        };
+        dep(
+            &mut sm,
+            1000,
+            "1",
+            stack("s", vec![("w", mk("w:1", h1)), ("side", mks("s:1"))]),
+        )
+        .unwrap();
+        all_ok(&mut sm, 1100, "s", "w");
+        all_ok(&mut sm, 1100, "s", "side");
+        ack(&mut sm, 1150);
+
+        dep(
+            &mut sm,
+            1200,
+            "2",
+            stack("s", vec![("w", mk("w:2", h2)), ("side", mks("s:2"))]),
+        )
+        .unwrap();
+        ack(&mut sm, 1210);
+        sm.apply(1215, Command::Tick).unwrap();
+        for x in live(&sm, "s", "w") {
+            if x.stop_requested {
+                obs(
+                    &mut sm,
+                    1220,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            }
+        }
+        if mode == 0 {
+            let new_w = live(&sm, "s", "w")
+                .into_iter()
+                .find(|x| x.revision == 2)
+                .unwrap();
+            ok(&mut sm, 1230, &new_w.task_id);
+        }
+        let bad_side = live(&sm, "s", "side")
+            .into_iter()
+            .find(|x| x.revision == 2)
+            .unwrap();
+        obs(
+            &mut sm,
+            1240,
+            &bad_side.task_id,
+            TaskState::Failed,
+            HealthState::Unhealthy,
+        )
+        .unwrap();
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Paused);
+
+        let mut dispatches = 0usize;
+        for i in 0..20u64 {
+            let t = 2000 + i * 1000;
+            let mut es = sm.apply(t, Command::Tick).unwrap();
+            es.extend(ack(&mut sm, t + 10));
+            for x in live(&sm, "s", "w") {
+                if x.stop_requested {
+                    es.extend(
+                        obs(
+                            &mut sm,
+                            t + 20,
+                            &x.task_id,
+                            TaskState::Stopped,
+                            HealthState::Unknown,
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+            dispatches += es
+                .iter()
+                .filter(|e| {
+                    matches!(e, Effect::DispatchAssignment { assignment, .. } if assignment.service == "w")
+                })
+                .count();
+        }
+        assert!(
+            dispatches <= 2,
+            "mode {mode}: paused heal/evict churned with {dispatches} dispatches"
+        );
+    }
+
+    // 2. Initial Paused deployment (active_revision == 0) supports ScaleService to 0.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.lease_expires_at_ms = 20_000_000;
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        let mut p = svc("app:1", 2, None);
+        p.update.failure_action = FailureAction::Pause;
+        dep(&mut sm, 1000, "1", stack("app", vec![("w", p)])).unwrap();
+        let tasks = live(&sm, "app", "w");
+        ok(&mut sm, 1100, &tasks[0].task_id);
+        obs(
+            &mut sm,
+            1200,
+            &tasks[1].task_id,
+            TaskState::Failed,
+            HealthState::Unhealthy,
+        )
+        .unwrap();
+        assert_eq!(sm.state().stacks["app"].status, RolloutStatus::Paused);
+        assert_eq!(sm.state().stacks["app"].active_revision, 0);
+        scale(&mut sm, 1300, "s0", "app", "w", 0).unwrap();
+        assert!(sm.state().tasks[&tasks[0].task_id].stop_requested);
+    }
+
+    // 3. Updating a StopFirst GPU or label-pinned service whose own old task frees capacity
+    //    must NOT drain an unrelated renamed StartFirst routed service.
+    for kind in [0u8, 1u8] {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut na = node("a");
+        na.lease_expires_at_ms = 20_000_000;
+        if kind == 0 {
+            na.gpus = vec![gpu(0)];
+        } else {
+            na.labels.insert("disk".into(), "ssd".into());
+        }
+        sm.apply(1000, Command::UpsertNode(na)).unwrap();
+        for id in ["b", "c"] {
+            let mut n = node(id);
+            n.lease_expires_at_ms = 20_000_000;
+            sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        }
+        let mk_train = |img: &str| {
+            let mut s = svc(img, 1, None);
+            s.update.order = UpdateOrder::StopFirst;
+            s.resources.memory_mib = Some(256);
+            if kind == 0 {
+                s.resources.cpu_millicores = Some(500);
+                s.gpu = Some(GpuRequirement {
+                    vendor: GpuVendor::Nvidia,
+                    model: None,
+                    min_vram_mib: None,
+                    count: 1,
+                });
+            } else {
+                s.placement.labels.insert("disk".into(), "ssd".into());
+                s.resources.cpu_millicores = Some(3000);
+            }
+            s
+        };
+        let mk_web = |img: &str| {
+            let mut s = svc(img, 3, Some("keep.example.com"));
+            s.resources.cpu_millicores = Some(100);
+            s.resources.memory_mib = Some(64);
+            s
+        };
+        dep(
+            &mut sm,
+            1000,
+            "1",
+            stack(
+                "s",
+                vec![("train", mk_train("t:1")), ("web", mk_web("w:1"))],
+            ),
+        )
+        .unwrap();
+        all_ok(&mut sm, 1100, "s", "train");
+        all_ok(&mut sm, 1100, "s", "web");
+        dep(
+            &mut sm,
+            1200,
+            "2",
+            stack(
+                "s",
+                vec![("train", mk_train("t:2")), ("web2", mk_web("w:2"))],
+            ),
+        )
+        .unwrap();
+        let backends = sm
+            .state()
+            .published_routes
+            .iter()
+            .find(|r| r.domain.host == "keep.example.com")
+            .map_or(0, |r| r.backends.len());
+        assert_eq!(
+            backends, 3,
+            "kind {kind}: over-drained unrelated renamed web"
+        );
+    }
+
+    // 4. Long (>= 64 byte) quoted JSON keys (plain and escaped) still redact secrets.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.lease_expires_at_ms = 20_000_000;
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        dep(
+            &mut sm,
+            1000,
+            "1",
+            stack("lk", vec![("w", svc("w:1", 1, None))]),
+        )
+        .unwrap();
+        all_ok(&mut sm, 1100, "lk", "w");
+        let r = live(&sm, "lk", "w")[0].clone();
+        let key =
+            "spring.datasource.hikari.data-source-properties.javax.net.ssl.trustStorePassword";
+        let e = sm
+            .apply(
+                1200,
+                Command::ReportObservation {
+                    machine_id: r.machine_id,
+                    observation: TaskObservation {
+                        task_id: r.task_id,
+                        attempt_id: r.attempt_id,
+                        generation: r.generation,
+                        container_id: None,
+                        mesh_ip: None,
+                        state: TaskState::Failed,
+                        health: HealthState::Unhealthy,
+                        exit_code: Some(1),
+                        oom_killed: false,
+                        error: Some(format!("{{\"{key}\": \"hunter2\"}}")),
+                        last_logs: vec![format!("{{\\\"{key}\\\": \\\"hunter2\\\"}}")],
+                    },
+                },
+            )
+            .unwrap();
+        for eff in e {
+            if let Effect::EmitEvent(ev) = eff {
+                assert!(!ev.message.contains("hunter2"), "leaked: {}", ev.message);
+                for l in ev.last_logs {
+                    assert!(!l.contains("hunter2"), "leaked: {l}");
+                }
+            }
+        }
+    }
+}

@@ -1347,103 +1347,139 @@ impl InMemoryStateMachine {
             .flat_map(ServiceSpec::writable_volume_names)
             .collect();
 
-        // Identify any StopFirst services in `target_spec` that still need replicas AND cannot
-        // currently fit on any eligible healthy node without freeing resources first.
-        let blocked_stop_first: Vec<&ServiceSpec> = target_spec
-            .services
-            .iter()
-            .filter_map(|(svc_name, svc_spec)| {
-                if svc_spec.schedule.is_some() || svc_spec.update.order != UpdateOrder::StopFirst {
-                    return None;
-                }
-                let desired = stack.effective_replicas(target_rev, svc_name) as usize;
-                if desired == 0 {
-                    return None;
-                }
-                let new_active = self
-                    .state
-                    .tasks
-                    .values()
-                    .filter(|t| {
-                        self.task_matches_service_revision(&stack.name, svc_name, target_rev, t)
-                            && t.is_active()
-                            && !t.stop_requested
-                    })
-                    .count();
-                if new_active >= desired {
-                    return None;
-                }
-                let req_cpu = svc_spec.resources.cpu_millicores.unwrap_or(0);
-                let req_mem = svc_spec.resources.memory_mib.unwrap_or(0);
-                let can_fit_now = self.state.nodes.values().any(|node| {
-                    if !node.approved || !node.healthy || node.cordoned {
-                        return false;
-                    }
-                    if let Some(pin) = &svc_spec.placement.node
-                        && node.machine_id != *pin
-                    {
-                        return false;
-                    }
-                    if let Some(arch) = &svc_spec.arch
-                        && node.arch != *arch
-                    {
-                        return false;
-                    }
-                    if !svc_spec
-                        .placement
-                        .labels
-                        .iter()
-                        .all(|(k, v)| node.labels.get(k) == Some(v))
-                    {
-                        return false;
-                    }
-                    let (used_cpu, used_mem, reserved_phys, reserved_cdi) =
-                        self.used_resources(&node.machine_id);
-                    if used_cpu.saturating_add(req_cpu) > node.cpu_millicores_total
-                        || used_mem.saturating_add(req_mem) > node.memory_mib_total
-                    {
-                        return false;
-                    }
-                    if let Some(gpu_req) = &svc_spec.gpu
-                        && Self::select_gpus(node, gpu_req, &reserved_phys, &reserved_cdi).is_none()
-                    {
-                        return false;
-                    }
-                    true
-                });
-                (!can_fit_now).then_some(svc_spec)
-            })
-            .collect();
-
-        // Any active obsolete task holding a writable volume needed by a service in target_spec,
-        // or belonging to a removed/renamed service whose freed GPU/CPU/RAM unblocks a
-        // currently unplaceable StopFirst service in target_spec.
+        // Any active obsolete task holding a writable volume needed by a service in target_spec.
         for t in self.state.tasks.values() {
             if t.stack == stack.name
                 && t.is_active()
                 && !t.stop_requested
                 && !t.scheduled_run
                 && !self.task_matches_service_revision(&stack.name, &t.service, target_rev, t)
-            {
-                let blocks_volume = t
-                    .writable_volumes
+                && t.writable_volumes
                     .iter()
-                    .any(|v| target_writable_vols.contains(v));
-                let unblocks_removed_capacity = !target_spec.services.contains_key(&t.service)
-                    && blocked_stop_first.iter().any(|sf| {
-                        let node_match = sf
+                    .any(|v| target_writable_vols.contains(v))
+            {
+                to_drain.insert(t.task_id.clone());
+            }
+        }
+
+        // For any StopFirst service in `target_spec` that still needs replicas, check whether an
+        // eligible healthy node already fits it once only its OWN old tasks stop. Only if NO
+        // eligible node fits even after its own old tasks stop, drain the bottleneck removed-service
+        // tasks on the first eligible node where freeing removed services unblocks placement.
+        let retained_services: BTreeSet<String> = target_spec.services.keys().cloned().collect();
+        for (svc_name, svc_spec) in &target_spec.services {
+            if svc_spec.schedule.is_some() || svc_spec.update.order != UpdateOrder::StopFirst {
+                continue;
+            }
+            let desired = stack.effective_replicas(target_rev, svc_name) as usize;
+            if desired == 0 {
+                continue;
+            }
+            let new_active = self
+                .state
+                .tasks
+                .values()
+                .filter(|t| {
+                    self.task_matches_service_revision(&stack.name, svc_name, target_rev, t)
+                        && t.is_active()
+                        && !t.stop_requested
+                })
+                .count();
+            if new_active >= desired {
+                continue;
+            }
+            let req_cpu = svc_spec.resources.cpu_millicores.unwrap_or(0);
+            let req_mem = svc_spec.resources.memory_mib.unwrap_or(0);
+            let eligible_nodes: Vec<&NodeInfo> = self
+                .state
+                .nodes
+                .values()
+                .filter(|node| {
+                    node.approved
+                        && node.healthy
+                        && !node.cordoned
+                        && svc_spec
                             .placement
                             .node
                             .as_ref()
-                            .is_none_or(|pin| *pin == t.machine_id);
-                        let gpu_match = sf.gpu.is_some() && !t.gpu_physical_ids.is_empty();
-                        let compute_match = (sf.resources.cpu_millicores.unwrap_or(0) > 0
-                            && t.cpu_millicores > 0)
-                            || (sf.resources.memory_mib.unwrap_or(0) > 0 && t.memory_mib > 0);
-                        node_match && (gpu_match || compute_match)
-                    });
-                if blocks_volume || unblocks_removed_capacity {
-                    to_drain.insert(t.task_id.clone());
+                            .is_none_or(|pin| node.machine_id == *pin)
+                        && svc_spec.arch.as_ref().is_none_or(|arch| node.arch == *arch)
+                        && svc_spec
+                            .placement
+                            .labels
+                            .iter()
+                            .all(|(k, v)| node.labels.get(k) == Some(v))
+                })
+                .collect();
+
+            let fits_on_node = |node: &NodeInfo,
+                                used_cpu: u32,
+                                used_mem: u64,
+                                reserved_phys: &BTreeSet<String>,
+                                reserved_cdi: &BTreeSet<String>| {
+                if used_cpu.saturating_add(req_cpu) > node.cpu_millicores_total
+                    || used_mem.saturating_add(req_mem) > node.memory_mib_total
+                {
+                    return false;
+                }
+                if let Some(gpu_req) = &svc_spec.gpu
+                    && Self::select_gpus(node, gpu_req, reserved_phys, reserved_cdi).is_none()
+                {
+                    return false;
+                }
+                true
+            };
+
+            let fits_after_own_old = eligible_nodes.iter().any(|node| {
+                let (u_cpu, u_mem, r_phys, r_cdi) = self.used_resources_excluding(
+                    &node.machine_id,
+                    Some(&stack.name),
+                    Some(svc_name),
+                    None,
+                );
+                fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi)
+            });
+            if fits_after_own_old {
+                continue;
+            }
+
+            // Pick the first eligible node where freeing removed-service tasks makes `svc_spec` fit,
+            // and drain only the removed-service tasks on THAT node contributing to a bottleneck.
+            if let Some(node) = eligible_nodes.iter().find(|node| {
+                let (u_cpu, u_mem, r_phys, r_cdi) = self.used_resources_excluding(
+                    &node.machine_id,
+                    Some(&stack.name),
+                    Some(svc_name),
+                    Some(&retained_services),
+                );
+                fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi)
+            }) {
+                let (u_cpu, u_mem, r_phys, r_cdi) = self.used_resources_excluding(
+                    &node.machine_id,
+                    Some(&stack.name),
+                    Some(svc_name),
+                    None,
+                );
+                let cpu_short = u_cpu.saturating_add(req_cpu) > node.cpu_millicores_total;
+                let mem_short = u_mem.saturating_add(req_mem) > node.memory_mib_total;
+                let gpu_short = svc_spec
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| Self::select_gpus(node, g, &r_phys, &r_cdi).is_none());
+
+                for t in self.state.tasks.values() {
+                    if t.stack == stack.name
+                        && t.machine_id == node.machine_id
+                        && t.is_active()
+                        && !t.stop_requested
+                        && !t.scheduled_run
+                        && !retained_services.contains(&t.service)
+                        && ((cpu_short && t.cpu_millicores > 0)
+                            || (mem_short && t.memory_mib > 0)
+                            || (gpu_short && !t.gpu_physical_ids.is_empty()))
+                    {
+                        to_drain.insert(t.task_id.clone());
+                    }
                 }
             }
         }
@@ -1931,7 +1967,59 @@ impl InMemoryStateMachine {
                 self.emit_stop_for_task(&id, drain, effects);
             }
 
-            if stack.active_revision > 0
+            if stack.active_revision == 0
+                && let Some(rolling_rev) = stack.rolling_revision
+                && let Some(rolling_spec) = stack.revisions.get(&rolling_rev).cloned()
+            {
+                // Initial Paused deployment: never spawn new tasks, but honor manual scale-down.
+                for (svc_name, svc_spec) in &rolling_spec.services {
+                    if svc_spec.schedule.is_some() {
+                        continue;
+                    }
+                    let desired = stack.effective_replicas(rolling_rev, svc_name) as usize;
+                    let requires_mesh = !svc_spec.domains.is_empty();
+                    let mut live_ids: Vec<String> = self
+                        .state
+                        .tasks
+                        .values()
+                        .filter(|t| {
+                            t.stack == stack_name
+                                && t.service == *svc_name
+                                && t.is_active()
+                                && !t.stop_requested
+                                && !t.scheduled_run
+                        })
+                        .map(|t| t.task_id.clone())
+                        .collect();
+                    if live_ids.len() > desired {
+                        let excess = live_ids.len() - desired;
+                        live_ids.sort_by(|a_id, b_id| {
+                            let a_routed = self.task_still_routed_by_edge(a_id);
+                            let b_routed = self.task_still_routed_by_edge(b_id);
+                            let a_gen = self.state.tasks.get(a_id).map_or(0, |t| t.generation);
+                            let b_gen = self.state.tasks.get(b_id).map_or(0, |t| t.generation);
+                            a_routed
+                                .cmp(&b_routed)
+                                .then_with(|| b_gen.cmp(&a_gen))
+                                .then_with(|| b_id.cmp(a_id))
+                        });
+                        let mut stopped_count = 0usize;
+                        for id in live_ids {
+                            if stopped_count >= excess {
+                                break;
+                            }
+                            if !requires_mesh || !self.task_still_routed_by_edge(&id) {
+                                self.emit_stop_for_task(
+                                    &id,
+                                    svc_spec.update.drain_timeout_secs,
+                                    effects,
+                                );
+                                stopped_count += 1;
+                            }
+                        }
+                    }
+                }
+            } else if stack.active_revision > 0
                 && let Some(active_spec) = stack.revisions.get(&stack.active_revision).cloned()
             {
                 for (svc_name, svc_spec) in &active_spec.services {
@@ -1941,24 +2029,8 @@ impl InMemoryStateMachine {
                     let desired =
                         stack.effective_replicas(stack.active_revision, svc_name) as usize;
                     let requires_mesh = !svc_spec.domains.is_empty();
-                    let all_live_ids: Vec<String> = self
-                        .state
-                        .tasks
-                        .values()
-                        .filter(|t| {
-                            t.stack == stack_name
-                                && t.service == *svc_name
-                                && t.is_active()
-                                && !t.stop_requested
-                                && !t.stop_pending_drain
-                                && !t.scheduled_run
-                                && t.health != HealthState::Unhealthy
-                        })
-                        .map(|t| t.task_id.clone())
-                        .collect();
 
-                    // Honor manual scale-down while Paused (including scale-to-0 and trimming
-                    // excess across both active_revision and healthy rolling_revision tasks).
+                    // Honor manual scale-to-0 across all revisions of the service.
                     if desired == 0 {
                         let all_service_active: Vec<String> = self
                             .state
@@ -1983,10 +2055,65 @@ impl InMemoryStateMachine {
                         }
                         continue;
                     }
-                    if all_live_ids.len() > desired {
-                        let excess = all_live_ids.len() - desired;
-                        let mut candidates = all_live_ids;
-                        candidates.sort_by(|a_id, b_id| {
+
+                    // Compute ONE unified serving-capacity set used by BOTH scale-down and healing:
+                    // active_revision live tasks + domain-compatible ready rolling_revision tasks.
+                    // Using one set guarantees healing can never trigger an eviction of its own task.
+                    let mut serving_ids: Vec<String> = self
+                        .state
+                        .tasks
+                        .values()
+                        .filter(|t| {
+                            self.task_matches_service_revision(
+                                stack_name,
+                                svc_name,
+                                stack.active_revision,
+                                t,
+                            ) && t.is_active()
+                                && !t.stop_requested
+                                && !t.stop_pending_drain
+                                && t.health != HealthState::Unhealthy
+                        })
+                        .map(|t| t.task_id.clone())
+                        .collect();
+
+                    if let Some(r) = stack.rolling_revision
+                        && let Some(rolling_svc) = stack
+                            .revisions
+                            .get(&r)
+                            .and_then(|s| s.services.get(svc_name))
+                    {
+                        let domains_compatible = svc_spec.domains.iter().all(|ad| {
+                            rolling_svc.domains.iter().any(|rd| {
+                                rd.host == ad.host
+                                    && rd.tls == ad.tls
+                                    && rd.proxy_protocol == ad.proxy_protocol
+                            })
+                        });
+                        if domains_compatible {
+                            let rolling_hc = rolling_svc.healthcheck.is_some();
+                            serving_ids.extend(
+                                self.state
+                                    .tasks
+                                    .values()
+                                    .filter(|t| {
+                                        !self.task_matches_service_revision(
+                                            stack_name,
+                                            svc_name,
+                                            stack.active_revision,
+                                            t,
+                                        ) && self.task_matches_service_revision(
+                                            stack_name, svc_name, r, t,
+                                        ) && t.is_ready(rolling_hc)
+                                    })
+                                    .map(|t| t.task_id.clone()),
+                            );
+                        }
+                    }
+
+                    if serving_ids.len() > desired {
+                        let excess = serving_ids.len() - desired;
+                        serving_ids.sort_by(|a_id, b_id| {
                             let a_routed = self.task_still_routed_by_edge(a_id);
                             let b_routed = self.task_still_routed_by_edge(b_id);
                             let a_task = self.state.tasks.get(a_id);
@@ -2016,7 +2143,7 @@ impl InMemoryStateMachine {
                                 .then_with(|| b_id.cmp(a_id))
                         });
                         let mut stopped_count = 0usize;
-                        for id in candidates {
+                        for id in serving_ids {
                             if stopped_count >= excess {
                                 break;
                             }
@@ -2041,58 +2168,7 @@ impl InMemoryStateMachine {
                     if in_crash_backoff {
                         continue;
                     }
-                    let active_live = self
-                        .state
-                        .tasks
-                        .values()
-                        .filter(|t| {
-                            self.task_matches_service_revision(
-                                stack_name,
-                                svc_name,
-                                stack.active_revision,
-                                t,
-                            ) && t.is_active()
-                                && !t.stop_requested
-                                && !t.stop_pending_drain
-                                && t.health != HealthState::Unhealthy
-                        })
-                        .count();
-                    let rolling_healthy = stack.rolling_revision.map_or(0, |r| {
-                        let Some(rolling_svc) = stack
-                            .revisions
-                            .get(&r)
-                            .and_then(|s| s.services.get(svc_name))
-                        else {
-                            return 0;
-                        };
-                        // Only count rolling tasks as serving capacity if they can serve all
-                        // active_revision domains (matching host, TLS, and proxy protocol).
-                        let domains_compatible = svc_spec.domains.iter().all(|ad| {
-                            rolling_svc.domains.iter().any(|rd| {
-                                rd.host == ad.host
-                                    && rd.tls == ad.tls
-                                    && rd.proxy_protocol == ad.proxy_protocol
-                            })
-                        });
-                        if !domains_compatible {
-                            return 0;
-                        }
-                        let rolling_hc = rolling_svc.healthcheck.is_some();
-                        self.state
-                            .tasks
-                            .values()
-                            .filter(|t| {
-                                !self.task_matches_service_revision(
-                                    stack_name,
-                                    svc_name,
-                                    stack.active_revision,
-                                    t,
-                                ) && self.task_matches_service_revision(stack_name, svc_name, r, t)
-                                    && t.is_ready(rolling_hc)
-                            })
-                            .count()
-                    });
-                    let effective_live = active_live + rolling_healthy;
+                    let effective_live = serving_ids.len();
                     if effective_live < desired
                         && self
                             .any_writable_volume_locked(stack_name, svc_spec)
@@ -3631,6 +3707,7 @@ impl InMemoryStateMachine {
                     .ok_or_else(|| ApplyError::StackNotFound(stack.clone()))?;
                 let target_rev = match (stack_rec.status, stack_rec.rolling_revision) {
                     (RolloutStatus::RollingOut, Some(rev)) => rev,
+                    (RolloutStatus::Paused, Some(rev)) if stack_rec.active_revision == 0 => rev,
                     _ => stack_rec.active_revision,
                 };
                 let spec = stack_rec
@@ -3679,7 +3756,8 @@ impl InMemoryStateMachine {
                     .remove(&format!("{stack}/{service}"));
                 let prev_desired = stack_rec.effective_replicas(target_rev, &service);
                 if let Some(rec) = self.state.stacks.get_mut(&stack) {
-                    if rec.status == RolloutStatus::RollingOut
+                    if (rec.status == RolloutStatus::RollingOut
+                        || (rec.status == RolloutStatus::Paused && rec.active_revision == 0))
                         && rec.rolling_revision == Some(target_rev)
                     {
                         rec.rolling_replica_overrides
@@ -4533,7 +4611,7 @@ fn consume_key_value_separator(s: &str, mut j: usize) -> Option<usize> {
 }
 
 fn redact_secret_patterns(input: &str) -> String {
-    const MAX_QUOTED_KEY_BYTES: usize = 64;
+    const MAX_QUOTED_KEY_BYTES: usize = 256;
     let s = redact_url_credentials(input);
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
