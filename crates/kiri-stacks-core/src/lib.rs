@@ -1362,131 +1362,9 @@ impl InMemoryStateMachine {
             }
         }
 
-        // For any StopFirst service in `target_spec` that still needs replicas, check whether an
-        // eligible healthy node already fits it once only its OWN old tasks stop. Only if NO
-        // eligible node fits even after its own old tasks stop, drain the bottleneck removed-service
-        // tasks on the first eligible node where freeing removed services unblocks placement.
-        let retained_services: BTreeSet<String> = target_spec.services.keys().cloned().collect();
-        for (svc_name, svc_spec) in &target_spec.services {
-            if svc_spec.schedule.is_some() || svc_spec.update.order != UpdateOrder::StopFirst {
-                continue;
-            }
-            let desired = stack.effective_replicas(target_rev, svc_name) as usize;
-            if desired == 0 {
-                continue;
-            }
-            let new_active = self
-                .state
-                .tasks
-                .values()
-                .filter(|t| {
-                    self.task_matches_service_revision(&stack.name, svc_name, target_rev, t)
-                        && t.is_active()
-                        && !t.stop_requested
-                })
-                .count();
-            if new_active >= desired {
-                continue;
-            }
-            let req_cpu = svc_spec.resources.cpu_millicores.unwrap_or(0);
-            let req_mem = svc_spec.resources.memory_mib.unwrap_or(0);
-            let eligible_nodes: Vec<&NodeInfo> = self
-                .state
-                .nodes
-                .values()
-                .filter(|node| {
-                    node.approved
-                        && node.healthy
-                        && !node.cordoned
-                        && svc_spec
-                            .placement
-                            .node
-                            .as_ref()
-                            .is_none_or(|pin| node.machine_id == *pin)
-                        && svc_spec.arch.as_ref().is_none_or(|arch| node.arch == *arch)
-                        && svc_spec
-                            .placement
-                            .labels
-                            .iter()
-                            .all(|(k, v)| node.labels.get(k) == Some(v))
-                })
-                .collect();
-
-            let fits_on_node = |node: &NodeInfo,
-                                used_cpu: u32,
-                                used_mem: u64,
-                                reserved_phys: &BTreeSet<String>,
-                                reserved_cdi: &BTreeSet<String>| {
-                if used_cpu.saturating_add(req_cpu) > node.cpu_millicores_total
-                    || used_mem.saturating_add(req_mem) > node.memory_mib_total
-                {
-                    return false;
-                }
-                if let Some(gpu_req) = &svc_spec.gpu
-                    && Self::select_gpus(node, gpu_req, reserved_phys, reserved_cdi).is_none()
-                {
-                    return false;
-                }
-                true
-            };
-
-            let fits_after_own_old = eligible_nodes.iter().any(|node| {
-                let (u_cpu, u_mem, r_phys, r_cdi) = self.used_resources_excluding(
-                    &node.machine_id,
-                    Some(&stack.name),
-                    Some(svc_name),
-                    None,
-                );
-                fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi)
-            });
-            if fits_after_own_old {
-                continue;
-            }
-
-            // Pick the first eligible node where freeing removed-service tasks makes `svc_spec` fit,
-            // and drain only the removed-service tasks on THAT node contributing to a bottleneck.
-            if let Some(node) = eligible_nodes.iter().find(|node| {
-                let (u_cpu, u_mem, r_phys, r_cdi) = self.used_resources_excluding(
-                    &node.machine_id,
-                    Some(&stack.name),
-                    Some(svc_name),
-                    Some(&retained_services),
-                );
-                fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi)
-            }) {
-                let (u_cpu, u_mem, r_phys, r_cdi) = self.used_resources_excluding(
-                    &node.machine_id,
-                    Some(&stack.name),
-                    Some(svc_name),
-                    None,
-                );
-                let cpu_short = u_cpu.saturating_add(req_cpu) > node.cpu_millicores_total;
-                let mem_short = u_mem.saturating_add(req_mem) > node.memory_mib_total;
-                let gpu_short = svc_spec
-                    .gpu
-                    .as_ref()
-                    .is_some_and(|g| Self::select_gpus(node, g, &r_phys, &r_cdi).is_none());
-
-                for t in self.state.tasks.values() {
-                    if t.stack == stack.name
-                        && t.machine_id == node.machine_id
-                        && t.is_active()
-                        && !t.stop_requested
-                        && !t.scheduled_run
-                        && !retained_services.contains(&t.service)
-                        && ((cpu_short && t.cpu_millicores > 0)
-                            || (mem_short && t.memory_mib > 0)
-                            || (gpu_short && !t.gpu_physical_ids.is_empty()))
-                    {
-                        to_drain.insert(t.task_id.clone());
-                    }
-                }
-            }
-        }
-
-        // For each StopFirst service, drain up to `parallelism` old tasks at a time, accounting
-        // for draining old tasks, vacant slots, and unready replacement tasks so at most
-        // `parallelism` replicas are unavailable at once.
+        // 1. For each StopFirst service, drain up to `parallelism` of its OWN old tasks at a time,
+        //    accounting for draining old tasks, vacant slots, and unready replacement tasks so at
+        //    most `parallelism` replicas are unavailable at once.
         for (svc_name, svc_spec) in &target_spec.services {
             if svc_spec.schedule.is_some() || svc_spec.update.order != UpdateOrder::StopFirst {
                 continue;
@@ -1545,6 +1423,158 @@ impl InMemoryStateMachine {
             old_active.sort_by(|a, b| a.task_id.cmp(&b.task_id));
             for t in old_active.into_iter().take(budget) {
                 to_drain.insert(t.task_id.clone());
+            }
+        }
+
+        // 2. For any StopFirst service in `target_spec` that still needs replicas, check whether
+        //    an eligible healthy node fits it once ONLY tasks already stopping (`stop_requested`
+        //    or in `to_drain`) release their resources (keeping target-revision tasks and
+        //    un-drained old tasks counted as occupied). Only if NO eligible node fits, drain the
+        //    bottleneck removed-service tasks on the first eligible node where freeing them unblocks it.
+        let retained_services: BTreeSet<String> = target_spec.services.keys().cloned().collect();
+        for (svc_name, svc_spec) in &target_spec.services {
+            if svc_spec.schedule.is_some() || svc_spec.update.order != UpdateOrder::StopFirst {
+                continue;
+            }
+            let desired = stack.effective_replicas(target_rev, svc_name) as usize;
+            if desired == 0 {
+                continue;
+            }
+            let new_active = self
+                .state
+                .tasks
+                .values()
+                .filter(|t| {
+                    self.task_matches_service_revision(&stack.name, svc_name, target_rev, t)
+                        && t.is_active()
+                        && !t.stop_requested
+                })
+                .count();
+            if new_active >= desired {
+                continue;
+            }
+            let req_cpu = svc_spec.resources.cpu_millicores.unwrap_or(0);
+            let req_mem = svc_spec.resources.memory_mib.unwrap_or(0);
+            let eligible_nodes: Vec<&NodeInfo> = self
+                .state
+                .nodes
+                .values()
+                .filter(|node| {
+                    node.approved
+                        && node.healthy
+                        && !node.cordoned
+                        && svc_spec
+                            .placement
+                            .node
+                            .as_ref()
+                            .is_none_or(|pin| node.machine_id == *pin)
+                        && svc_spec.arch.as_ref().is_none_or(|arch| node.arch == *arch)
+                        && svc_spec
+                            .placement
+                            .labels
+                            .iter()
+                            .all(|(k, v)| node.labels.get(k) == Some(v))
+                })
+                .collect();
+
+            let used_after_stopping =
+                |machine_id: &str,
+                 also_exclude_removed: bool|
+                 -> (u32, u64, BTreeSet<String>, BTreeSet<String>) {
+                    let mut cpu = 0u32;
+                    let mut mem = 0u64;
+                    let mut gpus_phys = BTreeSet::new();
+                    let mut gpus_cdi = BTreeSet::new();
+                    for task in self.state.tasks.values() {
+                        if task.machine_id != machine_id {
+                            continue;
+                        }
+                        let is_stopping_obsolete = task.stack == stack.name
+                            && !self.task_matches_service_revision(
+                                &stack.name,
+                                &task.service,
+                                target_rev,
+                                task,
+                            )
+                            && (task.stop_requested || to_drain.contains(&task.task_id));
+                        let is_removed = also_exclude_removed
+                            && task.stack == stack.name
+                            && task.is_active()
+                            && !task.scheduled_run
+                            && !retained_services.contains(&task.service);
+                        if is_stopping_obsolete || is_removed {
+                            continue;
+                        }
+                        if task.holds_reservation() {
+                            cpu = cpu.saturating_add(task.cpu_millicores);
+                            mem = mem.saturating_add(task.memory_mib);
+                        }
+                        if task.holds_gpu_lock() {
+                            for g in &task.gpu_physical_ids {
+                                gpus_phys.insert(g.clone());
+                            }
+                            for c in &task.gpu_cdi_ids {
+                                gpus_cdi.insert(c.clone());
+                            }
+                        }
+                    }
+                    (cpu, mem, gpus_phys, gpus_cdi)
+                };
+
+            let fits_on_node = |node: &NodeInfo,
+                                used_cpu: u32,
+                                used_mem: u64,
+                                reserved_phys: &BTreeSet<String>,
+                                reserved_cdi: &BTreeSet<String>| {
+                if used_cpu.saturating_add(req_cpu) > node.cpu_millicores_total
+                    || used_mem.saturating_add(req_mem) > node.memory_mib_total
+                {
+                    return false;
+                }
+                if let Some(gpu_req) = &svc_spec.gpu
+                    && Self::select_gpus(node, gpu_req, reserved_phys, reserved_cdi).is_none()
+                {
+                    return false;
+                }
+                true
+            };
+
+            let fits_after_own_stopping = eligible_nodes.iter().any(|node| {
+                let (u_cpu, u_mem, r_phys, r_cdi) = used_after_stopping(&node.machine_id, false);
+                fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi)
+            });
+            if fits_after_own_stopping {
+                continue;
+            }
+
+            // Pick the first eligible node where freeing removed-service tasks makes `svc_spec` fit,
+            // and drain only the removed-service tasks on THAT node contributing to a bottleneck.
+            if let Some(node) = eligible_nodes.iter().find(|node| {
+                let (u_cpu, u_mem, r_phys, r_cdi) = used_after_stopping(&node.machine_id, true);
+                fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi)
+            }) {
+                let (u_cpu, u_mem, r_phys, r_cdi) = used_after_stopping(&node.machine_id, false);
+                let cpu_short = u_cpu.saturating_add(req_cpu) > node.cpu_millicores_total;
+                let mem_short = u_mem.saturating_add(req_mem) > node.memory_mib_total;
+                let gpu_short = svc_spec
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| Self::select_gpus(node, g, &r_phys, &r_cdi).is_none());
+
+                for t in self.state.tasks.values() {
+                    if t.stack == stack.name
+                        && t.machine_id == node.machine_id
+                        && t.is_active()
+                        && !t.stop_requested
+                        && !t.scheduled_run
+                        && !retained_services.contains(&t.service)
+                        && ((cpu_short && t.cpu_millicores > 0)
+                            || (mem_short && t.memory_mib > 0)
+                            || (gpu_short && !t.gpu_physical_ids.is_empty()))
+                    {
+                        to_drain.insert(t.task_id.clone());
+                    }
+                }
             }
         }
         to_drain
@@ -1993,13 +2023,25 @@ impl InMemoryStateMachine {
                         .collect();
                     if live_ids.len() > desired {
                         let excess = live_ids.len() - desired;
+                        let has_hc = svc_spec.healthcheck.is_some();
                         live_ids.sort_by(|a_id, b_id| {
                             let a_routed = self.task_still_routed_by_edge(a_id);
                             let b_routed = self.task_still_routed_by_edge(b_id);
+                            let a_ready = self
+                                .state
+                                .tasks
+                                .get(a_id)
+                                .is_some_and(|t| t.is_ready(has_hc));
+                            let b_ready = self
+                                .state
+                                .tasks
+                                .get(b_id)
+                                .is_some_and(|t| t.is_ready(has_hc));
                             let a_gen = self.state.tasks.get(a_id).map_or(0, |t| t.generation);
                             let b_gen = self.state.tasks.get(b_id).map_or(0, |t| t.generation);
                             a_routed
                                 .cmp(&b_routed)
+                                .then_with(|| a_ready.cmp(&b_ready))
                                 .then_with(|| b_gen.cmp(&a_gen))
                                 .then_with(|| b_id.cmp(a_id))
                         });

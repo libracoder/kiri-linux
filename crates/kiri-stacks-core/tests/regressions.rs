@@ -4223,3 +4223,195 @@ fn v8_paused_no_spawn_kill_churn_initial_pause_scale_surgical_stopfirst_and_long
         }
     }
 }
+
+#[test]
+fn v9_stopfirst_scaleup_and_multi_replica_rename_keep_target_tasks_counted_and_initial_paused_keeps_healthy()
+ {
+    let drive = |sm: &mut InMemoryStateMachine, t: &mut u64| {
+        *t += 1000;
+        let ids: Vec<TaskRecord> = sm
+            .state()
+            .tasks
+            .values()
+            .filter(|x| x.is_active())
+            .cloned()
+            .collect();
+        for x in ids {
+            if x.stop_requested {
+                obs(sm, *t, &x.task_id, TaskState::Stopped, HealthState::Unknown).unwrap();
+            } else {
+                ok(sm, *t, &x.task_id);
+            }
+        }
+        ack(sm, *t);
+        sm.apply(*t, Command::Tick).unwrap();
+    };
+
+    // 1. Codex v8 repro: 4000m node, 2000m routed `old` renamed to 2x2000m StopFirst `new`.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.cpu_millicores_total = 4000;
+        n.lease_expires_at_ms = 20_000_000;
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        let mut old = svc("old:1", 1, Some("old.example.com"));
+        old.resources.cpu_millicores = Some(2000);
+        let mut new_svc = svc("new:1", 2, None);
+        new_svc.update.order = UpdateOrder::StopFirst;
+        new_svc.resources.cpu_millicores = Some(2000);
+        let mut t = 1000u64;
+        dep(&mut sm, t, "1", stack("s", vec![("old", old)])).unwrap();
+        for _ in 0..3 {
+            drive(&mut sm, &mut t);
+        }
+        dep(&mut sm, t, "2", stack("s", vec![("new", new_svc)])).unwrap();
+        for _ in 0..10 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+        assert_eq!(live(&sm, "s", "new").len(), 2);
+    }
+
+    // 2. 2-Antigravity v8 repro 1: 2-node 1-GPU routed `web` -> 2-replica GPU StopFirst `inference`.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        for id in ["a", "b"] {
+            let mut n = node(id);
+            n.lease_expires_at_ms = 20_000_000;
+            let mut g = gpu(0);
+            g.physical_id = format!("{id}-pci0");
+            n.gpus = vec![g];
+            sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        }
+        let mk_gpu_svc = |img: &str, dom: Option<&str>| {
+            let mut s = svc(img, 2, dom);
+            s.update.order = UpdateOrder::StopFirst;
+            s.gpu = Some(GpuRequirement {
+                vendor: GpuVendor::Nvidia,
+                model: None,
+                min_vram_mib: None,
+                count: 1,
+            });
+            s
+        };
+        let mut t = 1000u64;
+        dep(
+            &mut sm,
+            t,
+            "1",
+            stack(
+                "s",
+                vec![("web", mk_gpu_svc("w:1", Some("inf.example.com")))],
+            ),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            drive(&mut sm, &mut t);
+        }
+        dep(
+            &mut sm,
+            t,
+            "2",
+            stack(
+                "s",
+                vec![("inference", mk_gpu_svc("i:2", Some("inf.example.com")))],
+            ),
+        )
+        .unwrap();
+        for _ in 0..15 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+        assert_eq!(live(&sm, "s", "inference").len(), 2);
+    }
+
+    // 3. Claude + 2-Antigravity v8 repro: 2-GPU node, `train` x1 + routed GPU `old` x1 ->
+    //    remove `old` and scale `train` to 2 (parallelism 1 & 2, new image & same image).
+    for (parallelism, new_img) in [(1u32, true), (2u32, true), (1u32, false)] {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.lease_expires_at_ms = 20_000_000;
+        n.gpus = vec![gpu(0), gpu(1)];
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        let mk_train = |img: &str, reps: u32| {
+            let mut s = svc(img, reps, None);
+            s.update.order = UpdateOrder::StopFirst;
+            s.update.parallelism = parallelism;
+            s.gpu = Some(GpuRequirement {
+                vendor: GpuVendor::Nvidia,
+                model: None,
+                min_vram_mib: None,
+                count: 1,
+            });
+            s
+        };
+        let mut old = svc("old:1", 1, Some("oldgpu.example.com"));
+        old.gpu = Some(GpuRequirement {
+            vendor: GpuVendor::Nvidia,
+            model: None,
+            min_vram_mib: None,
+            count: 1,
+        });
+        let mut t = 1000u64;
+        dep(
+            &mut sm,
+            t,
+            "1",
+            stack("s", vec![("train", mk_train("tr:1", 1)), ("old", old)]),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            drive(&mut sm, &mut t);
+        }
+        let img2 = if new_img { "tr:2" } else { "tr:1" };
+        dep(
+            &mut sm,
+            t,
+            "2",
+            stack("s", vec![("train", mk_train(img2, 2))]),
+        )
+        .unwrap();
+        for _ in 0..15 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(
+            sm.state().stacks["s"].status,
+            RolloutStatus::Steady,
+            "p={parallelism} new_img={new_img} stalled"
+        );
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+        assert_eq!(live(&sm, "s", "train").len(), 2);
+    }
+
+    // 4. Claude v8 minor: initial Paused scale-down (3 -> 1) evicts unready tasks before healthy.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.lease_expires_at_ms = 20_000_000;
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        let mut p = svc("app:1", 3, None);
+        p.update.failure_action = FailureAction::Pause;
+        dep(&mut sm, 1000, "1", stack("initp", vec![("w", p)])).unwrap();
+        let mut tasks = live(&sm, "initp", "w");
+        tasks.sort_by_key(|t| t.generation);
+        // Leave gen 1 Assigned (unready), mark gen 2 Healthy, fail gen 3 -> Paused.
+        let unready_id = tasks[0].task_id.clone();
+        let healthy_id = tasks[1].task_id.clone();
+        let failed_id = tasks[2].task_id.clone();
+        ok(&mut sm, 1100, &healthy_id);
+        obs(
+            &mut sm,
+            1200,
+            &failed_id,
+            TaskState::Failed,
+            HealthState::Unhealthy,
+        )
+        .unwrap();
+        assert_eq!(sm.state().stacks["initp"].status, RolloutStatus::Paused);
+        scale(&mut sm, 1300, "s1", "initp", "w", 1).unwrap();
+        assert!(sm.state().tasks[&unready_id].stop_requested);
+        assert!(!sm.state().tasks[&healthy_id].stop_requested);
+    }
+}
