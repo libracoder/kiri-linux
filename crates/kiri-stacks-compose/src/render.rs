@@ -1,0 +1,343 @@
+use std::fmt::Write as _;
+
+use kiri_stacks_proto::{
+    ConcurrencyPolicy, FailureAction, GpuVendor, HealthProbe, ServiceSpec, SpreadStrategy,
+    StackSpec, TlsMode, UpdateOrder, UpdatePolicy,
+};
+
+/// Renders a [`StackSpec`] into a deterministic, valid Docker Compose YAML document with
+/// `x-kiri:` extensions for Kiri-native features.
+///
+/// Escapes literal `$` signs as `$$` and double-quotes scalar strings so re-running
+/// [`crate::translate_compose`] on the rendered output round-trips back to an equal [`StackSpec`].
+pub fn render_compose_yaml(spec: &StackSpec) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "name: {}", yaml_str(&spec.name));
+    let _ = writeln!(out, "services:");
+
+    for (svc_name, svc) in &spec.services {
+        render_service(&mut out, svc_name, svc);
+    }
+
+    if !spec.volumes.is_empty() {
+        let _ = writeln!(out, "volumes:");
+        for vol in &spec.volumes {
+            let _ = writeln!(out, "  {}: {{}}", yaml_key(vol));
+        }
+    }
+
+    if !spec.secrets.is_empty() {
+        let _ = writeln!(out, "secrets:");
+        for secret in &spec.secrets {
+            let _ = writeln!(out, "  {}:", yaml_key(secret));
+            let _ = writeln!(out, "    external: true");
+        }
+    }
+
+    out
+}
+
+fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
+    let _ = writeln!(out, "  {}:", yaml_key(name));
+    let _ = writeln!(out, "    image: {}", yaml_str(&svc.image));
+
+    if let Some(arch) = &svc.arch {
+        let _ = writeln!(out, "    platform: {}", yaml_str(&format!("linux/{arch}")));
+    }
+
+    if !svc.entrypoint.is_empty() {
+        let _ = writeln!(out, "    entrypoint:");
+        for arg in &svc.entrypoint {
+            let _ = writeln!(out, "      - {}", yaml_str(arg));
+        }
+    }
+
+    if !svc.command.is_empty() {
+        let _ = writeln!(out, "    command:");
+        for arg in &svc.command {
+            let _ = writeln!(out, "      - {}", yaml_str(arg));
+        }
+    }
+
+    if !svc.env.is_empty() {
+        let _ = writeln!(out, "    environment:");
+        for (k, v) in &svc.env {
+            let _ = writeln!(out, "      {}: {}", yaml_key(k), yaml_str(v));
+        }
+    }
+
+    if !svc.expose.is_empty() {
+        let _ = writeln!(out, "    expose:");
+        for port in &svc.expose {
+            let _ = writeln!(out, "      - \"{port}\"");
+        }
+    }
+
+    if !svc.secrets.is_empty() {
+        let _ = writeln!(out, "    secrets:");
+        for secret in &svc.secrets {
+            let _ = writeln!(out, "      - {}", yaml_str(secret));
+        }
+    }
+
+    if !svc.volumes.is_empty() {
+        let _ = writeln!(out, "    volumes:");
+        for vol in &svc.volumes {
+            let _ = writeln!(out, "      - type: volume");
+            let _ = writeln!(out, "        source: {}", yaml_str(&vol.volume));
+            let _ = writeln!(out, "        target: {}", yaml_str(&vol.target));
+            if vol.read_only {
+                let _ = writeln!(out, "        read_only: true");
+            }
+        }
+    }
+
+    if !svc.labels.is_empty() {
+        let _ = writeln!(out, "    labels:");
+        for (k, v) in &svc.labels {
+            let _ = writeln!(out, "      {}: {}", yaml_key(k), yaml_str(v));
+        }
+    }
+
+    let default_update = UpdatePolicy::default();
+    if svc.update.drain_timeout_secs != default_update.drain_timeout_secs {
+        let _ = writeln!(
+            out,
+            "    stop_grace_period: \"{}s\"",
+            svc.update.drain_timeout_secs
+        );
+    }
+
+    // Exec healthchecks emit as standard Compose `healthcheck:`; HTTP/TCP go under `x-kiri:`.
+    let mut x_kiri_hc = false;
+    if let Some(hc) = &svc.healthcheck {
+        match &hc.probe {
+            HealthProbe::Exec { command } => {
+                let _ = writeln!(out, "    healthcheck:");
+                let _ = writeln!(out, "      test:");
+                let _ = writeln!(out, "        - \"CMD\"");
+                for arg in command {
+                    let _ = writeln!(out, "        - {}", yaml_str(arg));
+                }
+                let _ = writeln!(out, "      interval: \"{}s\"", hc.interval_secs);
+                let _ = writeln!(out, "      timeout: \"{}s\"", hc.timeout_secs);
+                let _ = writeln!(out, "      retries: {}", hc.retries);
+                if hc.start_period_secs > 0 {
+                    let _ = writeln!(out, "      start_period: \"{}s\"", hc.start_period_secs);
+                }
+            }
+            HealthProbe::Http { .. } | HealthProbe::Tcp { .. } => {
+                x_kiri_hc = true;
+            }
+        }
+    }
+
+    // Deploy section (replicas, resources, placement, update_config).
+    let use_x_kiri_gpu = svc
+        .gpu
+        .as_ref()
+        .is_some_and(|g| g.model.is_some() || g.min_vram_mib.is_some());
+    let has_compose_gpu = svc.gpu.is_some() && !use_x_kiri_gpu;
+    let has_resources = svc.resources.cpu_millicores.is_some()
+        || svc.resources.memory_mib.is_some()
+        || has_compose_gpu;
+    let has_placement = svc.placement.node.is_some()
+        || !svc.placement.labels.is_empty()
+        || svc.placement.spread.is_some();
+    let has_update_cfg = svc.update.order != default_update.order
+        || svc.update.parallelism != default_update.parallelism
+        || svc.update.monitor_secs != default_update.monitor_secs
+        || svc.update.failure_action != default_update.failure_action;
+
+    if svc.replicas != 1 || has_resources || has_placement || has_update_cfg {
+        let _ = writeln!(out, "    deploy:");
+        if svc.replicas != 1 {
+            let _ = writeln!(out, "      replicas: {}", svc.replicas);
+        }
+        if has_resources {
+            let _ = writeln!(out, "      resources:");
+            let _ = writeln!(out, "        reservations:");
+            if let Some(cpu) = svc.resources.cpu_millicores {
+                let _ = writeln!(out, "          cpus: \"{}m\"", cpu);
+            }
+            if let Some(mem) = svc.resources.memory_mib {
+                let _ = writeln!(out, "          memory: \"{}Mi\"", mem);
+            }
+            if has_compose_gpu && let Some(gpu) = &svc.gpu {
+                let _ = writeln!(out, "          devices:");
+                let _ = writeln!(out, "            - driver: {}", gpu_vendor_str(gpu.vendor));
+                let _ = writeln!(out, "              count: {}", gpu.count);
+                let _ = writeln!(out, "              capabilities: [\"gpu\"]");
+            }
+        }
+        if has_placement {
+            let _ = writeln!(out, "      placement:");
+            if svc.placement.node.is_some() || !svc.placement.labels.is_empty() {
+                let _ = writeln!(out, "        constraints:");
+                if let Some(node) = &svc.placement.node {
+                    let _ = writeln!(
+                        out,
+                        "          - {}",
+                        yaml_str(&format!("node.hostname == {node}"))
+                    );
+                }
+                for (k, v) in &svc.placement.labels {
+                    let _ = writeln!(
+                        out,
+                        "          - {}",
+                        yaml_str(&format!("node.labels.{k} == {v}"))
+                    );
+                }
+            }
+            if let Some(spread) = &svc.placement.spread {
+                let _ = writeln!(out, "        preferences:");
+                let spread_str = match spread {
+                    SpreadStrategy::Node => "node.id".to_owned(),
+                    SpreadStrategy::Label { key } => format!("node.labels.{key}"),
+                };
+                let _ = writeln!(out, "          - spread: {}", yaml_str(&spread_str));
+            }
+        }
+        if has_update_cfg {
+            let _ = writeln!(out, "      update_config:");
+            let order = match svc.update.order {
+                UpdateOrder::StartFirst => "start-first",
+                UpdateOrder::StopFirst => "stop-first",
+            };
+            let action = match svc.update.failure_action {
+                FailureAction::Rollback => "rollback",
+                FailureAction::Pause => "pause",
+            };
+            let _ = writeln!(out, "        order: \"{order}\"");
+            let _ = writeln!(out, "        parallelism: {}", svc.update.parallelism);
+            let _ = writeln!(out, "        monitor: \"{}s\"", svc.update.monitor_secs);
+            let _ = writeln!(out, "        failure_action: \"{action}\"");
+        }
+    }
+
+    // `x-kiri:` block for Kiri-native upgrades.
+    let has_x_kiri = !svc.domains.is_empty()
+        || svc.scale.is_some()
+        || svc.schedule.is_some()
+        || use_x_kiri_gpu
+        || x_kiri_hc;
+    if has_x_kiri {
+        let _ = writeln!(out, "    x-kiri:");
+        if !svc.domains.is_empty() {
+            let _ = writeln!(out, "      domains:");
+            for d in &svc.domains {
+                let tls = match d.tls {
+                    TlsMode::Auto => "auto",
+                    TlsMode::Off => "off",
+                };
+                let _ = writeln!(out, "        - host: {}", yaml_str(&d.host));
+                let _ = writeln!(out, "          port: {}", d.port);
+                if d.tls != TlsMode::Auto {
+                    let _ = writeln!(out, "          tls: \"{tls}\"");
+                }
+                if d.proxy_protocol {
+                    let _ = writeln!(out, "          proxy_protocol: true");
+                }
+            }
+        }
+        if use_x_kiri_gpu && let Some(gpu) = &svc.gpu {
+            let _ = writeln!(out, "      gpu:");
+            let _ = writeln!(out, "        vendor: \"{}\"", gpu_vendor_str(gpu.vendor));
+            let _ = writeln!(out, "        count: {}", gpu.count);
+            if let Some(model) = &gpu.model {
+                let _ = writeln!(out, "        model: {}", yaml_str(model));
+            }
+            if let Some(vram) = gpu.min_vram_mib {
+                let _ = writeln!(out, "        min_vram_mib: {vram}");
+            }
+        }
+        if let Some(scale) = &svc.scale {
+            let _ = writeln!(out, "      scale:");
+            let _ = writeln!(out, "        min: {}", scale.min);
+            let _ = writeln!(out, "        max: {}", scale.max);
+        }
+        if let Some(sched) = &svc.schedule {
+            let conc = match sched.concurrency {
+                ConcurrencyPolicy::Forbid => "forbid",
+                ConcurrencyPolicy::Replace => "replace",
+            };
+            let _ = writeln!(out, "      schedule:");
+            let _ = writeln!(out, "        cron: {}", yaml_str(&sched.cron));
+            let _ = writeln!(out, "        concurrency: \"{conc}\"");
+        }
+        if x_kiri_hc && let Some(hc) = &svc.healthcheck {
+            let _ = writeln!(out, "      healthcheck:");
+            match &hc.probe {
+                HealthProbe::Http { path, port } => {
+                    let _ = writeln!(out, "        http:");
+                    let _ = writeln!(out, "          path: {}", yaml_str(path));
+                    let _ = writeln!(out, "          port: {port}");
+                }
+                HealthProbe::Tcp { port } => {
+                    let _ = writeln!(out, "        tcp:");
+                    let _ = writeln!(out, "          port: {port}");
+                }
+                HealthProbe::Exec { .. } => {}
+            }
+            let _ = writeln!(out, "        interval: \"{}s\"", hc.interval_secs);
+            let _ = writeln!(out, "        timeout: \"{}s\"", hc.timeout_secs);
+            let _ = writeln!(out, "        retries: {}", hc.retries);
+            if hc.start_period_secs > 0 {
+                let _ = writeln!(out, "        start_period: \"{}s\"", hc.start_period_secs);
+            }
+        }
+    }
+}
+
+fn gpu_vendor_str(v: GpuVendor) -> &'static str {
+    match v {
+        GpuVendor::Nvidia => "nvidia",
+        GpuVendor::Amd => "amd",
+        GpuVendor::Intel => "intel",
+    }
+}
+
+fn yaml_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        && !matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "y" | "n"
+        )
+    {
+        raw.to_owned()
+    } else {
+        yaml_raw_quoted(raw)
+    }
+}
+
+/// Double-quotes a YAML string and escapes `$` as `$$` so Compose variable interpolation
+/// round-trips literal dollar signs losslessly.
+fn yaml_str(raw: &str) -> String {
+    let escaped_dollar = raw.replace('$', "$$");
+    yaml_raw_quoted(&escaped_dollar)
+}
+
+fn yaml_raw_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}

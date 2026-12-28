@@ -1,0 +1,16 @@
+[package]
+name = "kiri-stacks-compose"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Docker Compose and Swarm YAML translator, x-kiri extension parser, and migration analyzer for Kiri Stacks"
+
+[lints]
+workspace = true
+
+[dependencies]
+kiri-stacks-proto = { path = "../kiri-stacks-proto" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+yaml-rust2 = { workspace = true }
