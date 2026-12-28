@@ -4635,3 +4635,213 @@ fn v10_stopfirst_midwave_no_overdrain_downsize_scaleup_and_sibling_scale_to_zero
         assert!(live(&sm, "s", "b-old").is_empty());
     }
 }
+
+#[test]
+fn v11_incremental_minimal_stopfirst_drain_preserves_backends_and_2d_rebalancing_converges() {
+    let drive = |sm: &mut InMemoryStateMachine, t: &mut u64| {
+        *t += 1000;
+        let ids: Vec<TaskRecord> = sm
+            .state()
+            .tasks
+            .values()
+            .filter(|x| x.is_active())
+            .cloned()
+            .collect();
+        for x in ids {
+            if x.stop_requested {
+                obs(sm, *t, &x.task_id, TaskState::Stopped, HealthState::Unknown).unwrap();
+            } else {
+                ok(sm, *t, &x.task_id);
+            }
+        }
+        ack(sm, *t);
+        sm.apply(*t, Command::Tick).unwrap();
+    };
+
+    // 1. Multi-replica StopFirst downsize scale-ups (4x1000m->5x800m, 2x2000m->3x1300m,
+    //    4x2GPU->8x1GPU, 2x2GPU->3x1GPU with parallelism=1) drain ONE old task at a time
+    //    and maintain >= (old_replicas - 1) routed backends on every single step.
+    for (is_gpu, r1, r2, sz1, sz2) in [
+        (false, 4u32, 5u32, 1000u32, 800u32),
+        (false, 2u32, 3u32, 2000u32, 1300u32),
+        (true, 4u32, 8u32, 2u32, 1u32),
+        (true, 2u32, 3u32, 2u32, 1u32),
+    ] {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.cpu_millicores_total = 4000;
+        n.lease_expires_at_ms = 20_000_000;
+        if is_gpu {
+            n.gpus = (0..(r1 * sz1)).map(gpu).collect();
+        }
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        let mk = |img: &str, reps: u32, sz: u32| {
+            let mut s = svc(img, reps, Some("inc.example.com"));
+            s.update.order = UpdateOrder::StopFirst;
+            s.update.parallelism = 1;
+            if is_gpu {
+                s.gpu = Some(GpuRequirement {
+                    vendor: GpuVendor::Nvidia,
+                    model: None,
+                    min_vram_mib: None,
+                    count: sz,
+                });
+            } else {
+                s.resources.cpu_millicores = Some(sz);
+            }
+            s
+        };
+        let mut t = 1000u64;
+        dep(&mut sm, t, "1", stack("s", vec![("w", mk("w:1", r1, sz1))])).unwrap();
+        for _ in 0..5 {
+            drive(&mut sm, &mut t);
+        }
+        dep(&mut sm, t, "2", stack("s", vec![("w", mk("w:2", r2, sz2))])).unwrap();
+        let mut min_backends = usize::MAX;
+        for _ in 0..40 {
+            let b = sm
+                .state()
+                .published_routes
+                .iter()
+                .find(|r| r.domain.host == "inc.example.com")
+                .map_or(0, |r| r.backends.len());
+            min_backends = min_backends.min(b);
+            if sm.state().stacks["s"].status == RolloutStatus::Steady {
+                break;
+            }
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+        assert!(
+            min_backends >= (r1 - 1) as usize,
+            "is_gpu={is_gpu} {r1}->{r2}: min_backends={min_backends} < {}",
+            r1 - 1
+        );
+    }
+
+    // 2. Path (a) minimal drain: 4-GPU node, `train` 1->2 + removed routed `old` 3x1GPU ->
+    //    only 1 of 3 `old` tasks drains initially (`backends >= 2` until cutover).
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.lease_expires_at_ms = 20_000_000;
+        n.gpus = (0..4).map(gpu).collect();
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        let mk_gpu = |img: &str, reps: u32, dom: Option<&str>| {
+            let mut s = svc(img, reps, dom);
+            s.update.order = UpdateOrder::StopFirst;
+            s.gpu = Some(GpuRequirement {
+                vendor: GpuVendor::Nvidia,
+                model: None,
+                min_vram_mib: None,
+                count: 1,
+            });
+            s
+        };
+        let mut t = 1000u64;
+        dep(
+            &mut sm,
+            t,
+            "1",
+            stack(
+                "s",
+                vec![
+                    ("train", mk_gpu("t:1", 1, None)),
+                    ("old", mk_gpu("o:1", 3, Some("old3.example.com"))),
+                ],
+            ),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            drive(&mut sm, &mut t);
+        }
+        dep(
+            &mut sm,
+            t,
+            "2",
+            stack(
+                "s",
+                vec![
+                    ("train", mk_gpu("t:2", 2, None)),
+                    ("web", svc("w:1", 1, Some("old3.example.com"))),
+                ],
+            ),
+        )
+        .unwrap();
+        let b_after = sm
+            .state()
+            .published_routes
+            .iter()
+            .find(|r| r.domain.host == "old3.example.com")
+            .map_or(0, |r| r.backends.len());
+        assert_eq!(b_after, 2, "must drain only 1 of 3 removed GPU backends");
+        for _ in 0..15 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+    }
+
+    // 3. 2D rebalancing (CPU+RAM and CPU+GPU) where own task blocks CPU and removed sibling
+    //    blocks RAM or GPU: path (c) drains both minimally and reaches Steady.
+    for use_gpu in [false, true] {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.cpu_millicores_total = 4000;
+        n.memory_mib_total = 4096;
+        n.lease_expires_at_ms = 20_000_000;
+        if use_gpu {
+            n.gpus = vec![gpu(0), gpu(1)];
+        }
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+        let mut w1 = svc("w:1", 1, Some("w2d.example.com"));
+        w1.update.order = UpdateOrder::StopFirst;
+        w1.resources.cpu_millicores = Some(3000);
+        w1.resources.memory_mib = Some(512);
+        let mut old = svc("o:1", 1, Some("o2d.example.com"));
+        old.resources.cpu_millicores = Some(500);
+        if use_gpu {
+            old.gpu = Some(GpuRequirement {
+                vendor: GpuVendor::Nvidia,
+                model: None,
+                min_vram_mib: None,
+                count: 2,
+            });
+        } else {
+            old.resources.memory_mib = Some(3000);
+        }
+
+        let mut w2 = svc("w:2", 2, Some("w2d.example.com"));
+        w2.update.order = UpdateOrder::StopFirst;
+        w2.resources.cpu_millicores = Some(2000);
+        if use_gpu {
+            w2.gpu = Some(GpuRequirement {
+                vendor: GpuVendor::Nvidia,
+                model: None,
+                min_vram_mib: None,
+                count: 1,
+            });
+        } else {
+            w2.resources.memory_mib = Some(2000);
+        }
+
+        let mut t = 1000u64;
+        dep(&mut sm, t, "1", stack("s", vec![("w", w1), ("old", old)])).unwrap();
+        for _ in 0..5 {
+            drive(&mut sm, &mut t);
+        }
+        dep(&mut sm, t, "2", stack("s", vec![("w", w2)])).unwrap();
+        for _ in 0..20 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(
+            sm.state().stacks["s"].status,
+            RolloutStatus::Steady,
+            "2D rebalance use_gpu={use_gpu} failed to converge"
+        );
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+        assert_eq!(live(&sm, "s", "w").len(), 2);
+    }
+}

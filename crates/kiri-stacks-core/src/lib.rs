@@ -1507,7 +1507,8 @@ impl InMemoryStateMachine {
                 .collect();
 
             let used_after_stopping =
-                |machine_id: &str,
+                |draining: &BTreeSet<String>,
+                 machine_id: &str,
                  also_exclude_removed: bool,
                  also_exclude_own_old: bool|
                  -> (u32, u64, BTreeSet<String>, BTreeSet<String>) {
@@ -1526,8 +1527,9 @@ impl InMemoryStateMachine {
                                 target_rev,
                                 task,
                             );
-                        let is_stopping_obsolete = is_obsolete
-                            && (task.stop_requested || to_drain.contains(&task.task_id));
+                        let is_stopping_same_stack = task.stack == stack.name
+                            && !task.scheduled_run
+                            && (task.stop_requested || draining.contains(&task.task_id));
                         let is_removed_or_zeroed = also_exclude_removed
                             && task.stack == stack.name
                             && task.is_active()
@@ -1537,7 +1539,7 @@ impl InMemoryStateMachine {
                             && is_obsolete
                             && task.service == *svc_name
                             && task.is_active();
-                        if is_stopping_obsolete || is_removed_or_zeroed || is_own_old {
+                        if is_stopping_same_stack || is_removed_or_zeroed || is_own_old {
                             continue;
                         }
                         if task.holds_reservation() {
@@ -1576,49 +1578,81 @@ impl InMemoryStateMachine {
 
             let fits_after_own_stopping = eligible_nodes.iter().any(|node| {
                 let (u_cpu, u_mem, r_phys, r_cdi) =
-                    used_after_stopping(&node.machine_id, false, false);
+                    used_after_stopping(&to_drain, &node.machine_id, false, false);
                 fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi)
             });
             if fits_after_own_stopping {
                 continue;
             }
 
+            // Incrementally drains bottleneck tasks from `candidates` on `node` one at a time,
+            // stopping as soon as `fits_on_node` becomes true (preserving parallelism and routes).
+            let drain_minimal_on_node =
+                |node: &NodeInfo, candidates: Vec<&TaskRecord>, draining: &mut BTreeSet<String>| {
+                    for t in candidates {
+                        let (u_cpu, u_mem, r_phys, r_cdi) =
+                            used_after_stopping(draining, &node.machine_id, false, false);
+                        if fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi) {
+                            break;
+                        }
+                        let cpu_short = u_cpu.saturating_add(req_cpu) > node.cpu_millicores_total;
+                        let mem_short = u_mem.saturating_add(req_mem) > node.memory_mib_total;
+                        let gpu_short = svc_spec
+                            .gpu
+                            .as_ref()
+                            .is_some_and(|g| Self::select_gpus(node, g, &r_phys, &r_cdi).is_none());
+                        if (cpu_short && t.cpu_millicores > 0)
+                            || (mem_short && t.memory_mib > 0)
+                            || (gpu_short && !t.gpu_physical_ids.is_empty())
+                        {
+                            draining.insert(t.task_id.clone());
+                        }
+                    }
+                };
+
+            let removed_candidates_on_node = |machine_id: &str| -> Vec<&TaskRecord> {
+                let mut v: Vec<&TaskRecord> = self
+                    .state
+                    .tasks
+                    .values()
+                    .filter(|t| {
+                        t.stack == stack.name
+                            && t.machine_id == machine_id
+                            && t.is_active()
+                            && !t.stop_requested
+                            && !t.scheduled_run
+                            && !retained_services.contains(&t.service)
+                    })
+                    .collect();
+                v.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+                v
+            };
+
+            let own_candidates_on_node = |machine_id: &str| -> Vec<&TaskRecord> {
+                let mut v: Vec<&TaskRecord> = own_old_tasks
+                    .iter()
+                    .copied()
+                    .filter(|t| t.machine_id == machine_id && !t.stop_requested)
+                    .collect();
+                v.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+                v
+            };
+
             // (a) Pick the first eligible node where freeing removed/zeroed-service tasks makes
-            //     `svc_spec` fit, and drain only the bottleneck tasks on THAT node.
+            //     `svc_spec` fit, and drain only the minimal bottleneck tasks on THAT node.
             if let Some(node) = eligible_nodes.iter().find(|node| {
                 let (u_cpu, u_mem, r_phys, r_cdi) =
-                    used_after_stopping(&node.machine_id, true, false);
+                    used_after_stopping(&to_drain, &node.machine_id, true, false);
                 fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi)
             }) {
-                let (u_cpu, u_mem, r_phys, r_cdi) =
-                    used_after_stopping(&node.machine_id, false, false);
-                let cpu_short = u_cpu.saturating_add(req_cpu) > node.cpu_millicores_total;
-                let mem_short = u_mem.saturating_add(req_mem) > node.memory_mib_total;
-                let gpu_short = svc_spec
-                    .gpu
-                    .as_ref()
-                    .is_some_and(|g| Self::select_gpus(node, g, &r_phys, &r_cdi).is_none());
-
-                for t in self.state.tasks.values() {
-                    if t.stack == stack.name
-                        && t.machine_id == node.machine_id
-                        && t.is_active()
-                        && !t.stop_requested
-                        && !t.scheduled_run
-                        && !retained_services.contains(&t.service)
-                        && ((cpu_short && t.cpu_millicores > 0)
-                            || (mem_short && t.memory_mib > 0)
-                            || (gpu_short && !t.gpu_physical_ids.is_empty()))
-                    {
-                        to_drain.insert(t.task_id.clone());
-                    }
-                }
+                let cands = removed_candidates_on_node(&node.machine_id);
+                drain_minimal_on_node(node, cands, &mut to_drain);
                 continue;
             }
 
             // (b) Fallback for self-blocking StopFirst scale-ups with per-replica downsizing
-            //     (e.g. 1x4000m -> 2x2000m or 1x2GPU -> 2x1GPU with `parallelism=1`): if nothing
-            //     is in flight for `svc_name`, drain bottleneck own old task(s) on an eligible node.
+            //     (e.g. 4x1000m -> 5x800m or 2x2GPU -> 3x1GPU with `parallelism=1`): if nothing
+            //     is in flight for `svc_name`, drain the minimal own old task(s) until 1 fits.
             let has_own_in_flight = own_old_tasks
                 .iter()
                 .any(|t| t.stop_requested || to_drain.contains(&t.task_id))
@@ -1629,36 +1663,30 @@ impl InMemoryStateMachine {
                         !t.is_ready(has_hc)
                     }
                 });
-            if !has_own_in_flight
-                && let Some(node) = eligible_nodes.iter().find(|node| {
+            if !has_own_in_flight {
+                if let Some(node) = eligible_nodes.iter().find(|node| {
                     let (u_cpu, u_mem, r_phys, r_cdi) =
-                        used_after_stopping(&node.machine_id, false, true);
+                        used_after_stopping(&to_drain, &node.machine_id, false, true);
                     fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi)
-                })
-            {
-                let (u_cpu, u_mem, r_phys, r_cdi) =
-                    used_after_stopping(&node.machine_id, false, false);
-                let cpu_short = u_cpu.saturating_add(req_cpu) > node.cpu_millicores_total;
-                let mem_short = u_mem.saturating_add(req_mem) > node.memory_mib_total;
-                let gpu_short = svc_spec
-                    .gpu
-                    .as_ref()
-                    .is_some_and(|g| Self::select_gpus(node, g, &r_phys, &r_cdi).is_none());
+                }) {
+                    let cands = own_candidates_on_node(&node.machine_id);
+                    drain_minimal_on_node(node, cands, &mut to_drain);
+                    continue;
+                }
 
-                let mut own_on_node: Vec<&TaskRecord> = own_old_tasks
-                    .iter()
-                    .copied()
-                    .filter(|t| {
-                        t.machine_id == node.machine_id
-                            && !t.stop_requested
-                            && ((cpu_short && t.cpu_millicores > 0)
-                                || (mem_short && t.memory_mib > 0)
-                                || (gpu_short && !t.gpu_physical_ids.is_empty()))
-                    })
-                    .collect();
-                own_on_node.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-                for t in own_on_node {
-                    to_drain.insert(t.task_id.clone());
+                // (c) 2D rebalancing fallback: freeing BOTH removed/zeroed sibling tasks AND own
+                //     old tasks on an eligible node unblocks placement (e.g. own task blocks CPU
+                //     while removed sibling blocks RAM or GPU). Drain removed tasks first, then
+                //     minimal own old tasks until 1 replacement fits.
+                if let Some(node) = eligible_nodes.iter().find(|node| {
+                    let (u_cpu, u_mem, r_phys, r_cdi) =
+                        used_after_stopping(&to_drain, &node.machine_id, true, true);
+                    fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi)
+                }) {
+                    let rem = removed_candidates_on_node(&node.machine_id);
+                    drain_minimal_on_node(node, rem, &mut to_drain);
+                    let own = own_candidates_on_node(&node.machine_id);
+                    drain_minimal_on_node(node, own, &mut to_drain);
                 }
             }
         }
