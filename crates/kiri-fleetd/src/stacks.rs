@@ -1544,7 +1544,7 @@ impl FleetStore {
                 // loopback, another node's IP, or malformed strings into edge route tables.
                 if let Some(reported) = observation.mesh_ip.take() {
                     if let Some(parsed) = kiri_stacks_proto::parse_routable_mesh_ip(&reported)
-                        && authoritative_mesh_ip.is_none_or(|expected| expected == parsed)
+                        && authoritative_mesh_ip == Some(parsed)
                     {
                         observation.mesh_ip = Some(parsed.to_string());
                     } else {

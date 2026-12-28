@@ -940,7 +940,7 @@ fn host_port_conflict_rejected_and_single_node_same_port_rollout_drains_first() 
         .unwrap_err();
     assert!(
         matches!(err, ApplyError::InsufficientCapacity { .. }),
-        "{err:?}"
+        "expected InsufficientCapacity when two port-bound replicas target one node"
     );
 
     // Single replica deploys onto km-a:8080 and reaches Steady.
@@ -1000,7 +1000,7 @@ fn host_port_conflict_rejected_and_single_node_same_port_rollout_drains_first() 
         .unwrap_err();
     assert!(
         matches!(clash, ApplyError::InsufficientCapacity { .. }),
-        "{clash:?}"
+        "expected InsufficientCapacity when another stack claims the same host port"
     );
 
     // Rolling update of `shop` on the EXACT SAME port 8080 (default StartFirst) on 1 worker:
@@ -1095,4 +1095,222 @@ fn host_port_conflict_rejected_and_single_node_same_port_rollout_drains_first() 
     .unwrap();
     assert_eq!(sm.state().stacks["shop"].active_revision, 2);
     assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
+}
+
+#[test]
+fn start_first_parallelism_and_partial_free_nodes_keep_capacity_and_converge() {
+    let drive_step = |sm: &mut InMemoryStateMachine, ts: &mut u64, host: &str| -> usize {
+        *ts += 1_000;
+        let active: Vec<TaskRecord> = sm
+            .state()
+            .tasks
+            .values()
+            .filter(|t| t.is_active())
+            .cloned()
+            .collect();
+        for t in active {
+            if t.stop_requested {
+                sm.apply(
+                    *ts,
+                    Command::ReportObservation {
+                        machine_id: t.machine_id,
+                        observation: TaskObservation {
+                            task_id: t.task_id,
+                            attempt_id: t.attempt_id,
+                            generation: t.generation,
+                            container_id: Some("c".to_owned()),
+                            mesh_ip: None,
+                            state: TaskState::Stopped,
+                            health: HealthState::Unknown,
+                            exit_code: Some(0),
+                            oom_killed: false,
+                            error: None,
+                            last_logs: Vec::new(),
+                        },
+                    },
+                )
+                .unwrap();
+            } else if t.state != TaskState::Running || t.health != HealthState::Healthy {
+                sm.apply(
+                    *ts,
+                    Command::ReportObservation {
+                        machine_id: t.machine_id,
+                        observation: TaskObservation {
+                            task_id: t.task_id,
+                            attempt_id: t.attempt_id,
+                            generation: t.generation,
+                            container_id: Some("c".to_owned()),
+                            mesh_ip: Some("10.44.0.15".to_owned()),
+                            state: TaskState::Running,
+                            health: HealthState::Healthy,
+                            exit_code: None,
+                            oom_killed: false,
+                            error: None,
+                            last_logs: Vec::new(),
+                        },
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let g = sm.state().route_generation;
+        sm.apply(
+            *ts + 10,
+            Command::AckRouteGeneration {
+                route_generation: g,
+            },
+        )
+        .unwrap();
+        sm.state()
+            .published_routes
+            .iter()
+            .find(|r| r.domain.host == host)
+            .map_or(0, |r| r.backends.len())
+    };
+
+    // Case 1 (Claude v2 #2): 2 nodes, 1 replica, StartFirst with parallelism=2 must NOT drain v1
+    // while v2 is placed and unready on the spare node.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        for id in ["km-a", "km-b"] {
+            let mut n = worker(id, &[], Vec::new());
+            n.lease_expires_at_ms = 5_000_000;
+            sm.apply(1_000, Command::UpsertNode(n)).unwrap();
+        }
+        let mut s1 = api_service("ghcr.io/shop/api:1.0", 1);
+        s1.update.parallelism = 2;
+        let mut s2 = api_service("ghcr.io/shop/api:2.0", 1);
+        s2.update.parallelism = 2;
+        let mut ts = 1_000u64;
+        sm.apply(
+            ts,
+            Command::DeployStack {
+                idempotency_key: "c1-v1".into(),
+                expected_revision: None,
+                spec: stack_with("shop", "api", s1),
+            },
+        )
+        .unwrap();
+        assert_eq!(drive_step(&mut sm, &mut ts, "api.example.com"), 1);
+        assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
+
+        sm.apply(
+            ts + 100,
+            Command::DeployStack {
+                idempotency_key: "c1-v2".into(),
+                expected_revision: Some(1),
+                spec: stack_with("shop", "api", s2),
+            },
+        )
+        .unwrap();
+        // Immediately after deploy, v2 is Assigned on the spare node and v1 must remain routed!
+        let backends_mid = sm
+            .state()
+            .published_routes
+            .iter()
+            .find(|r| r.domain.host == "api.example.com")
+            .map_or(0, |r| r.backends.len());
+        assert_eq!(
+            backends_mid, 1,
+            "v1 must stay routed while v2 is still Assigned on spare node"
+        );
+        for _ in 0..8 {
+            assert!(drive_step(&mut sm, &mut ts, "api.example.com") >= 1);
+            if sm.state().stacks["shop"].status == RolloutStatus::Steady {
+                break;
+            }
+        }
+        assert_eq!(sm.state().stacks["shop"].active_revision, 2);
+        assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
+    }
+
+    // Case 2 (Claude v2 #3 / 2-Antigravity Probe B): 3 nodes, 2 replicas, StartFirst parallelism=2
+    // with only 1 free node must accept the deploy, surge onto the 1 free node, and converge cleanly.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        for id in ["km-a", "km-b", "km-c"] {
+            let mut n = worker(id, &[], Vec::new());
+            n.lease_expires_at_ms = 5_000_000;
+            sm.apply(1_000, Command::UpsertNode(n)).unwrap();
+        }
+        let mut s1 = api_service("ghcr.io/shop/api:1.0", 2);
+        s1.update.parallelism = 2;
+        let mut s2 = api_service("ghcr.io/shop/api:2.0", 2);
+        s2.update.parallelism = 2;
+        let mut ts = 1_000u64;
+        sm.apply(
+            ts,
+            Command::DeployStack {
+                idempotency_key: "c2-v1".into(),
+                expected_revision: None,
+                spec: stack_with("shop", "api", s1),
+            },
+        )
+        .unwrap();
+        assert_eq!(drive_step(&mut sm, &mut ts, "api.example.com"), 2);
+        assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
+
+        sm.apply(
+            ts + 100,
+            Command::DeployStack {
+                idempotency_key: "c2-v2".into(),
+                expected_revision: Some(1),
+                spec: stack_with("shop", "api", s2),
+            },
+        )
+        .unwrap();
+        for _ in 0..10 {
+            assert!(drive_step(&mut sm, &mut ts, "api.example.com") >= 2);
+            if sm.state().stacks["shop"].status == RolloutStatus::Steady {
+                break;
+            }
+        }
+        assert_eq!(sm.state().stacks["shop"].active_revision, 2);
+        assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
+    }
+
+    // Case 3 (2-Antigravity Probe A): 2 nodes, rev 1 has 1 replica on km-a:8080, rev 2 scales to
+    // 2 replicas on :8080 (default StartFirst, parallelism=1) -> must accept, start v2 on km-b
+    // without downtime, drain v1 once v2 is ready, then start second v2 on km-a.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        for id in ["km-a", "km-b"] {
+            let mut n = worker(id, &[], Vec::new());
+            n.lease_expires_at_ms = 5_000_000;
+            sm.apply(1_000, Command::UpsertNode(n)).unwrap();
+        }
+        let s1 = api_service("ghcr.io/shop/api:1.0", 1);
+        let s2 = api_service("ghcr.io/shop/api:2.0", 2);
+        let mut ts = 1_000u64;
+        sm.apply(
+            ts,
+            Command::DeployStack {
+                idempotency_key: "c3-v1".into(),
+                expected_revision: None,
+                spec: stack_with("shop", "api", s1),
+            },
+        )
+        .unwrap();
+        assert_eq!(drive_step(&mut sm, &mut ts, "api.example.com"), 1);
+        assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
+
+        sm.apply(
+            ts + 100,
+            Command::DeployStack {
+                idempotency_key: "c3-v2".into(),
+                expected_revision: Some(1),
+                spec: stack_with("shop", "api", s2),
+            },
+        )
+        .unwrap();
+        for _ in 0..12 {
+            assert!(drive_step(&mut sm, &mut ts, "api.example.com") >= 1);
+            if sm.state().stacks["shop"].status == RolloutStatus::Steady {
+                break;
+            }
+        }
+        assert_eq!(sm.state().stacks["shop"].active_revision, 2);
+        assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
+        assert_eq!(drive_step(&mut sm, &mut ts, "api.example.com"), 2);
+    }
 }

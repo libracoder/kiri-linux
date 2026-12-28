@@ -595,25 +595,55 @@ fn proxy_request(
     let client_writer = client.stream.try_clone().map_err(|_| Failure::Abort)?;
     let _ = client_writer.set_write_timeout(Some(limits.io_timeout));
     let response_written = AtomicBool::new(false);
+    let upload_done = AtomicBool::new(false);
+    let reader_done = AtomicBool::new(false);
+    let writer_failed_first = AtomicBool::new(false);
     let req_http10 = req.http10;
     let is_head_only = *head_only;
     let chunked = req.framing == Framing::Chunked;
     let req_framing = req.framing;
 
     let (write_res, read_res) = std::thread::scope(|s| {
-        let reader = s.spawn(|| -> Result<(), Failure> {
-            let mut backend = Conn::new(&upstream_reader, limits.io_timeout);
-            let resp = read_response_head(&mut backend, limits, is_head_only)?;
-            let dechunk = resp.framing == Framing::Chunked && req_http10;
-            let mut head = Vec::with_capacity(1024);
-            resp.write_downstream(&mut head, dechunk);
-            response_written.store(true, Ordering::SeqCst);
-            let mut out = &client_writer;
-            out.write_all(&head).map_err(|_| Failure::Abort)?;
-            let rechunk = resp.framing == Framing::Chunked && !dechunk;
-            copy_body(&mut backend, &mut out, resp.framing, rechunk, None)
-                .map_err(|_| Failure::Abort)
-        });
+        let reader = match std::thread::Builder::new()
+            .name("kiri-edge-resp".into())
+            .stack_size(CONNECTION_STACK_BYTES)
+            .spawn_scoped(s, || -> Result<(), Failure> {
+                struct ReaderExit<'a> {
+                    reader_done: &'a AtomicBool,
+                    client_writer: &'a TcpStream,
+                    upstream_reader: &'a TcpStream,
+                }
+                impl Drop for ReaderExit<'_> {
+                    fn drop(&mut self) {
+                        self.reader_done.store(true, Ordering::SeqCst);
+                        // Wake a blocked client upload immediately without closing the client
+                        // write half, so 502/504 or early responses can still finish cleanly.
+                        let _ = self.client_writer.shutdown(Shutdown::Read);
+                        let _ = self.upstream_reader.shutdown(Shutdown::Both);
+                    }
+                }
+                let _exit = ReaderExit {
+                    reader_done: &reader_done,
+                    client_writer: &client_writer,
+                    upstream_reader: &upstream_reader,
+                };
+
+                let mut backend = Conn::new(&upstream_reader, limits.io_timeout);
+                let resp =
+                    read_response_head_duplex(&mut backend, limits, is_head_only, &upload_done)?;
+                let dechunk = resp.framing == Framing::Chunked && req_http10;
+                let mut head = Vec::with_capacity(1024);
+                resp.write_downstream(&mut head, dechunk);
+                response_written.store(true, Ordering::SeqCst);
+                let mut out = &client_writer;
+                out.write_all(&head).map_err(|_| Failure::Abort)?;
+                let rechunk = resp.framing == Framing::Chunked && !dechunk;
+                copy_body(&mut backend, &mut out, resp.framing, rechunk, None)
+                    .map_err(|_| Failure::Abort)
+            }) {
+            Ok(handle) => handle,
+            Err(_) => return (Ok(()), Err(Failure::Status(503))),
+        };
 
         client.deadline = Some(Instant::now() + limits.body_timeout);
         let w = copy_body(
@@ -623,18 +653,22 @@ fn proxy_request(
             chunked,
             Some(limits.max_body_bytes),
         );
+        upload_done.store(true, Ordering::SeqCst);
         match w {
             Ok(()) | Err(CopyError::Write) => {}
             Err(_) => {
-                // Unblock the reader immediately when the client upload fails or violates limits.
-                let _ = upstream.shutdown(Shutdown::Both);
+                if !reader_done.load(Ordering::SeqCst) {
+                    writer_failed_first.store(true, Ordering::SeqCst);
+                    // Unblock the reader immediately when the client upload fails or violates limits.
+                    let _ = upstream.shutdown(Shutdown::Both);
+                }
             }
         }
         let r = reader.join().unwrap_or(Err(Failure::Abort));
         (w, r)
     });
 
-    if !response_written.load(Ordering::SeqCst) {
+    if !response_written.load(Ordering::SeqCst) && writer_failed_first.load(Ordering::SeqCst) {
         match write_res {
             Err(CopyError::TooLarge) => return Err(Failure::Status(413)),
             Err(CopyError::Malformed) => return Err(Failure::Status(400)),
@@ -651,9 +685,19 @@ fn read_response_head(
     limits: &EdgeLimits,
     head_only: bool,
 ) -> Result<ResponseHead, Failure> {
+    let done = AtomicBool::new(true);
+    read_response_head_duplex(backend, limits, head_only, &done)
+}
+
+fn read_response_head_duplex(
+    backend: &mut Conn<'_>,
+    limits: &EdgeLimits,
+    head_only: bool,
+    upload_done: &AtomicBool,
+) -> Result<ResponseHead, Failure> {
     for _ in 0..MAX_INTERIM_RESPONSES {
         let raw = backend
-            .read_head(limits.max_head_bytes)
+            .read_head_duplex(limits.max_head_bytes, upload_done, limits.io_timeout)
             .map_err(|e| match e {
                 HeadError::TimedOut => Failure::Status(504),
                 HeadError::TooLarge | HeadError::Closed => Failure::Status(502),
@@ -1148,30 +1192,65 @@ impl<'a> Conn<'a> {
 
     /// Reads up to and including the empty line; returns the head without it.
     fn read_head(&mut self, max: usize) -> Result<Vec<u8>, HeadError> {
+        let done = AtomicBool::new(true);
+        let idle = self.idle;
+        self.read_head_duplex(max, &done, idle)
+    }
+
+    /// Reads response headers while a request upload may still be streaming. Does not start the
+    /// post-upload `post_upload_idle` timer until `upload_done` flips true.
+    fn read_head_duplex(
+        &mut self,
+        max: usize,
+        upload_done: &AtomicBool,
+        post_upload_idle: Duration,
+    ) -> Result<Vec<u8>, HeadError> {
         let mut scanned = 0usize;
-        loop {
+        let mut post_upload_started = upload_done.load(Ordering::SeqCst);
+        let poll_wait = post_upload_idle.min(Duration::from_millis(100));
+        if post_upload_started {
+            self.idle = post_upload_idle;
+        } else {
+            self.idle = poll_wait;
+        }
+        let res = loop {
             let data = self.buffered();
             let from = scanned.saturating_sub(3);
             if let Some(end) = data[from..].windows(4).position(|w| w == b"\r\n\r\n") {
                 let end = from + end;
                 if end > max {
-                    return Err(HeadError::TooLarge);
+                    break Err(HeadError::TooLarge);
                 }
                 let head = data[..end].to_vec();
                 self.pos += end + 4;
-                return Ok(head);
+                break Ok(head);
             }
             if data.len() > max {
-                return Err(HeadError::TooLarge);
+                break Err(HeadError::TooLarge);
             }
             scanned = data.len();
+            if !post_upload_started && upload_done.load(Ordering::SeqCst) {
+                post_upload_started = true;
+                self.idle = post_upload_idle;
+            }
             match self.fill() {
                 Ok(true) => {}
-                Ok(false) => return Err(HeadError::Closed),
-                Err(e) if is_timeout(&e) => return Err(HeadError::TimedOut),
-                Err(_) => return Err(HeadError::Closed),
+                Ok(false) => break Err(HeadError::Closed),
+                Err(e) if is_timeout(&e) => {
+                    if !post_upload_started {
+                        if upload_done.load(Ordering::SeqCst) {
+                            post_upload_started = true;
+                            self.idle = post_upload_idle;
+                        }
+                        continue;
+                    }
+                    break Err(HeadError::TimedOut);
+                }
+                Err(_) => break Err(HeadError::Closed),
             }
-        }
+        };
+        self.idle = post_upload_idle;
+        res
     }
 
     /// Reads one CRLF line of at most `max` bytes, without its CRLF.
@@ -1659,6 +1738,148 @@ mod tests {
         let resp_head = String::from_utf8_lossy(&out[..sep]);
         assert!(resp_head.starts_with("HTTP/1.1 200 OK"), "{resp_head}");
         assert_eq!(out.len() - (sep + 4), total);
+    }
+
+    #[test]
+    fn slow_upload_exceeding_io_timeout_and_early_backend_close_or_401_behave_cleanly() {
+        // 1. Slow upload taking 700ms with io_timeout=250ms, body_timeout=5s must return 200 OK.
+        let reader_backend = TcpListener::bind(LOCAL).unwrap();
+        let reader_addr = reader_backend.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = reader_backend.accept() else {
+                return;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            let (sep, cl) = loop {
+                let Ok(n) = s.read(&mut buf) else { return };
+                if n == 0 {
+                    return;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap();
+                    break (pos + 4, len);
+                }
+            };
+            while raw.len() - sep < cl {
+                let Ok(n) = s.read(&mut buf) else { return };
+                if n == 0 {
+                    return;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        });
+
+        // 2. Backend that immediately drops the connection during an incomplete upload -> fast 502.
+        let drop_backend = TcpListener::bind(LOCAL).unwrap();
+        let drop_addr = drop_backend.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((s, _)) = drop_backend.accept() {
+                drop(s);
+            }
+        });
+
+        // 3. Backend that immediately sends 401 + closes during an incomplete upload -> fast 401.
+        let auth_backend = TcpListener::bind(LOCAL).unwrap();
+        let auth_addr = auth_backend.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = auth_backend.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny",
+                );
+                // RFC 9112 lingering close so unread request bytes do not trigger TCP RST.
+                let _ = s.shutdown(Shutdown::Write);
+                let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = s.read(&mut buf);
+            }
+        });
+
+        let p = EdgeProxy::start_with_limits(
+            LOCAL,
+            EdgeLimits {
+                io_timeout: Duration::from_millis(250),
+                body_timeout: Duration::from_secs(5),
+                allow_loopback_backends: true,
+                ..EdgeLimits::default()
+            },
+        )
+        .unwrap();
+        p.apply_routes(
+            1,
+            vec![
+                route("slow.example.com", "/", &[reader_addr]),
+                route("drop.example.com", "/", &[drop_addr]),
+                route("auth.example.com", "/", &[auth_addr]),
+            ],
+        )
+        .unwrap();
+
+        // Slow upload (7 chunks x 100ms = 700ms > io_timeout 250ms).
+        {
+            let mut c = TcpStream::connect(p.local_addr()).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.write_all(
+                b"POST /up HTTP/1.1\r\nHost: slow.example.com\r\nContent-Length: 70\r\n\r\n",
+            )
+            .unwrap();
+            for _ in 0..7 {
+                std::thread::sleep(Duration::from_millis(100));
+                c.write_all(&[b'a'; 10]).unwrap();
+            }
+            let mut out = Vec::new();
+            c.read_to_end(&mut out).unwrap();
+            let text = String::from_utf8_lossy(&out);
+            assert_eq!((status(&text), body(&text)), (200, "ok"));
+        }
+
+        // Early disconnect during incomplete upload must return 502 promptly without stalling.
+        {
+            let started = Instant::now();
+            let mut c = TcpStream::connect(p.local_addr()).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            c.write_all(
+                b"POST /up HTTP/1.1\r\nHost: drop.example.com\r\nContent-Length: 100000\r\n\r\npart",
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            c.read_to_end(&mut out).unwrap();
+            let text = String::from_utf8_lossy(&out);
+            assert_eq!(status(&text), 502, "{text:?}");
+            assert!(
+                started.elapsed() < Duration::from_millis(1000),
+                "502 stalled for {:?}",
+                started.elapsed()
+            );
+        }
+
+        // Early 401 during incomplete upload must return 401 promptly without stalling or 408.
+        {
+            let started = Instant::now();
+            let mut c = TcpStream::connect(p.local_addr()).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            c.write_all(
+                b"POST /up HTTP/1.1\r\nHost: auth.example.com\r\nContent-Length: 100000\r\n\r\npart",
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            c.read_to_end(&mut out).unwrap();
+            let text = String::from_utf8_lossy(&out);
+            assert_eq!((status(&text), body(&text)), (401, "deny"));
+            assert!(
+                started.elapsed() < Duration::from_millis(1000),
+                "401 stalled for {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[test]

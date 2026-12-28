@@ -653,6 +653,19 @@ impl InMemoryStateMachine {
                 desired
             };
 
+            let has_port_freeing_same_stack = (is_rolling || is_rolled_back) && {
+                let req_ports = svc_spec.required_host_ports();
+                !req_ports.is_empty()
+                    && self.state.tasks.values().any(|t| {
+                        t.stack == stack_name
+                            && t.is_active()
+                            && !t.scheduled_run
+                            && !self.task_matches_service_revision(
+                                stack_name, &t.service, target_rev, t,
+                            )
+                            && t.reserved_ports.iter().any(|p| req_ports.contains(p))
+                    })
+            };
             let current_new = compatible_undrained.len();
             if !in_crash_backoff && current_new < allowed_new {
                 for _ in current_new..allowed_new {
@@ -660,6 +673,11 @@ impl InMemoryStateMachine {
                         now_ms, stack_name, svc_name, target_rev, svc_spec, false, effects,
                     ) {
                         Ok(_) => {}
+                        Err(ApplyError::InsufficientCapacity { .. })
+                            if has_port_freeing_same_stack =>
+                        {
+                            break;
+                        }
                         Err(err) if strict_this_svc => return Err(err),
                         Err(_) => break,
                     }

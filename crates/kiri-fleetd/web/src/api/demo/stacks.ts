@@ -183,7 +183,7 @@ export function createStacks({ w, viewer, later, log }: Deps): (method: Method, 
     if (viewer) {
       Object.values(out.stack.revision_secrets).forEach((p) => Object.values(p).forEach((s) => { s.digest = ""; }));
       out.tasks.forEach((t) => t.pinned_secrets.forEach((s) => { s.digest = ""; }));
-      for (const spec of [out.active_spec, out.rolling_spec]) {
+      for (const spec of [...Object.values(out.stack.revisions), out.active_spec, out.rolling_spec]) {
         if (!spec) continue;
         Object.values(spec.services).forEach((svc) => {
           Object.keys(svc.env).forEach((k) => { svc.env[k] = "[REDACTED]"; });

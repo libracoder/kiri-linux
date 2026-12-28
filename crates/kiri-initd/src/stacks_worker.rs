@@ -534,6 +534,7 @@ struct State {
     mesh_ip: Option<IpAddr>,
     edge: Option<Arc<EdgeProxy>>,
     revoked: bool,
+    revocation_epoch: u64,
     tasks: BTreeMap<TaskKey, Entry>,
     finished_seq: u64,
     journaled: BTreeSet<TaskKey>,
@@ -597,21 +598,48 @@ impl StacksWorker {
         self.shared.lock().highest_manager_epoch
     }
 
+    /// Re-enables syncing after an explicit re-approval following [`Self::revoke`].
+    pub fn clear_revoked(&self) {
+        self.shared.lock().revoked = false;
+    }
+
     /// Runs one sync through `transport`: reports, then applies the answer.
     pub fn sync_once(
         &self,
         transport: impl FnOnce(&WorkerSyncRequest) -> Result<WorkerSyncResponse, String>,
     ) -> Result<(), String> {
-        let request = self.build_request();
+        let start_rev_epoch = {
+            let st = self.shared.lock();
+            if st.revoked {
+                return Err("ignored sync while machine is revoked".into());
+            }
+            st.revocation_epoch
+        };
+        let request = self.build_request_if_active(start_rev_epoch)?;
         let response = transport(&request)?;
-        self.apply_response(&request, response)
+        self.apply_response(&request, response, start_rev_epoch)
     }
 
+    #[cfg(test)]
     fn build_request(&self) -> WorkerSyncRequest {
         // Reads hardware state, so not under the lock.
         let host = self.shared.runtime.capacity();
-        let mut st = self.shared.lock();
-        st.revoked = false;
+        let st = self.shared.lock();
+        self.request_from_state(&st, host)
+    }
+
+    fn build_request_if_active(&self, start_rev_epoch: u64) -> Result<WorkerSyncRequest, String> {
+        // Reads hardware state outside the lock, then re-checks revocation so a concurrent
+        // `revoke()` during `capacity()` invalidates this sync instead of being overwritten.
+        let host = self.shared.runtime.capacity();
+        let st = self.shared.lock();
+        if st.revoked || st.revocation_epoch != start_rev_epoch {
+            return Err("ignored sync invalidated by revocation".into());
+        }
+        Ok(self.request_from_state(&st, host))
+    }
+
+    fn request_from_state(&self, st: &State, host: HostCapacity) -> WorkerSyncRequest {
         let edge_proxy = st.edge.as_ref().is_some_and(|e| e.is_serving());
         WorkerSyncRequest {
             heartbeat: Some(WorkerHeartbeat {
@@ -645,6 +673,7 @@ impl StacksWorker {
         &self,
         request: &WorkerSyncRequest,
         response: WorkerSyncResponse,
+        start_rev_epoch: u64,
     ) -> Result<(), String> {
         let mut st = self.shared.lock();
         if response.epoch < st.highest_manager_epoch {
@@ -654,7 +683,7 @@ impl StacksWorker {
                 response.epoch, st.highest_manager_epoch
             ));
         }
-        if st.revoked {
+        if st.revoked || st.revocation_epoch != start_rev_epoch {
             return Err("ignored a sync answer that arrived after revocation".into());
         }
         st.highest_manager_epoch = response.epoch;
@@ -821,6 +850,7 @@ impl StacksWorker {
     pub fn revoke(&self, wait: Duration) {
         let mut st = self.shared.lock();
         st.revoked = true;
+        st.revocation_epoch = st.revocation_epoch.wrapping_add(1);
         st.last_seen_route_generation = 0;
         if let Some(edge) = &st.edge {
             edge.clear_routes();
@@ -1916,13 +1946,100 @@ mod tests {
         assert_eq!(edge.acked_generation(), None);
         assert!(b.peek().iter().all(|o| o.state == TaskState::Stopped));
 
-        // An answer that was on its way when the machine was revoked starts nothing.
+        // A revoked worker refuses new syncs until explicitly re-approved.
+        assert!(
+            b.worker
+                .sync_once(|_| Ok(answer(1, vec![dispatch(assignment("while-revoked", 8, 1))])))
+                .is_err()
+        );
+        assert_eq!(b.runtime.calls("start").len(), 2);
+
+        // After explicit re-approval, an answer that was on its way when revoked again starts nothing.
+        b.worker.clear_revoked();
         let late = b.worker.sync_once(|_| {
             b.worker.revoke(Duration::ZERO);
             Ok(answer(1, vec![dispatch(assignment("late", 9, 1))]))
         });
         assert!(late.is_err());
         assert_eq!(b.runtime.calls("start").len(), 2);
+    }
+
+    #[test]
+    fn revoke_during_capacity_collection_invalidates_outstanding_sync() {
+        use std::sync::Barrier;
+
+        #[derive(Debug)]
+        struct BarrierRuntime {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+            inner: FakeRuntime,
+        }
+        impl TaskRuntime for BarrierRuntime {
+            fn capacity(&self) -> HostCapacity {
+                self.entered.wait();
+                self.release.wait();
+                self.inner.capacity()
+            }
+            fn prepare(&self, a: &Assignment) -> Result<(), String> {
+                self.inner.prepare(a)
+            }
+            fn start(&self, launch: &TaskLaunch<'_>) -> Result<StartedTask, String> {
+                self.inner.start(launch)
+            }
+            fn status(&self, id: &str) -> TaskStatus {
+                self.inner.status(id)
+            }
+            fn terminate(&self, id: &str) {
+                self.inner.terminate(id);
+            }
+            fn kill(&self, id: &str) {
+                self.inner.kill(id);
+            }
+            fn logs(&self, id: &str, max: usize) -> Vec<String> {
+                self.inner.logs(id, max)
+            }
+            fn remove(&self, id: &str) {
+                self.inner.remove(id);
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("kiri-stacks-revoke-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let rt = Arc::new(BarrierRuntime {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            inner: FakeRuntime::default(),
+        });
+        let worker = StacksWorker::new(
+            WorkerConfig {
+                machine_id: "m1".into(),
+                secrets_root: dir.join("secrets"),
+                require_tmpfs: false,
+                journal: Some(dir.join("active.json")),
+                lease_ttl: Duration::from_secs(30),
+                poll_interval: Duration::from_millis(5),
+            },
+            Arc::clone(&rt) as Arc<dyn TaskRuntime>,
+        );
+        worker.set_mesh_ip(Some(Ipv4Addr::new(100, 88, 0, 2).into()));
+
+        let w = worker.clone();
+        let sync_thread = std::thread::spawn(move || {
+            w.sync_once(|_| Ok(answer(1, vec![dispatch(assignment("raced", 1, 1))])))
+        });
+        // Wait until sync_once is inside runtime.capacity(), then revoke before it finishes.
+        entered.wait();
+        worker.revoke(Duration::ZERO);
+        release.wait();
+
+        let res = sync_thread.join().unwrap();
+        assert!(res.is_err(), "sync raced with revoke must fail: {res:?}");
+        assert_eq!(rt.inner.calls("start").len(), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

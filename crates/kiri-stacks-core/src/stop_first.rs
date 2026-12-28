@@ -92,6 +92,21 @@ impl InMemoryStateMachine {
                 .saturating_add(vacant_slots);
             let budget = if desired == 0 {
                 old_undrained_count
+            } else if svc_spec.update.order != UpdateOrder::StopFirst {
+                // StartFirst port-conflict fallback: never drain an old task while any
+                // replacement is already in flight or when target replica count is already
+                // placed, so spare-node surge rollouts keep full ready capacity throughout.
+                if new_unready_count > 0
+                    || old_draining_count > 0
+                    || vacant_slots > 0
+                    || new_active_count >= desired
+                {
+                    0
+                } else {
+                    parallelism
+                        .min(desired.saturating_sub(new_active_count))
+                        .min(old_undrained_count)
+                }
             } else {
                 parallelism
                     .saturating_sub(in_flight)
