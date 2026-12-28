@@ -12,9 +12,25 @@ use thiserror::Error;
 /// Current Kiri Stacks wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Maximum permitted replica count for a single service in Phase 1.
+pub const MAX_REPLICAS: u32 = 1024;
+
+/// Default wire protocol version helper for Serde.
+pub const fn default_protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}
+
 /// Validation error for Stacks specifications and identifiers.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ValidationError {
+    /// Wire protocol version does not match [`PROTOCOL_VERSION`].
+    #[error("unsupported protocol version {got} (expected {expected})")]
+    UnsupportedProtocolVersion {
+        /// Version received on the wire or in a snapshot.
+        got: u32,
+        /// Version supported by this binary.
+        expected: u32,
+    },
     /// An identifier (stack, service, volume, or secret name) is invalid.
     #[error("invalid {kind} name {value:?}: {reason}")]
     InvalidName {
@@ -49,6 +65,25 @@ pub enum ValidationError {
         /// Human-readable explanation.
         message: String,
     },
+    /// A secret digest or node inventory payload failed validation.
+    #[error("invalid {kind}: {message}")]
+    InvalidField {
+        /// Logical field name.
+        kind: &'static str,
+        /// Human-readable explanation.
+        message: String,
+    },
+}
+
+/// Validates that a wire or snapshot protocol version matches [`PROTOCOL_VERSION`].
+pub fn check_protocol_version(version: u32) -> Result<(), ValidationError> {
+    if version != PROTOCOL_VERSION {
+        return Err(ValidationError::UnsupportedProtocolVersion {
+            got: version,
+            expected: PROTOCOL_VERSION,
+        });
+    }
+    Ok(())
 }
 
 /// Validates a DNS-label compatible name (`a-z`, `0-9`, `-`, 1..=63 chars).
@@ -81,7 +116,63 @@ pub fn validate_name(kind: &'static str, value: &str) -> Result<(), ValidationEr
     Ok(())
 }
 
-/// Validates a public hostname (ASCII DNS labels separated by `.`).
+/// Validates a secret name (`a-z`, `0-9`, `-`, `_`, 1..=63 chars, alphanumeric ends).
+pub fn validate_secret_name(value: &str) -> Result<(), ValidationError> {
+    if value.is_empty() || value.len() > 63 {
+        return Err(ValidationError::InvalidName {
+            kind: "secret",
+            value: value.to_owned(),
+            reason: "must be 1 to 63 characters",
+        });
+    }
+    let bytes = value.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err(ValidationError::InvalidName {
+            kind: "secret",
+            value: value.to_owned(),
+            reason: "must start with a lowercase ASCII letter or digit",
+        });
+    }
+    let last = bytes[bytes.len() - 1];
+    if !last.is_ascii_lowercase() && !last.is_ascii_digit() {
+        return Err(ValidationError::InvalidName {
+            kind: "secret",
+            value: value.to_owned(),
+            reason: "must end with a lowercase ASCII letter or digit",
+        });
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err(ValidationError::InvalidName {
+            kind: "secret",
+            value: value.to_owned(),
+            reason: "must contain only lowercase ASCII letters, digits, '-', and '_'",
+        });
+    }
+    Ok(())
+}
+
+/// Validates a SHA-256 secret digest (`sha256:<64 lowercase hex chars>`).
+pub fn validate_secret_digest(digest: &str) -> Result<(), ValidationError> {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return Err(ValidationError::InvalidField {
+            kind: "secret digest",
+            message: "must start with \"sha256:\"".to_owned(),
+        });
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(ValidationError::InvalidField {
+            kind: "secret digest",
+            message: "must be \"sha256:\" followed by exactly 64 lowercase hex characters"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates a public hostname (ASCII DNS labels separated by `.`, rejecting IP literals).
 pub fn validate_host(host: &str) -> Result<(), ValidationError> {
     if host.is_empty() || host.len() > 253 {
         return Err(ValidationError::InvalidHost {
@@ -95,62 +186,357 @@ pub fn validate_host(host: &str) -> Result<(), ValidationError> {
             reason: "must be a dot-separated hostname without leading or trailing dots",
         });
     }
-    for label in host.split('.') {
+    let labels: Vec<&str> = host.split('.').collect();
+    for label in &labels {
         validate_name("host label", label).map_err(|_| ValidationError::InvalidHost {
             host: host.to_owned(),
             reason: "each label must be 1 to 63 lowercase ASCII letters, digits, or '-'",
         })?;
     }
+    // Reject IPv4 literals and all-numeric TLDs per RFC 1123 / ICANN rules.
+    if let Some(tld) = labels.last()
+        && tld.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(ValidationError::InvalidHost {
+            host: host.to_owned(),
+            reason: "top-level label must not be purely numeric (IP literals are not valid domains)",
+        });
+    }
     Ok(())
+}
+
+/// Validates an OCI image reference (`[registry[:port]/]name[:tag][@sha256:<hex>]`).
+pub fn validate_image_ref(image: &str) -> Result<(), &'static str> {
+    if image.is_empty() || image.len() > 512 {
+        return Err("image must be 1 to 512 characters");
+    }
+    if image.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("image must not contain whitespace or control characters");
+    }
+    if image.starts_with([':', '@', '/']) || image.ends_with([':', '@', '/']) {
+        return Err("image must not start or end with ':', '@', or '/'");
+    }
+
+    let (name_and_tag, digest) = match image.split_once('@') {
+        Some((head, dig)) => {
+            if dig.contains('@') {
+                return Err("image must contain at most one '@digest' suffix");
+            }
+            (head, Some(dig))
+        }
+        None => (image, None),
+    };
+
+    if let Some(dig) = digest {
+        let Some((algo, hex)) = dig.split_once(':') else {
+            return Err("image digest must be in '<algorithm>:<hex>' format");
+        };
+        if algo.is_empty()
+            || !algo
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err("image digest algorithm is invalid");
+        }
+        let min_hex = if algo == "sha256" { 64 } else { 32 };
+        if hex.len() < min_hex
+            || (algo == "sha256" && hex.len() != 64)
+            || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err("image digest hex payload is invalid");
+        }
+    }
+
+    if name_and_tag.is_empty() {
+        return Err("image name cannot be empty");
+    }
+
+    let last_slash = name_and_tag.rfind('/');
+    let (repo_part, tag_part) = match name_and_tag.rfind(':') {
+        Some(colon_idx) if last_slash.is_none_or(|s| colon_idx > s) => {
+            (&name_and_tag[..colon_idx], Some(&name_and_tag[colon_idx + 1..]))
+        }
+        _ => (name_and_tag, None),
+    };
+
+    if let Some(tag) = tag_part {
+        if tag.is_empty() || tag.len() > 128 {
+            return Err("image tag must be 1 to 128 characters");
+        }
+        if tag.starts_with(['.', '-'])
+            || !tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return Err("image tag contains invalid characters");
+        }
+    }
+
+    if repo_part.is_empty() || repo_part.contains("//") || repo_part.contains("::") {
+        return Err("image repository path is malformed");
+    }
+
+    let segments: Vec<&str> = repo_part.split('/').collect();
+    let mut has_alnum = false;
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.is_empty() {
+            return Err("image repository contains an empty path segment");
+        }
+        if idx == 0 && (seg.contains('.') || seg.contains(':') || *seg == "localhost") && segments.len() > 1 {
+            // Registry hostname[:port]
+            let (host, port) = match seg.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (*seg, None),
+            };
+            if host.is_empty()
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                return Err("image registry hostname is invalid");
+            }
+            if let Some(p) = port {
+                let port_num: u16 = p.parse().map_err(|_| "image registry port is invalid")?;
+                if port_num == 0 {
+                    return Err("image registry port must be non-zero");
+                }
+            }
+        } else {
+            if seg.starts_with(['.', '-', '_']) || seg.ends_with(['.', '-', '_']) {
+                return Err("image repository segment must start and end with alphanumeric");
+            }
+            if !seg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
+            {
+                return Err("image repository segment contains invalid characters");
+            }
+            if seg.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                has_alnum = true;
+            }
+        }
+    }
+    if !has_alnum {
+        return Err("image repository must contain at least one alphanumeric character");
+    }
+    Ok(())
+}
+
+/// Validates a non-empty single-line identifier or metadata string (no control chars).
+fn validate_token_str(value: &str, max_len: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_len
+        && !value.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+/// Parses an unsigned decimal integer strictly (ASCII digits only, no leading `+`).
+fn parse_strict_u32(s: &str) -> Result<u32, &'static str> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid numeric token in cron expression");
+    }
+    s.parse::<u32>().map_err(|_| "cron numeric value overflow")
+}
+
+/// Parsed 5-field UTC cron schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedCron {
+    minutes: u64,   // bits 0..=59
+    hours: u32,     // bits 0..=23
+    doms: u32,      // bits 1..=31
+    dom_wild: bool,
+    months: u16,    // bits 1..=12
+    dows: u8,       // bits 0..=6 (0 = Sunday)
+    dow_wild: bool,
+}
+
+fn parse_cron_field(field: &str, min: u32, max: u32, is_dow: bool) -> Result<(u64, bool), &'static str> {
+    if field.is_empty() {
+        return Err("cron field cannot be empty");
+    }
+    let wildcard = field == "*";
+    let mut mask = 0u64;
+    for part in field.split(',') {
+        if part.is_empty() {
+            return Err("cron list contains an empty item");
+        }
+        let (base, step) = match part.split_once('/') {
+            Some((b, s)) => {
+                if s.contains('/') {
+                    return Err("cron field contains multiple '/'");
+                }
+                let step_num = parse_strict_u32(s)?;
+                if step_num == 0 || step_num > max.max(1) {
+                    return Err("cron step out of range");
+                }
+                (b, Some(step_num))
+            }
+            None => (part, None),
+        };
+
+        let (start, end) = if base == "*" {
+            (min, max)
+        } else if let Some((start_s, end_s)) = base.split_once('-') {
+            if end_s.contains('-') {
+                return Err("cron range contains multiple '-'");
+            }
+            let start = parse_strict_u32(start_s)?;
+            let end = parse_strict_u32(end_s)?;
+            if start < min || end > max || start > end {
+                return Err("cron range out of bounds");
+            }
+            (start, end)
+        } else {
+            let val = parse_strict_u32(base)?;
+            if val < min || val > max {
+                return Err("cron value out of bounds");
+            }
+            if step.is_some() {
+                return Err("cron step requires '*' or a range");
+            }
+            (val, val)
+        };
+
+        let stride = step.unwrap_or(1);
+        let mut cur = start;
+        while cur <= end {
+            let bit = if is_dow && cur == 7 { 0 } else { cur };
+            mask |= 1u64 << bit;
+            match cur.checked_add(stride) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+    if mask == 0 {
+        return Err("cron field matches no values");
+    }
+    Ok((mask, wildcard))
+}
+
+fn parse_cron_5field(expr: &str) -> Result<ParsedCron, &'static str> {
+    if expr.is_empty() || expr.len() > 256 {
+        return Err("cron expression must be 1 to 256 characters");
+    }
+    if !expr
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'*' | b'/' | b'-' | b',' | b' '))
+    {
+        return Err("cron expression contains unsupported characters");
+    }
+    let fields: Vec<&str> = expr.split(' ').filter(|f| !f.is_empty()).collect();
+    if fields.len() != 5 {
+        return Err("cron expression must have exactly 5 space-separated fields");
+    }
+    let (minutes, _) = parse_cron_field(fields[0], 0, 59, false)?;
+    let (hours, _) = parse_cron_field(fields[1], 0, 23, false)?;
+    let (doms, dom_wild) = parse_cron_field(fields[2], 1, 31, false)?;
+    let (months, _) = parse_cron_field(fields[3], 1, 12, false)?;
+    let (dows, dow_wild) = parse_cron_field(fields[4], 0, 7, true)?;
+
+    // Reject impossible fixed month/day combinations such as Feb 31 (0 0 31 2 *).
+    if !dom_wild {
+        const MAX_DAYS: [u32; 13] = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let mut any_valid_date = false;
+        for m in 1..=12u32 {
+            if (months & (1u64 << m)) == 0 {
+                continue;
+            }
+            for d in 1..=MAX_DAYS[m as usize] {
+                if (doms & (1u64 << d)) != 0 {
+                    any_valid_date = true;
+                    break;
+                }
+            }
+            if any_valid_date {
+                break;
+            }
+        }
+        if !any_valid_date {
+            return Err("cron month and day-of-month combination never occurs on a calendar");
+        }
+    }
+
+    Ok(ParsedCron {
+        minutes,
+        hours: hours as u32,
+        doms: doms as u32,
+        dom_wild,
+        months: months as u16,
+        dows: dows as u8,
+        dow_wild,
+    })
 }
 
 /// Validates a standard 5-field UTC cron expression (`min hour dom month dow`).
 pub fn validate_cron_5field(expr: &str) -> Result<(), &'static str> {
-    let fields: Vec<&str> = expr.split_whitespace().collect();
-    if fields.len() != 5 {
-        return Err("cron expression must have exactly 5 whitespace-separated fields");
+    parse_cron_5field(expr).map(|_| ())
+}
+
+/// Converts days since Unix epoch (1970-01-01) into `(year, month 1..=12, day 1..=31)`.
+/// Uses Howard Hinnant's deterministic civil-from-days algorithm.
+fn civil_from_days(days_since_epoch: u64) -> (i64, u32, u32) {
+    let z = days_since_epoch as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    let year = y + i64::from(m <= 2);
+    (year, m, d)
+}
+
+/// Returns true if a 5-field UTC cron expression matches `epoch_minute` (`utc_ms / 60_000`).
+pub fn cron_matches_utc_minute(expr: &str, epoch_minute: u64) -> Result<bool, &'static str> {
+    let cron = parse_cron_5field(expr)?;
+    let minute = (epoch_minute % 60) as u32;
+    let total_hours = epoch_minute / 60;
+    let hour = (total_hours % 24) as u32;
+    let days = total_hours / 24;
+    // 1970-01-01 was a Thursday (4, where 0 = Sunday).
+    let dow = ((days + 4) % 7) as u32;
+    let (_year, month, dom) = civil_from_days(days);
+
+    if (cron.minutes & (1u64 << minute)) == 0 {
+        return Ok(false);
     }
-    let ranges = [(0u32, 59u32), (0, 23), (1, 31), (1, 12), (0, 7)];
-    for (field, (min, max)) in fields.iter().zip(ranges) {
-        if field.is_empty() {
-            return Err("cron field cannot be empty");
-        }
-        for part in field.split(',') {
-            let (base, step) = match part.split_once('/') {
-                Some((b, s)) => {
-                    let step_num: u32 = s.parse().map_err(|_| "invalid cron step")?;
-                    if step_num == 0 || step_num > max.max(1) {
-                        return Err("cron step out of range");
-                    }
-                    (b, Some(step_num))
-                }
-                None => (part, None),
-            };
-            if base == "*" {
-                continue;
-            }
-            if let Some((start_s, end_s)) = base.split_once('-') {
-                let start: u32 = start_s.parse().map_err(|_| "invalid cron range start")?;
-                let end: u32 = end_s.parse().map_err(|_| "invalid cron range end")?;
-                if start < min || end > max || start > end {
-                    return Err("cron range out of bounds");
-                }
-            } else {
-                let val: u32 = base.parse().map_err(|_| "invalid cron value")?;
-                if val < min || val > max {
-                    return Err("cron value out of bounds");
-                }
-                if step.is_some() {
-                    return Err("cron step requires '*' or a range");
-                }
-            }
-        }
+    if (cron.hours & (1u32 << hour)) == 0 {
+        return Ok(false);
     }
-    Ok(())
+    if (cron.months & (1u16 << month)) == 0 {
+        return Ok(false);
+    }
+
+    let dom_match = (cron.doms & (1u32 << dom)) != 0;
+    let dow_match = (cron.dows & (1u8 << dow)) != 0;
+    let day_matches = if !cron.dom_wild && !cron.dow_wild {
+        // Standard Vixie cron semantics: OR when both DOM and DOW are restricted.
+        dom_match || dow_match
+    } else {
+        dom_match && dow_match
+    };
+    Ok(day_matches)
+}
+
+/// Returns true if a GPU CDI ID refers to a specific device rather than an aggregate alias.
+pub fn is_specific_gpu_cdi_id(cdi_id: &str) -> bool {
+    if !validate_token_str(cdi_id, 256) {
+        return false;
+    }
+    let Some((prefix, device_name)) = cdi_id.split_once('=') else {
+        return false;
+    };
+    if prefix.is_empty() || !prefix.contains('/') || device_name.is_empty() {
+        return false;
+    }
+    device_name != "all"
 }
 
 /// Normalized declarative stack specification submitted by a client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StackSpec {
     /// Stack name (DNS-label safe).
     pub name: String,
@@ -178,10 +564,11 @@ impl StackSpec {
             validate_name("volume", vol)?;
         }
         for secret in &self.secrets {
-            validate_name("secret", secret)?;
+            validate_secret_name(secret)?;
         }
 
         let mut claimed_hosts = BTreeSet::new();
+        let mut writable_volumes: BTreeMap<String, String> = BTreeMap::new();
         for (svc_name, svc) in &self.services {
             validate_name("service", svc_name)?;
             svc.validate(svc_name, &self.volumes, &self.secrets)?;
@@ -193,6 +580,19 @@ impl StackSpec {
                     });
                 }
             }
+            for vol in &svc.volumes {
+                if !vol.read_only
+                    && let Some(prev_svc) = writable_volumes.insert(vol.volume.clone(), svc_name.clone())
+                {
+                    return Err(ValidationError::InvalidStack {
+                        stack: self.name.clone(),
+                        message: format!(
+                            "writable volume {:?} cannot be mounted by both {:?} and {:?} (single-writer invariant)",
+                            vol.volume, prev_svc, svc_name
+                        ),
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -200,6 +600,7 @@ impl StackSpec {
 
 /// Specification for one service within a stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceSpec {
     /// OCI image reference (digest-pinned before worker dispatch).
     pub image: String,
@@ -266,6 +667,17 @@ impl ServiceSpec {
         self.volumes.iter().any(|v| !v.read_only)
     }
 
+    /// Returns the deduplicated list of writable volume names mounted by this service.
+    pub fn writable_volume_names(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for vol in &self.volumes {
+            if !vol.read_only {
+                names.insert(vol.volume.clone());
+            }
+        }
+        names.into_iter().collect()
+    }
+
     /// Validates service fields against Phase 1 safety invariants.
     pub fn validate(
         &self,
@@ -278,32 +690,81 @@ impl ServiceSpec {
             message: msg,
         };
 
-        if self.image.trim().is_empty()
-            || self.image.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(err("image must be non-empty without whitespace or control characters".to_owned()));
+        validate_image_ref(&self.image).map_err(|r| err(r.to_owned()))?;
+
+        if self.replicas > MAX_REPLICAS {
+            return Err(err(format!(
+                "replicas ({}) exceeds maximum allowed ({MAX_REPLICAS})",
+                self.replicas
+            )));
         }
 
-        for key in self.env.keys() {
+        for (key, val) in &self.env {
             if key.is_empty() || key.contains(['=', '\0', '\n', '\r']) {
                 return Err(err(format!("invalid environment key {key:?}")));
+            }
+            if val.contains('\0') {
+                return Err(err(format!(
+                    "environment value for {key:?} must not contain NUL bytes"
+                )));
+            }
+        }
+
+        for &port in &self.expose {
+            if port == 0 {
+                return Err(err("exposed port must be non-zero".to_owned()));
+            }
+        }
+
+        for (k, v) in &self.labels {
+            if k.is_empty() || k.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                return Err(err(format!("invalid label key {k:?}")));
+            }
+            if k.starts_with("io.kiri.") {
+                return Err(err(format!(
+                    "label key {k:?} uses reserved prefix \"io.kiri.\""
+                )));
+            }
+            if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(err(format!("label value for {k:?} contains control characters")));
             }
         }
 
         for secret in &self.secrets {
-            validate_name("secret", secret)?;
+            validate_secret_name(secret)?;
             if !declared_secrets.contains(secret) {
                 return Err(err(format!("secret {secret:?} is not declared in stack secrets")));
             }
         }
 
+        let mut mount_targets = BTreeSet::new();
         for vol in &self.volumes {
             validate_name("volume", &vol.volume)?;
             if !declared_volumes.contains(&vol.volume) {
                 return Err(err(format!("volume {:?} is not declared in stack volumes", vol.volume)));
             }
-            if !vol.target.starts_with('/') || vol.target.contains('\0') {
-                return Err(err(format!("volume mount target {:?} must be an absolute path", vol.target)));
+            if !vol.target.starts_with('/')
+                || vol.target == "/"
+                || vol.target.bytes().any(|b| b < 0x20 || b == 0x7f)
+                || vol.target.split('/').any(|seg| seg == ".." || seg == ".")
+            {
+                return Err(err(format!(
+                    "volume mount target {:?} must be a normalized non-root absolute path without '..' or control characters",
+                    vol.target
+                )));
+            }
+            let normalized = vol.target.trim_end_matches('/');
+            if normalized == "/run/secrets" || normalized.starts_with("/run/secrets/") {
+                return Err(err(format!(
+                    "volume mount target {:?} conflicts with reserved /run/secrets mount path",
+                    vol.target
+                )));
+            }
+            if !mount_targets.insert(normalized.to_owned()) {
+                return Err(err(format!(
+                    "duplicate volume mount target {:?}",
+                    vol.target
+                )));
             }
         }
 
@@ -320,8 +781,14 @@ impl ServiceSpec {
             }
             match &hc.probe {
                 HealthProbe::Http { path, port } => {
-                    if !path.starts_with('/') || *port == 0 {
-                        return Err(err("http healthcheck requires a '/' path and non-zero port".to_owned()));
+                    if !path.starts_with('/')
+                        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                        || *port == 0
+                    {
+                        return Err(err(
+                            "http healthcheck requires a '/' path without whitespace or control characters and a non-zero port"
+                                .to_owned(),
+                        ));
                     }
                 }
                 HealthProbe::Tcp { port } => {
@@ -330,8 +797,11 @@ impl ServiceSpec {
                     }
                 }
                 HealthProbe::Exec { command } => {
-                    if command.is_empty() {
-                        return Err(err("exec healthcheck requires a non-empty command".to_owned()));
+                    if command.is_empty() || command.iter().any(|arg| arg.contains('\0')) {
+                        return Err(err(
+                            "exec healthcheck requires a non-empty command without NUL bytes"
+                                .to_owned(),
+                        ));
                     }
                 }
             }
@@ -341,6 +811,11 @@ impl ServiceSpec {
             if gpu.count == 0 {
                 return Err(err("gpu.count must be at least 1".to_owned()));
             }
+            if let Some(model) = &gpu.model
+                && (model.trim().is_empty() || model.bytes().any(|b| b < 0x20 || b == 0x7f))
+            {
+                return Err(err("gpu.model must be non-empty without control characters".to_owned()));
+            }
             if let Some(vram) = gpu.min_vram_mib
                 && vram == 0
             {
@@ -348,11 +823,38 @@ impl ServiceSpec {
             }
         }
 
+        if let Some(node) = &self.placement.node
+            && !validate_token_str(node, 128)
+        {
+            return Err(err("placement.node must be a non-empty identifier without whitespace".to_owned()));
+        }
+        for (k, v) in &self.placement.labels {
+            if !validate_token_str(k, 128) || !validate_token_str(v, 128) {
+                return Err(err(format!("invalid placement label {k:?}={v:?}")));
+            }
+        }
+        if let Some(SpreadStrategy::Label { key }) = &self.placement.spread
+            && !validate_token_str(key, 128)
+        {
+            return Err(err("placement.spread.key must be non-empty without whitespace".to_owned()));
+        }
+        if let Some(arch) = &self.arch
+            && !validate_token_str(arch, 64)
+        {
+            return Err(err("arch must be non-empty without whitespace".to_owned()));
+        }
+
         if let Some(bounds) = &self.scale {
             if bounds.min > bounds.max {
                 return Err(err(format!(
                     "scale.min ({}) must not exceed scale.max ({})",
                     bounds.min, bounds.max
+                )));
+            }
+            if bounds.max > MAX_REPLICAS {
+                return Err(err(format!(
+                    "scale.max ({}) exceeds maximum allowed ({MAX_REPLICAS})",
+                    bounds.max
                 )));
             }
             if self.replicas != 0 && (self.replicas < bounds.min || self.replicas > bounds.max) {
@@ -407,6 +909,7 @@ impl ServiceSpec {
 
 /// Persistent volume mount inside a service container.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VolumeMount {
     /// Named volume declared in `StackSpec::volumes`.
     pub volume: String,
@@ -419,6 +922,7 @@ pub struct VolumeMount {
 
 /// Public HTTP/HTTPS ingress route for a service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DomainSpec {
     /// Public hostname routed to this service.
     pub host: String,
@@ -445,6 +949,7 @@ pub enum TlsMode {
 
 /// Readiness healthcheck definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HealthcheckSpec {
     /// Probe mechanism.
     pub probe: HealthProbe,
@@ -474,7 +979,7 @@ const fn default_hc_retries() -> u32 {
 
 /// Health probe variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum HealthProbe {
     /// HTTP GET expecting a 2xx response.
     Http {
@@ -509,6 +1014,7 @@ pub enum GpuVendor {
 
 /// Exclusive whole-GPU scheduling requirement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GpuRequirement {
     /// Required GPU vendor.
     pub vendor: GpuVendor,
@@ -529,6 +1035,7 @@ const fn default_gpu_count() -> u32 {
 
 /// Placement constraints and spread preferences.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlacementSpec {
     /// Pin to one exact machine ID.
     #[serde(default)]
@@ -543,7 +1050,7 @@ pub struct PlacementSpec {
 
 /// Spreading preference across eligible workers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "by", rename_all = "kebab-case")]
+#[serde(tag = "by", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SpreadStrategy {
     /// Prefer distinct machines.
     Node,
@@ -556,6 +1063,7 @@ pub enum SpreadStrategy {
 
 /// Permitted manual scaling bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScaleBounds {
     /// Minimum non-zero replica count.
     pub min: u32,
@@ -565,6 +1073,7 @@ pub struct ScaleBounds {
 
 /// Scheduled job configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleSpec {
     /// Five-field UTC cron expression.
     pub cron: String,
@@ -586,6 +1095,7 @@ pub enum ConcurrencyPolicy {
 
 /// Rolling deployment and rollback policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdatePolicy {
     /// Whether replacements start before old tasks stop.
     #[serde(default)]
@@ -650,6 +1160,7 @@ pub enum FailureAction {
 
 /// Compute resource reservation per replica.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceSpec {
     /// Reserved CPU in millicores (1000 = 1 vCPU).
     #[serde(default)]
@@ -708,6 +1219,27 @@ pub struct NodeInfo {
     pub gpus: Vec<GpuDevice>,
 }
 
+impl NodeInfo {
+    /// Validates basic node identity and inventory invariants.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !validate_token_str(&self.machine_id, 128) {
+            return Err(ValidationError::InvalidField {
+                kind: "machine_id",
+                message: "must be a non-empty identifier without whitespace or control characters"
+                    .to_owned(),
+            });
+        }
+        if !validate_token_str(&self.arch, 64) {
+            return Err(ValidationError::InvalidField {
+                kind: "arch",
+                message: "must be a non-empty identifier without whitespace or control characters"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Versioned secret reference delivered to a worker (never embeds plaintext in specs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRef {
@@ -715,13 +1247,16 @@ pub struct SecretRef {
     pub name: String,
     /// Monotonically increasing secret version.
     pub version: u64,
-    /// Content digest (`sha256:...`) for integrity verification.
+    /// Content digest (`sha256:<64 hex>`).
     pub digest: String,
 }
 
 /// Authoritative task assignment sent from manager to worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assignment {
+    /// Wire protocol version (`PROTOCOL_VERSION`).
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
     /// Stable task identifier.
     pub task_id: String,
     /// Unique attempt identifier for this execution.
@@ -767,6 +1302,13 @@ pub enum TaskState {
     Failed,
     /// Worker lease expired before termination could be confirmed.
     Lost,
+}
+
+impl TaskState {
+    /// True if this state is terminal (`Stopped`, `Failed`, or `Lost`).
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Stopped | Self::Failed | Self::Lost)
+    }
 }
 
 /// Health status reported by a worker for a running container.
@@ -823,7 +1365,7 @@ pub struct RouteBackend {
     pub task_id: String,
     /// Worker machine hosting the backend.
     pub machine_id: String,
-    /// Container mesh IP address (or node address).
+    /// Container mesh IP address.
     pub address: String,
     /// Target port.
     pub port: u16,
@@ -876,6 +1418,8 @@ pub enum EventKind {
     RoutesPublished,
     /// Deployment completed cleanly.
     DeployCompleted,
+    /// Initial revision failed with no prior stable revision.
+    DeployFailed,
     /// Rollout failed and automatically reverted to the previous revision.
     AutoRollback,
     /// Rollout paused on failure per policy.
@@ -884,6 +1428,10 @@ pub enum EventKind {
     ManualRollback,
     /// Service scaled manually.
     ServiceScaled,
+    /// Steady-state task failed or exited unexpectedly and is being replaced.
+    TaskReplaced,
+    /// Scheduled cron job run dispatched.
+    ScheduledRunStarted,
     /// Worker lease expired and tasks were fenced.
     NodeFenced,
     /// Stack removed.
@@ -952,7 +1500,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_writable_volume_without_node_pin_or_stop_first() {
+    fn rejects_writable_volume_without_node_pin_or_stop_first_or_shared_writer() {
         let mut db = minimal_service();
         db.domains.clear();
         db.scale = None;
@@ -993,60 +1541,109 @@ mod tests {
         // Switch to StopFirst -> valid.
         db.update.order = UpdateOrder::StopFirst;
         let mut services = BTreeMap::new();
-        services.insert("db".to_owned(), db);
+        services.insert("db".to_owned(), db.clone());
         let valid = StackSpec {
+            name: "shop".to_owned(),
+            services,
+            volumes: volumes.clone(),
+            secrets: BTreeSet::new(),
+        };
+        valid.validate().expect("pinned stop-first volume must validate");
+
+        // Two services mounting the same writable volume -> must fail.
+        let mut services = BTreeMap::new();
+        services.insert("db".to_owned(), db.clone());
+        services.insert("db2".to_owned(), db);
+        let shared = StackSpec {
             name: "shop".to_owned(),
             services,
             volumes,
             secrets: BTreeSet::new(),
         };
-        valid.validate().expect("pinned stop-first volume must validate");
+        assert!(shared.validate().unwrap_err().to_string().contains("single-writer"));
     }
 
     #[test]
-    fn rejects_duplicate_domains_and_bad_cron() {
-        let mut s1 = minimal_service();
-        let s2 = minimal_service();
-        let mut services = BTreeMap::new();
-        services.insert("api".to_owned(), s1.clone());
-        services.insert("web".to_owned(), s2);
-        let dup = StackSpec {
-            name: "shop".to_owned(),
-            services,
-            volumes: BTreeSet::new(),
-            secrets: BTreeSet::new(),
-        };
-        assert!(dup.validate().unwrap_err().to_string().contains("duplicate domain"));
+    fn rejects_invalid_specs_cron_paths_and_unknown_fields() {
+        let base = || minimal_service();
 
-        s1.domains.clear();
-        s1.scale = None;
-        s1.replicas = 0;
-        s1.schedule = Some(ScheduleSpec {
-            cron: "99 * * * *".to_owned(),
-            concurrency: ConcurrencyPolicy::Forbid,
-        });
-        let mut services = BTreeMap::new();
-        services.insert("cleanup".to_owned(), s1.clone());
-        let bad_cron = StackSpec {
-            name: "shop".to_owned(),
-            services,
-            volumes: BTreeSet::new(),
-            secrets: BTreeSet::new(),
-        };
-        assert!(bad_cron.validate().is_err());
+        // Malformed image
+        let mut s = base();
+        s.image = ":::@@".to_owned();
+        assert!(s.validate("api", &BTreeSet::new(), &BTreeSet::new()).is_err());
 
-        s1.schedule = Some(ScheduleSpec {
-            cron: "0 2 * * *".to_owned(),
-            concurrency: ConcurrencyPolicy::Forbid,
-        });
-        let mut services = BTreeMap::new();
-        services.insert("cleanup".to_owned(), s1);
-        let good_cron = StackSpec {
-            name: "shop".to_owned(),
-            services,
-            volumes: BTreeSet::new(),
-            secrets: BTreeSet::new(),
+        // CRLF in HTTP healthcheck path
+        let mut s = base();
+        s.healthcheck.as_mut().unwrap().probe = HealthProbe::Http {
+            path: "/x HTTP/1.1\r\nHost: evil".to_owned(),
+            port: 80,
         };
-        good_cron.validate().expect("valid cron");
+        assert!(s.validate("api", &BTreeSet::new(), &BTreeSet::new()).is_err());
+
+        // Path traversal & /run/secrets volume targets
+        let vols: BTreeSet<String> = ["pg".to_owned()].into();
+        for bad_target in ["/", "/../etc", "/var/../etc", "/run/secrets", "/run/secrets/db"] {
+            let mut s = base();
+            s.volumes.push(VolumeMount {
+                volume: "pg".to_owned(),
+                target: bad_target.to_owned(),
+                read_only: true,
+            });
+            assert!(
+                s.validate("api", &vols, &BTreeSet::new()).is_err(),
+                "must reject target {bad_target}"
+            );
+        }
+
+        // Reserved io.kiri.* label
+        let mut s = base();
+        s.labels.insert("io.kiri.task.id".to_owned(), "spoof".to_owned());
+        assert!(s.validate("api", &BTreeSet::new(), &BTreeSet::new()).is_err());
+
+        // Port 0 in expose
+        let mut s = base();
+        s.expose = vec![0];
+        assert!(s.validate("api", &BTreeSet::new(), &BTreeSet::new()).is_err());
+
+        // Excess replicas
+        let mut s = base();
+        s.replicas = u32::MAX;
+        assert!(s.validate("api", &BTreeSet::new(), &BTreeSet::new()).is_err());
+
+        // NUL in env value
+        let mut s = base();
+        s.env.insert("A".to_owned(), "x\0y".to_owned());
+        assert!(s.validate("api", &BTreeSet::new(), &BTreeSet::new()).is_err());
+
+        // IP literal domain
+        assert!(validate_host("10.0.0.1").is_err());
+        assert!(validate_host("api.example.com").is_ok());
+
+        // Bad cron expressions
+        for bad in ["+5 * * * *", "0 0 31 2 *", "0 0 31 4 *", "0\t2 * * *", "0 2\n* * *"] {
+            assert!(validate_cron_5field(bad).is_err(), "must reject cron {bad:?}");
+        }
+        assert!(validate_cron_5field("0 2 * * *").is_ok());
+        assert!(validate_cron_5field("*/15 0-6 * 2 0,7").is_ok());
+
+        // Cron matching check: 1970-01-01 02:00 UTC = epoch minute 120 (Thursday, dow=4)
+        assert!(cron_matches_utc_minute("0 2 * * *", 120).unwrap());
+        assert!(!cron_matches_utc_minute("0 2 * * *", 121).unwrap());
+        assert!(cron_matches_utc_minute("0 2 1 1 4", 120).unwrap());
+
+        // Unknown fields rejected by serde
+        assert!(
+            serde_json::from_str::<ServiceSpec>(r#"{"image":"nginx","replica":5,"privileged":true}"#)
+                .is_err()
+        );
+
+        // Secret digest validation & underscore secret names
+        assert!(validate_secret_name("database_url").is_ok());
+        assert!(validate_secret_digest("hunter2").is_err());
+        assert!(validate_secret_digest(&format!("sha256:{}", "a".repeat(64))).is_ok());
+
+        // Aggregate GPU CDI alias rejected
+        assert!(!is_specific_gpu_cdi_id("nvidia.com/gpu=all"));
+        assert!(is_specific_gpu_cdi_id("nvidia.com/gpu=0"));
     }
 }

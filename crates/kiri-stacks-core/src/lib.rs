@@ -8,9 +8,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kiri_stacks_proto::{
-    Assignment, DeploymentEvent, EventKind, FailureAction, GpuRequirement, HealthState, NodeInfo,
-    PublishedRoute, RouteBackend, SecretRef, ServiceSpec, SpreadStrategy, StackSpec,
-    TaskObservation, TaskState, UpdateOrder, ValidationError,
+    Assignment, ConcurrencyPolicy, DeploymentEvent, EventKind, FailureAction, GpuRequirement,
+    HealthState, MAX_REPLICAS, NodeInfo, PROTOCOL_VERSION, PublishedRoute, RouteBackend, SecretRef,
+    ServiceSpec, SpreadStrategy, StackSpec, TaskObservation, TaskState, UpdateOrder,
+    ValidationError, check_protocol_version, cron_matches_utc_minute, default_protocol_version,
+    is_specific_gpu_cdi_id, validate_secret_digest, validate_secret_name,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,10 +20,25 @@ use thiserror::Error;
 /// Default lease seconds attached to stateful assignments for worker fencing.
 pub const DEFAULT_STATEFUL_LEASE_SECS: u32 = 30;
 
+/// Maximum diagnostic log lines persisted per deployment event.
+const MAX_EVENT_LOG_LINES: usize = 50;
+
+/// Maximum UTF-8 bytes persisted per diagnostic log line or error string.
+const MAX_EVENT_LINE_BYTES: usize = 512;
+
+/// Maximum retained terminal (unlocked) task records in state snapshots.
+const MAX_TERMINAL_TASKS: usize = 256;
+
+/// Maximum retained idempotency records in state snapshots.
+const MAX_IDEMPOTENCY_KEYS: usize = 4096;
+
+/// Maximum historical revisions retained per stack (excluding active/previous/rolling).
+const MAX_RETAINED_REVISIONS: usize = 20;
+
 /// Error returned when a command cannot be applied to the state machine.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplyError {
-    /// Spec failed validation.
+    /// Spec, node, digest, or protocol version failed validation.
     #[error("validation failed: {0}")]
     Validation(#[from] ValidationError),
     /// Optimistic concurrency conflict (maps to HTTP 409).
@@ -31,7 +48,29 @@ pub enum ApplyError {
         stack: String,
         /// Caller's expected revision.
         expected: u64,
-        /// Authoritative current revision.
+        /// Authoritative current latest revision.
+        current: u64,
+    },
+    /// Same idempotency key reused with a different command or payload.
+    #[error("idempotency key {key:?} was already used with a different command payload")]
+    IdempotencyConflict {
+        /// Conflicting idempotency key.
+        key: String,
+    },
+    /// Public domain hostname is already claimed by another deployed stack.
+    #[error("domain {host:?} is already claimed by stack {existing_stack:?}")]
+    DomainConflict {
+        /// Conflicting hostname.
+        host: String,
+        /// Stack currently owning the hostname.
+        existing_stack: String,
+    },
+    /// Route generation acknowledgement refers to an unpublished future generation.
+    #[error("cannot acknowledge unpublished route generation {acked} (latest published is {current})")]
+    InvalidRouteGeneration {
+        /// Acknowledged generation from caller.
+        acked: u64,
+        /// Latest published generation.
         current: u64,
     },
     /// Referenced stack does not exist.
@@ -49,7 +88,9 @@ pub enum ApplyError {
     #[error("secret {0:?} is not defined in this cluster")]
     SecretNotFound(String),
     /// Requested scale count violates declared bounds.
-    #[error("cannot scale {stack}/{service} to {requested}: allowed bounds are {min}..={max} (or 0 to suspend)")]
+    #[error(
+        "cannot scale {stack}/{service} to {requested}: allowed bounds are {min}..={max} (or 0 to suspend)"
+    )]
     ScaleOutOfBounds {
         /// Stack name.
         stack: String,
@@ -90,34 +131,41 @@ pub enum ApplyError {
 pub enum Command {
     /// Register or update a worker node's health, lease, and hardware inventory.
     UpsertNode(NodeInfo),
-    /// Mark a worker node cordoned or uncordoned.
+    /// Mark a worker node cordoned or uncordoned (operator override preserved across heartbeats).
     CordonNode {
         /// Fleet machine ID.
         machine_id: String,
         /// True to pause new scheduling onto this node.
         cordoned: bool,
     },
-    /// Advance logical time to expire stale worker leases and fence lost tasks.
+    /// Confirm that an offline/lost node has been externally fenced (powered off or isolated),
+    /// releasing its `Lost` GPU and writable volume locks.
+    ConfirmNodeFenced {
+        /// Fleet machine ID.
+        machine_id: String,
+    },
+    /// Advance logical time to expire stale leases, enforce readiness deadlines,
+    /// close monitoring windows, and trigger due cron jobs.
     Tick,
     /// Create or rotate a secret version (stores digest/version only, never plaintext).
     PutSecret {
         /// Secret name.
         name: String,
-        /// Content digest (`sha256:...`).
+        /// Content digest (`sha256:<64 lowercase hex>`).
         digest: String,
     },
     /// Deploy or update a declarative stack.
     DeployStack {
-        /// Client idempotency key.
+        /// Client idempotency key (non-empty).
         idempotency_key: String,
-        /// Optional optimistic concurrency revision check.
+        /// Optional optimistic concurrency revision check against `latest_revision`.
         expected_revision: Option<u64>,
         /// Target stack specification.
         spec: StackSpec,
     },
-    /// Scale a single service manually within its configured bounds.
+    /// Scale a single non-scheduled service manually within its configured bounds.
     ScaleService {
-        /// Client idempotency key.
+        /// Client idempotency key (non-empty).
         idempotency_key: String,
         /// Stack name.
         stack: String,
@@ -126,9 +174,9 @@ pub enum Command {
         /// Desired replica count.
         replicas: u32,
     },
-    /// Manually roll a stack back to a previous revision (defaults to `current - 1`).
+    /// Manually roll a stack back to a previous revision (defaults to `previous_revision` or `active - 1`).
     RollbackStack {
-        /// Client idempotency key.
+        /// Client idempotency key (non-empty).
         idempotency_key: String,
         /// Stack name.
         stack: String,
@@ -137,7 +185,7 @@ pub enum Command {
     },
     /// Remove a stack and stop all its tasks.
     RemoveStack {
-        /// Client idempotency key.
+        /// Client idempotency key (non-empty).
         idempotency_key: String,
         /// Stack name.
         stack: String,
@@ -151,7 +199,7 @@ pub enum Command {
     },
     /// Acknowledge that `kiri-edge` has activated a published route generation.
     AckRouteGeneration {
-        /// Activated generation number.
+        /// Activated generation number (must be `<= route_generation`).
         route_generation: u64,
     },
 }
@@ -194,12 +242,14 @@ pub enum Effect {
 pub enum RolloutStatus {
     /// All services are converged on `active_revision`.
     Steady,
-    /// Transitioning from `previous_revision` to `target_revision`.
+    /// Transitioning from `active_revision` to `rolling_revision`.
     RollingOut,
     /// Rollout paused due to failure with `FailureAction::Pause`.
     Paused,
     /// Automatically or manually rolled back to `active_revision`.
     RolledBack,
+    /// Initial deployment failed with no previous stable revision to restore.
+    Failed,
 }
 
 /// Persisted record for one deployed stack.
@@ -207,18 +257,49 @@ pub enum RolloutStatus {
 pub struct StackRecord {
     /// Stack name.
     pub name: String,
-    /// Latest committed revision number (starts at 1).
+    /// Latest committed stable revision number (0 if initial deploy has not converged yet).
     pub active_revision: u64,
-    /// Previous stable revision available for automatic rollback.
+    /// Previous stable revision available for rollback.
     pub previous_revision: Option<u64>,
     /// Revision currently being rolled out, if any.
     pub rolling_revision: Option<u64>,
     /// Current rollout status.
     pub status: RolloutStatus,
-    /// Route generation that must be acknowledged before draining old start-first tasks.
+    /// Route generation that must be acknowledged before completing cutover.
     pub pending_route_generation: Option<u64>,
+    /// Post-cutover monitoring window deadline in UTC milliseconds.
+    #[serde(default)]
+    pub monitoring_until_ms: Option<u64>,
     /// Immutable history of specs keyed by revision number.
     pub revisions: BTreeMap<u64, StackSpec>,
+    /// Immutable secret versions pinned at deployment time per revision.
+    #[serde(default)]
+    pub revision_secrets: BTreeMap<u64, BTreeMap<String, SecretRef>>,
+    /// Manual scale overrides applied without mutating immutable revision history.
+    #[serde(default)]
+    pub service_replica_overrides: BTreeMap<String, u32>,
+}
+
+impl StackRecord {
+    /// Highest revision number ever allocated for this stack.
+    pub fn latest_revision(&self) -> u64 {
+        self.revisions
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(self.active_revision)
+    }
+
+    /// Desired replica count for `service` under `revision`, honoring manual scale overrides.
+    pub fn effective_replicas(&self, revision: u64, service: &str) -> u32 {
+        if let Some(&override_count) = self.service_replica_overrides.get(service) {
+            return override_count;
+        }
+        self.revisions
+            .get(&revision)
+            .and_then(|s| s.services.get(service))
+            .map_or(0, |s| s.replicas)
+    }
 }
 
 /// Persisted record for one scheduled task instance.
@@ -232,7 +313,7 @@ pub struct TaskRecord {
     pub stack: String,
     /// Service name.
     pub service: String,
-    /// Stack revision this task belongs to.
+    /// Stack revision this task was created under.
     pub revision: u64,
     /// Assigned worker machine ID.
     pub machine_id: String,
@@ -246,8 +327,20 @@ pub struct TaskRecord {
     pub gpu_physical_ids: Vec<String>,
     /// Qualified CDI device IDs passed to the worker.
     pub gpu_cdi_ids: Vec<String>,
+    /// Writable named persistent volumes mounted by this task.
+    #[serde(default)]
+    pub writable_volumes: Vec<String>,
+    /// Versioned secret references pinned onto this task assignment.
+    #[serde(default)]
+    pub pinned_secrets: Vec<SecretRef>,
     /// Whether this task holds a writable node-pinned persistent volume.
     pub stateful: bool,
+    /// True if this task was spawned as a one-shot scheduled cron job run.
+    #[serde(default)]
+    pub scheduled_run: bool,
+    /// Logical UTC timestamp (ms) when this task was assigned.
+    #[serde(default)]
+    pub created_at_ms: u64,
     /// Latest observed lifecycle state.
     pub state: TaskState,
     /// Latest observed health state.
@@ -256,18 +349,35 @@ pub struct TaskRecord {
     pub mesh_ip: Option<String>,
     /// True once a stop command has been emitted for this task.
     pub stop_requested: bool,
+    /// True once a `Lost` task's termination or node fencing has been confirmed.
+    #[serde(default)]
+    pub fenced: bool,
 }
 
 impl TaskRecord {
-    /// True if this task currently holds cluster compute/GPU reservations.
-    pub fn holds_reservation(&self) -> bool {
-        !matches!(
-            self.state,
-            TaskState::Stopped | TaskState::Failed | TaskState::Lost
-        )
+    /// True if this task is in a non-terminal lifecycle state (`Assigned`, `Starting`, `Running`, `Draining`).
+    pub const fn is_active(&self) -> bool {
+        !self.state.is_terminal()
     }
 
-    /// True if this task is ready to receive routed traffic.
+    /// True if this task currently holds compute (CPU/RAM) reservations.
+    pub const fn holds_reservation(&self) -> bool {
+        self.is_active()
+    }
+
+    /// True if this task holds an exclusive GPU lock on its assigned node.
+    /// Remains locked across `Lost` until the worker confirms termination or the node is fenced.
+    pub const fn holds_gpu_lock(&self) -> bool {
+        self.is_active() || (matches!(self.state, TaskState::Lost) && !self.fenced)
+    }
+
+    /// True if this task holds exclusive writer locks on its `writable_volumes`.
+    /// Remains locked across `Draining` and unfenced `Lost` to prevent split-brain writes.
+    pub const fn holds_volume_lock(&self) -> bool {
+        self.is_active() || (matches!(self.state, TaskState::Lost) && !self.fenced)
+    }
+
+    /// True if this task is running, not draining, and passing its readiness probe.
     pub fn is_ready(&self, has_healthcheck: bool) -> bool {
         if self.state != TaskState::Running || self.stop_requested {
             return false;
@@ -278,6 +388,11 @@ impl TaskRecord {
             self.health != HealthState::Unhealthy
         }
     }
+
+    /// True if this task can receive routed ingress traffic (ready with a known mesh IP).
+    pub fn is_routable(&self, has_healthcheck: bool) -> bool {
+        self.is_ready(has_healthcheck) && self.mesh_ip.is_some()
+    }
 }
 
 /// Secret metadata tracked by the manager (no plaintext).
@@ -287,33 +402,70 @@ pub struct SecretMeta {
     pub name: String,
     /// Monotonically increasing version.
     pub version: u64,
-    /// Content digest (`sha256:...`).
+    /// Content digest (`sha256:<64 lowercase hex>`).
     pub digest: String,
+}
+
+/// Recorded idempotency entry storing sequence order and canonical command fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdempotencyEntry {
+    /// Monotonic insertion sequence for deterministic bounded pruning.
+    pub seq: u64,
+    /// SHA-256 digest of the canonical command payload.
+    pub fingerprint: String,
 }
 
 /// Complete serializable snapshot of the state machine for restart/Raft recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterSnapshot {
+    /// Snapshot and protocol schema version (`PROTOCOL_VERSION`).
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
     /// Monotonic manager epoch for split-brain fencing.
     pub epoch: u64,
     /// Next task sequence ID.
     pub next_task_seq: u64,
     /// Next assignment generation.
     pub next_generation: u64,
+    /// Next idempotency sequence number.
+    #[serde(default = "default_seq_one")]
+    pub next_idempotency_seq: u64,
     /// Latest published route generation.
     pub route_generation: u64,
     /// Latest acknowledged route generation from `kiri-edge`.
     pub acked_route_generation: u64,
+    /// Most recently published route table (at `route_generation`).
+    #[serde(default)]
+    pub published_routes: Vec<PublishedRoute>,
+    /// Most recently acknowledged route table (at `acked_route_generation`).
+    #[serde(default)]
+    pub acked_routes: Vec<PublishedRoute>,
+    /// Unacknowledged published route tables keyed by generation.
+    #[serde(default)]
+    pub unacked_route_tables: BTreeMap<u64, Vec<PublishedRoute>>,
     /// Registered worker nodes keyed by `machine_id`.
     pub nodes: BTreeMap<String, NodeInfo>,
+    /// Nodes explicitly cordoned by operator `CordonNode` (preserved across heartbeats).
+    #[serde(default)]
+    pub operator_cordoned_nodes: BTreeSet<String>,
     /// Secret metadata keyed by secret name.
     pub secrets: BTreeMap<String, SecretMeta>,
     /// Stacks keyed by stack name.
     pub stacks: BTreeMap<String, StackRecord>,
+    /// Highest revision ever allocated for previously removed stacks so revisions stay monotonic.
+    #[serde(default)]
+    pub retired_stack_revisions: BTreeMap<String, u64>,
     /// Tasks keyed by `task_id`.
     pub tasks: BTreeMap<String, TaskRecord>,
-    /// Applied idempotency keys.
-    pub idempotency_keys: BTreeSet<String>,
+    /// Applied idempotency keys mapped to their command fingerprint.
+    pub idempotency_keys: BTreeMap<String, IdempotencyEntry>,
+    /// Last triggered UTC epoch minute per `(stack, service)` scheduled job.
+    #[serde(default)]
+    pub last_scheduled_minute: BTreeMap<(String, String), u64>,
+}
+
+const fn default_seq_one() -> u64 {
+    1
 }
 
 /// Preview diff produced by [`compute_plan`].
@@ -321,9 +473,9 @@ pub struct ClusterSnapshot {
 pub struct StackPlan {
     /// Stack name.
     pub stack: String,
-    /// Current revision (0 if new stack).
+    /// Current active revision (0 if new stack or no converged revision).
     pub current_revision: u64,
-    /// Proposed next revision.
+    /// Proposed next revision that `DeployStack` will allocate.
     pub next_revision: u64,
     /// Per-service planned action.
     pub services: BTreeMap<String, ServicePlanAction>,
@@ -346,25 +498,38 @@ pub enum ServicePlanAction {
 }
 
 /// Computes a deterministic preview plan without mutating state.
-pub fn compute_plan(current: Option<&StackRecord>, proposed: &StackSpec) -> Result<StackPlan, ValidationError> {
+pub fn compute_plan(
+    current: Option<&StackRecord>,
+    proposed: &StackSpec,
+) -> Result<StackPlan, ValidationError> {
     proposed.validate()?;
-    let (cur_rev, cur_spec) = match current {
-        Some(rec) => (rec.active_revision, rec.revisions.get(&rec.active_revision)),
-        None => (0, None),
+    let (cur_rev, next_rev, cur_spec) = match current {
+        Some(rec) => (
+            rec.active_revision,
+            rec.latest_revision() + 1,
+            rec.revisions.get(&rec.active_revision),
+        ),
+        None => (0, 1, None),
     };
 
     let mut services = BTreeMap::new();
     for (name, new_svc) in &proposed.services {
         let action = match cur_spec.and_then(|s| s.services.get(name)) {
             None => ServicePlanAction::Create,
-            Some(old_svc) if old_svc == new_svc => ServicePlanAction::Noop,
             Some(old_svc) => {
-                let mut old_without_replicas = old_svc.clone();
-                old_without_replicas.replicas = new_svc.replicas;
-                if &old_without_replicas == new_svc {
-                    ServicePlanAction::Scale
+                let effective_old_replicas = current
+                    .map_or(old_svc.replicas, |r| r.effective_replicas(cur_rev, name));
+                let mut old_effective = old_svc.clone();
+                old_effective.replicas = effective_old_replicas;
+                if &old_effective == new_svc {
+                    ServicePlanAction::Noop
                 } else {
-                    ServicePlanAction::Update
+                    old_effective.replicas = new_svc.replicas;
+                    if &old_effective == new_svc {
+                        ServicePlanAction::Scale
+                    } else {
+                        ServicePlanAction::Update
+                    }
                 }
             }
         };
@@ -382,7 +547,7 @@ pub fn compute_plan(current: Option<&StackRecord>, proposed: &StackSpec) -> Resu
     Ok(StackPlan {
         stack: proposed.name.clone(),
         current_revision: cur_rev,
-        next_revision: cur_rev + 1,
+        next_revision: next_rev,
         services,
     })
 }
@@ -414,24 +579,40 @@ impl InMemoryStateMachine {
     pub fn new(epoch: u64) -> Self {
         Self {
             state: ClusterSnapshot {
+                protocol_version: PROTOCOL_VERSION,
                 epoch: epoch.max(1),
                 next_task_seq: 1,
                 next_generation: 1,
+                next_idempotency_seq: 1,
                 route_generation: 0,
                 acked_route_generation: 0,
+                published_routes: Vec::new(),
+                acked_routes: Vec::new(),
+                unacked_route_tables: BTreeMap::new(),
                 nodes: BTreeMap::new(),
+                operator_cordoned_nodes: BTreeSet::new(),
                 secrets: BTreeMap::new(),
                 stacks: BTreeMap::new(),
+                retired_stack_revisions: BTreeMap::new(),
                 tasks: BTreeMap::new(),
-                idempotency_keys: BTreeSet::new(),
+                idempotency_keys: BTreeMap::new(),
+                last_scheduled_minute: BTreeMap::new(),
             },
         }
     }
 
-    /// Restores a state machine from a persisted [`ClusterSnapshot`], incrementing `epoch`.
-    pub fn from_snapshot(mut snapshot: ClusterSnapshot) -> Self {
+    /// Restores a state machine from a persisted [`ClusterSnapshot`], validating its
+    /// protocol version and incrementing `epoch`.
+    pub fn try_from_snapshot(mut snapshot: ClusterSnapshot) -> Result<Self, ApplyError> {
+        check_protocol_version(snapshot.protocol_version)?;
         snapshot.epoch = snapshot.epoch.saturating_add(1);
-        Self { state: snapshot }
+        Ok(Self { state: snapshot })
+    }
+
+    /// Restores a state machine from a persisted [`ClusterSnapshot`], incrementing `epoch`.
+    /// Panics if `snapshot.protocol_version != PROTOCOL_VERSION`; prefer [`Self::try_from_snapshot`].
+    pub fn from_snapshot(snapshot: ClusterSnapshot) -> Self {
+        Self::try_from_snapshot(snapshot).expect("snapshot protocol version mismatch")
     }
 
     /// Returns a read-only view of the current state.
@@ -439,21 +620,115 @@ impl InMemoryStateMachine {
         &self.state
     }
 
-    fn resolve_secrets(&self, names: &[String]) -> Result<Vec<SecretRef>, ApplyError> {
-        let mut refs = Vec::with_capacity(names.len());
+    fn check_idempotency(
+        &self,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<bool, ApplyError> {
+        if key.trim().is_empty() || key.len() > 256 || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(ApplyError::Validation(ValidationError::InvalidField {
+                kind: "idempotency_key",
+                message: "must be 1 to 256 printable characters".to_owned(),
+            }));
+        }
+        if let Some(entry) = self.state.idempotency_keys.get(key) {
+            if entry.fingerprint == fingerprint {
+                return Ok(true);
+            }
+            return Err(ApplyError::IdempotencyConflict {
+                key: key.to_owned(),
+            });
+        }
+        Ok(false)
+    }
+
+    fn record_idempotency(&mut self, key: String, fingerprint: String) {
+        let seq = self.state.next_idempotency_seq;
+        self.state.next_idempotency_seq = self.state.next_idempotency_seq.saturating_add(1);
+        self.state
+            .idempotency_keys
+            .insert(key, IdempotencyEntry { seq, fingerprint });
+        while self.state.idempotency_keys.len() > MAX_IDEMPOTENCY_KEYS {
+            if let Some(oldest_key) = self
+                .state
+                .idempotency_keys
+                .iter()
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.state.idempotency_keys.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn resolve_current_secrets(
+        &self,
+        names: &[String],
+    ) -> Result<BTreeMap<String, SecretRef>, ApplyError> {
+        let mut refs = BTreeMap::new();
         for name in names {
             let meta = self
                 .state
                 .secrets
                 .get(name)
                 .ok_or_else(|| ApplyError::SecretNotFound(name.clone()))?;
-            refs.push(SecretRef {
-                name: meta.name.clone(),
-                version: meta.version,
-                digest: meta.digest.clone(),
-            });
+            refs.insert(
+                name.clone(),
+                SecretRef {
+                    name: meta.name.clone(),
+                    version: meta.version,
+                    digest: meta.digest.clone(),
+                },
+            );
         }
         Ok(refs)
+    }
+
+    fn resolve_revision_secrets(
+        &self,
+        stack_name: &str,
+        revision: u64,
+        names: &[String],
+    ) -> Result<Vec<SecretRef>, ApplyError> {
+        let pinned = self
+            .state
+            .stacks
+            .get(stack_name)
+            .and_then(|s| s.revision_secrets.get(&revision));
+        let mut refs = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(secret_ref) = pinned.and_then(|m| m.get(name)) {
+                refs.push(secret_ref.clone());
+            } else {
+                let meta = self
+                    .state
+                    .secrets
+                    .get(name)
+                    .ok_or_else(|| ApplyError::SecretNotFound(name.clone()))?;
+                refs.push(SecretRef {
+                    name: meta.name.clone(),
+                    version: meta.version,
+                    digest: meta.digest.clone(),
+                });
+            }
+        }
+        Ok(refs)
+    }
+
+    fn is_volume_locked(&self, stack: &str, volume: &str) -> bool {
+        self.state.tasks.values().any(|t| {
+            t.stack == stack
+                && t.holds_volume_lock()
+                && t.writable_volumes.iter().any(|v| v == volume)
+        })
+    }
+
+    fn any_writable_volume_locked(&self, stack: &str, spec: &ServiceSpec) -> Option<String> {
+        spec.writable_volume_names()
+            .into_iter()
+            .find(|vol| self.is_volume_locked(stack, vol))
     }
 
     fn used_resources(&self, machine_id: &str) -> (u32, u64, BTreeSet<String>) {
@@ -461,9 +736,14 @@ impl InMemoryStateMachine {
         let mut mem = 0u64;
         let mut gpus = BTreeSet::new();
         for task in self.state.tasks.values() {
-            if task.machine_id == machine_id && task.holds_reservation() {
+            if task.machine_id != machine_id {
+                continue;
+            }
+            if task.holds_reservation() {
                 cpu = cpu.saturating_add(task.cpu_millicores);
                 mem = mem.saturating_add(task.memory_mib);
+            }
+            if task.holds_gpu_lock() {
                 for g in &task.gpu_physical_ids {
                     gpus.insert(g.clone());
                 }
@@ -493,6 +773,9 @@ impl InMemoryStateMachine {
             if !dev.hooks_free || dev.vfio_bound {
                 continue;
             }
+            if dev.physical_id.trim().is_empty() || !is_specific_gpu_cdi_id(&dev.cdi_id) {
+                continue;
+            }
             if dev.vendor != req.vendor {
                 continue;
             }
@@ -507,7 +790,8 @@ impl InMemoryStateMachine {
                     _ => continue,
                 }
             }
-            if reserved.contains(&dev.physical_id) || !seen_physical.insert(dev.physical_id.clone()) {
+            if reserved.contains(&dev.physical_id) || !seen_physical.insert(dev.physical_id.clone())
+            {
                 continue;
             }
             chosen_phys.push(dev.physical_id.clone());
@@ -526,7 +810,7 @@ impl InMemoryStateMachine {
         service: &str,
         spec: &ServiceSpec,
         existing_counts_by_node: &BTreeMap<String, usize>,
-        existing_counts_by_label: &BTreeMap<String, usize>,
+        existing_counts_by_label: &BTreeMap<Option<String>, usize>,
     ) -> Result<(String, Vec<String>, Vec<String>), ApplyError> {
         let req_cpu = spec.resources.cpu_millicores.unwrap_or(0);
         let req_mem = spec.resources.memory_mib.unwrap_or(0);
@@ -542,7 +826,11 @@ impl InMemoryStateMachine {
         let mut scored: Vec<ScoredCandidate> = Vec::new();
 
         for node in self.state.nodes.values() {
-            if !node.approved || !node.healthy || node.cordoned || node.lease_expires_at_ms <= now_ms {
+            if !node.approved
+                || !node.healthy
+                || node.cordoned
+                || node.lease_expires_at_ms <= now_ms
+            {
                 continue;
             }
             if let Some(pin) = &spec.placement.node
@@ -583,12 +871,10 @@ impl InMemoryStateMachine {
 
             let node_count = *existing_counts_by_node.get(&node.machine_id).unwrap_or(&0);
             let spread_score = match &spec.placement.spread {
-                Some(SpreadStrategy::Label { key }) => node
-                    .labels
-                    .get(key)
-                    .and_then(|v| existing_counts_by_label.get(v))
-                    .copied()
-                    .unwrap_or(0),
+                Some(SpreadStrategy::Label { key }) => {
+                    let bucket = node.labels.get(key).cloned();
+                    *existing_counts_by_label.get(&bucket).unwrap_or(&0)
+                }
                 Some(SpreadStrategy::Node) | None => node_count,
             };
 
@@ -627,6 +913,7 @@ impl InMemoryStateMachine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_task(
         &mut self,
         now_ms: u64,
@@ -634,20 +921,39 @@ impl InMemoryStateMachine {
         service: &str,
         revision: u64,
         spec: &ServiceSpec,
+        scheduled_run: bool,
         effects: &mut Vec<Effect>,
-    ) -> Result<(), ApplyError> {
-        let secrets = self.resolve_secrets(&spec.secrets)?;
+    ) -> Result<String, ApplyError> {
+        // Hard single-writer defense-in-depth gate: never dispatch a second writable volume holder.
+        if let Some(locked_vol) = self.any_writable_volume_locked(stack, spec) {
+            return Err(ApplyError::InsufficientCapacity {
+                stack: stack.to_owned(),
+                service: service.to_owned(),
+                reason: format!(
+                    "writable volume {locked_vol:?} is still locked by an active or unfenced task"
+                ),
+            });
+        }
+
+        let secrets = self.resolve_revision_secrets(stack, revision, &spec.secrets)?;
 
         let mut counts_by_node: BTreeMap<String, usize> = BTreeMap::new();
-        let mut counts_by_label: BTreeMap<String, usize> = BTreeMap::new();
+        let mut counts_by_label: BTreeMap<Option<String>, usize> = BTreeMap::new();
         for t in self.state.tasks.values() {
-            if t.stack == stack && t.service == service && t.revision == revision && t.holds_reservation() {
+            if t.stack == stack
+                && t.service == service
+                && t.holds_reservation()
+                && !t.stop_requested
+                && self.task_matches_service_revision(stack, service, revision, t)
+            {
                 *counts_by_node.entry(t.machine_id.clone()).or_insert(0) += 1;
-                if let Some(SpreadStrategy::Label { key }) = &spec.placement.spread
-                    && let Some(node) = self.state.nodes.get(&t.machine_id)
-                    && let Some(val) = node.labels.get(key)
-                {
-                    *counts_by_label.entry(val.clone()).or_insert(0) += 1;
+                if let Some(SpreadStrategy::Label { key }) = &spec.placement.spread {
+                    let bucket = self
+                        .state
+                        .nodes
+                        .get(&t.machine_id)
+                        .and_then(|n| n.labels.get(key).cloned());
+                    *counts_by_label.entry(bucket).or_insert(0) += 1;
                 }
             }
         }
@@ -662,9 +968,11 @@ impl InMemoryStateMachine {
 
         let task_id = format!("{stack}-{service}-r{revision}-{seq}");
         let attempt_id = format!("{task_id}-a1");
-        let stateful = spec.has_writable_volume();
+        let writable_volumes = spec.writable_volume_names();
+        let stateful = !writable_volumes.is_empty();
 
         let assignment = Assignment {
+            protocol_version: PROTOCOL_VERSION,
             task_id: task_id.clone(),
             attempt_id: attempt_id.clone(),
             stack: stack.to_owned(),
@@ -674,7 +982,7 @@ impl InMemoryStateMachine {
             epoch: self.state.epoch,
             spec: spec.clone(),
             devices: gpu_cdi_ids.clone(),
-            secrets,
+            secrets: secrets.clone(),
             lease_secs: stateful.then_some(DEFAULT_STATEFUL_LEASE_SECS),
         };
 
@@ -690,19 +998,45 @@ impl InMemoryStateMachine {
             memory_mib: spec.resources.memory_mib.unwrap_or(0),
             gpu_physical_ids,
             gpu_cdi_ids,
+            writable_volumes,
+            pinned_secrets: secrets,
             stateful,
+            scheduled_run,
+            created_at_ms: now_ms,
             state: TaskState::Assigned,
             health: HealthState::Unknown,
             mesh_ip: None,
             stop_requested: false,
+            fenced: false,
         };
 
-        self.state.tasks.insert(task_id, record);
+        self.state.tasks.insert(task_id.clone(), record);
         effects.push(Effect::DispatchAssignment {
             machine_id,
             assignment: Box::new(assignment),
         });
-        Ok(())
+        Ok(task_id)
+    }
+
+    fn emit_stop_for_task(
+        &mut self,
+        task_id: &str,
+        drain_timeout_secs: u32,
+        effects: &mut Vec<Effect>,
+    ) {
+        if let Some(task) = self.state.tasks.get_mut(task_id)
+            && task.is_active()
+            && !task.stop_requested
+        {
+            task.stop_requested = true;
+            task.state = TaskState::Draining;
+            effects.push(Effect::StopTask {
+                machine_id: task.machine_id.clone(),
+                task_id: task.task_id.clone(),
+                attempt_id: task.attempt_id.clone(),
+                drain_timeout_secs,
+            });
+        }
     }
 
     fn emit_stop_for_tasks(
@@ -712,90 +1046,213 @@ impl InMemoryStateMachine {
         effects: &mut Vec<Effect>,
     ) {
         for id in task_ids {
-            if let Some(task) = self.state.tasks.get_mut(id)
-                && task.holds_reservation()
-                && !task.stop_requested
-            {
-                task.stop_requested = true;
-                task.state = TaskState::Draining;
-                effects.push(Effect::StopTask {
-                    machine_id: task.machine_id.clone(),
-                    task_id: task.task_id.clone(),
-                    attempt_id: task.attempt_id.clone(),
-                    drain_timeout_secs,
-                });
+            self.emit_stop_for_task(id, drain_timeout_secs, effects);
+        }
+    }
+
+    /// True if `task` satisfies the container specification and secret versions of
+    /// `(stack_name, service, target_rev)`. Unchanged services (`Noop` or pure `Scale`)
+    /// stay compatible across revisions so healthy containers are never unnecessarily restarted.
+    fn task_matches_service_revision(
+        &self,
+        stack_name: &str,
+        service: &str,
+        target_rev: u64,
+        task: &TaskRecord,
+    ) -> bool {
+        if task.stack != stack_name || task.service != service {
+            return false;
+        }
+        if task.revision == target_rev {
+            return true;
+        }
+        let Some(stack) = self.state.stacks.get(stack_name) else {
+            return false;
+        };
+        let (Some(task_svc), Some(target_svc)) = (
+            stack
+                .revisions
+                .get(&task.revision)
+                .and_then(|s| s.services.get(service)),
+            stack
+                .revisions
+                .get(&target_rev)
+                .and_then(|s| s.services.get(service)),
+        ) else {
+            return false;
+        };
+        let mut a = task_svc.clone();
+        let mut b = target_svc.clone();
+        a.replicas = 0;
+        b.replicas = 0;
+        if a != b {
+            return false;
+        }
+        // Check pinned secret versions match as well.
+        let target_secrets = stack.revision_secrets.get(&target_rev);
+        for secret_name in &target_svc.secrets {
+            let expected = target_secrets.and_then(|m| m.get(secret_name));
+            let actual = task.pinned_secrets.iter().find(|r| r.name == *secret_name);
+            if expected != actual {
+                return false;
             }
         }
+        true
+    }
+
+    fn is_target_revision_all_ready(&self, stack: &StackRecord, target_rev: u64) -> bool {
+        let Some(target_spec) = stack.revisions.get(&target_rev) else {
+            return false;
+        };
+        for (svc_name, svc_spec) in &target_spec.services {
+            if svc_spec.schedule.is_some() {
+                continue;
+            }
+            let desired = stack.effective_replicas(target_rev, svc_name) as usize;
+            let has_hc = svc_spec.healthcheck.is_some();
+            let requires_mesh = !svc_spec.domains.is_empty();
+            let ready_count = self
+                .state
+                .tasks
+                .values()
+                .filter(|t| {
+                    self.task_matches_service_revision(&stack.name, svc_name, target_rev, t)
+                        && if requires_mesh {
+                            t.is_routable(has_hc)
+                        } else {
+                            t.is_ready(has_hc)
+                        }
+                })
+                .count();
+            if ready_count < desired {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn task_in_routes(routes: &[PublishedRoute], task_id: &str) -> bool {
+        routes
+            .iter()
+            .any(|r| r.backends.iter().any(|b| b.task_id == task_id))
+    }
+
+    fn task_still_routed_by_edge(&self, task_id: &str) -> bool {
+        Self::task_in_routes(&self.state.acked_routes, task_id)
+            || Self::task_in_routes(&self.state.published_routes, task_id)
     }
 
     fn build_published_routes(&self) -> Vec<PublishedRoute> {
         let mut routes = Vec::new();
         for stack in self.state.stacks.values() {
-            // During rollout, once all target-revision tasks for a service are ready, route to
-            // the target revision; otherwise continue routing to active_revision.
-            let target_rev = stack.rolling_revision.unwrap_or(stack.active_revision);
-            let Some(active_spec) = stack.revisions.get(&stack.active_revision) else {
+            let rolling_cutover = match (stack.status, stack.rolling_revision) {
+                (RolloutStatus::RollingOut, Some(target_rev))
+                    if self.is_target_revision_all_ready(stack, target_rev) =>
+                {
+                    Some(target_rev)
+                }
+                _ => None,
+            };
+
+            let route_rev = if let Some(target_rev) = rolling_cutover {
+                target_rev
+            } else if stack.active_revision > 0 {
+                stack.active_revision
+            } else {
                 continue;
             };
-            let routing_spec = stack
-                .revisions
-                .get(&target_rev)
-                .unwrap_or(active_spec);
 
-            for (svc_name, svc_spec) in &routing_spec.services {
+            let Some(spec) = stack.revisions.get(&route_rev) else {
+                continue;
+            };
+
+            for (svc_name, svc_spec) in &spec.services {
                 if svc_spec.domains.is_empty() {
                     continue;
                 }
+                let desired = stack.effective_replicas(route_rev, svc_name);
                 let has_hc = svc_spec.healthcheck.is_some();
 
-                let mut target_ready: Vec<&TaskRecord> = self
-                    .state
-                    .tasks
-                    .values()
-                    .filter(|t| {
-                        t.stack == stack.name
-                            && t.service == *svc_name
-                            && t.revision == target_rev
-                            && t.is_ready(has_hc)
-                    })
-                    .collect();
-
-                let chosen_tasks: Vec<&TaskRecord> =
-                    if target_ready.len() >= svc_spec.replicas as usize && svc_spec.replicas > 0 {
-                        target_ready.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+                let mut chosen: Vec<&TaskRecord> = if desired == 0 {
+                    Vec::new()
+                } else {
+                    // For multi-replica routed services during a rollout: if domains match
+                    // active_revision, blend ready target tasks with remaining active tasks
+                    // (capped to desired) so wave-by-wave parallelism shifts traffic smoothly
+                    // and drops retired active tasks before stopping them.
+                    let target_ready: Vec<&TaskRecord> = self
+                        .state
+                        .tasks
+                        .values()
+                        .filter(|t| {
+                            self.task_matches_service_revision(&stack.name, svc_name, route_rev, t)
+                                && t.is_routable(has_hc)
+                        })
+                        .collect();
+                    let active_ready: Vec<&TaskRecord> = if stack.status == RolloutStatus::RollingOut
+                        && stack.rolling_revision == Some(route_rev)
+                    {
                         target_ready
-                    } else {
-                        let mut fallback: Vec<&TaskRecord> = self
+                    } else if stack.status == RolloutStatus::RollingOut
+                        && let Some(rolling_rev) = stack.rolling_revision
+                        && let Some(rolling_svc) = stack
+                            .revisions
+                            .get(&rolling_rev)
+                            .and_then(|s| s.services.get(svc_name))
+                        && rolling_svc.domains == svc_spec.domains
+                    {
+                        let new_hc = rolling_svc.healthcheck.is_some();
+                        let mut new_ready: Vec<&TaskRecord> = self
                             .state
                             .tasks
                             .values()
                             .filter(|t| {
-                                t.stack == stack.name
-                                    && t.service == *svc_name
-                                    && t.revision == stack.active_revision
-                                    && t.is_ready(
-                                        active_spec
-                                            .services
-                                            .get(svc_name)
-                                            .is_some_and(|s| s.healthcheck.is_some()),
-                                    )
+                                self.task_matches_service_revision(
+                                    &stack.name,
+                                    svc_name,
+                                    rolling_rev,
+                                    t,
+                                ) && t.is_routable(new_hc)
                             })
                             .collect();
-                        fallback.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-                        fallback
+                        new_ready.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+
+                        let mut old_only: Vec<&TaskRecord> = target_ready
+                            .iter()
+                            .copied()
+                            .filter(|t| {
+                                !self.task_matches_service_revision(
+                                    &stack.name,
+                                    svc_name,
+                                    rolling_rev,
+                                    t,
+                                )
+                            })
+                            .collect();
+                        old_only.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+
+                        let keep_old = (desired as usize).saturating_sub(new_ready.len());
+                        let mut blended: Vec<&TaskRecord> =
+                            old_only.into_iter().rev().take(keep_old).collect();
+                        blended.extend(new_ready);
+                        blended
+                    } else {
+                        target_ready
                     };
+                    active_ready
+                };
+                chosen.sort_by(|a, b| a.task_id.cmp(&b.task_id));
 
                 for domain in &svc_spec.domains {
-                    let backends = chosen_tasks
+                    let backends = chosen
                         .iter()
-                        .map(|t| RouteBackend {
-                            task_id: t.task_id.clone(),
-                            machine_id: t.machine_id.clone(),
-                            address: t
-                                .mesh_ip
-                                .clone()
-                                .unwrap_or_else(|| format!("node:{}", t.machine_id)),
-                            port: domain.port,
+                        .filter_map(|t| {
+                            t.mesh_ip.as_ref().map(|ip| RouteBackend {
+                                task_id: t.task_id.clone(),
+                                machine_id: t.machine_id.clone(),
+                                address: ip.clone(),
+                                port: domain.port,
+                            })
                         })
                         .collect();
                     routes.push(PublishedRoute {
@@ -810,13 +1267,26 @@ impl InMemoryStateMachine {
         routes
     }
 
-    fn publish_routes(&mut self, now_ms: u64, stack_name: &str, revision: u64, effects: &mut Vec<Effect>) -> u64 {
+    fn sync_routes(
+        &mut self,
+        now_ms: u64,
+        stack_name: &str,
+        revision: u64,
+        effects: &mut Vec<Effect>,
+    ) -> Option<u64> {
+        let desired = self.build_published_routes();
+        if desired == self.state.published_routes {
+            return None;
+        }
         self.state.route_generation += 1;
         let generation = self.state.route_generation;
-        let routes = self.build_published_routes();
+        self.state.published_routes = desired.clone();
+        self.state
+            .unacked_route_tables
+            .insert(generation, desired.clone());
         effects.push(Effect::PublishRouteGeneration {
             generation,
-            routes,
+            routes: desired,
         });
         effects.push(Effect::EmitEvent(DeploymentEvent {
             timestamp_ms: now_ms,
@@ -828,106 +1298,131 @@ impl InMemoryStateMachine {
             exit_code: None,
             last_logs: Vec::new(),
         }));
-        generation
+        Some(generation)
     }
 
-    fn reconcile_stack_rollout(&mut self, now_ms: u64, stack_name: &str, effects: &mut Vec<Effect>) -> Result<(), ApplyError> {
-        let Some(stack) = self.state.stacks.get(stack_name).cloned() else {
-            return Ok(());
-        };
-        let Some(target_rev) = stack.rolling_revision else {
-            return Ok(());
-        };
-        if stack.status != RolloutStatus::RollingOut {
-            return Ok(());
-        }
-        let Some(target_spec) = stack.revisions.get(&target_rev).cloned() else {
-            return Ok(());
-        };
-
-        // For StopFirst services: once old tasks have stopped, spawn replacements.
-        for (svc_name, svc_spec) in &target_spec.services {
-            if svc_spec.schedule.is_some() || svc_spec.replicas == 0 {
-                continue;
-            }
-            if svc_spec.update.order == UpdateOrder::StopFirst {
-                let old_active = self.state.tasks.values().any(|t| {
-                    t.stack == stack_name
-                        && t.service == *svc_name
-                        && t.revision != target_rev
-                        && t.holds_reservation()
-                });
-                let new_active = self
-                    .state
-                    .tasks
-                    .values()
-                    .filter(|t| {
-                        t.stack == stack_name
-                            && t.service == *svc_name
-                            && t.revision == target_rev
-                            && t.holds_reservation()
-                    })
-                    .count();
-                if !old_active && new_active < svc_spec.replicas as usize {
-                    for _ in new_active..svc_spec.replicas as usize {
-                        self.spawn_task(now_ms, stack_name, svc_name, target_rev, svc_spec, effects)?;
-                    }
-                }
-            }
-        }
-
-        // Check if every non-scheduled service has all desired target_rev tasks ready.
-        let mut all_ready = true;
-        for (svc_name, svc_spec) in &target_spec.services {
-            if svc_spec.schedule.is_some() {
-                continue;
-            }
-            let has_hc = svc_spec.healthcheck.is_some();
-            let ready_count = self
-                .state
-                .tasks
-                .values()
-                .filter(|t| {
-                    t.stack == stack_name
-                        && t.service == *svc_name
-                        && t.revision == target_rev
-                        && t.is_ready(has_hc)
-                })
-                .count();
-            if ready_count < svc_spec.replicas as usize {
-                all_ready = false;
-                break;
-            }
-        }
-
-        if !all_ready {
-            return Ok(());
-        }
-
-        let has_domains = target_spec.services.values().any(|s| !s.domains.is_empty());
-        if has_domains {
-            match stack.pending_route_generation {
-                None => {
-                    let generation = self.publish_routes(now_ms, stack_name, target_rev, effects);
-                    if let Some(rec) = self.state.stacks.get_mut(stack_name) {
-                        rec.pending_route_generation = Some(generation);
-                    }
-                    // Wait for AckRouteGeneration before stopping old tasks.
-                    return Ok(());
-                }
-                Some(pending_gen) if self.state.acked_route_generation < pending_gen => {
-                    return Ok(());
-                }
-                Some(_) => {}
-            }
-        }
-
-        // Route generation acknowledged (or no public domains): stop old revision tasks & finalize.
-        let old_task_ids: Vec<(String, u32)> = self
+    /// Selects `count` task IDs to stop for scale-down, preferring unready tasks,
+    /// nodes with higher replica concentration, and newer generations.
+    fn pick_tasks_to_stop(
+        &self,
+        stack: &str,
+        service: &str,
+        revision: u64,
+        has_hc: bool,
+        count: usize,
+    ) -> Vec<String> {
+        let mut node_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut candidates: Vec<&TaskRecord> = self
             .state
             .tasks
             .values()
-            .filter(|t| t.stack == stack_name && t.revision != target_rev && t.holds_reservation() && !t.stop_requested)
+            .filter(|t| {
+                self.task_matches_service_revision(stack, service, revision, t)
+                    && t.is_active()
+                    && !t.stop_requested
+            })
+            .collect();
+        for t in &candidates {
+            *node_counts.entry(t.machine_id.clone()).or_insert(0) += 1;
+        }
+        candidates.sort_by(|a, b| {
+            a.is_ready(has_hc)
+                .cmp(&b.is_ready(has_hc))
+                .then_with(|| {
+                    let ca = node_counts.get(&a.machine_id).copied().unwrap_or(0);
+                    let cb = node_counts.get(&b.machine_id).copied().unwrap_or(0);
+                    cb.cmp(&ca)
+                })
+                .then_with(|| b.generation.cmp(&a.generation))
+                .then_with(|| b.task_id.cmp(&a.task_id))
+        });
+        candidates
+            .into_iter()
+            .take(count)
+            .map(|t| t.task_id.clone())
+            .collect()
+    }
+
+    /// Reconciles one stack toward its desired state.
+    /// When `strict_capacity` is true (user-initiated `DeployStack`/`ScaleService`),
+    /// genuine non-volume capacity failures propagate `Err(ApplyError::InsufficientCapacity)`.
+    fn reconcile_stack(
+        &mut self,
+        now_ms: u64,
+        stack_name: &str,
+        strict_capacity: bool,
+        effects: &mut Vec<Effect>,
+    ) -> Result<(), ApplyError> {
+        let Some(stack) = self.state.stacks.get(stack_name).cloned() else {
+            return Ok(());
+        };
+
+        // Paused or failed initial stacks do not auto-spawn new tasks.
+        if matches!(stack.status, RolloutStatus::Paused | RolloutStatus::Failed) {
+            self.sync_routes(now_ms, stack_name, stack.active_revision, effects);
+            return Ok(());
+        }
+
+        let target_rev = match (stack.status, stack.rolling_revision) {
+            (RolloutStatus::RollingOut, Some(rev)) => rev,
+            _ => {
+                if stack.active_revision == 0 {
+                    self.sync_routes(now_ms, stack_name, 0, effects);
+                    return Ok(());
+                }
+                stack.active_revision
+            }
+        };
+
+        let Some(target_spec) = stack.revisions.get(&target_rev).cloned() else {
+            return Ok(());
+        };
+        let is_rolling =
+            stack.status == RolloutStatus::RollingOut && stack.rolling_revision == Some(target_rev);
+
+        // 1. Stop any obsolete tasks from superseded revisions or removed services whose
+        //    writable volume is needed by a service in target_spec (e.g. service rename).
+        let target_writable_vols: BTreeSet<String> = target_spec
+            .services
+            .values()
+            .flat_map(ServiceSpec::writable_volume_names)
+            .collect();
+        let obsolete_to_stop: Vec<(String, u32)> = self
+            .state
+            .tasks
+            .values()
+            .filter(|t| {
+                t.stack == stack_name
+                    && t.is_active()
+                    && !t.stop_requested
+                    && !t.scheduled_run
+                    && !self.task_matches_service_revision(stack_name, &t.service, target_rev, t)
+                    && {
+                        let is_active_rev_service = stack.active_revision > 0
+                            && self.task_matches_service_revision(
+                                stack_name,
+                                &t.service,
+                                stack.active_revision,
+                                t,
+                            );
+                        // Always stop superseded revisions (neither active nor target) or
+                        // non-rolling leftover tasks, or tasks holding a writable volume needed
+                        // by target_spec (StopFirst / service rename).
+                        if !is_rolling || !is_active_rev_service {
+                            true
+                        } else {
+                            let holds_needed_vol = t
+                                .writable_volumes
+                                .iter()
+                                .any(|v| target_writable_vols.contains(v));
+                            let target_wants_stop_first = target_spec
+                                .services
+                                .get(&t.service)
+                                .is_some_and(|s| s.update.order == UpdateOrder::StopFirst);
+                            holds_needed_vol || target_wants_stop_first
+                        }
+                    }
+            })
             .map(|t| {
                 let drain = target_spec
                     .services
@@ -937,19 +1432,302 @@ impl InMemoryStateMachine {
             })
             .collect();
 
-        for (id, drain) in old_task_ids {
-            self.emit_stop_for_tasks(&[id], drain, effects);
+        for (id, drain) in obsolete_to_stop {
+            if !is_rolling || !self.task_still_routed_by_edge(&id) {
+                self.emit_stop_for_task(&id, drain, effects);
+            }
         }
 
-        if let Some(rec) = self.state.stacks.get_mut(stack_name) {
-            if rec.active_revision != target_rev {
-                rec.previous_revision = Some(rec.active_revision);
-                rec.active_revision = target_rev;
+        // 2. Reconcile each non-scheduled service's desired vs actual replica count.
+        for (svc_name, svc_spec) in &target_spec.services {
+            if svc_spec.schedule.is_some() {
+                continue;
             }
+            let desired = stack.effective_replicas(target_rev, svc_name) as usize;
+            let has_hc = svc_spec.healthcheck.is_some();
+
+            let compatible_undrained: Vec<String> = self
+                .state
+                .tasks
+                .values()
+                .filter(|t| {
+                    self.task_matches_service_revision(stack_name, svc_name, target_rev, t)
+                        && t.is_active()
+                        && !t.stop_requested
+                })
+                .map(|t| t.task_id.clone())
+                .collect();
+
+            let old_active_same_svc: Vec<String> = self
+                .state
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.stack == stack_name
+                        && t.service == *svc_name
+                        && t.is_active()
+                        && !self.task_matches_service_revision(stack_name, svc_name, target_rev, t)
+                })
+                .map(|t| t.task_id.clone())
+                .collect();
+
+            let old_undrained_same_svc: Vec<String> = self
+                .state
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.stack == stack_name
+                        && t.service == *svc_name
+                        && t.is_active()
+                        && !t.stop_requested
+                        && !self.task_matches_service_revision(stack_name, svc_name, target_rev, t)
+                })
+                .map(|t| t.task_id.clone())
+                .collect();
+
+            // Excess compatible replicas (scale-down): stop extras.
+            if compatible_undrained.len() > desired {
+                let excess = compatible_undrained.len() - desired;
+                let to_stop =
+                    self.pick_tasks_to_stop(stack_name, svc_name, target_rev, has_hc, excess);
+                self.emit_stop_for_tasks(&to_stop, svc_spec.update.drain_timeout_secs, effects);
+                continue;
+            }
+
+            if desired == 0 {
+                continue;
+            }
+
+            // Never spawn a second writer if any writable volume is currently locked.
+            if self.any_writable_volume_locked(stack_name, svc_spec).is_some() {
+                continue;
+            }
+
+            // StopFirst waits until all old tasks of this service have completely stopped.
+            if svc_spec.update.order == UpdateOrder::StopFirst && !old_active_same_svc.is_empty() {
+                continue;
+            }
+
+            // Wave-by-wave surge cap honoring UpdatePolicy::parallelism.
+            let domains_changed = stack.active_revision > 0
+                && stack
+                    .revisions
+                    .get(&stack.active_revision)
+                    .and_then(|s| s.services.get(svc_name))
+                    .is_some_and(|old_svc| old_svc.domains != svc_spec.domains);
+            let parallelism = if domains_changed {
+                desired.max(1)
+            } else {
+                svc_spec.update.parallelism.max(1) as usize
+            };
+            let allowed_new = if is_rolling && !old_undrained_same_svc.is_empty() {
+                desired.min(
+                    desired
+                        .saturating_sub(old_undrained_same_svc.len())
+                        .saturating_add(parallelism),
+                )
+            } else {
+                desired
+            };
+
+            let current_new = compatible_undrained.len();
+            if current_new < allowed_new {
+                for _ in current_new..allowed_new {
+                    match self.spawn_task(
+                        now_ms,
+                        stack_name,
+                        svc_name,
+                        target_rev,
+                        svc_spec,
+                        false,
+                        effects,
+                    ) {
+                        Ok(_) => {}
+                        Err(err) if strict_capacity => return Err(err),
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            // During multi-replica StartFirst rollouts, retire old tasks one wave at a time as
+            // replacement replicas become ready (waiting for route ack if the task is still routed)
+            // so parallelism advances smoothly with zero downtime.
+            if is_rolling
+                && svc_spec.update.order == UpdateOrder::StartFirst
+                && !domains_changed
+                && !old_undrained_same_svc.is_empty()
+            {
+                let requires_mesh = !svc_spec.domains.is_empty();
+                let new_ready = self
+                    .state
+                    .tasks
+                    .values()
+                    .filter(|t| {
+                        self.task_matches_service_revision(stack_name, svc_name, target_rev, t)
+                            && if requires_mesh {
+                                t.is_routable(has_hc)
+                            } else {
+                                t.is_ready(has_hc)
+                            }
+                    })
+                    .count();
+                let surplus = (old_undrained_same_svc.len() + new_ready).saturating_sub(desired);
+                if surplus > 0 && new_ready > 0 {
+                    // Sync routes first so surplus old tasks are removed from the published table.
+                    if requires_mesh {
+                        self.sync_routes(now_ms, stack_name, target_rev, effects);
+                    }
+                    let mut retire = old_undrained_same_svc;
+                    retire.sort();
+                    let mut retired_any = false;
+                    for id in retire.into_iter().take(surplus) {
+                        if !requires_mesh || !self.task_still_routed_by_edge(&id) {
+                            self.emit_stop_for_task(&id, svc_spec.update.drain_timeout_secs, effects);
+                            retired_any = true;
+                        }
+                    }
+                    if retired_any {
+                        let updated_old_undrained = self
+                            .state
+                            .tasks
+                            .values()
+                            .filter(|t| {
+                                t.stack == stack_name
+                                    && t.service == *svc_name
+                                    && t.is_active()
+                                    && !t.stop_requested
+                                    && !self.task_matches_service_revision(
+                                        stack_name, svc_name, target_rev, t,
+                                    )
+                            })
+                            .count();
+                        let next_allowed = desired.min(
+                            desired
+                                .saturating_sub(updated_old_undrained)
+                                .saturating_add(parallelism),
+                        );
+                        let now_new = self
+                            .state
+                            .tasks
+                            .values()
+                            .filter(|t| {
+                                self.task_matches_service_revision(
+                                    stack_name, svc_name, target_rev, t,
+                                ) && t.is_active()
+                                    && !t.stop_requested
+                            })
+                            .count();
+                        for _ in now_new..next_allowed {
+                            if self
+                                .spawn_task(
+                                    now_ms,
+                                    stack_name,
+                                    svc_name,
+                                    target_rev,
+                                    svc_spec,
+                                    false,
+                                    effects,
+                                )
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Always keep published routes synchronized with current state.
+        let published_gen = self.sync_routes(now_ms, stack_name, target_rev, effects);
+
+        // 4. Check rollout cutover & convergence.
+        if !is_rolling {
+            return Ok(());
+        }
+
+        if !self.is_target_revision_all_ready(&stack, target_rev) {
+            return Ok(());
+        }
+
+        if let Some(new_gen) = published_gen {
+            if let Some(rec) = self.state.stacks.get_mut(stack_name) {
+                rec.pending_route_generation = Some(new_gen);
+            }
+            return Ok(());
+        }
+
+        // Wait for any pending route generation acknowledgement before retiring routed tasks.
+        if let Some(pending_gen) = self
+            .state
+            .stacks
+            .get(stack_name)
+            .and_then(|r| r.pending_route_generation)
+            && self.state.acked_route_generation < pending_gen
+        {
+            return Ok(());
+        }
+
+        let remaining_old: Vec<(String, u32)> = self
+            .state
+            .tasks
+            .values()
+            .filter(|t| {
+                t.stack == stack_name
+                    && t.is_active()
+                    && !t.stop_requested
+                    && !t.scheduled_run
+                    && !self.task_matches_service_revision(stack_name, &t.service, target_rev, t)
+            })
+            .map(|t| {
+                let drain = target_spec
+                    .services
+                    .get(&t.service)
+                    .map_or(30, |s| s.update.drain_timeout_secs);
+                (t.task_id.clone(), drain)
+            })
+            .collect();
+
+        // Hard safety gate: never emit StopTask for a task still referenced by kiri-edge!
+        if remaining_old
+            .iter()
+            .any(|(id, _)| self.task_still_routed_by_edge(id))
+        {
+            return Ok(());
+        }
+
+        for (id, drain) in remaining_old {
+            self.emit_stop_for_task(&id, drain, effects);
+        }
+
+        let max_monitor_secs = target_spec
+            .services
+            .values()
+            .filter(|s| s.schedule.is_none())
+            .map(|s| s.update.monitor_secs)
+            .max()
+            .unwrap_or(0);
+
+        if let Some(rec) = self.state.stacks.get_mut(stack_name) {
+            let had_prev = rec.active_revision > 0 && rec.active_revision != target_rev;
+            if had_prev {
+                rec.previous_revision = Some(rec.active_revision);
+            }
+            rec.active_revision = target_rev;
             rec.rolling_revision = None;
             rec.pending_route_generation = None;
             rec.status = RolloutStatus::Steady;
+            rec.monitoring_until_ms = if had_prev && max_monitor_secs > 0 {
+                Some(now_ms.saturating_add(u64::from(max_monitor_secs) * 1000))
+            } else {
+                None
+            };
         }
+
+        // Sync routes once more after promotion and prune stale history.
+        self.sync_routes(now_ms, stack_name, target_rev, effects);
+        self.prune_stack_revisions(stack_name);
+
         effects.push(Effect::EmitEvent(DeploymentEvent {
             timestamp_ms: now_ms,
             stack: stack_name.to_owned(),
@@ -961,6 +1739,18 @@ impl InMemoryStateMachine {
             last_logs: Vec::new(),
         }));
         Ok(())
+    }
+
+    fn reconcile_all_stacks(&mut self, now_ms: u64, effects: &mut Vec<Effect>) {
+        let names: Vec<String> = self.state.stacks.keys().cloned().collect();
+        for name in names {
+            let _ = self.reconcile_stack(now_ms, &name, false, effects);
+        }
+        // If all stacks were removed, ensure empty route table is published.
+        if self.state.stacks.is_empty() && !self.state.published_routes.is_empty() {
+            self.sync_routes(now_ms, "", 0, effects);
+        }
+        self.prune_terminal_tasks();
     }
 
     fn trigger_auto_rollback(
@@ -981,6 +1771,9 @@ impl InMemoryStateMachine {
             .and_then(|s| s.services.get(failed_service))
             .map_or(FailureAction::Rollback, |s| s.update.failure_action);
 
+        let sanitized_logs = sanitize_logs(&obs.last_logs);
+        let sanitized_err = obs.error.as_deref().map(sanitize_diagnostic_line);
+
         if failure_action == FailureAction::Pause {
             if let Some(rec) = self.state.stacks.get_mut(stack_name) {
                 rec.status = RolloutStatus::Paused;
@@ -991,83 +1784,398 @@ impl InMemoryStateMachine {
                 service: Some(failed_service.to_owned()),
                 revision: failed_rev,
                 kind: EventKind::RolloutPaused,
-                message: obs
-                    .error
-                    .clone()
+                message: sanitized_err
                     .unwrap_or_else(|| "replacement failed; rollout paused".to_owned()),
                 exit_code: obs.exit_code,
-                last_logs: obs.last_logs.clone(),
+                last_logs: sanitized_logs,
             }));
             return;
         }
 
-        // Stop any other tasks from the failed revision.
-        let failed_ids: Vec<String> = self
+        // Determine fallback revision: if rolling out over an active revision, fall back to
+        // active_revision; if failing during monitoring window of active_revision, fall back to
+        // previous_revision; if initial revision 1 failed (active == 0), there is no fallback.
+        let fallback_rev = if stack.rolling_revision == Some(failed_rev) {
+            (stack.active_revision > 0).then_some(stack.active_revision)
+        } else if stack.active_revision == failed_rev {
+            stack.previous_revision
+        } else {
+            None
+        };
+
+        // Stop all active tasks that do not belong to the fallback revision (including superseded rollouts).
+        let stop_ids: Vec<String> = self
             .state
             .tasks
             .values()
-            .filter(|t| t.stack == stack_name && t.revision == failed_rev && t.holds_reservation())
+            .filter(|t| {
+                t.stack == stack_name
+                    && t.is_active()
+                    && !t.stop_requested
+                    && !t.scheduled_run
+                    && fallback_rev.is_none_or(|fb| {
+                        !self.task_matches_service_revision(stack_name, &t.service, fb, t)
+                    })
+            })
             .map(|t| t.task_id.clone())
             .collect();
-        self.emit_stop_for_tasks(&failed_ids, 5, effects);
+        self.emit_stop_for_tasks(&stop_ids, 5, effects);
 
-        let fallback_rev = stack.active_revision;
+        let Some(fb) = fallback_rev else {
+            // Initial deploy (rev 1) failed: do NOT roll back to rev 1 or respawn it.
+            if let Some(rec) = self.state.stacks.get_mut(stack_name) {
+                rec.rolling_revision = None;
+                rec.pending_route_generation = None;
+                rec.monitoring_until_ms = None;
+                rec.status = RolloutStatus::Failed;
+            }
+            self.sync_routes(now_ms, stack_name, failed_rev, effects);
+            effects.push(Effect::EmitEvent(DeploymentEvent {
+                timestamp_ms: now_ms,
+                stack: stack_name.to_owned(),
+                service: Some(failed_service.to_owned()),
+                revision: failed_rev,
+                kind: EventKind::DeployFailed,
+                message: format!(
+                    "initial revision {failed_rev} failed on {failed_service} ({}); no previous revision to restore",
+                    sanitized_err.as_deref().unwrap_or(if obs.oom_killed {
+                        "OOMKilled"
+                    } else {
+                        "unhealthy or exited"
+                    })
+                ),
+                exit_code: obs.exit_code,
+                last_logs: sanitized_logs,
+            }));
+            return;
+        };
+
         if let Some(rec) = self.state.stacks.get_mut(stack_name) {
+            rec.active_revision = fb;
             rec.rolling_revision = None;
             rec.pending_route_generation = None;
+            rec.monitoring_until_ms = None;
+            rec.service_replica_overrides.clear();
             rec.status = RolloutStatus::RolledBack;
         }
 
-        // If a StopFirst service had already stopped its previous revision task, restart it.
-        if let Some(fallback_spec) = stack.revisions.get(&fallback_rev).cloned() {
-            for (svc_name, svc_spec) in &fallback_spec.services {
-                if svc_spec.schedule.is_some() {
-                    continue;
-                }
-                let alive = self
-                    .state
-                    .tasks
-                    .values()
-                    .filter(|t| {
-                        t.stack == stack_name
-                            && t.service == *svc_name
-                            && t.revision == fallback_rev
-                            && t.holds_reservation()
-                    })
-                    .count();
-                for _ in alive..svc_spec.replicas as usize {
-                    let _ = self.spawn_task(now_ms, stack_name, svc_name, fallback_rev, svc_spec, effects);
-                }
-            }
-        }
+        // Reconcile immediately: republishes routes back to `fb`, restarts stateless replicas if
+        // needed, and safely waits for draining StopFirst / GPU / volume locks before respawning.
+        let _ = self.reconcile_stack(now_ms, stack_name, false, effects);
 
         effects.push(Effect::EmitEvent(DeploymentEvent {
             timestamp_ms: now_ms,
             stack: stack_name.to_owned(),
             service: Some(failed_service.to_owned()),
-            revision: fallback_rev,
+            revision: fb,
             kind: EventKind::AutoRollback,
             message: format!(
-                "revision {failed_rev} failed on {failed_service} ({}); reverted to revision {fallback_rev}",
-                obs.error.as_deref().unwrap_or(if obs.oom_killed {
+                "revision {failed_rev} failed on {failed_service} ({}); reverted to revision {fb}",
+                sanitized_err.as_deref().unwrap_or(if obs.oom_killed {
                     "OOMKilled"
                 } else {
                     "unhealthy or exited"
                 })
             ),
             exit_code: obs.exit_code,
-            last_logs: obs.last_logs.clone(),
+            last_logs: sanitized_logs,
         }));
     }
-}
 
-impl StackStateMachine for InMemoryStateMachine {
-    fn apply(&mut self, now_ms: u64, command: Command) -> Result<Vec<Effect>, ApplyError> {
+    fn start_rollout(
+        &mut self,
+        now_ms: u64,
+        spec: StackSpec,
+        expected_revision: Option<u64>,
+        pinned_secret_override: Option<BTreeMap<String, SecretRef>>,
+        effects: &mut Vec<Effect>,
+    ) -> Result<u64, ApplyError> {
+        spec.validate()?;
+
+        // Check cross-stack domain uniqueness.
+        for domain in spec.services.values().flat_map(|s| s.domains.iter()) {
+            for (other_name, other_stack) in &self.state.stacks {
+                if other_name == &spec.name {
+                    continue;
+                }
+                let claimed = [Some(other_stack.active_revision), other_stack.rolling_revision]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&r| r > 0)
+                    .filter_map(|r| other_stack.revisions.get(&r))
+                    .any(|s| {
+                        s.services
+                            .values()
+                            .flat_map(|svc| svc.domains.iter())
+                            .any(|d| d.host == domain.host)
+                    });
+                if claimed {
+                    return Err(ApplyError::DomainConflict {
+                        host: domain.host.clone(),
+                        existing_stack: other_name.clone(),
+                    });
+                }
+            }
+        }
+
+        // Resolve or use pinned secret versions for every secret referenced in this stack.
+        let mut rev_secrets = BTreeMap::new();
+        for svc in spec.services.values() {
+            if let Some(ref override_map) = pinned_secret_override {
+                for name in &svc.secrets {
+                    if let Some(r) = override_map.get(name) {
+                        rev_secrets.insert(name.clone(), r.clone());
+                    } else {
+                        let resolved = self.resolve_current_secrets(std::slice::from_ref(name))?;
+                        rev_secrets.extend(resolved);
+                    }
+                }
+            } else {
+                let resolved = self.resolve_current_secrets(&svc.secrets)?;
+                rev_secrets.extend(resolved);
+            }
+        }
+
+        let existing = self.state.stacks.get(&spec.name).cloned();
+        let latest_rev = existing
+            .as_ref()
+            .map(StackRecord::latest_revision)
+            .or_else(|| self.state.retired_stack_revisions.get(&spec.name).copied())
+            .unwrap_or(0);
+
+        if let Some(exp) = expected_revision
+            && exp != latest_rev
+        {
+            return Err(ApplyError::RevisionConflict {
+                stack: spec.name.clone(),
+                expected: exp,
+                current: latest_rev,
+            });
+        }
+
+        let next_rev = latest_rev + 1;
+        let mut revisions = existing
+            .as_ref()
+            .map_or_else(BTreeMap::new, |s| s.revisions.clone());
+        revisions.insert(next_rev, spec.clone());
+
+        let mut revision_secrets = existing
+            .as_ref()
+            .map_or_else(BTreeMap::new, |s| s.revision_secrets.clone());
+        revision_secrets.insert(next_rev, rev_secrets);
+
+        let stack_record = StackRecord {
+            name: spec.name.clone(),
+            active_revision: existing.as_ref().map_or(0, |s| s.active_revision),
+            previous_revision: existing.as_ref().and_then(|s| s.previous_revision),
+            rolling_revision: Some(next_rev),
+            status: RolloutStatus::RollingOut,
+            pending_route_generation: None,
+            monitoring_until_ms: None,
+            revisions,
+            revision_secrets,
+            service_replica_overrides: BTreeMap::new(),
+        };
+        self.state.stacks.insert(spec.name.clone(), stack_record);
+        self.state.retired_stack_revisions.remove(&spec.name);
+
+        effects.push(Effect::EmitEvent(DeploymentEvent {
+            timestamp_ms: now_ms,
+            stack: spec.name.clone(),
+            service: None,
+            revision: next_rev,
+            kind: EventKind::DeployStarted,
+            message: format!("starting deployment of {:?} revision {next_rev}", spec.name),
+            exit_code: None,
+            last_logs: Vec::new(),
+        }));
+
+        self.reconcile_stack(now_ms, &spec.name, true, effects)?;
+        Ok(next_rev)
+    }
+
+    fn trigger_scheduled_jobs(&mut self, now_ms: u64, effects: &mut Vec<Effect>) {
+        let epoch_minute = now_ms / 60_000;
+        let candidates: Vec<(String, String, u64, ServiceSpec)> = self
+            .state
+            .stacks
+            .values()
+            .filter(|s| {
+                s.active_revision > 0
+                    && matches!(s.status, RolloutStatus::Steady | RolloutStatus::RolledBack)
+            })
+            .flat_map(|s| {
+                s.revisions
+                    .get(&s.active_revision)
+                    .into_iter()
+                    .flat_map(move |spec| {
+                        spec.services.iter().filter_map(move |(svc_name, svc)| {
+                            svc.schedule.as_ref().map(|_| {
+                                (
+                                    s.name.clone(),
+                                    svc_name.clone(),
+                                    s.active_revision,
+                                    svc.clone(),
+                                )
+                            })
+                        })
+                    })
+            })
+            .collect();
+
+        for (stack_name, svc_name, rev, svc_spec) in candidates {
+            let Some(sched) = &svc_spec.schedule else {
+                continue;
+            };
+            let key = (stack_name.clone(), svc_name.clone());
+            if self.state.last_scheduled_minute.get(&key) == Some(&epoch_minute) {
+                continue;
+            }
+            if cron_matches_utc_minute(&sched.cron, epoch_minute) != Ok(true) {
+                continue;
+            }
+            self.state.last_scheduled_minute.insert(key, epoch_minute);
+
+            let active_runs: Vec<String> = self
+                .state
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.stack == stack_name
+                        && t.service == svc_name
+                        && t.scheduled_run
+                        && t.is_active()
+                        && !t.stop_requested
+                })
+                .map(|t| t.task_id.clone())
+                .collect();
+
+            if !active_runs.is_empty() {
+                match sched.concurrency {
+                    ConcurrencyPolicy::Forbid => continue,
+                    ConcurrencyPolicy::Replace => {
+                        self.emit_stop_for_tasks(
+                            &active_runs,
+                            svc_spec.update.drain_timeout_secs,
+                            effects,
+                        );
+                    }
+                }
+            }
+
+            if self
+                .spawn_task(now_ms, &stack_name, &svc_name, rev, &svc_spec, true, effects)
+                .is_ok()
+            {
+                effects.push(Effect::EmitEvent(DeploymentEvent {
+                    timestamp_ms: now_ms,
+                    stack: stack_name,
+                    service: Some(svc_name),
+                    revision: rev,
+                    kind: EventKind::ScheduledRunStarted,
+                    message: format!("dispatched scheduled run at UTC minute {epoch_minute}"),
+                    exit_code: None,
+                    last_logs: Vec::new(),
+                }));
+            }
+        }
+    }
+
+    fn prune_terminal_tasks(&mut self) {
+        let mut removable: Vec<(u64, String)> = self
+            .state
+            .tasks
+            .values()
+            .filter(|t| !t.holds_reservation() && !t.holds_gpu_lock() && !t.holds_volume_lock())
+            .map(|t| (t.generation, t.task_id.clone()))
+            .collect();
+        if removable.len() <= MAX_TERMINAL_TASKS {
+            return;
+        }
+        removable.sort_by_key(|(g, _)| *g);
+        let to_drop = removable.len() - MAX_TERMINAL_TASKS;
+        for (_, id) in removable.into_iter().take(to_drop) {
+            self.state.tasks.remove(&id);
+        }
+    }
+
+    fn prune_stack_revisions(&mut self, stack_name: &str) {
+        let active_task_revs: BTreeSet<u64> = self
+            .state
+            .tasks
+            .values()
+            .filter(|t| t.stack == stack_name && t.is_active())
+            .map(|t| t.revision)
+            .collect();
+        let Some(stack) = self.state.stacks.get_mut(stack_name) else {
+            return;
+        };
+        if stack.revisions.len() <= MAX_RETAINED_REVISIONS {
+            return;
+        }
+        let mut keep = active_task_revs;
+        if stack.active_revision > 0 {
+            keep.insert(stack.active_revision);
+        }
+        if let Some(p) = stack.previous_revision {
+            keep.insert(p);
+        }
+        if let Some(r) = stack.rolling_revision {
+            keep.insert(r);
+        }
+        let all_revs: Vec<u64> = stack.revisions.keys().copied().collect();
+        let drop_budget = all_revs.len().saturating_sub(MAX_RETAINED_REVISIONS);
+        let mut dropped = 0;
+        for rev in all_revs {
+            if dropped >= drop_budget {
+                break;
+            }
+            if !keep.contains(&rev) {
+                stack.revisions.remove(&rev);
+                stack.revision_secrets.remove(&rev);
+                dropped += 1;
+            }
+        }
+    }
+
+    fn apply_inner(&mut self, now_ms: u64, command: Command) -> Result<Vec<Effect>, ApplyError> {
         let mut effects = Vec::new();
 
         match command {
-            Command::UpsertNode(node) => {
-                self.state.nodes.insert(node.machine_id.clone(), node);
+            Command::UpsertNode(mut node) => {
+                node.validate()?;
+                let machine_id = node.machine_id.clone();
+                if self.state.operator_cordoned_nodes.contains(&machine_id) {
+                    node.cordoned = true;
+                }
+                let node_returned_healthy =
+                    node.approved && node.healthy && node.lease_expires_at_ms > now_ms;
+                self.state.nodes.insert(machine_id.clone(), node);
+
+                // If a node returns healthy, instruct it to stop any previously Lost unfenced
+                // zombie tasks so it confirms termination and releases GPU/volume locks safely.
+                if node_returned_healthy {
+                    let zombie_stops: Vec<(String, String)> = self
+                        .state
+                        .tasks
+                        .values()
+                        .filter(|t| {
+                            t.machine_id == machine_id
+                                && t.state == TaskState::Lost
+                                && !t.fenced
+                        })
+                        .map(|t| (t.task_id.clone(), t.attempt_id.clone()))
+                        .collect();
+                    for (task_id, attempt_id) in zombie_stops {
+                        effects.push(Effect::StopTask {
+                            machine_id: machine_id.clone(),
+                            task_id,
+                            attempt_id,
+                            drain_timeout_secs: 5,
+                        });
+                    }
+                }
+                self.reconcile_all_stacks(now_ms, &mut effects);
             }
 
             Command::CordonNode {
@@ -1080,18 +2188,53 @@ impl StackStateMachine for InMemoryStateMachine {
                     .get_mut(&machine_id)
                     .ok_or_else(|| ApplyError::NodeNotFound(machine_id.clone()))?;
                 node.cordoned = cordoned;
+                if cordoned {
+                    self.state.operator_cordoned_nodes.insert(machine_id);
+                } else {
+                    self.state.operator_cordoned_nodes.remove(&machine_id);
+                    self.reconcile_all_stacks(now_ms, &mut effects);
+                }
+            }
+
+            Command::ConfirmNodeFenced { machine_id } => {
+                if !self.state.nodes.contains_key(&machine_id) {
+                    return Err(ApplyError::NodeNotFound(machine_id));
+                }
+                if let Some(node) = self.state.nodes.get_mut(&machine_id) {
+                    node.healthy = false;
+                }
+                for task in self.state.tasks.values_mut() {
+                    if task.machine_id == machine_id {
+                        if task.is_active() {
+                            task.state = TaskState::Lost;
+                        }
+                        if task.state == TaskState::Lost {
+                            task.fenced = true;
+                        }
+                    }
+                }
+                self.reconcile_all_stacks(now_ms, &mut effects);
             }
 
             Command::Tick => {
-                let expired_nodes: Vec<String> = self
+                // 1. Close expired post-cutover monitoring windows.
+                for stack in self.state.stacks.values_mut() {
+                    if stack.monitoring_until_ms.is_some_and(|u| now_ms >= u) {
+                        stack.monitoring_until_ms = None;
+                    }
+                }
+
+                // 2. Fence tasks on ANY node whose lease expired or whose approval was revoked,
+                //    even if `node.healthy` was already false.
+                let nodes_to_fence: Vec<String> = self
                     .state
                     .nodes
                     .values()
-                    .filter(|n| n.healthy && n.lease_expires_at_ms <= now_ms)
+                    .filter(|n| !n.approved || n.lease_expires_at_ms <= now_ms)
                     .map(|n| n.machine_id.clone())
                     .collect();
 
-                for machine_id in expired_nodes {
+                for machine_id in nodes_to_fence {
                     if let Some(n) = self.state.nodes.get_mut(&machine_id) {
                         n.healthy = false;
                     }
@@ -1099,20 +2242,18 @@ impl StackStateMachine for InMemoryStateMachine {
                         .state
                         .tasks
                         .values_mut()
-                        .filter(|t| t.machine_id == machine_id && t.holds_reservation())
+                        .filter(|t| t.machine_id == machine_id && t.is_active())
                         .map(|t| {
                             t.state = TaskState::Lost;
                             (t.stack.clone(), t.service.clone(), t.revision, t.stateful)
                         })
                         .collect();
 
-                    let mut touched_stacks = BTreeSet::new();
                     for (stack, service, rev, stateful) in affected {
-                        touched_stacks.insert((stack.clone(), rev));
                         effects.push(Effect::EmitEvent(DeploymentEvent {
                             timestamp_ms: now_ms,
-                            stack: stack.clone(),
-                            service: Some(service.clone()),
+                            stack,
+                            service: Some(service),
                             revision: rev,
                             kind: EventKind::NodeFenced,
                             message: if stateful {
@@ -1120,39 +2261,86 @@ impl StackStateMachine for InMemoryStateMachine {
                                     "node {machine_id} lease expired; stateful task fenced and NOT rescheduled to prevent split-brain"
                                 )
                             } else {
-                                format!("node {machine_id} lease expired; rescheduling stateless replica")
+                                format!(
+                                    "node {machine_id} lease expired; task marked lost and reconciled"
+                                )
                             },
                             exit_code: None,
                             last_logs: Vec::new(),
                         }));
-
-                        // Stateless tasks reschedule automatically; stateful tasks stay fenced!
-                        if !stateful
-                            && let Some(stack_rec) = self.state.stacks.get(&stack).cloned()
-                            && (stack_rec.active_revision == rev || stack_rec.rolling_revision == Some(rev))
-                            && let Some(svc_spec) =
-                                stack_rec.revisions.get(&rev).and_then(|s| s.services.get(&service))
-                        {
-                            let _ = self.spawn_task(now_ms, &stack, &service, rev, svc_spec, &mut effects);
-                        }
-                    }
-
-                    for (stack, rev) in touched_stacks {
-                        if self
-                            .state
-                            .stacks
-                            .get(&stack)
-                            .and_then(|s| s.revisions.get(&rev))
-                            .is_some_and(|spec| spec.services.values().any(|svc| !svc.domains.is_empty()))
-                        {
-                            self.publish_routes(now_ms, &stack, rev, &mut effects);
-                        }
                     }
                 }
+
+                // 3. Enforce readiness deadlines for rolling-out tasks stuck in startup.
+                let timed_out: Vec<(String, String, String, u64)> = self
+                    .state
+                    .tasks
+                    .values()
+                    .filter_map(|t| {
+                        if !t.is_active() || t.stop_requested || t.scheduled_run {
+                            return None;
+                        }
+                        let stack = self.state.stacks.get(&t.stack)?;
+                        if stack.status != RolloutStatus::RollingOut
+                            || stack.rolling_revision != Some(t.revision)
+                        {
+                            return None;
+                        }
+                        let svc = stack.revisions.get(&t.revision)?.services.get(&t.service)?;
+                        let has_hc = svc.healthcheck.is_some();
+                        if t.is_ready(has_hc) {
+                            return None;
+                        }
+                        let deadline_ms = readiness_deadline_ms(svc);
+                        if now_ms >= t.created_at_ms.saturating_add(deadline_ms) {
+                            Some((
+                                t.task_id.clone(),
+                                t.stack.clone(),
+                                t.service.clone(),
+                                t.revision,
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                for (task_id, stack_name, svc_name, rev) in timed_out {
+                    if let Some(task) = self.state.tasks.get_mut(&task_id) {
+                        task.state = TaskState::Failed;
+                    }
+                    let synthetic_obs = TaskObservation {
+                        task_id,
+                        attempt_id: String::new(),
+                        generation: 0,
+                        container_id: None,
+                        mesh_ip: None,
+                        state: TaskState::Failed,
+                        health: HealthState::Unhealthy,
+                        exit_code: None,
+                        oom_killed: false,
+                        error: Some("readiness deadline exceeded".to_owned()),
+                        last_logs: Vec::new(),
+                    };
+                    self.trigger_auto_rollback(
+                        now_ms,
+                        &stack_name,
+                        &svc_name,
+                        rev,
+                        &synthetic_obs,
+                        &mut effects,
+                    );
+                }
+
+                // 4. Reconcile all stacks (respawns stateless replicas, skips draining/suspended
+                //    services, republishes routes) and fire due cron schedules.
+                self.reconcile_all_stacks(now_ms, &mut effects);
+                self.trigger_scheduled_jobs(now_ms, &mut effects);
             }
 
             Command::PutSecret { name, digest } => {
-                kiri_stacks_proto::validate_name("secret", &name)?;
+                validate_secret_name(&name)?;
+                validate_secret_digest(&digest)?;
                 let next_ver = self
                     .state
                     .secrets
@@ -1173,106 +2361,12 @@ impl StackStateMachine for InMemoryStateMachine {
                 expected_revision,
                 spec,
             } => {
-                if self.state.idempotency_keys.contains(&idempotency_key) {
+                let fp = command_fingerprint("DeployStack", &(&expected_revision, &spec));
+                if self.check_idempotency(&idempotency_key, &fp)? {
                     return Ok(Vec::new());
                 }
-                spec.validate()?;
-
-                // Validate all referenced secrets exist up front (atomic pre-check).
-                for svc in spec.services.values() {
-                    let _ = self.resolve_secrets(&svc.secrets)?;
-                }
-
-                let existing = self.state.stacks.get(&spec.name).cloned();
-                let current_rev = existing.as_ref().map_or(0, |s| s.active_revision);
-                if let Some(exp) = expected_revision
-                    && exp != current_rev
-                {
-                    return Err(ApplyError::RevisionConflict {
-                        stack: spec.name.clone(),
-                        expected: exp,
-                        current: current_rev,
-                    });
-                }
-
-                let next_rev = existing
-                    .as_ref()
-                    .map_or(1, |s| s.revisions.keys().next_back().copied().unwrap_or(0) + 1);
-
-                // Clone state for atomic rollback if capacity scheduling fails partway through.
-                let backup = self.state.clone();
-                let deploy_result: Result<(), ApplyError> = (|| {
-                    let mut revisions = existing
-                        .as_ref()
-                        .map_or_else(BTreeMap::new, |s| s.revisions.clone());
-                    revisions.insert(next_rev, spec.clone());
-
-                    let is_initial = existing.is_none();
-                    let stack_record = StackRecord {
-                        name: spec.name.clone(),
-                        active_revision: if is_initial { next_rev } else { current_rev },
-                        previous_revision: existing.as_ref().and_then(|s| s.previous_revision),
-                        rolling_revision: Some(next_rev),
-                        status: RolloutStatus::RollingOut,
-                        pending_route_generation: None,
-                        revisions,
-                    };
-                    self.state.stacks.insert(spec.name.clone(), stack_record);
-
-                    effects.push(Effect::EmitEvent(DeploymentEvent {
-                        timestamp_ms: now_ms,
-                        stack: spec.name.clone(),
-                        service: None,
-                        revision: next_rev,
-                        kind: EventKind::DeployStarted,
-                        message: format!("starting deployment of {:?} revision {next_rev}", spec.name),
-                        exit_code: None,
-                        last_logs: Vec::new(),
-                    }));
-
-                    for (svc_name, svc_spec) in &spec.services {
-                        if svc_spec.schedule.is_some() || svc_spec.replicas == 0 {
-                            continue;
-                        }
-                        if !is_initial && svc_spec.update.order == UpdateOrder::StopFirst {
-                            let old_ids: Vec<String> = self
-                                .state
-                                .tasks
-                                .values()
-                                .filter(|t| {
-                                    t.stack == spec.name
-                                        && t.service == *svc_name
-                                        && t.revision != next_rev
-                                        && t.holds_reservation()
-                                })
-                                .map(|t| t.task_id.clone())
-                                .collect();
-                            if !old_ids.is_empty() {
-                                self.emit_stop_for_tasks(
-                                    &old_ids,
-                                    svc_spec.update.drain_timeout_secs,
-                                    &mut effects,
-                                );
-                                continue;
-                            }
-                        }
-
-                        for _ in 0..svc_spec.replicas {
-                            self.spawn_task(now_ms, &spec.name, svc_name, next_rev, svc_spec, &mut effects)?;
-                        }
-                    }
-
-                    // If all services have 0 replicas (suspended or scheduled-only), converge now.
-                    self.reconcile_stack_rollout(now_ms, &spec.name, &mut effects)?;
-                    Ok(())
-                })();
-
-                if let Err(err) = deploy_result {
-                    self.state = backup;
-                    return Err(err);
-                }
-
-                self.state.idempotency_keys.insert(idempotency_key);
+                self.start_rollout(now_ms, spec, expected_revision, None, &mut effects)?;
+                self.record_idempotency(idempotency_key, fp);
             }
 
             Command::ScaleService {
@@ -1281,8 +2375,15 @@ impl StackStateMachine for InMemoryStateMachine {
                 service,
                 replicas,
             } => {
-                if self.state.idempotency_keys.contains(&idempotency_key) {
+                let fp = command_fingerprint("ScaleService", &(&stack, &service, replicas));
+                if self.check_idempotency(&idempotency_key, &fp)? {
                     return Ok(Vec::new());
+                }
+                if replicas > MAX_REPLICAS {
+                    return Err(ApplyError::Validation(ValidationError::InvalidService {
+                        service,
+                        message: format!("replicas ({replicas}) exceeds maximum ({MAX_REPLICAS})"),
+                    }));
                 }
                 let stack_rec = self
                     .state
@@ -1290,20 +2391,29 @@ impl StackStateMachine for InMemoryStateMachine {
                     .get(&stack)
                     .cloned()
                     .ok_or_else(|| ApplyError::StackNotFound(stack.clone()))?;
-                let rev = stack_rec.active_revision;
-                let mut spec = stack_rec
+                let target_rev = match (stack_rec.status, stack_rec.rolling_revision) {
+                    (RolloutStatus::RollingOut, Some(rev)) => rev,
+                    _ => stack_rec.active_revision,
+                };
+                let spec = stack_rec
                     .revisions
-                    .get(&rev)
+                    .get(&target_rev)
                     .cloned()
                     .ok_or_else(|| ApplyError::StackNotFound(stack.clone()))?;
-                let svc_spec = spec
-                    .services
-                    .get_mut(&service)
-                    .ok_or_else(|| ApplyError::ServiceNotFound {
-                        stack: stack.clone(),
-                        service: service.clone(),
-                    })?;
+                let svc_spec =
+                    spec.services
+                        .get(&service)
+                        .ok_or_else(|| ApplyError::ServiceNotFound {
+                            stack: stack.clone(),
+                            service: service.clone(),
+                        })?;
 
+                if svc_spec.schedule.is_some() {
+                    return Err(ApplyError::Validation(ValidationError::InvalidService {
+                        service,
+                        message: "scheduled jobs cannot be manually scaled".to_owned(),
+                    }));
+                }
                 if let Some(bounds) = svc_spec.scale
                     && replicas != 0
                     && (replicas < bounds.min || replicas > bounds.max)
@@ -1324,68 +2434,25 @@ impl StackStateMachine for InMemoryStateMachine {
                     }));
                 }
 
-                svc_spec.replicas = replicas;
-                let updated_svc = svc_spec.clone();
-                let backup = self.state.clone();
-
-                let scale_result: Result<(), ApplyError> = (|| {
-                    if let Some(rec) = self.state.stacks.get_mut(&stack) {
-                        rec.revisions.insert(rev, spec.clone());
-                    }
-
-                    let mut active_ids: Vec<String> = self
-                        .state
-                        .tasks
-                        .values()
-                        .filter(|t| {
-                            t.stack == stack
-                                && t.service == service
-                                && t.revision == rev
-                                && t.holds_reservation()
-                                && !t.stop_requested
-                        })
-                        .map(|t| t.task_id.clone())
-                        .collect();
-                    active_ids.sort();
-
-                    let current_count = active_ids.len() as u32;
-                    if replicas > current_count {
-                        for _ in current_count..replicas {
-                            self.spawn_task(now_ms, &stack, &service, rev, &updated_svc, &mut effects)?;
-                        }
-                    } else if replicas < current_count {
-                        let to_stop: Vec<String> = active_ids
-                            .into_iter()
-                            .skip(replicas as usize)
-                            .collect();
-                        self.emit_stop_for_tasks(
-                            &to_stop,
-                            updated_svc.update.drain_timeout_secs,
-                            &mut effects,
-                        );
-                        if !updated_svc.domains.is_empty() {
-                            self.publish_routes(now_ms, &stack, rev, &mut effects);
-                        }
-                    }
-
-                    effects.push(Effect::EmitEvent(DeploymentEvent {
-                        timestamp_ms: now_ms,
-                        stack: stack.clone(),
-                        service: Some(service.clone()),
-                        revision: rev,
-                        kind: EventKind::ServiceScaled,
-                        message: format!("scaled {stack}/{service} to {replicas} replica(s)"),
-                        exit_code: None,
-                        last_logs: Vec::new(),
-                    }));
-                    Ok(())
-                })();
-
-                if let Err(err) = scale_result {
-                    self.state = backup;
-                    return Err(err);
+                // Store scale override without mutating immutable revision specs.
+                if let Some(rec) = self.state.stacks.get_mut(&stack) {
+                    rec.service_replica_overrides
+                        .insert(service.clone(), replicas);
                 }
-                self.state.idempotency_keys.insert(idempotency_key);
+
+                self.reconcile_stack(now_ms, &stack, true, &mut effects)?;
+
+                effects.push(Effect::EmitEvent(DeploymentEvent {
+                    timestamp_ms: now_ms,
+                    stack,
+                    service: Some(service.clone()),
+                    revision: target_rev,
+                    kind: EventKind::ServiceScaled,
+                    message: format!("scaled {service} to {replicas} replica(s)"),
+                    exit_code: None,
+                    last_logs: Vec::new(),
+                }));
+                self.record_idempotency(idempotency_key, fp);
             }
 
             Command::RollbackStack {
@@ -1393,7 +2460,8 @@ impl StackStateMachine for InMemoryStateMachine {
                 stack,
                 target_revision,
             } => {
-                if self.state.idempotency_keys.contains(&idempotency_key) {
+                let fp = command_fingerprint("RollbackStack", &(&stack, &target_revision));
+                if self.check_idempotency(&idempotency_key, &fp)? {
                     return Ok(Vec::new());
                 }
                 let stack_rec = self
@@ -1411,35 +2479,37 @@ impl StackStateMachine for InMemoryStateMachine {
                         target,
                     }
                 })?;
+                let target_secrets = stack_rec.revision_secrets.get(&target).cloned();
 
-                let next_rev = stack_rec.revisions.keys().next_back().copied().unwrap_or(0) + 1;
-                let mut deploy_effects = self.apply(
+                let next_rev = self.start_rollout(
                     now_ms,
-                    Command::DeployStack {
-                        idempotency_key: format!("rollback-internal:{idempotency_key}"),
-                        expected_revision: Some(stack_rec.active_revision),
-                        spec: target_spec,
-                    },
+                    target_spec,
+                    Some(stack_rec.latest_revision()),
+                    target_secrets,
+                    &mut effects,
                 )?;
-                effects.append(&mut deploy_effects);
                 effects.push(Effect::EmitEvent(DeploymentEvent {
                     timestamp_ms: now_ms,
                     stack,
                     service: None,
                     revision: next_rev,
                     kind: EventKind::ManualRollback,
-                    message: format!("manual rollback from revision {} to spec of revision {target} (new revision {next_rev})", stack_rec.active_revision),
+                    message: format!(
+                        "manual rollback from revision {} to spec of revision {target} (new revision {next_rev})",
+                        stack_rec.active_revision
+                    ),
                     exit_code: None,
                     last_logs: Vec::new(),
                 }));
-                self.state.idempotency_keys.insert(idempotency_key);
+                self.record_idempotency(idempotency_key, fp);
             }
 
             Command::RemoveStack {
                 idempotency_key,
                 stack,
             } => {
-                if self.state.idempotency_keys.contains(&idempotency_key) {
+                let fp = command_fingerprint("RemoveStack", &stack);
+                if self.check_idempotency(&idempotency_key, &fp)? {
                     return Ok(Vec::new());
                 }
                 let removed = self
@@ -1447,15 +2517,18 @@ impl StackStateMachine for InMemoryStateMachine {
                     .stacks
                     .remove(&stack)
                     .ok_or_else(|| ApplyError::StackNotFound(stack.clone()))?;
+                self.state
+                    .retired_stack_revisions
+                    .insert(stack.clone(), removed.latest_revision());
                 let ids: Vec<String> = self
                     .state
                     .tasks
                     .values()
-                    .filter(|t| t.stack == stack && t.holds_reservation())
+                    .filter(|t| t.stack == stack && t.is_active())
                     .map(|t| t.task_id.clone())
                     .collect();
                 self.emit_stop_for_tasks(&ids, 30, &mut effects);
-                self.publish_routes(now_ms, &stack, removed.active_revision, &mut effects);
+                self.sync_routes(now_ms, &stack, removed.active_revision, &mut effects);
                 effects.push(Effect::EmitEvent(DeploymentEvent {
                     timestamp_ms: now_ms,
                     stack,
@@ -1466,50 +2539,97 @@ impl StackStateMachine for InMemoryStateMachine {
                     exit_code: None,
                     last_logs: Vec::new(),
                 }));
-                self.state.idempotency_keys.insert(idempotency_key);
+                self.record_idempotency(idempotency_key, fp);
             }
 
             Command::ReportObservation {
                 machine_id,
                 observation,
             } => {
-                let Some(task) = self.state.tasks.get_mut(&observation.task_id) else {
+                let Some(existing) = self.state.tasks.get(&observation.task_id).cloned() else {
                     return Ok(Vec::new());
                 };
-                // Fence stale worker observations from mismatched nodes, attempts, or generations.
-                if task.machine_id != machine_id
-                    || task.attempt_id != observation.attempt_id
-                    || observation.generation < task.generation
+                // Strict generation equality and node/attempt match.
+                if existing.machine_id != machine_id
+                    || existing.attempt_id != observation.attempt_id
+                    || observation.generation != existing.generation
                 {
                     return Ok(Vec::new());
                 }
 
-                let prev_state = task.state;
-                task.state = observation.state;
-                task.health = observation.health;
-                if observation.mesh_ip.is_some() {
-                    task.mesh_ip = observation.mesh_ip.clone();
+                // Terminal states are FINAL and can NEVER be resurrected.
+                if existing.state.is_terminal() {
+                    if existing.state == TaskState::Lost
+                        && !existing.fenced
+                        && matches!(observation.state, TaskState::Stopped | TaskState::Failed)
+                    {
+                        if let Some(task) = self.state.tasks.get_mut(&observation.task_id) {
+                            task.fenced = true;
+                        }
+                        self.reconcile_all_stacks(now_ms, &mut effects);
+                    } else if !observation.state.is_terminal() {
+                        // Zombie container still running on worker after terminal state: kill it!
+                        effects.push(Effect::StopTask {
+                            machine_id,
+                            task_id: existing.task_id,
+                            attempt_id: existing.attempt_id,
+                            drain_timeout_secs: 5,
+                        });
+                    }
+                    return Ok(effects);
                 }
 
-                let stack_name = task.stack.clone();
-                let svc_name = task.service.clone();
-                let task_rev = task.revision;
-                let stop_requested = task.stop_requested;
-                let stateful = task.stateful;
+                // Once stop_requested, do not regress Draining back to Running/Starting/Assigned.
+                let next_state = if existing.stop_requested && !observation.state.is_terminal() {
+                    TaskState::Draining
+                } else {
+                    observation.state
+                };
 
+                if let Some(task) = self.state.tasks.get_mut(&observation.task_id) {
+                    task.state = next_state;
+                    task.health = observation.health;
+                    if observation.mesh_ip.is_some() {
+                        task.mesh_ip = observation.mesh_ip.clone();
+                    }
+                }
+
+                let stack_name = existing.stack;
+                let svc_name = existing.service;
+                let task_rev = existing.revision;
+                let stop_requested = existing.stop_requested;
+                let scheduled_run = existing.scheduled_run;
+
+                // Scheduled one-shot jobs exiting cleanly require no respawn or rollback.
+                if scheduled_run {
+                    self.reconcile_all_stacks(now_ms, &mut effects);
+                    return Ok(effects);
+                }
+
+                let is_unexpected_exit =
+                    !stop_requested && observation.state == TaskState::Stopped;
                 let is_failure = !stop_requested
                     && (observation.state == TaskState::Failed
                         || observation.oom_killed
+                        || is_unexpected_exit
                         || (observation.state == TaskState::Running
                             && observation.health == HealthState::Unhealthy));
 
-                let is_rolling_target = self
+                let (is_rolling_target, in_monitor_window) = self
                     .state
                     .stacks
                     .get(&stack_name)
-                    .is_some_and(|s| s.status == RolloutStatus::RollingOut && s.rolling_revision == Some(task_rev));
+                    .map_or((false, false), |s| {
+                        let rolling = s.status == RolloutStatus::RollingOut
+                            && s.rolling_revision == Some(task_rev);
+                        let monitoring = s.status == RolloutStatus::Steady
+                            && s.active_revision == task_rev
+                            && s.previous_revision.is_some()
+                            && s.monitoring_until_ms.is_some_and(|u| now_ms < u);
+                        (rolling, monitoring)
+                    });
 
-                if is_failure && is_rolling_target {
+                if is_failure && (is_rolling_target || in_monitor_window) {
                     self.trigger_auto_rollback(
                         now_ms,
                         &stack_name,
@@ -1518,44 +2638,74 @@ impl StackStateMachine for InMemoryStateMachine {
                         &observation,
                         &mut effects,
                     );
-                } else if is_failure && !stateful && prev_state != TaskState::Failed {
-                    // Steady-state stateless crash recovery: spawn a replacement.
-                    if let Some(svc_spec) = self
-                        .state
-                        .stacks
-                        .get(&stack_name)
-                        .and_then(|s| s.revisions.get(&task_rev))
-                        .and_then(|sp| sp.services.get(&svc_name))
-                        .cloned()
-                    {
-                        let _ = self.spawn_task(now_ms, &stack_name, &svc_name, task_rev, &svc_spec, &mut effects);
-                        if !svc_spec.domains.is_empty() {
-                            self.publish_routes(now_ms, &stack_name, task_rev, &mut effects);
-                        }
+                } else if is_failure {
+                    // Steady-state failure: stop unhealthy running task (prevents heartbeat storm),
+                    // emit a diagnostic event, and let unified reconcile replace it safely.
+                    if observation.state == TaskState::Running {
+                        self.emit_stop_for_task(&observation.task_id, 5, &mut effects);
                     }
+                    let sanitized_logs = sanitize_logs(&observation.last_logs);
+                    let sanitized_err = observation.error.as_deref().map(sanitize_diagnostic_line);
+                    effects.push(Effect::EmitEvent(DeploymentEvent {
+                        timestamp_ms: now_ms,
+                        stack: stack_name.clone(),
+                        service: Some(svc_name),
+                        revision: task_rev,
+                        kind: EventKind::TaskReplaced,
+                        message: sanitized_err.unwrap_or_else(|| {
+                            if is_unexpected_exit {
+                                "steady-state task exited unexpectedly; reconciling replacement"
+                                    .to_owned()
+                            } else if observation.oom_killed {
+                                "steady-state task OOMKilled; reconciling replacement".to_owned()
+                            } else {
+                                "steady-state task unhealthy or failed; reconciling replacement"
+                                    .to_owned()
+                            }
+                        }),
+                        exit_code: observation.exit_code,
+                        last_logs: sanitized_logs,
+                    }));
+                    self.reconcile_all_stacks(now_ms, &mut effects);
                 } else {
-                    self.reconcile_stack_rollout(now_ms, &stack_name, &mut effects)?;
+                    self.reconcile_all_stacks(now_ms, &mut effects);
                 }
             }
 
             Command::AckRouteGeneration { route_generation } => {
+                if route_generation > self.state.route_generation {
+                    return Err(ApplyError::InvalidRouteGeneration {
+                        acked: route_generation,
+                        current: self.state.route_generation,
+                    });
+                }
                 if route_generation > self.state.acked_route_generation {
                     self.state.acked_route_generation = route_generation;
+                    if let Some(table) = self.state.unacked_route_tables.remove(&route_generation) {
+                        self.state.acked_routes = table;
+                    }
+                    self.state
+                        .unacked_route_tables
+                        .retain(|&g, _| g > route_generation);
                 }
-                let rolling_stacks: Vec<String> = self
-                    .state
-                    .stacks
-                    .values()
-                    .filter(|s| s.status == RolloutStatus::RollingOut && s.pending_route_generation.is_some())
-                    .map(|s| s.name.clone())
-                    .collect();
-                for name in rolling_stacks {
-                    self.reconcile_stack_rollout(now_ms, &name, &mut effects)?;
-                }
+                self.reconcile_all_stacks(now_ms, &mut effects);
             }
         }
 
         Ok(effects)
+    }
+}
+
+impl StackStateMachine for InMemoryStateMachine {
+    fn apply(&mut self, now_ms: u64, command: Command) -> Result<Vec<Effect>, ApplyError> {
+        let backup = self.state.clone();
+        match self.apply_inner(now_ms, command) {
+            Ok(effects) => Ok(effects),
+            Err(err) => {
+                self.state = backup;
+                Err(err)
+            }
+        }
     }
 
     fn snapshot(&self) -> ClusterSnapshot {
@@ -1563,13 +2713,178 @@ impl StackStateMachine for InMemoryStateMachine {
     }
 }
 
+fn readiness_deadline_ms(svc: &ServiceSpec) -> u64 {
+    if let Some(hc) = &svc.healthcheck {
+        let secs = u64::from(hc.start_period_secs)
+            .saturating_add(u64::from(hc.interval_secs).saturating_mul(u64::from(hc.retries)))
+            .saturating_add(u64::from(hc.timeout_secs))
+            .max(30);
+        secs.saturating_mul(1000)
+    } else {
+        60_000
+    }
+}
+
+fn sanitize_logs(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .take(MAX_EVENT_LOG_LINES)
+        .map(|l| sanitize_diagnostic_line(l))
+        .collect()
+}
+
+fn sanitize_diagnostic_line(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_EVENT_LINE_BYTES));
+    for ch in raw.chars() {
+        if ch.is_control() && ch != '\t' {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(ch);
+        }
+        if cleaned.len() >= MAX_EVENT_LINE_BYTES {
+            break;
+        }
+    }
+    redact_secret_patterns(&cleaned)
+}
+
+fn redact_secret_patterns(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (idx, token) in input.split(' ').enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let lower = token.to_ascii_lowercase();
+        if let Some((k, _)) = token.split_once('=')
+            && matches!(
+                k.to_ascii_lowercase().as_str(),
+                "password" | "passwd" | "secret" | "token" | "api_key" | "apikey" | "authorization"
+            )
+        {
+            out.push_str(k);
+            out.push_str("=[REDACTED]");
+        } else if lower.starts_with("sk-")
+            || lower.starts_with("ghp_")
+            || lower.starts_with("xoxb-")
+            || lower.starts_with("bearer:")
+        {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+fn command_fingerprint<T: Serialize>(tag: &str, payload: &T) -> String {
+    let json = serde_json::to_string(payload).unwrap_or_default();
+    let mut bytes = Vec::with_capacity(tag.len() + 1 + json.len());
+    bytes.extend_from_slice(tag.as_bytes());
+    bytes.push(b':');
+    bytes.extend_from_slice(json.as_bytes());
+    let digest = sha256_bytes(&bytes);
+    let mut hex = String::with_capacity(7 + 64);
+    hex.push_str("sha256:");
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Pure, dependency-free FIPS 180-4 SHA-256 for deterministic command fingerprinting.
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
+        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
+        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
+        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
+        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
+        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kiri_stacks_proto::{
         DomainSpec, GpuDevice, GpuVendor, HealthProbe, HealthcheckSpec, PlacementSpec,
-        ResourceSpec, ScaleBounds, TlsMode, UpdatePolicy, VolumeMount,
+        ResourceSpec, ScaleBounds, ScheduleSpec, TlsMode, UpdatePolicy, VolumeMount,
     };
+
+    fn digest_hex(ch: char) -> String {
+        format!("sha256:{}", ch.to_string().repeat(64))
+    }
 
     fn worker(id: &str, labels: &[(&str, &str)], gpus: Vec<GpuDevice>) -> NodeInfo {
         NodeInfo {
@@ -1672,7 +2987,6 @@ mod tests {
             .collect();
         assert_eq!(dispatched_nodes.len(), 3, "3 replicas must spread across 3 nodes");
 
-        // Mark all 3 healthy and ack route generation.
         let tasks: Vec<TaskRecord> = sm.state().tasks.values().cloned().collect();
         let mut last_gen = None;
         for t in tasks {
@@ -1712,7 +3026,6 @@ mod tests {
         .unwrap();
         assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
 
-        // Renew km-a and km-b leases, let km-c expire at t=61_000.
         for id in ["km-a", "km-b"] {
             let mut n = worker(id, &[], Vec::new());
             n.lease_expires_at_ms = 120_000;
@@ -1736,7 +3049,6 @@ mod tests {
         sm.apply(1_000, Command::UpsertNode(worker("km-a", &[], Vec::new())))
             .unwrap();
 
-        // Deploy v1 and converge.
         sm.apply(
             1_000,
             Command::DeployStack {
@@ -1778,7 +3090,6 @@ mod tests {
         sm.apply(2_100, Command::AckRouteGeneration { route_generation: gen1 })
             .unwrap();
 
-        // Deploy v2 (StartFirst): v1 must NOT be stopped yet.
         let v2_effs = sm
             .apply(
                 3_000,
@@ -1791,7 +3102,6 @@ mod tests {
             .unwrap();
         assert!(!v2_effs.iter().any(|e| matches!(e, Effect::StopTask { .. })));
 
-        // v2 becomes healthy -> publishes gen2, STILL must not stop v1 before ack.
         let v2_task = sm
             .state()
             .tasks
@@ -1832,7 +3142,6 @@ mod tests {
             })
             .unwrap();
 
-        // Now ack gen2 -> v1 drains and stack converges on rev 2.
         let ack_effs = sm
             .apply(4_500, Command::AckRouteGeneration { route_generation: gen2 })
             .unwrap();
@@ -1850,7 +3159,6 @@ mod tests {
         sm.apply(1_000, Command::UpsertNode(worker("km-a", &[], Vec::new())))
             .unwrap();
 
-        // Deploy v1 and converge.
         sm.apply(
             1_000,
             Command::DeployStack {
@@ -1884,7 +3192,6 @@ mod tests {
         sm.apply(2_100, Command::AckRouteGeneration { route_generation: 1 })
             .unwrap();
 
-        // Deploy broken v2.
         sm.apply(
             3_000,
             Command::DeployStack {
@@ -1918,7 +3225,10 @@ mod tests {
                         exit_code: Some(137),
                         oom_killed: true,
                         error: Some("container OOMKilled".to_owned()),
-                        last_logs: vec!["fatal: out of memory".to_owned()],
+                        last_logs: vec![
+                            "fatal: out of memory".to_owned(),
+                            "password=supersecret".to_owned(),
+                        ],
                     },
                 },
             )
@@ -1934,19 +3244,23 @@ mod tests {
             })
             .expect("auto rollback event emitted");
         assert_eq!(rb_event.exit_code, Some(137));
-        assert_eq!(rb_event.last_logs, vec!["fatal: out of memory".to_owned()]);
-        // Old v1 task must still be running cleanly.
+        assert_eq!(
+            rb_event.last_logs,
+            vec![
+                "fatal: out of memory".to_owned(),
+                "password=[REDACTED]".to_owned(),
+            ]
+        );
         assert_eq!(sm.state().tasks[&v1_task.task_id].state, TaskState::Running);
     }
 
     #[test]
-    fn exclusive_hook_free_gpu_reservation_blocks_double_booking_and_hooked_specs() {
+    fn exclusive_hook_free_gpu_reservation_blocks_double_booking_and_all_alias() {
         let mut sm = InMemoryStateMachine::new(1);
         let gpu_node = worker(
             "km-gpu-1",
             &[("pool", "gpu")],
             vec![
-                // Ineligible: hooks_free = false (must be skipped!)
                 GpuDevice {
                     physical_id: "0000:01:00.0".to_owned(),
                     cdi_id: "nvidia.com/gpu=hooked".to_owned(),
@@ -1956,20 +3270,19 @@ mod tests {
                     hooks_free: false,
                     vfio_bound: false,
                 },
-                // Eligible hook-free GPU
+                // Aggregate alias sorting before "gpu0" must be explicitly ignored.
                 GpuDevice {
                     physical_id: "0000:02:00.0".to_owned(),
-                    cdi_id: "nvidia.com/gpu=0".to_owned(),
+                    cdi_id: "nvidia.com/gpu=all".to_owned(),
                     vendor: GpuVendor::Nvidia,
                     model: "NVIDIA RTX 6000 Ada".to_owned(),
                     vram_mib: Some(49_140),
                     hooks_free: true,
                     vfio_bound: false,
                 },
-                // Alias pointing to the SAME physical_id (must be deduplicated!)
                 GpuDevice {
                     physical_id: "0000:02:00.0".to_owned(),
-                    cdi_id: "nvidia.com/gpu=all".to_owned(),
+                    cdi_id: "nvidia.com/gpu=gpu0".to_owned(),
                     vendor: GpuVendor::Nvidia,
                     model: "NVIDIA RTX 6000 Ada".to_owned(),
                     vram_mib: Some(49_140),
@@ -1990,7 +3303,6 @@ mod tests {
             count: 1,
         });
 
-        // First GPU stack succeeds and claims nvidia.com/gpu=0.
         let effs = sm
             .apply(
                 1_000,
@@ -2008,9 +3320,8 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(assigned_devs, vec!["nvidia.com/gpu=0".to_owned()]);
+        assert_eq!(assigned_devs, vec!["nvidia.com/gpu=gpu0".to_owned()]);
 
-        // Second GPU stack MUST fail with InsufficientCapacity (no double-booking the same physical GPU!).
         let err = sm
             .apply(
                 1_500,
@@ -2055,7 +3366,6 @@ mod tests {
         )
         .unwrap();
 
-        // Keep km-other alive, let km-db lease expire.
         let mut other = worker("km-other", &[], Vec::new());
         other.lease_expires_at_ms = 120_000;
         sm.apply(50_000, Command::UpsertNode(other)).unwrap();
@@ -2082,7 +3392,7 @@ mod tests {
             1_000,
             Command::PutSecret {
                 name: "db-pass".to_owned(),
-                digest: "sha256:aaa".to_owned(),
+                digest: digest_hex('a'),
             },
         )
         .unwrap();
@@ -2102,7 +3412,6 @@ mod tests {
         )
         .unwrap();
 
-        // Stale expected revision must fail with RevisionConflict.
         let conflict = sm
             .apply(
                 1_100,
@@ -2115,7 +3424,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(conflict, ApplyError::RevisionConflict { .. }));
 
-        // Scale above max=6 must fail.
         let err = sm
             .apply(
                 1_200,
@@ -2129,13 +3437,16 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ApplyError::ScaleOutOfBounds { .. }));
 
-        // Snapshot JSON round-trip increments epoch cleanly.
         let snap = sm.snapshot();
         let json = serde_json::to_string(&snap).unwrap();
-        let restored_snap: ClusterSnapshot = serde_json::from_str(&json).unwrap();
-        let restored = InMemoryStateMachine::from_snapshot(restored_snap);
+        let mut restored_snap: ClusterSnapshot = serde_json::from_str(&json).unwrap();
+        let restored = InMemoryStateMachine::try_from_snapshot(restored_snap.clone()).unwrap();
         assert_eq!(restored.state().epoch, 2);
         assert_eq!(restored.state().secrets["db-pass"].version, 1);
+
+        // Incompatible protocol version must fail cleanly.
+        restored_snap.protocol_version = 999;
+        assert!(InMemoryStateMachine::try_from_snapshot(restored_snap).is_err());
     }
 
     #[test]
@@ -2169,7 +3480,6 @@ mod tests {
             .unwrap();
         assert!(!first.is_empty());
 
-        // Replaying the same idempotency_key is a clean no-op.
         let replay = sm
             .apply(
                 1_100,
@@ -2183,7 +3493,6 @@ mod tests {
         assert!(replay.is_empty());
         assert_eq!(sm.state().tasks.len(), 1);
 
-        // Converge v1.
         let t1 = sm.state().tasks.values().next().unwrap().clone();
         sm.apply(
             1_500,
@@ -2206,7 +3515,6 @@ mod tests {
         )
         .unwrap();
 
-        // Update to postgres:17 (StopFirst): must stop v1 first and NOT spawn v2 yet.
         let mut db_v2 = db_v1;
         db_v2.image = "postgres:17".to_owned();
         let mut s2 = stack_with("dbstack", "db", db_v2);
@@ -2228,7 +3536,6 @@ mod tests {
         assert!(upd.iter().any(|e| matches!(e, Effect::StopTask { .. })));
         assert!(!upd.iter().any(|e| matches!(e, Effect::DispatchAssignment { .. })));
 
-        // Once v1 reports Stopped, v2 is dispatched cleanly.
         let after_stop = sm
             .apply(
                 2_500,
@@ -2254,5 +3561,77 @@ mod tests {
             e,
             Effect::DispatchAssignment { assignment, .. } if assignment.revision == 2
         )));
+    }
+
+    #[test]
+    fn scheduled_cron_job_fires_once_per_minute_and_honors_concurrency() {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = worker("km-a", &[], Vec::new());
+        n.lease_expires_at_ms = 10_000_000;
+        sm.apply(1_000, Command::UpsertNode(n)).unwrap();
+
+        let mut job = api_service("ghcr.io/shop/backup:1.0", 0);
+        job.domains.clear();
+        job.scale = None;
+        job.schedule = Some(ScheduleSpec {
+            cron: "0 2 * * *".to_owned(),
+            concurrency: ConcurrencyPolicy::Forbid,
+        });
+        sm.apply(
+            1_000,
+            Command::DeployStack {
+                idempotency_key: "cron-1".to_owned(),
+                expected_revision: None,
+                spec: stack_with("ops", "backup", job),
+            },
+        )
+        .unwrap();
+
+        // 02:00 UTC = epoch minute 120 = 7_200_000 ms
+        let t_due = 120 * 60_000;
+        let e1 = sm.apply(t_due, Command::Tick).unwrap();
+        assert_eq!(
+            e1.iter()
+                .filter(|e| matches!(e, Effect::DispatchAssignment { .. }))
+                .count(),
+            1
+        );
+
+        // Second Tick in the same UTC minute must NOT double-fire.
+        let e2 = sm.apply(t_due + 15_000, Command::Tick).unwrap();
+        assert!(!e2.iter().any(|e| matches!(e, Effect::DispatchAssignment { .. })));
+
+        // Next day 02:00 UTC while first run is STILL active: Forbid skips overlap.
+        let next_day = (120 + 24 * 60) * 60_000;
+        let mut n2 = worker("km-a", &[], Vec::new());
+        n2.lease_expires_at_ms = next_day + 120_000;
+        sm.apply(next_day - 1_000, Command::UpsertNode(n2)).unwrap();
+        let e3 = sm.apply(next_day, Command::Tick).unwrap();
+        assert!(!e3.iter().any(|e| matches!(e, Effect::DispatchAssignment { .. })));
+
+        // Clean exit of scheduled run does NOT respawn it immediately.
+        let job_task = sm.state().tasks.values().next().unwrap().clone();
+        let e4 = sm
+            .apply(
+                next_day + 5_000,
+                Command::ReportObservation {
+                    machine_id: "km-a".to_owned(),
+                    observation: TaskObservation {
+                        task_id: job_task.task_id,
+                        attempt_id: job_task.attempt_id,
+                        generation: job_task.generation,
+                        container_id: Some("j1".to_owned()),
+                        mesh_ip: None,
+                        state: TaskState::Stopped,
+                        health: HealthState::Unknown,
+                        exit_code: Some(0),
+                        oom_killed: false,
+                        error: None,
+                        last_logs: Vec::new(),
+                    },
+                },
+            )
+            .unwrap();
+        assert!(!e4.iter().any(|e| matches!(e, Effect::DispatchAssignment { .. })));
     }
 }
