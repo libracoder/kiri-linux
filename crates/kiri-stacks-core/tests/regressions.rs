@@ -2205,3 +2205,678 @@ fn simulated_worker_fuzz_checks_real_running_containers_and_json_roundtrip() {
         assert_eq!(parsed, sm.snapshot());
     }
 }
+
+fn stopped(e: &[Effect]) -> Vec<String> {
+    e.iter()
+        .filter_map(|x| match x {
+            Effect::StopTask { task_id, .. } => Some(task_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn v4_stopfirst_multi_replica_honors_parallelism_and_keeps_routes_non_empty() {
+    let mut sm = InMemoryStateMachine::new(1);
+    for id in ["a", "b"] {
+        let mut n = node(id);
+        n.lease_expires_at_ms = 1_000_000;
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+    }
+    let mk = |img: &str| {
+        let mut s = svc(img, 4, Some("sf.example.com"));
+        s.update.order = UpdateOrder::StopFirst;
+        s.update.parallelism = 1;
+        stack("s", vec![("web", s)])
+    };
+    dep(&mut sm, 1000, "1", mk("w:1")).unwrap();
+    all_ok(&mut sm, 1100, "s", "web");
+    assert_eq!(sm.state().published_routes[0].backends.len(), 4);
+
+    // Deploy rev 2: wave 1 drains exactly 1 old task; remaining 3 stay routed.
+    dep(&mut sm, 2000, "2", mk("w:2")).unwrap();
+    assert_eq!(sm.state().published_routes[0].backends.len(), 3);
+    let stopped_w1 = stopped(&ack(&mut sm, 2100));
+    assert_eq!(stopped_w1.len(), 1);
+
+    // Confirm wave 1 stopped: spawns 1st rev 2 task (Assigned/Starting). Must NOT drain a 2nd
+    // old task until that 1st rev 2 task is healthy and routable!
+    let e = obs(
+        &mut sm,
+        2200,
+        &stopped_w1[0],
+        TaskState::Stopped,
+        HealthState::Unknown,
+    )
+    .unwrap();
+    assert_eq!(dispatched(&e).len(), 1);
+    let new1 = dispatched(&e)[0].1.clone();
+    ack(&mut sm, 2300);
+    sm.apply(2400, Command::Tick).unwrap();
+    assert_eq!(
+        sm.state().published_routes[0].backends.len(),
+        3,
+        "must keep 3 healthy backends while replacement 1 is unready"
+    );
+
+    // Once replacement 1 is healthy and routable, wave 2 drains 1 more old task (still >= 3 backends).
+    ok(&mut sm, 2500, &new1);
+    assert!(sm.state().published_routes[0].backends.len() >= 3);
+}
+
+#[test]
+fn v4_routed_stopfirst_and_tight_capacity_rollback_converge() {
+    // Part A: Routed StopFirst + writable volume service must revert on sibling crash.
+    let mut sm = InMemoryStateMachine::new(1);
+    let mut n = node("a");
+    n.lease_expires_at_ms = 1_000_000;
+    sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+    let mk_sf = |v: &str| {
+        let mut d = db(&format!("db:{v}"), "a");
+        d.domains = svc("x", 1, Some("db.example.com")).domains;
+        stack(
+            "s",
+            vec![("db", d), ("web", svc(&format!("web:{v}"), 1, None))],
+        )
+    };
+    dep(&mut sm, 1000, "1", mk_sf("1")).unwrap();
+    all_ok(&mut sm, 1100, "s", "db");
+    all_ok(&mut sm, 1100, "s", "web");
+
+    dep(&mut sm, 2000, "2", mk_sf("2")).unwrap();
+    let mut t = 2000;
+    for _ in 0..20 {
+        t += 1000;
+        let ids: Vec<TaskRecord> = sm
+            .state()
+            .tasks
+            .values()
+            .filter(|x| x.is_active())
+            .cloned()
+            .collect();
+        for x in ids {
+            if x.stop_requested {
+                obs(
+                    &mut sm,
+                    t,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else {
+                ok(&mut sm, t, &x.task_id);
+            }
+        }
+        ack(&mut sm, t);
+        sm.apply(t, Command::Tick).unwrap();
+        if sm.state().stacks["s"].status == RolloutStatus::Steady
+            && sm.state().stacks["s"].active_revision == 2
+        {
+            break;
+        }
+    }
+    assert_eq!(sm.state().stacks["s"].active_revision, 2);
+
+    // Crash sibling `web` inside monitoring window -> `db` must drain route, stop rev 2, start rev 1.
+    let web2 = live(&sm, "s", "web")[0].task_id.clone();
+    obs(
+        &mut sm,
+        t + 100,
+        &web2,
+        TaskState::Failed,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
+    assert_eq!(sm.state().stacks["s"].status, RolloutStatus::RolledBack);
+    for _ in 0..10 {
+        t += 1000;
+        let ids: Vec<TaskRecord> = sm
+            .state()
+            .tasks
+            .values()
+            .filter(|x| x.is_active())
+            .cloned()
+            .collect();
+        for x in ids {
+            if x.stop_requested {
+                obs(
+                    &mut sm,
+                    t,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else {
+                ok(&mut sm, t, &x.task_id);
+            }
+        }
+        ack(&mut sm, t);
+        sm.apply(t, Command::Tick).unwrap();
+    }
+    assert_eq!(
+        live(&sm, "s", "db")
+            .iter()
+            .map(|x| x.revision)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    // Part B: Tight-capacity StartFirst rollback (5000m CPU, 4 x 1000m replicas) retires old tasks
+    // one-for-one as rev 1 replacements become ready and converges to [1, 1, 1, 1].
+    let mut sm2 = InMemoryStateMachine::new(1);
+    let mut na = node("a");
+    na.cpu_millicores_total = 5000;
+    na.lease_expires_at_ms = 1_000_000;
+    sm2.apply(1000, Command::UpsertNode(na)).unwrap();
+    let mk_tight = |img: &str| {
+        let mut s = svc(img, 4, Some("tight.example.com"));
+        s.resources.cpu_millicores = Some(1000);
+        stack("t", vec![("w", s)])
+    };
+    let drive = |sm: &mut InMemoryStateMachine, ts: &mut u64| {
+        *ts += 1000;
+        let ids: Vec<TaskRecord> = sm
+            .state()
+            .tasks
+            .values()
+            .filter(|x| x.is_active())
+            .cloned()
+            .collect();
+        for x in ids {
+            if x.stop_requested {
+                obs(
+                    sm,
+                    *ts,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else {
+                ok(sm, *ts, &x.task_id);
+            }
+        }
+        ack(sm, *ts);
+        sm.apply(*ts, Command::Tick).unwrap();
+    };
+    let mut ts = 1000;
+    dep(&mut sm2, ts, "1", mk_tight("w:1")).unwrap();
+    for _ in 0..5 {
+        drive(&mut sm2, &mut ts);
+    }
+    dep(&mut sm2, ts, "2", mk_tight("w:2")).unwrap();
+    for _ in 0..20 {
+        drive(&mut sm2, &mut ts);
+    }
+    assert_eq!(
+        live(&sm2, "t", "w")
+            .iter()
+            .map(|x| x.revision)
+            .collect::<Vec<_>>(),
+        vec![2, 2, 2, 2]
+    );
+    let victim = live(&sm2, "t", "w")[0].task_id.clone();
+    obs(
+        &mut sm2,
+        ts + 100,
+        &victim,
+        TaskState::Failed,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
+    for _ in 0..20 {
+        drive(&mut sm2, &mut ts);
+    }
+    assert_eq!(
+        live(&sm2, "t", "w")
+            .iter()
+            .map(|x| x.revision)
+            .collect::<Vec<_>>(),
+        vec![1, 1, 1, 1]
+    );
+}
+
+#[test]
+fn v4_supersede_midwave_preserves_healthy_superseded_backends() {
+    let mut sm = InMemoryStateMachine::new(1);
+    for id in ["a", "b"] {
+        let mut n = node(id);
+        n.lease_expires_at_ms = 1_000_000;
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+    }
+    let mk = |img: &str| stack("s", vec![("w", svc(img, 4, Some("sup.example.com")))]);
+    dep(&mut sm, 1000, "1", mk("w:1")).unwrap();
+    all_ok(&mut sm, 1100, "s", "w");
+
+    dep(&mut sm, 2000, "2", mk("w:2")).unwrap();
+    let mut t = 2000;
+    for _ in 0..10 {
+        if live(&sm, "s", "w")
+            .iter()
+            .filter(|x| x.revision == 1 && !x.stop_requested)
+            .count()
+            <= 1
+        {
+            break;
+        }
+        t += 1000;
+        let ids: Vec<TaskRecord> = sm
+            .state()
+            .tasks
+            .values()
+            .filter(|x| x.is_active())
+            .cloned()
+            .collect();
+        for x in ids {
+            if x.stop_requested {
+                obs(
+                    &mut sm,
+                    t,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else {
+                ok(&mut sm, t, &x.task_id);
+            }
+        }
+        ack(&mut sm, t);
+        sm.apply(t, Command::Tick).unwrap();
+    }
+    assert_eq!(sm.state().published_routes[0].backends.len(), 4);
+
+    // Deploy rev 3 while 1 rev 1 + 3 rev 2 tasks are serving: all 4 backends must stay routed!
+    dep(&mut sm, t + 100, "3", mk("w:3")).unwrap();
+    assert_eq!(
+        sm.state().published_routes[0].backends.len(),
+        4,
+        "superseding mid-wave must not drop healthy rev 2 backends"
+    );
+}
+
+#[test]
+fn v4_pull_deadline_progress_rollout_and_slow_start_period() {
+    let mut sm = InMemoryStateMachine::new(1);
+    let mut n = node("a");
+    n.cpu_millicores_total = 100_000;
+    n.memory_mib_total = 1 << 20;
+    n.lease_expires_at_ms = 10_000_000;
+    sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+    // 45s image pull in TaskState::Starting must not trip the 30s readiness deadline.
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("pull", vec![("w", svc("w:1", 1, None))]),
+    )
+    .unwrap();
+    let id = live(&sm, "pull", "w")[0].task_id.clone();
+    obs(
+        &mut sm,
+        1500,
+        &id,
+        TaskState::Starting,
+        HealthState::Unknown,
+    )
+    .unwrap();
+    sm.apply(46_500, Command::Tick).unwrap();
+    assert_eq!(sm.state().stacks["pull"].status, RolloutStatus::RollingOut);
+    ok(&mut sm, 47_000, &id);
+    assert_eq!(sm.state().stacks["pull"].status, RolloutStatus::Steady);
+
+    // 600s start_period_secs must survive 400s startup without tripping the rollout stall limit.
+    let mut llm = svc("llm:1", 1, None);
+    llm.healthcheck.as_mut().unwrap().start_period_secs = 600;
+    dep(&mut sm, 50_000, "2", stack("slow", vec![("m", llm)])).unwrap();
+    let mid = live(&sm, "slow", "m")[0].task_id.clone();
+    obs(
+        &mut sm,
+        51_000,
+        &mid,
+        TaskState::Running,
+        HealthState::Unknown,
+    )
+    .unwrap();
+    sm.apply(450_000, Command::Tick).unwrap();
+    assert_eq!(sm.state().stacks["slow"].status, RolloutStatus::RollingOut);
+    ok(&mut sm, 451_000, &mid);
+    assert_eq!(sm.state().stacks["slow"].status, RolloutStatus::Steady);
+}
+
+#[test]
+fn v4_cross_stack_stopfirst_precheck_domain_owner_and_monitored_scale_override() {
+    let mut sm = InMemoryStateMachine::new(1);
+    let mut n = node("a");
+    n.cpu_millicores_total = 4000;
+    n.lease_expires_at_ms = 1_000_000;
+    n.gpus = vec![gpu(0)];
+    sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+    // Another stack holds GPU 0; StopFirst deploy requesting GPU 0 must be rejected before stopping.
+    let mut other = svc("compute", 1, None);
+    other.gpu = Some(GpuRequirement {
+        vendor: GpuVendor::Nvidia,
+        model: None,
+        min_vram_mib: None,
+        count: 1,
+    });
+    dep(&mut sm, 1000, "o1", stack("other", vec![("c", other)])).unwrap();
+    all_ok(&mut sm, 1100, "other", "c");
+
+    dep(
+        &mut sm,
+        1200,
+        "s1",
+        stack("s", vec![("w", svc("v1", 1, None))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 1300, "s", "w");
+    scale(&mut sm, 1400, "sc1", "s", "w", 3).unwrap();
+    all_ok(&mut sm, 1500, "s", "w");
+
+    let mut need_gpu = svc("v2", 1, None);
+    need_gpu.update.order = UpdateOrder::StopFirst;
+    need_gpu.gpu = Some(GpuRequirement {
+        vendor: GpuVendor::Nvidia,
+        model: None,
+        min_vram_mib: None,
+        count: 1,
+    });
+    assert!(matches!(
+        dep(&mut sm, 1600, "s2-bad", stack("s", vec![("w", need_gpu)])),
+        Err(ApplyError::InsufficientCapacity { .. })
+    ));
+
+    // Monitored rollback restores rev 1's manual scale override (3 replicas, not 1).
+    dep(
+        &mut sm,
+        1700,
+        "s2",
+        stack("s", vec![("w", svc("v2", 1, None))]),
+    )
+    .unwrap();
+    let v2 = live(&sm, "s", "w")
+        .into_iter()
+        .find(|t| t.revision == 2)
+        .unwrap()
+        .task_id;
+    ok(&mut sm, 1800, &v2);
+    assert_eq!(sm.state().stacks["s"].active_revision, 2);
+    obs(
+        &mut sm,
+        1900,
+        &v2,
+        TaskState::Failed,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
+    assert_eq!(sm.state().stacks["s"].active_revision, 1);
+    assert_eq!(sm.state().stacks["s"].effective_replicas(1, "w"), 3);
+
+    // Domain owner redeploy succeeds even after another stack rolls back to a rev declaring it.
+    dep(
+        &mut sm,
+        2000,
+        "a1",
+        stack("a", vec![("w", svc("a:1", 1, Some("h.example.com")))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 2100, "a", "w");
+    dep(
+        &mut sm,
+        2200,
+        "a2",
+        stack("a", vec![("w", svc("a:2", 1, None))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 2300, "a", "w");
+    dep(
+        &mut sm,
+        2400,
+        "b1",
+        stack("b", vec![("w", svc("b:1", 1, Some("h.example.com")))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 2500, "b", "w");
+    let a2 = live(&sm, "a", "w")[0].task_id.clone();
+    obs(
+        &mut sm,
+        2600,
+        &a2,
+        TaskState::Failed,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
+    assert_eq!(
+        sm.state()
+            .domain_owners
+            .get("h.example.com")
+            .map(String::as_str),
+        Some("b")
+    );
+    assert!(
+        dep(
+            &mut sm,
+            2700,
+            "b2",
+            stack("b", vec![("w", svc("b:2", 1, Some("h.example.com")))])
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn v4_remove_stack_initial_timeout_route_drain_paused_unhealthy_cron_backoff_and_redaction() {
+    let mut sm = InMemoryStateMachine::new(1);
+    let mut n = node("a");
+    n.lease_expires_at_ms = 1_000_000;
+    sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+    // RemoveStack withdraws routes BEFORE emitting StopTask, then stops once acked.
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("rm", vec![("w", svc("w:1", 1, Some("rm.example.com")))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 1100, "rm", "w");
+    let e_rm = sm
+        .apply(
+            1200,
+            Command::RemoveStack {
+                idempotency_key: "rm-1".into(),
+                stack: "rm".into(),
+            },
+        )
+        .unwrap();
+    assert!(
+        stopped(&e_rm).is_empty(),
+        "must drain route before stopping on RemoveStack"
+    );
+    let e_ack = ack(&mut sm, 1300);
+    assert_eq!(stopped(&e_ack).len(), 1);
+
+    // Initial deploy timeout withdraws route before stopping when route gen 1 is unacked.
+    let e_init = dep(
+        &mut sm,
+        2000,
+        "init1",
+        stack("init", vec![("w", svc("w:1", 1, Some("init.example.com")))]),
+    )
+    .unwrap();
+    let init_id = dispatched(&e_init)[0].1.clone();
+    ok(&mut sm, 2100, &init_id);
+    let e_tick = sm.apply(500_000, Command::Tick).unwrap();
+    assert_eq!(sm.state().stacks["init"].status, RolloutStatus::Failed);
+    assert!(
+        stopped(&e_tick).is_empty(),
+        "must not stop routed task before edge acks withdrawal"
+    );
+    let e_init_ack = ack(&mut sm, 500_100);
+    assert_eq!(stopped(&e_init_ack), vec![init_id]);
+
+    // Paused monitoring unhealthy task is excluded from active_live and replaced cleanly.
+    let mut p_svc = svc("p:2", 1, Some("p.example.com"));
+    p_svc.update.failure_action = FailureAction::Pause;
+    dep(
+        &mut sm,
+        501_000,
+        "p1",
+        stack("p", vec![("w", svc("p:1", 1, Some("p.example.com")))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 501_100, "p", "w");
+    dep(&mut sm, 501_200, "p2", stack("p", vec![("w", p_svc)])).unwrap();
+    all_ok(&mut sm, 501_300, "p", "w");
+    let p2_id = live(&sm, "p", "w")[0].task_id.clone();
+    obs(
+        &mut sm,
+        501_400,
+        &p2_id,
+        TaskState::Running,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
+    ack(&mut sm, 501_500);
+    sm.apply(501_600, Command::Tick).unwrap();
+    assert!(
+        live(&sm, "p", "w")
+            .iter()
+            .any(|t| t.task_id != p2_id && !t.stop_requested)
+    );
+
+    // Steady-state crash loop applies exponential backoff instead of flooding dispatches.
+    dep(
+        &mut sm,
+        510_000,
+        "cl1",
+        stack("cl", vec![("w", svc("cl:1", 1, None))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 510_100, "cl", "w");
+    let seq0 = sm.state().next_task_seq;
+    for i in 0..50u64 {
+        if let Some(t) = live(&sm, "cl", "w").first() {
+            obs(
+                &mut sm,
+                510_200 + i,
+                &t.task_id,
+                TaskState::Failed,
+                HealthState::Unhealthy,
+            )
+            .unwrap();
+        }
+    }
+    assert!(
+        sm.state().next_task_seq - seq0 <= 2,
+        "crash loop must back off instead of dispatching repeatedly in 50ms"
+    );
+    // Once backoff elapses, Tick respawns cleanly.
+    sm.apply(515_000, Command::Tick).unwrap();
+    assert_eq!(live(&sm, "cl", "w").len(), 1);
+
+    // Comprehensive redaction covers colon, JSON, multi-space Bearer, CLI flag, Token, and @-in-URL.
+    let cl_id = live(&sm, "cl", "w")[0].task_id.clone();
+    let rec = sm.state().tasks[&cl_id].clone();
+    let e_red = sm
+        .apply(
+            516_000,
+            Command::ReportObservation {
+                machine_id: rec.machine_id,
+                observation: TaskObservation {
+                    task_id: rec.task_id,
+                    attempt_id: rec.attempt_id,
+                    generation: rec.generation,
+                    container_id: None,
+                    mesh_ip: None,
+                    state: TaskState::Failed,
+                    health: HealthState::Unhealthy,
+                    exit_code: Some(1),
+                    oom_killed: false,
+                    error: Some("Authorization: Token hunter2".into()),
+                    last_logs: vec![
+                        "password: hunter2".into(),
+                        "{\"password\":\"hunter2\"}".into(),
+                        "{\"authorization\":\"Bearer hunter2\"}".into(),
+                        "Bearer  hunter2".into(),
+                        "db=postgres://u:p@hunter2@h/db".into(),
+                        "--password hunter2".into(),
+                        "Authorization: Token hunter2".into(),
+                    ],
+                },
+            },
+        )
+        .unwrap();
+    for eff in e_red {
+        if let Effect::EmitEvent(ev) = eff {
+            assert!(
+                !ev.message.contains("hunter2"),
+                "leaked in message: {}",
+                ev.message
+            );
+            for line in ev.last_logs {
+                assert!(!line.contains("hunter2"), "leaked in log: {line}");
+                assert!(line.len() <= 512);
+            }
+        }
+    }
+}
+
+#[test]
+fn v4_cron_replace_waits_for_fencing_and_drops_pending_when_converted_to_service() {
+    let mut sm = InMemoryStateMachine::new(1);
+    let mut na = node("a");
+    na.lease_expires_at_ms = 62_000;
+    sm.apply(1000, Command::UpsertNode(na)).unwrap();
+    let mut nb = node("b");
+    nb.lease_expires_at_ms = 900_000;
+    sm.apply(1000, Command::UpsertNode(nb)).unwrap();
+
+    let mut job = svc("job:1", 0, None);
+    job.placement.node = Some("a".into());
+    job.schedule = Some(ScheduleSpec {
+        cron: "* * * * *".into(),
+        concurrency: ConcurrencyPolicy::Replace,
+    });
+    dep(&mut sm, 1000, "c1", stack("cron", vec![("j", job)])).unwrap();
+    let e0 = sm.apply(60_000, Command::Tick).unwrap();
+    assert_eq!(dispatched(&e0).len(), 1);
+    let r0 = dispatched(&e0)[0].1.clone();
+    // Second minute triggers Replace -> stops r0 and queues pending replacement.
+    let e1 = sm.apply(120_000, Command::Tick).unwrap();
+    assert!(dispatched(&e1).is_empty());
+    // Lease expires on `a` (r0 becomes Lost, unfenced): must NOT dispatch replacement onto `b`!
+    assert_eq!(sm.state().tasks[&r0].state, TaskState::Lost);
+    assert!(!sm.state().tasks[&r0].fenced);
+    let e2 = sm.apply(121_000, Command::Tick).unwrap();
+    assert!(dispatched(&e2).is_empty());
+
+    // Converting the cron job to a normal service drops any stale pending cron entry.
+    dep(
+        &mut sm,
+        122_000,
+        "c2",
+        stack("cron", vec![("j", svc("srv:1", 1, None))]),
+    )
+    .unwrap();
+    let srv_id = live(&sm, "cron", "j")
+        .into_iter()
+        .find(|t| t.revision == 2)
+        .unwrap()
+        .task_id;
+    ok(&mut sm, 123_000, &srv_id);
+    sm.apply(
+        124_000,
+        Command::ConfirmNodeFenced {
+            machine_id: "a".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(live(&sm, "cron", "j").len(), 1);
+}

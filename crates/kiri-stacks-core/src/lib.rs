@@ -35,6 +35,10 @@ const MAX_IDEMPOTENCY_KEYS: usize = 4096;
 /// Maximum historical revisions retained per stack (excluding active/previous/rolling).
 const MAX_RETAINED_REVISIONS: usize = 20;
 
+/// Maximum time a task may stay in `TaskState::Starting` (image pull / container creation)
+/// before the rollout readiness watchdog considers it stalled.
+const IMAGE_PULL_DEADLINE_MS: u64 = 300_000;
+
 /// Error returned when a command cannot be applied to the state machine.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplyError {
@@ -272,7 +276,7 @@ pub struct StackRecord {
     /// Post-cutover monitoring window deadline in UTC milliseconds.
     #[serde(default)]
     pub monitoring_until_ms: Option<u64>,
-    /// Logical UTC timestamp (ms) when the current rollout started (for rollout-level deadline).
+    /// Logical UTC timestamp (ms) when the current rollout last made forward progress.
     #[serde(default)]
     pub rollout_started_at_ms: Option<u64>,
     /// Immutable history of specs keyed by revision number.
@@ -283,6 +287,9 @@ pub struct StackRecord {
     /// Manual scale overrides for `active_revision` (preserved across failed rollouts).
     #[serde(default)]
     pub service_replica_overrides: BTreeMap<String, u32>,
+    /// Manual scale overrides saved for `previous_revision` (restored on monitoring-window rollback).
+    #[serde(default)]
+    pub previous_replica_overrides: BTreeMap<String, u32>,
     /// Manual scale overrides for `rolling_revision` (promoted on convergence, dropped on rollback).
     #[serde(default)]
     pub rolling_replica_overrides: BTreeMap<String, u32>,
@@ -485,6 +492,9 @@ pub struct ClusterSnapshot {
     /// Authoritative current owner stack per claimed public domain host.
     #[serde(default)]
     pub domain_owners: BTreeMap<String, String>,
+    /// Per `"stack/service"` steady-state crash backoff: `(consecutive_failures, next_allowed_ms)`.
+    #[serde(default)]
+    pub service_crash_backoff: BTreeMap<String, (u32, u64)>,
 }
 
 const fn default_seq_one() -> u64 {
@@ -622,6 +632,7 @@ impl InMemoryStateMachine {
                 last_scheduled_minute: BTreeMap::new(),
                 pending_cron_runs: BTreeMap::new(),
                 domain_owners: BTreeMap::new(),
+                service_crash_backoff: BTreeMap::new(),
             },
         }
     }
@@ -752,13 +763,23 @@ impl InMemoryStateMachine {
             .find(|vol| self.is_volume_locked(stack, vol))
     }
 
-    fn used_resources(&self, machine_id: &str) -> (u32, u64, BTreeSet<String>, BTreeSet<String>) {
+    fn used_resources_excluding(
+        &self,
+        machine_id: &str,
+        exclude: Option<(&str, &str)>,
+    ) -> (u32, u64, BTreeSet<String>, BTreeSet<String>) {
         let mut cpu = 0u32;
         let mut mem = 0u64;
         let mut gpus_phys = BTreeSet::new();
         let mut gpus_cdi = BTreeSet::new();
         for task in self.state.tasks.values() {
             if task.machine_id != machine_id {
+                continue;
+            }
+            if let Some((ex_stack, ex_svc)) = exclude
+                && task.stack == ex_stack
+                && task.service == ex_svc
+            {
                 continue;
             }
             if task.holds_reservation() {
@@ -775,6 +796,10 @@ impl InMemoryStateMachine {
             }
         }
         (cpu, mem, gpus_phys, gpus_cdi)
+    }
+
+    fn used_resources(&self, machine_id: &str) -> (u32, u64, BTreeSet<String>, BTreeSet<String>) {
+        self.used_resources_excluding(machine_id, None)
     }
 
     fn select_gpus(
@@ -833,13 +858,18 @@ impl InMemoryStateMachine {
         None
     }
 
-    /// Verifies that at least one currently eligible node can structurally host `spec`
-    /// once its own old tasks are stopped (used to reject unplaceable `StopFirst` deploys
-    /// before stopping healthy tasks).
-    fn can_structurally_place(&self, now_ms: u64, spec: &ServiceSpec) -> bool {
+    /// Verifies that at least one currently eligible node can host `spec` once only
+    /// `(stack_name, svc_name)`'s own old tasks are stopped (accounting for CPU, RAM, and GPUs
+    /// held by all other stacks and services).
+    fn can_structurally_place(
+        &self,
+        now_ms: u64,
+        stack_name: &str,
+        svc_name: &str,
+        spec: &ServiceSpec,
+    ) -> bool {
         let req_cpu = spec.resources.cpu_millicores.unwrap_or(0);
         let req_mem = spec.resources.memory_mib.unwrap_or(0);
-        let empty = BTreeSet::new();
         for node in self.state.nodes.values() {
             if !node.approved
                 || !node.healthy
@@ -866,11 +896,15 @@ impl InMemoryStateMachine {
             {
                 continue;
             }
-            if req_cpu > node.cpu_millicores_total || req_mem > node.memory_mib_total {
+            let (used_cpu, used_mem, reserved_phys, reserved_cdi) =
+                self.used_resources_excluding(&node.machine_id, Some((stack_name, svc_name)));
+            if used_cpu.saturating_add(req_cpu) > node.cpu_millicores_total
+                || used_mem.saturating_add(req_mem) > node.memory_mib_total
+            {
                 continue;
             }
             if let Some(gpu_req) = &spec.gpu
-                && Self::select_gpus(node, gpu_req, &empty, &empty).is_none()
+                && Self::select_gpus(node, gpu_req, &reserved_phys, &reserved_cdi).is_none()
             {
                 continue;
             }
@@ -1295,14 +1329,17 @@ impl InMemoryStateMachine {
             }
         }
 
-        // For each StopFirst service, drain up to `parallelism` old tasks at a time so
-        // `old_active + new_active` opens slots for replacements wave by wave.
+        // For each StopFirst service, drain up to `parallelism` old tasks at a time, accounting
+        // for draining old tasks, vacant slots, and unready replacement tasks so at most
+        // `parallelism` replicas are unavailable at once.
         for (svc_name, svc_spec) in &target_spec.services {
             if svc_spec.schedule.is_some() || svc_spec.update.order != UpdateOrder::StopFirst {
                 continue;
             }
             let desired = stack.effective_replicas(target_rev, svc_name) as usize;
             let parallelism = svc_spec.update.parallelism.max(1) as usize;
+            let has_hc = svc_spec.healthcheck.is_some();
+            let requires_mesh = !svc_spec.domains.is_empty();
             let mut old_active: Vec<&TaskRecord> = self
                 .state
                 .tasks
@@ -1315,7 +1352,8 @@ impl InMemoryStateMachine {
                 })
                 .collect();
             let old_draining_count = old_active.iter().filter(|t| t.stop_requested).count();
-            let new_active_count = self
+            let old_undrained_count = old_active.len().saturating_sub(old_draining_count);
+            let new_active: Vec<&TaskRecord> = self
                 .state
                 .tasks
                 .values()
@@ -1324,26 +1362,29 @@ impl InMemoryStateMachine {
                         && t.is_active()
                         && !t.stop_requested
                 })
+                .collect();
+            let new_active_count = new_active.len();
+            let new_unready_count = new_active
+                .iter()
+                .filter(|t| {
+                    if requires_mesh {
+                        !t.is_routable(has_hc)
+                    } else {
+                        !t.is_ready(has_hc)
+                    }
+                })
                 .count();
-            let in_progress = old_draining_count + new_active_count;
-            let stop_budget = if desired == 0 {
-                old_active.len()
+            let vacant_slots =
+                desired.saturating_sub(old_active.len().saturating_add(new_active_count));
+            let in_flight = old_draining_count
+                .saturating_add(new_unready_count)
+                .saturating_add(vacant_slots);
+            let budget = if desired == 0 {
+                old_undrained_count
             } else {
-                parallelism.saturating_sub(old_draining_count).min(
-                    old_active.len().saturating_sub(old_draining_count).min(
-                        desired.saturating_sub(in_progress.saturating_sub(old_draining_count)),
-                    ),
-                )
-            };
-            // Ensure at least 1 old task drains whenever old tasks exist and no drain/new slot is free.
-            let budget = if stop_budget == 0
-                && old_draining_count == 0
-                && old_active.len() + new_active_count >= desired
-                && new_active_count < desired
-            {
-                parallelism.min(old_active.len())
-            } else {
-                stop_budget
+                parallelism
+                    .saturating_sub(in_flight)
+                    .min(old_undrained_count)
             };
             old_active.retain(|t| !t.stop_requested);
             old_active.sort_by(|a, b| a.task_id.cmp(&b.task_id));
@@ -1383,6 +1424,9 @@ impl InMemoryStateMachine {
             let stop_first_draining = match (stack.status, stack.rolling_revision) {
                 (RolloutStatus::RollingOut, Some(r)) if rolling_cutover.is_none() => {
                     self.stop_first_tasks_to_drain(stack, r)
+                }
+                (RolloutStatus::RolledBack, _) if stack.active_revision > 0 => {
+                    self.stop_first_tasks_to_drain(stack, stack.active_revision)
                 }
                 _ => BTreeSet::new(),
             };
@@ -1442,19 +1486,35 @@ impl InMemoryStateMachine {
                             .collect();
                         new_ready.sort_by(|a, b| a.task_id.cmp(&b.task_id));
 
-                        let mut old_only: Vec<&TaskRecord> = target_ready
-                            .iter()
-                            .copied()
+                        let mut old_only: Vec<&TaskRecord> = self
+                            .state
+                            .tasks
+                            .values()
                             .filter(|t| {
-                                !self.task_matches_service_revision(
-                                    &stack.name,
-                                    svc_name,
-                                    rolling_rev,
-                                    t,
-                                )
+                                t.stack == stack.name
+                                    && t.service == *svc_name
+                                    && !stop_first_draining.contains(&t.task_id)
+                                    && !self.task_matches_service_revision(
+                                        &stack.name,
+                                        svc_name,
+                                        rolling_rev,
+                                        t,
+                                    )
+                                    && stack
+                                        .revisions
+                                        .get(&t.revision)
+                                        .and_then(|s| s.services.get(svc_name))
+                                        .is_some_and(|task_svc| {
+                                            task_svc.domains == svc_spec.domains
+                                                && t.is_routable(task_svc.healthcheck.is_some())
+                                        })
                             })
                             .collect();
-                        old_only.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+                        old_only.sort_by(|a, b| {
+                            a.revision
+                                .cmp(&b.revision)
+                                .then_with(|| a.task_id.cmp(&b.task_id))
+                        });
 
                         // Before any new task is ready, preserve active_revision's current capacity
                         // (`desired`). Once new tasks are ready, blend toward `rolling_desired`
@@ -1474,7 +1534,8 @@ impl InMemoryStateMachine {
                         && target_ready.len() < desired
                     {
                         // During rollback recovery, keep healthy non-draining tasks from the
-                        // failed revision serving until active_revision replacements come up.
+                        // failed revision serving until active_revision replacements come up,
+                        // excluding tasks scheduled to drain for StopFirst/volume waves.
                         let mut fallback_healthy: Vec<&TaskRecord> = self
                             .state
                             .tasks
@@ -1482,6 +1543,7 @@ impl InMemoryStateMachine {
                             .filter(|t| {
                                 t.stack == stack.name
                                     && t.service == *svc_name
+                                    && !stop_first_draining.contains(&t.task_id)
                                     && !self.task_matches_service_revision(
                                         &stack.name,
                                         svc_name,
@@ -1644,18 +1706,59 @@ impl InMemoryStateMachine {
             return Ok(());
         };
 
-        // Failed initial stacks (no stable active revision) do not auto-spawn tasks.
+        // Failed initial stacks (no stable active revision) do not auto-spawn tasks,
+        // and finish stopping any tasks once edge routes have drained.
         if stack.status == RolloutStatus::Failed {
             self.sync_routes(now_ms, stack_name, stack.active_revision, effects);
+            let unrouted_failed: Vec<String> = self
+                .state
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.stack == stack_name
+                        && t.is_active()
+                        && !t.stop_requested
+                        && !t.scheduled_run
+                        && !self.task_still_routed_by_edge(&t.task_id)
+                })
+                .map(|t| t.task_id.clone())
+                .collect();
+            self.emit_stop_for_tasks(&unrouted_failed, 5, effects);
             return Ok(());
         }
 
         // Paused stacks do NOT spawn rolling_revision tasks, but DO heal active_revision if
-        // serving capacity drops below desired, and keep routes synchronized.
+        // serving capacity drops below desired, stop unhealthy tasks once unrouted, and keep
+        // routes synchronized.
         if stack.status == RolloutStatus::Paused {
+            self.sync_routes(now_ms, stack_name, stack.active_revision, effects);
             if stack.active_revision > 0
                 && let Some(active_spec) = stack.revisions.get(&stack.active_revision).cloned()
             {
+                let unhealthy_active: Vec<(String, u32)> = self
+                    .state
+                    .tasks
+                    .values()
+                    .filter(|t| {
+                        t.stack == stack_name
+                            && t.is_active()
+                            && !t.stop_requested
+                            && t.state == TaskState::Running
+                            && t.health == HealthState::Unhealthy
+                            && !self.task_still_routed_by_edge(&t.task_id)
+                    })
+                    .map(|t| {
+                        let drain = active_spec
+                            .services
+                            .get(&t.service)
+                            .map_or(5, |s| s.update.drain_timeout_secs);
+                        (t.task_id.clone(), drain)
+                    })
+                    .collect();
+                for (id, drain) in unhealthy_active {
+                    self.emit_stop_for_task(&id, drain, effects);
+                }
+
                 for (svc_name, svc_spec) in &active_spec.services {
                     if svc_spec.schedule.is_some() {
                         continue;
@@ -1675,6 +1778,7 @@ impl InMemoryStateMachine {
                                 t,
                             ) && t.is_active()
                                 && !t.stop_requested
+                                && t.health != HealthState::Unhealthy
                         })
                         .count();
                     let rolling_healthy = stack.rolling_revision.map_or(0, |r| {
@@ -1741,14 +1845,15 @@ impl InMemoryStateMachine {
 
         // 1. Stop obsolete tasks (superseded revisions, removed services, StopFirst waves honoring
         //    parallelism, or Rollback cleanup once replacement capacity is ready).
-        let stop_first_wave = if is_rolling {
+        let is_rolled_back = stack.status == RolloutStatus::RolledBack;
+        let stop_first_wave = if is_rolling || is_rolled_back {
             self.stop_first_tasks_to_drain(&stack, target_rev)
         } else {
             BTreeSet::new()
         };
 
-        // For StopFirst routed services, sync routes first so tasks in `stop_first_wave` are
-        // removed from `published_routes` before stopping them.
+        // For StopFirst routed services (both forward rollouts and rollbacks), sync routes first
+        // so tasks in `stop_first_wave` are removed from `published_routes` before stopping them.
         if !stop_first_wave.is_empty()
             && let Some(g) = self.sync_routes(now_ms, stack_name, target_rev, effects)
         {
@@ -1766,41 +1871,53 @@ impl InMemoryStateMachine {
                     && !t.scheduled_run
                     && !self.task_matches_service_revision(stack_name, &t.service, target_rev, t)
                     && {
-                        if is_rolling {
-                            let is_active_rev_service = stack.active_revision > 0
-                                && self.task_matches_service_revision(
-                                    stack_name,
-                                    &t.service,
-                                    stack.active_revision,
-                                    t,
-                                );
-                            !is_active_rev_service || stop_first_wave.contains(&t.task_id)
-                        } else if stack.status == RolloutStatus::RolledBack {
-                            // During rollback recovery, keep healthy stateless fallback tasks alive
-                            // until active_revision replacements bring capacity back up.
-                            let svc_spec = target_spec.services.get(&t.service);
-                            let is_stateful_or_gpu_or_sf = svc_spec.is_none_or(|s| {
-                                s.update.order == UpdateOrder::StopFirst
-                                    || s.has_writable_volume()
-                                    || s.gpu.is_some()
-                            });
-                            if is_stateful_or_gpu_or_sf {
-                                true
+                        if stop_first_wave.contains(&t.task_id) {
+                            true
+                        } else if is_rolling {
+                            if target_spec.services.contains_key(&t.service) {
+                                let is_active_rev_service = stack.active_revision > 0
+                                    && self.task_matches_service_revision(
+                                        stack_name,
+                                        &t.service,
+                                        stack.active_revision,
+                                        t,
+                                    );
+                                if is_active_rev_service {
+                                    false
+                                } else {
+                                    // Keep healthy superseded tasks serving until wave retirement
+                                    // or cutover, while immediately retiring unready ones.
+                                    let task_hc = stack
+                                        .revisions
+                                        .get(&t.revision)
+                                        .and_then(|s| s.services.get(&t.service))
+                                        .is_some_and(|s| s.healthcheck.is_some());
+                                    !t.is_ready(task_hc)
+                                }
                             } else {
-                                let has_hc = svc_spec.is_some_and(|s| s.healthcheck.is_some());
+                                true
+                            }
+                        } else if is_rolled_back {
+                            // During rollback recovery:
+                            // - Removed services are stopped immediately (once unrouted).
+                            // - StopFirst/volume services are drained strictly via stop_first_wave
+                            //   (or immediately if unready).
+                            // - StartFirst services keep healthy fallback tasks alive and retire
+                            //   them one-for-one in Step 2 as active_revision replacements come up.
+                            let Some(svc_spec) = target_spec.services.get(&t.service) else {
+                                return true;
+                            };
+                            let has_hc = svc_spec.healthcheck.is_some();
+                            if !t.is_ready(has_hc) {
+                                true
+                            } else if svc_spec.update.order == UpdateOrder::StopFirst
+                                || svc_spec.has_writable_volume()
+                            {
+                                false
+                            } else {
                                 let desired =
                                     stack.effective_replicas(target_rev, &t.service) as usize;
-                                let target_ready = self
-                                    .state
-                                    .tasks
-                                    .values()
-                                    .filter(|x| {
-                                        self.task_matches_service_revision(
-                                            stack_name, &t.service, target_rev, x,
-                                        ) && x.is_ready(has_hc)
-                                    })
-                                    .count();
-                                !t.is_ready(has_hc) || target_ready >= desired
+                                desired == 0
                             }
                         } else {
                             true
@@ -1844,9 +1961,31 @@ impl InMemoryStateMachine {
                     self.task_matches_service_revision(stack_name, svc_name, target_rev, t)
                         && t.is_active()
                         && !t.stop_requested
+                        && t.health != HealthState::Unhealthy
                 })
                 .map(|t| t.task_id.clone())
                 .collect();
+
+            // Stop any steady-state unhealthy running tasks once edge routes have drained.
+            if !is_rolling {
+                let unhealthy_running: Vec<String> = self
+                    .state
+                    .tasks
+                    .values()
+                    .filter(|t| {
+                        self.task_matches_service_revision(stack_name, svc_name, target_rev, t)
+                            && t.is_active()
+                            && !t.stop_requested
+                            && t.state == TaskState::Running
+                            && t.health == HealthState::Unhealthy
+                            && !self.task_still_routed_by_edge(&t.task_id)
+                    })
+                    .map(|t| t.task_id.clone())
+                    .collect();
+                for id in unhealthy_running {
+                    self.emit_stop_for_task(&id, svc_spec.update.drain_timeout_secs, effects);
+                }
+            }
 
             let old_active_same_svc: Vec<String> = self
                 .state
@@ -1905,18 +2044,30 @@ impl InMemoryStateMachine {
                 continue;
             }
 
+            // Respect steady-state crash-loop backoff during background reconciliation.
+            let backoff_key = format!("{stack_name}/{svc_name}");
+            let in_crash_backoff = strict_scope.is_none()
+                && !is_rolling
+                && self
+                    .state
+                    .service_crash_backoff
+                    .get(&backoff_key)
+                    .is_some_and(|&(_, next_ms)| now_ms < next_ms);
+
             // StopFirst only spawns into slots vacated by stopped old tasks (`old_active + new < desired`).
             if svc_spec.update.order == UpdateOrder::StopFirst {
-                let open_slots = desired.saturating_sub(old_active_same_svc.len());
-                let current_new = compatible_undrained.len();
-                if current_new < open_slots {
-                    for _ in current_new..open_slots {
-                        match self.spawn_task(
-                            now_ms, stack_name, svc_name, target_rev, svc_spec, false, effects,
-                        ) {
-                            Ok(_) => {}
-                            Err(err) if strict_this_svc => return Err(err),
-                            Err(_) => break,
+                if !in_crash_backoff {
+                    let open_slots = desired.saturating_sub(old_active_same_svc.len());
+                    let current_new = compatible_undrained.len();
+                    if current_new < open_slots {
+                        for _ in current_new..open_slots {
+                            match self.spawn_task(
+                                now_ms, stack_name, svc_name, target_rev, svc_spec, false, effects,
+                            ) {
+                                Ok(_) => {}
+                                Err(err) if strict_this_svc => return Err(err),
+                                Err(_) => break,
+                            }
                         }
                     }
                 }
@@ -1924,7 +2075,8 @@ impl InMemoryStateMachine {
             }
 
             // Wave-by-wave surge cap honoring UpdatePolicy::parallelism (including domain changes).
-            let domains_changed = stack.active_revision > 0
+            let domains_changed = is_rolling
+                && stack.active_revision > 0
                 && stack
                     .revisions
                     .get(&stack.active_revision)
@@ -1959,7 +2111,7 @@ impl InMemoryStateMachine {
             };
 
             let current_new = compatible_undrained.len();
-            if current_new < allowed_new {
+            if !in_crash_backoff && current_new < allowed_new {
                 for _ in current_new..allowed_new {
                     match self.spawn_task(
                         now_ms, stack_name, svc_name, target_rev, svc_spec, false, effects,
@@ -1971,10 +2123,10 @@ impl InMemoryStateMachine {
                 }
             }
 
-            // During multi-replica StartFirst rollouts, retire old tasks wave by wave as
-            // replacements become ready (preferring unrouted/unready old tasks first and never
-            // stopping a task still referenced by kiri-edge).
-            if is_rolling
+            // During multi-replica StartFirst rollouts AND rollback recovery, retire old tasks
+            // one-for-one as target replacements become ready (preferring unrouted/unready old
+            // tasks first and never stopping a task still referenced by kiri-edge).
+            if (is_rolling || is_rolled_back)
                 && svc_spec.update.order == UpdateOrder::StartFirst
                 && !domains_changed
                 && !old_undrained_same_svc.is_empty()
@@ -2016,7 +2168,7 @@ impl InMemoryStateMachine {
                         a_routed
                             .cmp(&b_routed)
                             .then_with(|| a_ready.cmp(&b_ready))
-                            .then_with(|| a_id.cmp(b_id))
+                            .then_with(|| b_id.cmp(a_id))
                     });
                     let mut retired_count = 0usize;
                     for id in retire {
@@ -2032,7 +2184,7 @@ impl InMemoryStateMachine {
                             retired_count += 1;
                         }
                     }
-                    if retired_count > 0 {
+                    if retired_count > 0 && !in_crash_backoff {
                         let updated_old_undrained = self
                             .state
                             .tasks
@@ -2047,11 +2199,15 @@ impl InMemoryStateMachine {
                                     )
                             })
                             .count();
-                        let next_allowed = desired.min(
+                        let next_allowed = if is_rolling {
+                            desired.min(
+                                desired
+                                    .saturating_sub(updated_old_undrained)
+                                    .saturating_add(parallelism),
+                            )
+                        } else {
                             desired
-                                .saturating_sub(updated_old_undrained)
-                                .saturating_add(parallelism),
-                        );
+                        };
                         let now_new = self
                             .state
                             .tasks
@@ -2160,7 +2316,10 @@ impl InMemoryStateMachine {
             rec.rolling_revision = None;
             rec.pending_route_generation = None;
             rec.rollout_started_at_ms = None;
-            rec.service_replica_overrides = std::mem::take(&mut rec.rolling_replica_overrides);
+            rec.previous_replica_overrides = std::mem::replace(
+                &mut rec.service_replica_overrides,
+                std::mem::take(&mut rec.rolling_replica_overrides),
+            );
             rec.status = RolloutStatus::Steady;
             rec.monitoring_until_ms = if had_prev && max_monitor_secs > 0 {
                 Some(now_ms.saturating_add(u64::from(max_monitor_secs) * 1000))
@@ -2192,6 +2351,20 @@ impl InMemoryStateMachine {
         for name in names {
             let _ = self.reconcile_stack(now_ms, &name, None, effects);
         }
+        // Finish stopping any orphaned tasks from removed stacks once edge routes have drained.
+        let orphaned: Vec<String> = self
+            .state
+            .tasks
+            .values()
+            .filter(|t| {
+                t.is_active()
+                    && !t.stop_requested
+                    && !self.state.stacks.contains_key(&t.stack)
+                    && !self.task_still_routed_by_edge(&t.task_id)
+            })
+            .map(|t| t.task_id.clone())
+            .collect();
+        self.emit_stop_for_tasks(&orphaned, 30, effects);
         self.dispatch_pending_cron_runs(now_ms, effects);
         // If all stacks were removed, ensure empty route table is published.
         if self.state.stacks.is_empty() && !self.state.published_routes.is_empty() {
@@ -2260,17 +2433,8 @@ impl InMemoryStateMachine {
         };
 
         let Some(fb) = fallback_rev else {
-            // Initial deploy (rev 1) failed: stop its tasks, do NOT roll back to rev 1 or respawn it.
-            let stop_ids: Vec<String> = self
-                .state
-                .tasks
-                .values()
-                .filter(|t| {
-                    t.stack == stack_name && t.is_active() && !t.stop_requested && !t.scheduled_run
-                })
-                .map(|t| t.task_id.clone())
-                .collect();
-            self.emit_stop_for_tasks(&stop_ids, 5, effects);
+            // Initial deploy (rev 1) failed: withdraw routes FIRST so routed backends drain
+            // before stopping, and never roll back rev 1 to itself.
             if let Some(rec) = self.state.stacks.get_mut(stack_name) {
                 rec.rolling_revision = None;
                 rec.pending_route_generation = None;
@@ -2281,6 +2445,20 @@ impl InMemoryStateMachine {
             }
             self.sync_domain_owners();
             self.sync_routes(now_ms, stack_name, failed_rev, effects);
+            let stop_ids: Vec<String> = self
+                .state
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.stack == stack_name
+                        && t.is_active()
+                        && !t.stop_requested
+                        && !t.scheduled_run
+                        && !self.task_still_routed_by_edge(&t.task_id)
+                })
+                .map(|t| t.task_id.clone())
+                .collect();
+            self.emit_stop_for_tasks(&stop_ids, 5, effects);
             self.prune_stack_revisions(stack_name);
             effects.push(Effect::EmitEvent(DeploymentEvent {
                 timestamp_ms: now_ms,
@@ -2302,13 +2480,14 @@ impl InMemoryStateMachine {
             return;
         };
 
-        // Always stop the specific unhealthy/failed triggering task if still running.
+        // Always stop the specific unhealthy/failed triggering task if still running and unrouted.
         if !obs.task_id.is_empty()
             && self
                 .state
                 .tasks
                 .get(&obs.task_id)
                 .is_some_and(|t| t.is_active() && !t.stop_requested)
+            && !self.task_still_routed_by_edge(&obs.task_id)
         {
             self.emit_stop_for_task(&obs.task_id, 5, effects);
         }
@@ -2320,6 +2499,9 @@ impl InMemoryStateMachine {
             rec.monitoring_until_ms = None;
             rec.rollout_started_at_ms = None;
             rec.rolling_replica_overrides.clear();
+            if is_active_monitored {
+                rec.service_replica_overrides = std::mem::take(&mut rec.previous_replica_overrides);
+            }
             rec.status = RolloutStatus::RolledBack;
         }
 
@@ -2359,32 +2541,16 @@ impl InMemoryStateMachine {
     ) -> Result<u64, ApplyError> {
         spec.validate()?;
 
-        // Check cross-stack domain uniqueness against active/rolling stacks.
+        // Check cross-stack domain uniqueness against authoritative domain ownership.
         for domain in spec.services.values().flat_map(|s| s.domains.iter()) {
-            for (other_name, other_stack) in &self.state.stacks {
-                if other_name == &spec.name {
-                    continue;
-                }
-                let claimed = [
-                    Some(other_stack.active_revision),
-                    other_stack.rolling_revision,
-                ]
-                .into_iter()
-                .flatten()
-                .filter(|&r| r > 0)
-                .filter_map(|r| other_stack.revisions.get(&r))
-                .any(|s| {
-                    s.services
-                        .values()
-                        .flat_map(|svc| svc.domains.iter())
-                        .any(|d| d.host == domain.host)
+            if let Some(owner) = self.state.domain_owners.get(&domain.host)
+                && owner != &spec.name
+                && self.state.stacks.contains_key(owner)
+            {
+                return Err(ApplyError::DomainConflict {
+                    host: domain.host.clone(),
+                    existing_stack: owner.clone(),
                 });
-                if claimed {
-                    return Err(ApplyError::DomainConflict {
-                        host: domain.host.clone(),
-                        existing_stack: other_name.clone(),
-                    });
-                }
             }
         }
 
@@ -2395,7 +2561,7 @@ impl InMemoryStateMachine {
                 && svc_spec.replicas > 0
                 && (svc_spec.update.order == UpdateOrder::StopFirst
                     || svc_spec.has_writable_volume())
-                && !self.can_structurally_place(now_ms, svc_spec)
+                && !self.can_structurally_place(now_ms, &spec.name, svc_name, svc_spec)
             {
                 return Err(ApplyError::InsufficientCapacity {
                     stack: spec.name.clone(),
@@ -2469,8 +2635,15 @@ impl InMemoryStateMachine {
             service_replica_overrides: existing
                 .as_ref()
                 .map_or_else(BTreeMap::new, |s| s.service_replica_overrides.clone()),
+            previous_replica_overrides: existing
+                .as_ref()
+                .map_or_else(BTreeMap::new, |s| s.previous_replica_overrides.clone()),
             rolling_replica_overrides: BTreeMap::new(),
         };
+        let stack_prefix = format!("{}/", spec.name);
+        self.state
+            .service_crash_backoff
+            .retain(|k, _| !k.starts_with(&stack_prefix));
         self.state.stacks.insert(spec.name.clone(), stack_record);
         self.state.retired_stack_revisions.remove(&spec.name);
         self.sync_domain_owners();
@@ -2520,10 +2693,17 @@ impl InMemoryStateMachine {
                 self.state.pending_cron_runs.remove(&key);
                 continue;
             };
-            let any_active = self.state.tasks.values().any(|t| {
-                t.stack == stack_name && t.service == svc_name && t.scheduled_run && t.is_active()
+            if svc_spec.schedule.is_none() {
+                self.state.pending_cron_runs.remove(&key);
+                continue;
+            }
+            let any_unconfirmed = self.state.tasks.values().any(|t| {
+                t.stack == stack_name
+                    && t.service == svc_name
+                    && t.scheduled_run
+                    && (t.is_active() || (t.state == TaskState::Lost && !t.fenced))
             });
-            if any_active
+            if any_unconfirmed
                 || self
                     .any_writable_volume_locked(stack_name, &svc_spec)
                     .is_some()
@@ -2605,8 +2785,15 @@ impl InMemoryStateMachine {
                 })
                 .map(|t| t.task_id.clone())
                 .collect();
+            let has_unfenced_lost_run = self.state.tasks.values().any(|t| {
+                t.stack == stack_name
+                    && t.service == svc_name
+                    && t.scheduled_run
+                    && t.state == TaskState::Lost
+                    && !t.fenced
+            });
 
-            if !active_runs.is_empty() {
+            if !active_runs.is_empty() || has_unfenced_lost_run {
                 match sched.concurrency {
                     ConcurrencyPolicy::Forbid => continue,
                     ConcurrencyPolicy::Replace => {
@@ -2615,7 +2802,7 @@ impl InMemoryStateMachine {
                             svc_spec.update.drain_timeout_secs,
                             effects,
                         );
-                        // Wait for confirmed termination before dispatching the replacement run.
+                        // Wait for confirmed termination or fencing before dispatching replacement.
                         self.state.pending_cron_runs.insert(key, epoch_minute);
                         continue;
                     }
@@ -2873,7 +3060,12 @@ impl InMemoryStateMachine {
                         if ready {
                             return None;
                         }
-                        let deadline_ms = readiness_deadline_ms(svc);
+                        let deadline_ms = match t.state {
+                            TaskState::Starting => {
+                                IMAGE_PULL_DEADLINE_MS.max(readiness_deadline_ms(svc))
+                            }
+                            _ => readiness_deadline_ms(svc),
+                        };
                         let progress_ts = t.last_progress_at_ms.max(t.created_at_ms);
                         if now_ms >= progress_ts.saturating_add(deadline_ms) {
                             Some((
@@ -2922,7 +3114,8 @@ impl InMemoryStateMachine {
                     );
                 }
 
-                // 3b. Rollout-level safety deadline: prevent stalled rollouts with no ready progress.
+                // 3b. Rollout-level stall deadline: rolls back only when no forward rollout
+                //     progress has happened for at least `max(300s, service readiness deadline)`.
                 let stalled_rollouts: Vec<(String, String, u64)> = self
                     .state
                     .stacks
@@ -2932,14 +3125,56 @@ impl InMemoryStateMachine {
                             return None;
                         }
                         let rolling_rev = s.rolling_revision?;
-                        let started = s.rollout_started_at_ms?;
-                        if now_ms >= started.saturating_add(300_000) {
-                            let svc_name = s
-                                .revisions
-                                .get(&rolling_rev)
-                                .and_then(|sp| sp.services.keys().next())
-                                .cloned()
-                                .unwrap_or_else(|| "stack".to_owned());
+                        let last_progress = s.rollout_started_at_ms?;
+                        let sp = s.revisions.get(&rolling_rev)?;
+                        let max_svc_deadline = sp
+                            .services
+                            .values()
+                            .filter(|svc| svc.schedule.is_none())
+                            .map(|svc| {
+                                IMAGE_PULL_DEADLINE_MS
+                                    .max(readiness_deadline_ms(svc))
+                                    .saturating_add(u64::from(svc.update.drain_timeout_secs) * 1000)
+                            })
+                            .max()
+                            .unwrap_or(300_000)
+                            .max(300_000);
+                        if now_ms >= last_progress.saturating_add(max_svc_deadline) {
+                            // Prefer attributing the stall to an unconverged non-scheduled service.
+                            let svc_name = sp
+                                .services
+                                .iter()
+                                .find(|(name, svc)| {
+                                    if svc.schedule.is_some() {
+                                        return false;
+                                    }
+                                    let desired = s.effective_replicas(rolling_rev, name) as usize;
+                                    let has_hc = svc.healthcheck.is_some();
+                                    let requires_mesh = !svc.domains.is_empty();
+                                    let ready = self
+                                        .state
+                                        .tasks
+                                        .values()
+                                        .filter(|t| {
+                                            self.task_matches_service_revision(
+                                                &s.name,
+                                                name,
+                                                rolling_rev,
+                                                t,
+                                            ) && if requires_mesh {
+                                                t.is_routable(has_hc)
+                                            } else {
+                                                t.is_ready(has_hc)
+                                            }
+                                        })
+                                        .count();
+                                    ready < desired
+                                })
+                                .or_else(|| {
+                                    sp.services.iter().find(|(_, svc)| svc.schedule.is_none())
+                                })
+                                .or_else(|| sp.services.iter().next())
+                                .map_or_else(|| "stack".to_owned(), |(name, _)| name.clone());
                             Some((s.name.clone(), svc_name, rolling_rev))
                         } else {
                             None
@@ -3071,6 +3306,9 @@ impl InMemoryStateMachine {
                 }
 
                 // Store scale override without mutating immutable revision specs.
+                self.state
+                    .service_crash_backoff
+                    .remove(&format!("{stack}/{service}"));
                 let prev_desired = stack_rec.effective_replicas(target_rev, &service);
                 if let Some(rec) = self.state.stacks.get_mut(&stack) {
                     if rec.status == RolloutStatus::RollingOut
@@ -3171,16 +3409,25 @@ impl InMemoryStateMachine {
                 self.state
                     .pending_cron_runs
                     .retain(|k, _| !k.starts_with(&prefix));
+                self.state
+                    .service_crash_backoff
+                    .retain(|k, _| !k.starts_with(&prefix));
                 self.sync_domain_owners();
+                // Withdraw routes FIRST so routed backends wait for edge ack before stopping.
+                self.sync_routes(now_ms, &stack, removed.active_revision, &mut effects);
                 let ids: Vec<String> = self
                     .state
                     .tasks
                     .values()
-                    .filter(|t| t.stack == stack && t.is_active())
+                    .filter(|t| {
+                        t.stack == stack
+                            && t.is_active()
+                            && !t.stop_requested
+                            && !self.task_still_routed_by_edge(&t.task_id)
+                    })
                     .map(|t| t.task_id.clone())
                     .collect();
                 self.emit_stop_for_tasks(&ids, 30, &mut effects);
-                self.sync_routes(now_ms, &stack, removed.active_revision, &mut effects);
                 effects.push(Effect::EmitEvent(DeploymentEvent {
                     timestamp_ms: now_ms,
                     stack,
@@ -3238,12 +3485,15 @@ impl InMemoryStateMachine {
                     observation.state
                 };
 
+                let prev_health_before_obs = existing.health;
+                let mut forward_rollout_progress = false;
                 if let Some(task) = self.state.tasks.get_mut(&observation.task_id) {
                     let prev_state = task.state;
+                    let prev_health = task.health;
                     task.state = next_state;
                     task.health = observation.health;
                     // Track forward lifecycle progress so slow image pulls (Assigned -> Starting)
-                    // do not prematurely expire the readiness deadline.
+                    // and healthy multi-wave rollouts do not prematurely trip deadlines.
                     if matches!(
                         (prev_state, next_state),
                         (
@@ -3252,6 +3502,16 @@ impl InMemoryStateMachine {
                         ) | (TaskState::Starting, TaskState::Running)
                     ) {
                         task.last_progress_at_ms = now_ms;
+                        forward_rollout_progress = true;
+                    }
+                    if prev_health != HealthState::Healthy
+                        && observation.health == HealthState::Healthy
+                        && next_state == TaskState::Running
+                    {
+                        forward_rollout_progress = true;
+                    }
+                    if existing.stop_requested && next_state.is_terminal() {
+                        forward_rollout_progress = true;
                     }
                     if let Some(ip) = &observation.mesh_ip
                         && !ip.trim().is_empty()
@@ -3265,6 +3525,34 @@ impl InMemoryStateMachine {
                 let task_rev = existing.revision;
                 let stop_requested = existing.stop_requested;
                 let scheduled_run = existing.scheduled_run;
+
+                if forward_rollout_progress
+                    && let Some(rec) = self.state.stacks.get_mut(&stack_name)
+                    && rec.status == RolloutStatus::RollingOut
+                {
+                    rec.rollout_started_at_ms = Some(now_ms);
+                }
+
+                // Clear crash-loop backoff once a task of this service reaches ready state.
+                if !stop_requested && !scheduled_run {
+                    let has_hc = self
+                        .state
+                        .stacks
+                        .get(&stack_name)
+                        .and_then(|s| s.revisions.get(&task_rev))
+                        .and_then(|sp| sp.services.get(&svc_name))
+                        .is_some_and(|svc| svc.healthcheck.is_some());
+                    if self
+                        .state
+                        .tasks
+                        .get(&observation.task_id)
+                        .is_some_and(|t| t.is_ready(has_hc))
+                    {
+                        self.state
+                            .service_crash_backoff
+                            .remove(&format!("{stack_name}/{svc_name}"));
+                    }
+                }
 
                 // Scheduled one-shot jobs exiting cleanly require no respawn or rollback.
                 if scheduled_run {
@@ -3304,33 +3592,64 @@ impl InMemoryStateMachine {
                         &mut effects,
                     );
                 } else if is_failure {
-                    // Steady-state failure: stop unhealthy running task (prevents heartbeat storm),
-                    // emit a diagnostic event, and let unified reconcile replace it safely.
-                    if observation.state == TaskState::Running {
-                        self.emit_stop_for_task(&observation.task_id, 5, &mut effects);
+                    let repeated_unhealthy_heartbeat = observation.state == TaskState::Running
+                        && observation.health == HealthState::Unhealthy
+                        && prev_health_before_obs == HealthState::Unhealthy;
+
+                    if !repeated_unhealthy_heartbeat {
+                        // Record exponential crash-loop backoff (immediate on 1st failure, then
+                        // 1s, 2s, 4s, ..., capped at 60s) so crash loops cannot flood dispatches.
+                        let backoff_key = format!("{stack_name}/{svc_name}");
+                        let prev_count = self
+                            .state
+                            .service_crash_backoff
+                            .get(&backoff_key)
+                            .map_or(0, |&(c, _)| c);
+                        let next_count = prev_count.saturating_add(1);
+                        let delay_ms = if next_count <= 1 {
+                            0
+                        } else {
+                            (1000u64 << (next_count - 2).min(6)).min(60_000)
+                        };
+                        self.state
+                            .service_crash_backoff
+                            .insert(backoff_key, (next_count, now_ms.saturating_add(delay_ms)));
                     }
-                    let sanitized_logs = sanitize_logs(&observation.last_logs);
-                    let sanitized_err = observation.error.as_deref().map(sanitize_diagnostic_line);
-                    effects.push(Effect::EmitEvent(DeploymentEvent {
-                        timestamp_ms: now_ms,
-                        stack: stack_name.clone(),
-                        service: Some(svc_name),
-                        revision: task_rev,
-                        kind: EventKind::TaskReplaced,
-                        message: sanitized_err.unwrap_or_else(|| {
-                            if is_unexpected_exit {
-                                "steady-state task exited unexpectedly; reconciling replacement"
-                                    .to_owned()
-                            } else if observation.oom_killed {
-                                "steady-state task OOMKilled; reconciling replacement".to_owned()
-                            } else {
-                                "steady-state task unhealthy or failed; reconciling replacement"
-                                    .to_owned()
-                            }
-                        }),
-                        exit_code: observation.exit_code,
-                        last_logs: sanitized_logs,
-                    }));
+
+                    // Withdraw unhealthy task from routes FIRST so routed backends wait for edge
+                    // acknowledgement before stopping, preventing mid-request drops.
+                    if observation.state == TaskState::Running {
+                        self.sync_routes(now_ms, &stack_name, task_rev, &mut effects);
+                        if !self.task_still_routed_by_edge(&observation.task_id) {
+                            self.emit_stop_for_task(&observation.task_id, 5, &mut effects);
+                        }
+                    }
+                    if !repeated_unhealthy_heartbeat {
+                        let sanitized_logs = sanitize_logs(&observation.last_logs);
+                        let sanitized_err =
+                            observation.error.as_deref().map(sanitize_diagnostic_line);
+                        effects.push(Effect::EmitEvent(DeploymentEvent {
+                            timestamp_ms: now_ms,
+                            stack: stack_name.clone(),
+                            service: Some(svc_name),
+                            revision: task_rev,
+                            kind: EventKind::TaskReplaced,
+                            message: sanitized_err.unwrap_or_else(|| {
+                                if is_unexpected_exit {
+                                    "steady-state task exited unexpectedly; reconciling replacement"
+                                        .to_owned()
+                                } else if observation.oom_killed {
+                                    "steady-state task OOMKilled; reconciling replacement"
+                                        .to_owned()
+                                } else {
+                                    "steady-state task unhealthy or failed; reconciling replacement"
+                                        .to_owned()
+                                }
+                            }),
+                            exit_code: observation.exit_code,
+                            last_logs: sanitized_logs,
+                        }));
+                    }
                     self.reconcile_all_stacks(now_ms, &mut effects);
                 } else {
                     self.reconcile_all_stacks(now_ms, &mut effects);
@@ -3352,6 +3671,11 @@ impl InMemoryStateMachine {
                     self.state
                         .unacked_route_tables
                         .retain(|&g, _| g > route_generation);
+                    for rec in self.state.stacks.values_mut() {
+                        if rec.status == RolloutStatus::RollingOut {
+                            rec.rollout_started_at_ms = Some(now_ms);
+                        }
+                    }
                 }
                 self.reconcile_all_stacks(now_ms, &mut effects);
             }
@@ -3425,58 +3749,170 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
-fn redact_secret_patterns(input: &str) -> String {
+fn is_sensitive_key(raw: &str) -> bool {
+    let trimmed = raw
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '-' | '{' | '}' | '[' | ']' | '(' | ')' | ',' | ':' | ';'
+            )
+        })
+        .to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.contains("password")
+        || trimmed.contains("passwd")
+        || trimmed.contains("secret")
+        || trimmed.contains("token")
+        || trimmed.contains("api_key")
+        || trimmed.contains("apikey")
+        || trimmed.contains("api-key")
+        || trimmed.contains("credential")
+        || trimmed.contains("private_key")
+        || trimmed.contains("private-key")
+        || trimmed.contains("access_key")
+        || trimmed.contains("access-key")
+        || trimmed == "authorization"
+        || trimmed == "auth"
+}
+
+fn redact_url_credentials(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let authority_start = scheme_pos + 3;
+        out.push_str(&rest[..authority_start]);
+        let after = &rest[authority_start..];
+        let authority_end = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '/' | '?' | '#' | '"' | '\'' | ',' | ')' | ']' | '}')
+            })
+            .unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if userinfo.contains(':') {
+                out.push_str("[REDACTED]@");
+                out.push_str(&authority[at_pos + 1..]);
+                rest = &after[authority_end..];
+                continue;
+            }
+        }
+        out.push_str(authority);
+        rest = &after[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_json_sensitive_values(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"'
+            && let Some(key_end_rel) = input[i + 1..].find('"')
+        {
+            let key_start = i + 1;
+            let key_end = key_start + key_end_rel;
+            let key = &input[key_start..key_end];
+            if is_sensitive_key(key) {
+                let mut j = key_end + 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        let val_start = j + 1;
+                        let mut k = val_start;
+                        let mut escaped = false;
+                        while k < bytes.len() {
+                            if escaped {
+                                escaped = false;
+                            } else if bytes[k] == b'\\' {
+                                escaped = true;
+                            } else if bytes[k] == b'"' {
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b'"' {
+                            out.push_str(&input[i..val_start]);
+                            out.push_str("[REDACTED]\"");
+                            i = k + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_secret_patterns(input: &str) -> String {
+    let url_redacted = redact_url_credentials(input);
+    let json_redacted = redact_json_sensitive_values(&url_redacted);
+    let mut out = String::with_capacity(json_redacted.len());
     let mut redact_next = false;
-    for (idx, token) in input.split(' ').enumerate() {
+
+    for (idx, token) in json_redacted.split(' ').enumerate() {
         if idx > 0 {
             out.push(' ');
         }
+        // Preserve consecutive spaces without consuming `redact_next` (e.g. `Bearer  secret`).
+        if token.is_empty() {
+            continue;
+        }
+        let lower_trimmed = token
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
+            .to_ascii_lowercase();
         if redact_next {
+            if matches!(lower_trimmed.as_str(), "bearer" | "basic" | "token") {
+                out.push_str(token);
+                continue;
+            }
             out.push_str("[REDACTED]");
             redact_next = false;
             continue;
         }
-        let lower = token.to_ascii_lowercase();
-        if matches!(lower.as_str(), "bearer" | "basic") {
+        if matches!(lower_trimmed.as_str(), "bearer" | "basic" | "token") {
             out.push_str(token);
             redact_next = true;
             continue;
         }
-        if let Some((k, _)) = token.split_once('=') {
-            let kl = k.to_ascii_lowercase();
-            if kl.contains("password")
-                || kl.contains("passwd")
-                || kl.contains("secret")
-                || kl.contains("token")
-                || kl.contains("api_key")
-                || kl.contains("apikey")
-                || kl.contains("credential")
-                || kl.contains("private_key")
-                || kl == "authorization"
-            {
-                out.push_str(k);
-                out.push_str("=[REDACTED]");
-                continue;
-            }
+        if let Some((k, _)) = token.split_once('=')
+            && is_sensitive_key(k)
+        {
+            out.push_str(k);
+            out.push_str("=[REDACTED]");
+            continue;
         }
-        if let Some(scheme_pos) = token.find("://") {
-            let after_scheme = &token[scheme_pos + 3..];
-            if let Some(at_pos) = after_scheme.find('@') {
-                let userinfo = &after_scheme[..at_pos];
-                if userinfo.contains(':') {
-                    out.push_str(&token[..scheme_pos + 3]);
-                    out.push_str("[REDACTED]@");
-                    out.push_str(&after_scheme[at_pos + 1..]);
-                    continue;
-                }
-            }
+        if token.ends_with(':') && is_sensitive_key(token) {
+            out.push_str(token);
+            redact_next = true;
+            continue;
         }
-        if lower.starts_with("sk-")
-            || lower.starts_with("ghp_")
-            || lower.starts_with("xoxb-")
-            || lower.starts_with("bearer:")
-            || lower.starts_with("basic:")
+        if token.starts_with('-') && is_sensitive_key(token) {
+            out.push_str(token);
+            redact_next = true;
+            continue;
+        }
+        if lower_trimmed.starts_with("sk-")
+            || lower_trimmed.starts_with("ghp_")
+            || lower_trimmed.starts_with("xoxb-")
+            || lower_trimmed.starts_with("bearer:")
+            || lower_trimmed.starts_with("basic:")
+            || lower_trimmed.starts_with("token:")
         {
             out.push_str("[REDACTED]");
         } else {
