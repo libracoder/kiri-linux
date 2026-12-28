@@ -5,18 +5,19 @@ use kiri_stacks_proto::{
 };
 
 use crate::diagnostic::{ComposeError, Diagnostic};
+use crate::env::InterpBudget;
 use crate::parse_values::{
     ParsedConstraint, parse_cpu_millicores, parse_duration_secs, parse_gpu_vendor,
     parse_memory_mib, parse_placement_constraint, parse_placement_spread,
 };
-use crate::service_fields::scalar_interp;
+use crate::service_fields::{require_scalar_interp, require_u32_interp};
 use crate::yaml_util::Node;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_deploy(
     path: &str,
     val: &Node,
-    replicas: &mut u32,
+    deploy_replicas: &mut Option<u32>,
     resources: &mut ResourceSpec,
     gpu: &mut Option<GpuRequirement>,
     placement: &mut PlacementSpec,
@@ -24,6 +25,7 @@ pub(crate) fn parse_deploy(
     explicit_update_order: &mut bool,
     arch: &mut Option<String>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     if matches!(val, Node::Null) {
@@ -43,21 +45,30 @@ pub(crate) fn parse_deploy(
         let kpath = format!("{path}.{k}");
         match k.as_str() {
             "replicas" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)?
-                    && let Ok(n) = s.trim().parse::<u32>()
-                {
-                    *replicas = n;
-                } else {
-                    diags.push(Diagnostic::error(
-                        kpath,
-                        "invalid_replicas",
-                        "`deploy.replicas` must be a non-negative integer",
-                        "Example: `replicas: 3`.",
-                    ));
+                if let Some(n) = require_u32_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_replicas",
+                    "`deploy.replicas` must be a non-negative integer",
+                    "Example: `replicas: 3`.",
+                    budget,
+                    diags,
+                )? {
+                    *deploy_replicas = Some(n);
                 }
             }
             "mode" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_deploy_mode",
+                    "`deploy.mode` must be a string (`replicated`)",
+                    "Use `mode: replicated`.",
+                    budget,
+                    diags,
+                )? {
                     match s.trim().to_ascii_lowercase().as_str() {
                         "replicated" => {}
                         "global" => diags.push(Diagnostic::error(
@@ -75,16 +86,18 @@ pub(crate) fn parse_deploy(
                     }
                 }
             }
-            "resources" => parse_deploy_resources(&kpath, v, resources, gpu, env, diags)?,
-            "placement" => parse_deploy_placement(&kpath, v, placement, arch, env, diags)?,
+            "resources" => parse_deploy_resources(&kpath, v, resources, gpu, env, budget, diags)?,
+            "placement" => parse_deploy_placement(&kpath, v, placement, arch, env, budget, diags)?,
             "update_config" => {
-                parse_update_config(&kpath, v, update, explicit_update_order, env, diags)?
+                parse_update_config(&kpath, v, update, explicit_update_order, env, budget, diags)?
             }
             "rollback_config" | "restart_policy" => {
                 diags.push(Diagnostic::info(
                     kpath,
                     "deploy_policy_managed",
-                    format!("`deploy.{k}` is managed by Kiri Stacks automatic rollback and crash-loop backoff"),
+                    format!(
+                        "`deploy.{k}` is managed by Kiri Stacks automatic rollback and crash-loop backoff"
+                    ),
                     None,
                 ));
             }
@@ -121,6 +134,7 @@ fn parse_deploy_resources(
     resources: &mut ResourceSpec,
     gpu: &mut Option<GpuRequirement>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let Some(map) = val.as_map() else {
@@ -132,12 +146,10 @@ fn parse_deploy_resources(
         ));
         return Ok(());
     };
-    let mut has_reservations = false;
     for (k, v) in map {
         let kpath = format!("{path}.{k}");
         match k.as_str() {
             "reservations" => {
-                has_reservations = true;
                 let Some(rmap) = v.as_map() else {
                     diags.push(Diagnostic::error(
                         kpath,
@@ -151,7 +163,16 @@ fn parse_deploy_resources(
                     let rpath = format!("{kpath}.{rk}");
                     match rk.as_str() {
                         "cpus" => {
-                            if let Some(s) = scalar_interp(rv, env, &rpath)? {
+                            if let Some(s) = require_scalar_interp(
+                                rv,
+                                env,
+                                &rpath,
+                                "invalid_cpu",
+                                "`reservations.cpus` must be a scalar CPU value",
+                                "Example: `cpus: \"0.5\"` or `\"2\"`.",
+                                budget,
+                                diags,
+                            )? {
                                 match parse_cpu_millicores(&s) {
                                     Ok(m) => resources.cpu_millicores = Some(m),
                                     Err(msg) => diags.push(Diagnostic::error(
@@ -164,7 +185,16 @@ fn parse_deploy_resources(
                             }
                         }
                         "memory" => {
-                            if let Some(s) = scalar_interp(rv, env, &rpath)? {
+                            if let Some(s) = require_scalar_interp(
+                                rv,
+                                env,
+                                &rpath,
+                                "invalid_memory",
+                                "`reservations.memory` must be a scalar memory size",
+                                "Example: `memory: 512M` or `2G`.",
+                                budget,
+                                diags,
+                            )? {
                                 match parse_memory_mib(&s) {
                                     Ok(m) => resources.memory_mib = Some(m),
                                     Err(msg) => diags.push(Diagnostic::error(
@@ -176,7 +206,9 @@ fn parse_deploy_resources(
                                 }
                             }
                         }
-                        "devices" => parse_device_reservations(&rpath, rv, gpu, env, diags)?,
+                        "devices" => {
+                            parse_device_reservations(&rpath, rv, gpu, env, budget, diags)?
+                        }
                         "generic_resources" => diags.push(Diagnostic::error(
                             rpath,
                             "unsupported_generic_resources",
@@ -208,7 +240,6 @@ fn parse_deploy_resources(
             )),
         }
     }
-    let _ = has_reservations;
     Ok(())
 }
 
@@ -217,6 +248,7 @@ fn parse_device_reservations(
     val: &Node,
     gpu: &mut Option<GpuRequirement>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let Some(seq) = val.as_seq() else {
@@ -240,24 +272,52 @@ fn parse_device_reservations(
             continue;
         };
         let mut driver: Option<String> = None;
-        let mut count: u32 = 1;
+        let mut count: Option<u32> = None;
+        let mut saw_count_key = false;
+        let mut saw_device_ids = false;
         let mut has_gpu_cap = false;
 
         for (dk, dv) in dmap {
             let dpath = format!("{ipath}.{dk}");
             match dk.as_str() {
-                "driver" => driver = scalar_interp(dv, env, &dpath)?,
+                "driver" => {
+                    driver = require_scalar_interp(
+                        dv,
+                        env,
+                        &dpath,
+                        "invalid_gpu",
+                        "`reservations.devices[].driver` must be a string",
+                        "Set `driver: nvidia`, `amd`, or `intel`.",
+                        budget,
+                        diags,
+                    )?;
+                }
                 "count" => {
-                    if let Some(s) = scalar_interp(dv, env, &dpath)? {
-                        if s.trim().eq_ignore_ascii_case("all") {
+                    saw_count_key = true;
+                    if let Some(s) = require_scalar_interp(
+                        dv,
+                        env,
+                        &dpath,
+                        "invalid_gpu",
+                        "`reservations.devices[].count` must be a positive integer",
+                        "Specify a positive integer count such as `count: 1`.",
+                        budget,
+                        diags,
+                    )? {
+                        let trimmed = s.trim();
+                        if trimmed.eq_ignore_ascii_case("all") || trimmed == "-1" {
                             diags.push(Diagnostic::error(
                                 dpath,
                                 "gpu_count_all_unsupported",
                                 "`count: all` is rejected in Kiri Stacks for exclusive multi-node GPU scheduling",
                                 "Use an explicit integer count such as `count: 1`.",
                             ));
-                        } else if let Ok(n) = s.trim().parse::<u32>() {
-                            count = n;
+                        } else if !trimmed.is_empty()
+                            && trimmed.bytes().all(|b| b.is_ascii_digit())
+                            && let Ok(n) = trimmed.parse::<u32>()
+                            && n > 0
+                        {
+                            count = Some(n);
                         } else {
                             diags.push(Diagnostic::error(
                                 dpath,
@@ -270,11 +330,30 @@ fn parse_device_reservations(
                 }
                 "capabilities" => {
                     if let Some(cseq) = dv.as_seq() {
-                        for cap in cseq {
-                            if let Some(s) = scalar_interp(cap, env, &dpath)?
-                                && s.trim().eq_ignore_ascii_case("gpu")
-                            {
-                                has_gpu_cap = true;
+                        for (cidx, cap) in cseq.iter().enumerate() {
+                            let cpath = format!("{dpath}[{cidx}]");
+                            if let Some(s) = require_scalar_interp(
+                                cap,
+                                env,
+                                &cpath,
+                                "invalid_devices",
+                                "`capabilities` entries must be strings",
+                                "Set `capabilities: [gpu]`.",
+                                budget,
+                                diags,
+                            )? {
+                                if s.trim().eq_ignore_ascii_case("gpu") {
+                                    has_gpu_cap = true;
+                                } else {
+                                    diags.push(Diagnostic::error(
+                                        cpath,
+                                        "unsupported_device_capability",
+                                        format!(
+                                            "unsupported device capability {s:?}; Phase 1 only supports `gpu`"
+                                        ),
+                                        "Remove unsupported capabilities and keep `capabilities: [gpu]`.",
+                                    ));
+                                }
                             }
                         }
                     } else {
@@ -287,6 +366,7 @@ fn parse_device_reservations(
                     }
                 }
                 "device_ids" => {
+                    saw_device_ids = true;
                     diags.push(Diagnostic::error(
                         dpath,
                         "gpu_device_ids_unsupported",
@@ -294,7 +374,19 @@ fn parse_device_reservations(
                         "Request GPUs by `count` (and optional `x-kiri.gpu.model` / `min_vram_mib`) so Kiri schedules hook-free CDI devices cleanly.",
                     ));
                 }
-                "options" => {}
+                "options" => {
+                    if matches!(dv, Node::Null)
+                        || dv.as_map().is_some_and(|entries| entries.is_empty())
+                    {
+                        continue;
+                    }
+                    diags.push(Diagnostic::error(
+                        dpath,
+                        "unsupported_device_options",
+                        "`reservations.devices[].options` is not supported in Phase 1 Kiri Stacks",
+                        "Remove driver-specific `options` and request GPUs by `driver` and `count`.",
+                    ));
+                }
                 other => diags.push(Diagnostic::error(
                     dpath,
                     "unknown_device_key",
@@ -313,6 +405,19 @@ fn parse_device_reservations(
             ));
             continue;
         }
+        if !saw_count_key && !saw_device_ids {
+            diags.push(Diagnostic::error(
+                ipath.clone(),
+                "gpu_count_required",
+                "omitting `count` requests all host GPUs in Docker Compose; Kiri Stacks requires an explicit GPU `count`",
+                "Set an explicit integer count such as `count: 1`.",
+            ));
+            continue;
+        }
+        let Some(count) = count else {
+            continue;
+        };
+
         let vendor_str = driver.as_deref().unwrap_or("nvidia");
         match parse_gpu_vendor(vendor_str) {
             Ok(vendor) => {
@@ -349,6 +454,7 @@ fn parse_deploy_placement(
     placement: &mut PlacementSpec,
     arch: &mut Option<String>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let Some(map) = val.as_map() else {
@@ -375,21 +481,68 @@ fn parse_deploy_placement(
                 };
                 for (idx, item) in seq.iter().enumerate() {
                     let ipath = format!("{kpath}[{idx}]");
-                    let Some(s) = scalar_interp(item, env, &ipath)? else {
-                        diags.push(Diagnostic::error(
-                            ipath,
-                            "invalid_placement",
-                            "placement constraint must be a string",
-                            "Example: `node.labels.gpu == true`.",
-                        ));
+                    let Some(s) = require_scalar_interp(
+                        item,
+                        env,
+                        &ipath,
+                        "invalid_placement",
+                        "placement constraint must be a string",
+                        "Example: `node.labels.gpu == true`.",
+                        budget,
+                        diags,
+                    )?
+                    else {
                         continue;
                     };
                     match parse_placement_constraint(&s) {
-                        Ok(ParsedConstraint::Node(n)) => placement.node = Some(n),
-                        Ok(ParsedConstraint::Label(lk, lv)) => {
-                            placement.labels.insert(lk, lv);
+                        Ok(ParsedConstraint::Node(n)) => {
+                            if let Some(existing) = &placement.node
+                                && existing != &n
+                            {
+                                diags.push(Diagnostic::error(
+                                    ipath,
+                                    "conflicting_placement_node",
+                                    format!(
+                                        "conflicting node constraints: {existing:?} and {n:?}"
+                                    ),
+                                    "Pin the service to a single machine ID.",
+                                ));
+                            } else {
+                                placement.node = Some(n);
+                            }
                         }
-                        Ok(ParsedConstraint::Arch(a)) => *arch = Some(a),
+                        Ok(ParsedConstraint::Label(lk, lv)) => {
+                            if let Some(existing) = placement.labels.get(&lk)
+                                && existing != &lv
+                            {
+                                diags.push(Diagnostic::error(
+                                    ipath,
+                                    "conflicting_placement_label",
+                                    format!(
+                                        "conflicting constraints for label {lk:?}: {existing:?} and {lv:?}"
+                                    ),
+                                    "Specify one value per node label constraint.",
+                                ));
+                            } else {
+                                placement.labels.insert(lk, lv);
+                            }
+                        }
+                        Ok(ParsedConstraint::Arch(a)) => {
+                            if let Some(existing) = arch.as_deref()
+                                && existing != a
+                            {
+                                diags.push(Diagnostic::error(
+                                    ipath,
+                                    "conflicting_arch",
+                                    format!(
+                                        "conflicting architecture constraints: {existing:?} and {a:?}"
+                                    ),
+                                    "Keep `platform` and `node.platform.arch` consistent.",
+                                ));
+                            } else {
+                                *arch = Some(a);
+                            }
+                        }
                         Err(msg) => diags.push(Diagnostic::error(
                             ipath,
                             "unsupported_constraint",
@@ -423,9 +576,31 @@ fn parse_deploy_placement(
                     for (pk, pv) in pmap {
                         let ppath = format!("{ipath}.{pk}");
                         if pk == "spread" {
-                            if let Some(s) = scalar_interp(pv, env, &ppath)? {
+                            if let Some(s) = require_scalar_interp(
+                                pv,
+                                env,
+                                &ppath,
+                                "invalid_spread",
+                                "`preferences[].spread` must be a string",
+                                "Use `node` or `node.labels.<key>`.",
+                                budget,
+                                diags,
+                            )? {
                                 match parse_placement_spread(&s) {
-                                    Ok(sp) => placement.spread = Some(sp),
+                                    Ok(sp) => {
+                                        if let Some(existing) = &placement.spread
+                                            && existing != &sp
+                                        {
+                                            diags.push(Diagnostic::error(
+                                                ppath,
+                                                "conflicting_spread",
+                                                "conflicting placement spread preferences",
+                                                "Declare a single spread strategy per service.",
+                                            ));
+                                        } else {
+                                            placement.spread = Some(sp);
+                                        }
+                                    }
                                     Err(msg) => diags.push(Diagnostic::error(
                                         ppath,
                                         "invalid_spread",
@@ -470,6 +645,7 @@ fn parse_update_config(
     update: &mut UpdatePolicy,
     explicit_update_order: &mut bool,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let Some(map) = val.as_map() else {
@@ -485,19 +661,39 @@ fn parse_update_config(
         let kpath = format!("{path}.{k}");
         match k.as_str() {
             "parallelism" => {
-                if let Some(n) = v.as_u32_strict() {
-                    update.parallelism = n;
-                } else {
-                    diags.push(Diagnostic::error(
-                        kpath,
-                        "invalid_update_config",
-                        "`parallelism` must be a positive integer",
-                        "Example: `parallelism: 1`.",
-                    ));
+                if let Some(n) = require_u32_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_update_config",
+                    "`parallelism` must be a positive integer",
+                    "Example: `parallelism: 1`.",
+                    budget,
+                    diags,
+                )? {
+                    if n == 0 {
+                        diags.push(Diagnostic::error(
+                            kpath,
+                            "invalid_update_config",
+                            "`parallelism` must be greater than zero",
+                            "Example: `parallelism: 1`.",
+                        ));
+                    } else {
+                        update.parallelism = n;
+                    }
                 }
             }
             "order" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_update_config",
+                    "`update_config.order` must be `start-first` or `stop-first`",
+                    "Use `start-first` or `stop-first`.",
+                    budget,
+                    diags,
+                )? {
                     match s.trim().to_ascii_lowercase().as_str() {
                         "start-first" => {
                             update.order = UpdateOrder::StartFirst;
@@ -517,24 +713,38 @@ fn parse_update_config(
                 }
             }
             "monitor" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
-                    if s.trim() == "0" || s.trim() == "0s" {
-                        update.monitor_secs = 0;
-                    } else {
-                        match parse_duration_secs(&s) {
-                            Ok(d) => update.monitor_secs = d,
-                            Err(msg) => diags.push(Diagnostic::error(
-                                kpath,
-                                "invalid_duration",
-                                msg,
-                                "Use a duration like `30s`.",
-                            )),
-                        }
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_duration",
+                    "`update_config.monitor` must be a duration string",
+                    "Use a duration like `30s` or `0s`.",
+                    budget,
+                    diags,
+                )? {
+                    match parse_duration_secs(&s, true) {
+                        Ok(d) => update.monitor_secs = d,
+                        Err(msg) => diags.push(Diagnostic::error(
+                            kpath,
+                            "invalid_duration",
+                            msg,
+                            "Use a duration like `30s` or `0s`.",
+                        )),
                     }
                 }
             }
             "failure_action" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_update_config",
+                    "`update_config.failure_action` must be `rollback` or `pause`",
+                    "Use `rollback` or `pause`.",
+                    budget,
+                    diags,
+                )? {
                     match s.trim().to_ascii_lowercase().as_str() {
                         "rollback" => update.failure_action = FailureAction::Rollback,
                         "pause" => update.failure_action = FailureAction::Pause,
@@ -557,7 +767,9 @@ fn parse_update_config(
                 diags.push(Diagnostic::info(
                     kpath,
                     "update_config_option_info",
-                    format!("`update_config.{k}` is ignored; Kiri Stacks gates waves on readiness and `monitor`"),
+                    format!(
+                        "`update_config.{k}` is ignored; Kiri Stacks gates waves on readiness and `monitor`"
+                    ),
                     None,
                 ));
             }

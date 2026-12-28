@@ -3,22 +3,164 @@ use std::collections::{BTreeMap, BTreeSet};
 use kiri_stacks_proto::{HealthProbe, HealthcheckSpec, VolumeMount};
 
 use crate::diagnostic::{ComposeError, Diagnostic, SecretCandidate};
-use crate::env::interpolate_str;
+use crate::env::{InterpBudget, interpolate_str};
 use crate::parse_values::{
     is_likely_secret_env, parse_duration_secs, parse_expose_port, parse_short_port,
-    split_shell_words, suggest_secret_name,
+    split_shell_words, suggest_secret_name, validate_single_port,
 };
 use crate::yaml_util::Node;
 
-pub(crate) fn scalar_interp(
+/// Interpolates a YAML scalar node, returning `Ok(None)` when the node is not a scalar.
+pub(crate) fn scalar_interp_opt(
     node: &Node,
     env: &BTreeMap<String, String>,
     path: &str,
+    budget: &mut InterpBudget,
+    diags: &mut Vec<Diagnostic>,
 ) -> Result<Option<String>, ComposeError> {
     let Some(raw) = node.as_scalar_string() else {
         return Ok(None);
     };
-    Ok(Some(interpolate_str(&raw, env, path)?))
+    Ok(Some(interpolate_str(&raw, env, path, budget, diags)?))
+}
+
+/// Interpolates a YAML scalar node, emitting an `Error` diagnostic if the node is non-scalar.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn require_scalar_interp(
+    node: &Node,
+    env: &BTreeMap<String, String>,
+    path: &str,
+    code: &str,
+    expected_msg: &str,
+    hint: &str,
+    budget: &mut InterpBudget,
+    diags: &mut Vec<Diagnostic>,
+) -> Result<Option<String>, ComposeError> {
+    match scalar_interp_opt(node, env, path, budget, diags)? {
+        Some(s) => Ok(Some(s)),
+        None => {
+            diags.push(Diagnostic::error(path, code, expected_msg, hint));
+            Ok(None)
+        }
+    }
+}
+
+/// Interpolates a YAML scalar and parses an unsigned 32-bit integer (rejecting `+` prefixes and
+/// non-scalars).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn require_u32_interp(
+    node: &Node,
+    env: &BTreeMap<String, String>,
+    path: &str,
+    code: &str,
+    expected_msg: &str,
+    hint: &str,
+    budget: &mut InterpBudget,
+    diags: &mut Vec<Diagnostic>,
+) -> Result<Option<u32>, ComposeError> {
+    let Some(s) = scalar_interp_opt(node, env, path, budget, diags)? else {
+        diags.push(Diagnostic::error(path, code, expected_msg, hint));
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        diags.push(Diagnostic::error(path, code, expected_msg, hint));
+        return Ok(None);
+    }
+    match trimmed.parse::<u32>() {
+        Ok(n) => Ok(Some(n)),
+        Err(_) => {
+            diags.push(Diagnostic::error(path, code, expected_msg, hint));
+            Ok(None)
+        }
+    }
+}
+
+/// Interpolates a YAML scalar and parses an unsigned 64-bit integer (rejecting `+` prefixes and
+/// non-scalars).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn require_u64_interp(
+    node: &Node,
+    env: &BTreeMap<String, String>,
+    path: &str,
+    code: &str,
+    expected_msg: &str,
+    hint: &str,
+    budget: &mut InterpBudget,
+    diags: &mut Vec<Diagnostic>,
+) -> Result<Option<u64>, ComposeError> {
+    let Some(s) = scalar_interp_opt(node, env, path, budget, diags)? else {
+        diags.push(Diagnostic::error(path, code, expected_msg, hint));
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        diags.push(Diagnostic::error(path, code, expected_msg, hint));
+        return Ok(None);
+    }
+    match trimmed.parse::<u64>() {
+        Ok(n) => Ok(Some(n)),
+        Err(_) => {
+            diags.push(Diagnostic::error(path, code, expected_msg, hint));
+            Ok(None)
+        }
+    }
+}
+
+/// Interpolates a YAML scalar and parses a non-zero TCP/UDP port (1..=65535).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn require_u16_nonzero_interp(
+    node: &Node,
+    env: &BTreeMap<String, String>,
+    path: &str,
+    code: &str,
+    expected_msg: &str,
+    hint: &str,
+    budget: &mut InterpBudget,
+    diags: &mut Vec<Diagnostic>,
+) -> Result<Option<u16>, ComposeError> {
+    let Some(s) = scalar_interp_opt(node, env, path, budget, diags)? else {
+        diags.push(Diagnostic::error(path, code, expected_msg, hint));
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        diags.push(Diagnostic::error(path, code, expected_msg, hint));
+        return Ok(None);
+    }
+    match trimmed.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(Some(p)),
+        _ => {
+            diags.push(Diagnostic::error(path, code, expected_msg, hint));
+            Ok(None)
+        }
+    }
+}
+
+/// Interpolates a YAML scalar and parses a strict boolean (`true` / `false`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn require_bool_interp(
+    node: &Node,
+    env: &BTreeMap<String, String>,
+    path: &str,
+    code: &str,
+    expected_msg: &str,
+    hint: &str,
+    budget: &mut InterpBudget,
+    diags: &mut Vec<Diagnostic>,
+) -> Result<Option<bool>, ComposeError> {
+    let Some(s) = scalar_interp_opt(node, env, path, budget, diags)? else {
+        diags.push(Diagnostic::error(path, code, expected_msg, hint));
+        return Ok(None);
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        _ => {
+            diags.push(Diagnostic::error(path, code, expected_msg, hint));
+            Ok(None)
+        }
+    }
 }
 
 pub(crate) fn parse_argv(
@@ -26,15 +168,25 @@ pub(crate) fn parse_argv(
     val: &Node,
     out: &mut Vec<String>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     if matches!(val, Node::Null) {
         return Ok(());
     }
     if let Some(seq) = val.as_seq() {
+        if seq.is_empty() {
+            diags.push(Diagnostic::error(
+                path,
+                "empty_override_unsupported",
+                "explicit empty list (`[]`) override for `command`/`entrypoint` is not supported in Phase 1",
+                "Omit the key to use the image default, or provide a non-empty argument list.",
+            ));
+            return Ok(());
+        }
         for (idx, item) in seq.iter().enumerate() {
             let ipath = format!("{path}[{idx}]");
-            if let Some(s) = scalar_interp(item, env, &ipath)? {
+            if let Some(s) = scalar_interp_opt(item, env, &ipath, budget, diags)? {
                 out.push(s);
             } else {
                 diags.push(Diagnostic::error(
@@ -47,9 +199,20 @@ pub(crate) fn parse_argv(
         }
         return Ok(());
     }
-    if let Some(s) = scalar_interp(val, env, path)? {
+    if let Some(s) = scalar_interp_opt(val, env, path, budget, diags)? {
         match split_shell_words(&s) {
-            Ok(words) => out.extend(words),
+            Ok(words) => {
+                if words.is_empty() {
+                    diags.push(Diagnostic::error(
+                        path,
+                        "empty_override_unsupported",
+                        "explicit empty string override for `command`/`entrypoint` is not supported in Phase 1",
+                        "Omit the key to use the image default, or provide a non-empty command.",
+                    ));
+                } else {
+                    out.extend(words);
+                }
+            }
             Err(msg) => diags.push(Diagnostic::error(
                 path,
                 "invalid_argv",
@@ -68,12 +231,14 @@ pub(crate) fn parse_argv(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_environment(
     svc_name: &str,
     path: &str,
     val: &Node,
     out: &mut BTreeMap<String, String>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
     secret_candidates: &mut Vec<SecretCandidate>,
 ) -> Result<(), ComposeError> {
@@ -84,8 +249,21 @@ pub(crate) fn parse_environment(
         for (k, v) in map {
             let kpath = format!("{path}.{k}");
             let resolved = if matches!(v, Node::Null) {
-                env.get(k).cloned()
-            } else if let Some(s) = scalar_interp(v, env, &kpath)? {
+                match env.get(k).cloned() {
+                    Some(val_str) => Some(val_str),
+                    None => {
+                        diags.push(Diagnostic::warning(
+                            kpath.clone(),
+                            "unset_env_passthrough",
+                            format!(
+                                "environment variable {k:?} has no value in Compose or `.env` and was omitted"
+                            ),
+                            Some(format!("Set `{k}` in `.env` or pass an explicit value.")),
+                        ));
+                        None
+                    }
+                }
+            } else if let Some(s) = scalar_interp_opt(v, env, &kpath, budget, diags)? {
                 Some(s)
             } else {
                 diags.push(Diagnostic::error(
@@ -105,7 +283,7 @@ pub(crate) fn parse_environment(
     if let Some(seq) = val.as_seq() {
         for (idx, item) in seq.iter().enumerate() {
             let ipath = format!("{path}[{idx}]");
-            let Some(raw) = scalar_interp(item, env, &ipath)? else {
+            let Some(raw) = scalar_interp_opt(item, env, &ipath, budget, diags)? else {
                 diags.push(Diagnostic::error(
                     ipath,
                     "invalid_env",
@@ -114,6 +292,15 @@ pub(crate) fn parse_environment(
                 ));
                 continue;
             };
+            if raw.trim().is_empty() {
+                diags.push(Diagnostic::error(
+                    ipath,
+                    "invalid_env",
+                    "environment list entry must not be empty",
+                    "Provide a `KEY=VALUE` or `KEY` entry.",
+                ));
+                continue;
+            }
             if let Some((k, v)) = raw.split_once('=') {
                 let key = k.trim();
                 if key.is_empty() {
@@ -150,7 +337,9 @@ pub(crate) fn parse_environment(
                     diags.push(Diagnostic::warning(
                         ipath,
                         "unset_env_passthrough",
-                        format!("environment variable {k:?} has no value in Compose or `.env` and was omitted"),
+                        format!(
+                            "environment variable {k:?} has no value in Compose or `.env` and was omitted"
+                        ),
                         Some(format!("Set `{k}` in `.env` or pass an explicit value.")),
                     ));
                 }
@@ -200,6 +389,7 @@ pub(crate) fn parse_expose(
     val: &Node,
     out: &mut BTreeSet<u16>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let Some(seq) = val.as_seq() else {
@@ -213,7 +403,7 @@ pub(crate) fn parse_expose(
     };
     for (idx, item) in seq.iter().enumerate() {
         let ipath = format!("{path}[{idx}]");
-        let Some(s) = scalar_interp(item, env, &ipath)? else {
+        let Some(s) = scalar_interp_opt(item, env, &ipath, budget, diags)? else {
             diags.push(Diagnostic::error(
                 ipath,
                 "invalid_expose",
@@ -229,7 +419,9 @@ pub(crate) fn parse_expose(
                     diags.push(Diagnostic::warning(
                         ipath,
                         "udp_expose_note",
-                        format!("exposed UDP port {port} recorded as mesh port; verify UDP support in Phase 1"),
+                        format!(
+                            "exposed UDP port {port} recorded as mesh port; verify UDP support in Phase 1"
+                        ),
                         None,
                     ));
                 }
@@ -250,6 +442,7 @@ pub(crate) fn parse_ports(
     val: &Node,
     out: &mut BTreeSet<u16>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let Some(seq) = val.as_seq() else {
@@ -263,13 +456,13 @@ pub(crate) fn parse_ports(
     };
     for (idx, item) in seq.iter().enumerate() {
         let ipath = format!("{path}[{idx}]");
-        if let Some(s) = scalar_interp(item, env, &ipath)? {
+        if let Some(s) = scalar_interp_opt(item, env, &ipath, budget, diags)? {
             match parse_short_port(&s) {
                 Ok(parsed) => {
                     out.insert(parsed.container_port);
                     if parsed.has_host_publish {
                         diags.push(Diagnostic::warning(
-                            ipath,
+                            ipath.clone(),
                             "host_port_converted_to_expose",
                             format!(
                                 "host port publishing in {s:?} was converted to internal mesh `expose: [{}]`",
@@ -283,7 +476,7 @@ pub(crate) fn parse_ports(
                     }
                     if parsed.is_udp {
                         diags.push(Diagnostic::warning(
-                            format!("{path}[{idx}]"),
+                            ipath,
                             "udp_port_note",
                             format!(
                                 "UDP port {} was recorded on `expose`",
@@ -313,28 +506,85 @@ pub(crate) fn parse_ports(
         };
         let mut target: Option<u16> = None;
         let mut published = false;
+        let mut is_udp = false;
+        let mut protocol_invalid = false;
+        let mut saw_target_key = false;
+
         for (pk, pv) in pmap {
             let ppath = format!("{ipath}.{pk}");
             match pk.as_str() {
                 "target" => {
-                    if let Some(s) = scalar_interp(pv, env, &ppath)?
-                        && let Ok(p) = s.trim().parse::<u16>()
-                        && p > 0
-                    {
-                        target = Some(p);
-                    } else {
-                        diags.push(Diagnostic::error(
-                            ppath,
-                            "invalid_port",
-                            "long-syntax port `target` must be a non-zero integer",
-                            "Set `target: 8080`.",
-                        ));
+                    saw_target_key = true;
+                    target = require_u16_nonzero_interp(
+                        pv,
+                        env,
+                        &ppath,
+                        "invalid_port",
+                        "long-syntax port `target` must be a non-zero integer (1..=65535)",
+                        "Set `target: 8080`.",
+                        budget,
+                        diags,
+                    )?;
+                }
+                "published" => {
+                    if let Some(s) = require_scalar_interp(
+                        pv,
+                        env,
+                        &ppath,
+                        "invalid_port",
+                        "long-syntax port `published` must be a single port number",
+                        "Set `published: 80` or use `x-kiri.domains`.",
+                        budget,
+                        diags,
+                    )? {
+                        match validate_single_port(&s, &s, "published port") {
+                            Ok(_) => published = true,
+                            Err(msg) => diags.push(Diagnostic::error(
+                                ppath,
+                                "invalid_port",
+                                msg,
+                                "Use a single port number (1..=65535) or `x-kiri.domains`.",
+                            )),
+                        }
                     }
                 }
-                "published" | "host_ip" | "mode" | "protocol" | "app_protocol" | "name" => {
-                    if pk == "published" {
-                        published = true;
+                "protocol" => {
+                    if let Some(s) = require_scalar_interp(
+                        pv,
+                        env,
+                        &ppath,
+                        "invalid_port",
+                        "long-syntax port `protocol` must be `tcp` or `udp`",
+                        "Use `protocol: tcp` or `protocol: udp`.",
+                        budget,
+                        diags,
+                    )? {
+                        match s.trim().to_ascii_lowercase().as_str() {
+                            "tcp" => {}
+                            "udp" => is_udp = true,
+                            other => {
+                                protocol_invalid = true;
+                                diags.push(Diagnostic::error(
+                                    ppath,
+                                    "invalid_port",
+                                    format!("unsupported port protocol {other:?}"),
+                                    "Use `tcp` or `udp`.",
+                                ));
+                            }
+                        }
                     }
+                }
+                "host_ip" | "mode" | "app_protocol" | "name" => {
+                    let _ = require_scalar_interp(
+                        pv,
+                        env,
+                        &ppath,
+                        "invalid_port",
+                        &format!("long-syntax port `{pk}` must be a scalar string"),
+                        "Use a scalar value or remove this key.",
+                        budget,
+                        diags,
+                    )?;
                 }
                 other => diags.push(Diagnostic::error(
                     ppath,
@@ -345,10 +595,12 @@ pub(crate) fn parse_ports(
             }
         }
         if let Some(t) = target {
-            out.insert(t);
+            if !protocol_invalid {
+                out.insert(t);
+            }
             if published {
                 diags.push(Diagnostic::warning(
-                    ipath,
+                    ipath.clone(),
                     "host_port_converted_to_expose",
                     format!("published host port was converted to internal mesh `expose: [{t}]`"),
                     Some(format!(
@@ -356,7 +608,15 @@ pub(crate) fn parse_ports(
                     )),
                 ));
             }
-        } else {
+            if is_udp {
+                diags.push(Diagnostic::warning(
+                    ipath,
+                    "udp_port_note",
+                    format!("UDP port {t} was recorded on `expose`"),
+                    None,
+                ));
+            }
+        } else if !saw_target_key {
             diags.push(Diagnostic::error(
                 ipath,
                 "invalid_port",
@@ -368,12 +628,14 @@ pub(crate) fn parse_ports(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_service_volumes(
     path: &str,
     val: &Node,
     declared_volumes: &BTreeSet<String>,
     out: &mut Vec<VolumeMount>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let Some(seq) = val.as_seq() else {
@@ -387,7 +649,7 @@ pub(crate) fn parse_service_volumes(
     };
     for (idx, item) in seq.iter().enumerate() {
         let ipath = format!("{path}[{idx}]");
-        if let Some(raw) = scalar_interp(item, env, &ipath)? {
+        if let Some(raw) = scalar_interp_opt(item, env, &ipath, budget, diags)? {
             let parts: Vec<&str> = raw.split(':').collect();
             let (source, target, mode) = match parts.as_slice() {
                 [src, tgt] => (*src, *tgt, ""),
@@ -396,7 +658,9 @@ pub(crate) fn parse_service_volumes(
                     diags.push(Diagnostic::error(
                         ipath,
                         "invalid_volume_mount",
-                        format!("volume mount {raw:?} must be `volume_name:/container/path[:ro|rw]`"),
+                        format!(
+                            "volume mount {raw:?} must be `volume_name:/container/path[:ro|rw]`"
+                        ),
                         "Anonymous or malformed mounts are not allowed in Kiri Stacks; declare a named volume.",
                     ));
                     continue;
@@ -454,33 +718,120 @@ pub(crate) fn parse_service_volumes(
             ));
             continue;
         };
-        let mut kind = "volume".to_owned();
+        let mut kind: Option<String> = Some("volume".to_owned());
         let mut source = None;
         let mut target = None;
         let mut read_only = false;
+        let mut saw_source_key = false;
+        let mut saw_target_key = false;
+
         for (vk, vv) in vmap {
             let vpath = format!("{ipath}.{vk}");
             match vk.as_str() {
                 "type" => {
-                    if let Some(s) = scalar_interp(vv, env, &vpath)? {
-                        kind = s.trim().to_ascii_lowercase();
+                    kind = require_scalar_interp(
+                        vv,
+                        env,
+                        &vpath,
+                        "invalid_volume_mount",
+                        "`volumes[].type` must be a string such as `volume`",
+                        "Use `type: volume`.",
+                        budget,
+                        diags,
+                    )?
+                    .map(|s| s.trim().to_ascii_lowercase());
+                }
+                "source" => {
+                    saw_source_key = true;
+                    source = require_scalar_interp(
+                        vv,
+                        env,
+                        &vpath,
+                        "invalid_volume_mount",
+                        "`volumes[].source` must be a volume name string",
+                        "Set `source` to a declared volume name.",
+                        budget,
+                        diags,
+                    )?;
+                }
+                "target" => {
+                    saw_target_key = true;
+                    target = require_scalar_interp(
+                        vv,
+                        env,
+                        &vpath,
+                        "invalid_volume_mount",
+                        "`volumes[].target` must be an absolute container path string",
+                        "Set `target` to an absolute container path.",
+                        budget,
+                        diags,
+                    )?;
+                }
+                "read_only" => {
+                    if let Some(b) = require_bool_interp(
+                        vv,
+                        env,
+                        &vpath,
+                        "invalid_volume_mount",
+                        "`read_only` must be a boolean",
+                        "Set `read_only: true` or `false`.",
+                        budget,
+                        diags,
+                    )? {
+                        read_only = b;
                     }
                 }
-                "source" => source = scalar_interp(vv, env, &vpath)?,
-                "target" => target = scalar_interp(vv, env, &vpath)?,
-                "read_only" => {
-                    if let Some(b) = vv.as_bool_strict() {
-                        read_only = b;
-                    } else {
+                "volume" => {
+                    if matches!(vv, Node::Null) {
+                        continue;
+                    }
+                    let Some(opt_map) = vv.as_map() else {
                         diags.push(Diagnostic::error(
                             vpath,
                             "invalid_volume_mount",
-                            "`read_only` must be a boolean",
-                            "Set `read_only: true` or `false`.",
+                            "`volumes[].volume` must be a mapping",
+                            "Remove `volume:` options; Phase 1 mounts whole named volumes.",
+                        ));
+                        continue;
+                    };
+                    for (ok, _) in opt_map {
+                        let opath = format!("{vpath}.{ok}");
+                        let code = if ok == "subpath" {
+                            "unsupported_volume_subpath"
+                        } else {
+                            "unsupported_volume_option"
+                        };
+                        diags.push(Diagnostic::error(
+                            opath,
+                            code,
+                            format!(
+                                "long-syntax volume option `volume.{ok}` is not supported in Phase 1 Kiri Stacks"
+                            ),
+                            "Mount a dedicated named volume instead of `subpath` or `nocopy`.",
                         ));
                     }
                 }
-                "volume" | "consistency" => {}
+                "consistency" => {
+                    if require_scalar_interp(
+                        vv,
+                        env,
+                        &vpath,
+                        "invalid_volume_mount",
+                        "`volumes[].consistency` must be a string",
+                        "Remove `consistency`.",
+                        budget,
+                        diags,
+                    )?
+                    .is_some()
+                    {
+                        diags.push(Diagnostic::warning(
+                            vpath,
+                            "volume_consistency_ignored",
+                            "`volumes[].consistency` is ignored on Linux native persistent volumes",
+                            None,
+                        ));
+                    }
+                }
                 other => diags.push(Diagnostic::error(
                     vpath,
                     "unknown_volume_mount_key",
@@ -489,6 +840,9 @@ pub(crate) fn parse_service_volumes(
                 )),
             }
         }
+        let Some(kind) = kind else {
+            continue;
+        };
         match kind.as_str() {
             "bind" => diags.push(Diagnostic::error(
                 ipath,
@@ -508,7 +862,9 @@ pub(crate) fn parse_service_volumes(
                         diags.push(Diagnostic::error(
                             ipath,
                             "undeclared_volume",
-                            format!("named volume {src:?} is not declared under top-level `volumes:`"),
+                            format!(
+                                "named volume {src:?} is not declared under top-level `volumes:`"
+                            ),
                             format!("Add `volumes:\\n  {src}: {{}}` at the top level."),
                         ));
                     } else {
@@ -519,12 +875,13 @@ pub(crate) fn parse_service_volumes(
                         });
                     }
                 }
-                _ => diags.push(Diagnostic::error(
+                _ if !saw_source_key || !saw_target_key => diags.push(Diagnostic::error(
                     ipath,
                     "invalid_volume_mount",
                     "volume mount requires both `source` and `target`",
                     "Set `source` to a declared volume name and `target` to an absolute container path.",
                 )),
+                _ => {}
             },
             other => diags.push(Diagnostic::error(
                 ipath,
@@ -552,12 +909,14 @@ fn parse_volume_mode(mode: &str) -> Result<bool, String> {
     Ok(ro)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_service_secrets(
     path: &str,
     val: &Node,
     declared_secrets: &BTreeSet<String>,
     out: &mut Vec<String>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let Some(seq) = val.as_seq() else {
@@ -572,23 +931,62 @@ pub(crate) fn parse_service_secrets(
     let mut seen = BTreeSet::new();
     for (idx, item) in seq.iter().enumerate() {
         let ipath = format!("{path}[{idx}]");
-        let name = if let Some(s) = scalar_interp(item, env, &ipath)? {
+        let name = if let Some(s) = scalar_interp_opt(item, env, &ipath, budget, diags)? {
             Some(s)
         } else if let Some(smap) = item.as_map() {
             let mut src = None;
             let mut tgt = None;
+            let mut saw_src_key = false;
             for (sk, sv) in smap {
                 let spath = format!("{ipath}.{sk}");
                 match sk.as_str() {
-                    "source" => src = scalar_interp(sv, env, &spath)?,
-                    "target" => tgt = scalar_interp(sv, env, &spath)?,
+                    "source" => {
+                        saw_src_key = true;
+                        src = require_scalar_interp(
+                            sv,
+                            env,
+                            &spath,
+                            "invalid_secret_ref",
+                            "service secret `source` must be a secret name string",
+                            "Example: `{ source: db_password }`.",
+                            budget,
+                            diags,
+                        )?;
+                    }
+                    "target" => {
+                        tgt = require_scalar_interp(
+                            sv,
+                            env,
+                            &spath,
+                            "invalid_secret_ref",
+                            "service secret `target` must be a string path",
+                            "Omit `target` or set it to `/run/secrets/<name>`.",
+                            budget,
+                            diags,
+                        )?;
+                    }
                     "uid" | "gid" | "mode" => {
-                        diags.push(Diagnostic::warning(
-                            spath,
-                            "secret_mount_option_ignored",
-                            format!("secret mount option `{sk}` is ignored; Kiri mounts secrets read-only at `/run/secrets/<name>`"),
-                            None,
-                        ));
+                        if require_scalar_interp(
+                            sv,
+                            env,
+                            &spath,
+                            "invalid_secret_ref",
+                            &format!("service secret `{sk}` must be a scalar value"),
+                            "Remove this option; Kiri mounts secrets read-only at `/run/secrets/<name>`.",
+                            budget,
+                            diags,
+                        )?
+                        .is_some()
+                        {
+                            diags.push(Diagnostic::warning(
+                                spath,
+                                "secret_mount_option_ignored",
+                                format!(
+                                    "secret mount option `{sk}` is ignored; Kiri mounts secrets read-only at `/run/secrets/<name>`"
+                                ),
+                                None,
+                            ));
+                        }
                     }
                     other => diags.push(Diagnostic::error(
                         spath,
@@ -608,6 +1006,9 @@ pub(crate) fn parse_service_secrets(
                     format!("custom secret target {t:?} differs from `/run/secrets/{s}`"),
                     format!("Read the secret from `/run/secrets/{s}` in Phase 1."),
                 ));
+                continue;
+            }
+            if src.is_none() && saw_src_key {
                 continue;
             }
             src
@@ -645,6 +1046,7 @@ pub(crate) fn parse_labels(
     val: &Node,
     out: &mut BTreeMap<String, String>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     if matches!(val, Node::Null) {
@@ -653,7 +1055,7 @@ pub(crate) fn parse_labels(
     if let Some(map) = val.as_map() {
         for (k, v) in map {
             let kpath = format!("{path}.{k}");
-            if let Some(s) = scalar_interp(v, env, &kpath)? {
+            if let Some(s) = scalar_interp_opt(v, env, &kpath, budget, diags)? {
                 out.insert(k.clone(), s);
             } else {
                 diags.push(Diagnostic::error(
@@ -669,7 +1071,7 @@ pub(crate) fn parse_labels(
     if let Some(seq) = val.as_seq() {
         for (idx, item) in seq.iter().enumerate() {
             let ipath = format!("{path}[{idx}]");
-            if let Some(raw) = scalar_interp(item, env, &ipath)? {
+            if let Some(raw) = scalar_interp_opt(item, env, &ipath, budget, diags)? {
                 if let Some((k, v)) = raw.split_once('=') {
                     out.insert(k.trim().to_owned(), v.to_owned());
                 } else {
@@ -699,6 +1101,7 @@ pub(crate) fn parse_compose_healthcheck(
     path: &str,
     val: &Node,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<Option<HealthcheckSpec>, ComposeError> {
     if matches!(val, Node::Null) {
@@ -716,8 +1119,10 @@ pub(crate) fn parse_compose_healthcheck(
 
     let mut disabled = false;
     let mut probe: Option<HealthProbe> = None;
-    let mut interval_secs = 5u32;
-    let mut timeout_secs = 2u32;
+    let mut saw_test_error = false;
+    // Docker Compose defaults: interval 30s, timeout 30s, retries 3, start_period 0s.
+    let mut interval_secs = 30u32;
+    let mut timeout_secs = 30u32;
     let mut retries = 3u32;
     let mut start_period_secs = 0u32;
 
@@ -725,20 +1130,30 @@ pub(crate) fn parse_compose_healthcheck(
         let kpath = format!("{path}.{k}");
         match k.as_str() {
             "disable" => {
-                if let Some(b) = v.as_bool_strict() {
+                if let Some(b) = require_bool_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_healthcheck",
+                    "`disable` must be a boolean",
+                    "Set `disable: true` or `false`.",
+                    budget,
+                    diags,
+                )? {
                     disabled = b;
-                } else {
-                    diags.push(Diagnostic::error(
-                        kpath,
-                        "invalid_healthcheck",
-                        "`disable` must be a boolean",
-                        "Set `disable: true` or `false`.",
-                    ));
                 }
             }
             "test" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
-                    if !s.trim().is_empty() {
+                if let Some(s) = scalar_interp_opt(v, env, &kpath, budget, diags)? {
+                    if s.trim().is_empty() {
+                        saw_test_error = true;
+                        diags.push(Diagnostic::error(
+                            kpath,
+                            "invalid_healthcheck",
+                            "`healthcheck.test` must not be empty",
+                            "Provide a command string or `[\"CMD\", ...]`.",
+                        ));
+                    } else {
                         probe = Some(HealthProbe::Exec {
                             command: vec!["sh".to_owned(), "-c".to_owned(), s],
                         });
@@ -747,9 +1162,10 @@ pub(crate) fn parse_compose_healthcheck(
                     let mut items = Vec::with_capacity(seq.len());
                     for (idx, it) in seq.iter().enumerate() {
                         let ipath = format!("{kpath}[{idx}]");
-                        if let Some(s) = scalar_interp(it, env, &ipath)? {
+                        if let Some(s) = scalar_interp_opt(it, env, &ipath, budget, diags)? {
                             items.push(s);
                         } else {
+                            saw_test_error = true;
                             diags.push(Diagnostic::error(
                                 ipath,
                                 "invalid_healthcheck",
@@ -762,6 +1178,7 @@ pub(crate) fn parse_compose_healthcheck(
                         Some("NONE") => disabled = true,
                         Some("CMD") => {
                             if items.len() < 2 {
+                                saw_test_error = true;
                                 diags.push(Diagnostic::error(
                                     kpath,
                                     "invalid_healthcheck",
@@ -776,6 +1193,7 @@ pub(crate) fn parse_compose_healthcheck(
                         }
                         Some("CMD-SHELL") => {
                             if items.len() != 2 {
+                                saw_test_error = true;
                                 diags.push(Diagnostic::error(
                                     kpath,
                                     "invalid_healthcheck",
@@ -792,14 +1210,18 @@ pub(crate) fn parse_compose_healthcheck(
                                 });
                             }
                         }
-                        _ => diags.push(Diagnostic::error(
-                            kpath,
-                            "invalid_healthcheck",
-                            "list-form `healthcheck.test` must start with `CMD`, `CMD-SHELL`, or `NONE`",
-                            "Example: `[\"CMD\", \"curl\", \"-f\", \"http://localhost:8080/health\"]`.",
-                        )),
+                        _ => {
+                            saw_test_error = true;
+                            diags.push(Diagnostic::error(
+                                kpath,
+                                "invalid_healthcheck",
+                                "list-form `healthcheck.test` must start with `CMD`, `CMD-SHELL`, or `NONE`",
+                                "Example: `[\"CMD\", \"curl\", \"-f\", \"http://localhost:8080/health\"]`.",
+                            ));
+                        }
                     }
                 } else {
+                    saw_test_error = true;
                     diags.push(Diagnostic::error(
                         kpath,
                         "invalid_healthcheck",
@@ -809,8 +1231,17 @@ pub(crate) fn parse_compose_healthcheck(
                 }
             }
             "interval" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
-                    match parse_duration_secs(&s) {
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_duration",
+                    "`healthcheck.interval` must be a duration string",
+                    "Use a duration like `10s`.",
+                    budget,
+                    diags,
+                )? {
+                    match parse_duration_secs(&s, false) {
                         Ok(d) => interval_secs = d,
                         Err(msg) => diags.push(Diagnostic::error(
                             kpath,
@@ -822,8 +1253,17 @@ pub(crate) fn parse_compose_healthcheck(
                 }
             }
             "timeout" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
-                    match parse_duration_secs(&s) {
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_duration",
+                    "`healthcheck.timeout` must be a duration string",
+                    "Use a duration like `3s`.",
+                    budget,
+                    diags,
+                )? {
+                    match parse_duration_secs(&s, false) {
                         Ok(d) => timeout_secs = d,
                         Err(msg) => diags.push(Diagnostic::error(
                             kpath,
@@ -835,41 +1275,70 @@ pub(crate) fn parse_compose_healthcheck(
                 }
             }
             "retries" => {
-                if let Some(r) = v.as_u32_strict() {
-                    retries = r;
-                } else {
-                    diags.push(Diagnostic::error(
-                        kpath,
-                        "invalid_healthcheck",
-                        "`retries` must be a positive integer",
-                        "Example: `retries: 3`.",
-                    ));
+                if let Some(r) = require_u32_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_healthcheck",
+                    "`retries` must be a positive integer",
+                    "Example: `retries: 3`.",
+                    budget,
+                    diags,
+                )? {
+                    if r == 0 {
+                        diags.push(Diagnostic::error(
+                            kpath,
+                            "invalid_healthcheck",
+                            "`retries` must be greater than zero",
+                            "Example: `retries: 3`.",
+                        ));
+                    } else {
+                        retries = r;
+                    }
                 }
             }
             "start_period" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
-                    if s.trim() == "0" || s.trim() == "0s" {
-                        start_period_secs = 0;
-                    } else {
-                        match parse_duration_secs(&s) {
-                            Ok(d) => start_period_secs = d,
-                            Err(msg) => diags.push(Diagnostic::error(
-                                kpath,
-                                "invalid_duration",
-                                msg,
-                                "Use a duration like `15s`.",
-                            )),
-                        }
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_duration",
+                    "`healthcheck.start_period` must be a duration string",
+                    "Use a duration like `15s` or `0s`.",
+                    budget,
+                    diags,
+                )? {
+                    match parse_duration_secs(&s, true) {
+                        Ok(d) => start_period_secs = d,
+                        Err(msg) => diags.push(Diagnostic::error(
+                            kpath,
+                            "invalid_duration",
+                            msg,
+                            "Use a duration like `15s` or `0s`.",
+                        )),
                     }
                 }
             }
             "start_interval" => {
-                diags.push(Diagnostic::info(
-                    kpath,
-                    "start_interval_ignored",
-                    "`start_interval` is ignored; Kiri Stacks probes at `interval` throughout `start_period`",
-                    None,
-                ));
+                if require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_duration",
+                    "`start_interval` must be a duration string",
+                    "Remove `start_interval` or provide a duration such as `5s`.",
+                    budget,
+                    diags,
+                )?
+                .is_some()
+                {
+                    diags.push(Diagnostic::info(
+                        kpath,
+                        "start_interval_ignored",
+                        "`start_interval` is ignored; Kiri Stacks probes at `interval` throughout `start_period`",
+                        None,
+                    ));
+                }
             }
             other => diags.push(Diagnostic::error(
                 kpath,
@@ -884,12 +1353,14 @@ pub(crate) fn parse_compose_healthcheck(
         return Ok(None);
     }
     let Some(probe) = probe else {
-        diags.push(Diagnostic::error(
-            path,
-            "invalid_healthcheck",
-            "`healthcheck` requires `test` unless `disable: true`",
-            "Provide `test: [\"CMD\", ...]` or set `disable: true`.",
-        ));
+        if !saw_test_error {
+            diags.push(Diagnostic::error(
+                path,
+                "invalid_healthcheck",
+                "`healthcheck` requires `test` unless `disable: true`",
+                "Provide `test: [\"CMD\", ...]` or set `disable: true`.",
+            ));
+        }
         return Ok(None);
     };
 

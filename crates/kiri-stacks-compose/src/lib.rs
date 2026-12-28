@@ -21,7 +21,9 @@ pub use diagnostic::{
     ComposeError, Diagnostic, DiagnosticSeverity, MigrationReport, SecretCandidate,
     TranslateOptions, TranslateResult,
 };
-pub use env::{MAX_DOTENV_BYTES, MAX_INTERPOLATED_BYTES, parse_dotenv};
+pub use env::{
+    MAX_DOTENV_BYTES, MAX_INTERPOLATED_BYTES, MAX_TOTAL_INTERPOLATED_BYTES, parse_dotenv,
+};
 pub use render::render_compose_yaml;
 pub use translate::{analyze_migration, translate_compose};
-pub use yaml_util::{MAX_COMPOSE_BYTES, MAX_YAML_DEPTH, MAX_YAML_NODES};
+pub use yaml_util::{MAX_COMPOSE_BYTES, MAX_EXPANDED_BYTES, MAX_YAML_DEPTH, MAX_YAML_NODES};

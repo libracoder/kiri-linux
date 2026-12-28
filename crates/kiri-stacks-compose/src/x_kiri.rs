@@ -6,16 +6,22 @@ use kiri_stacks_proto::{
 };
 
 use crate::diagnostic::{ComposeError, Diagnostic};
-use crate::env::interpolate_str;
+use crate::env::InterpBudget;
 use crate::parse_values::{parse_duration_secs, parse_gpu_vendor, split_shell_words};
+use crate::service_fields::{
+    require_bool_interp, require_scalar_interp, require_u16_nonzero_interp, require_u32_interp,
+    require_u64_interp, scalar_interp_opt,
+};
 use crate::yaml_util::Node;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_service_x_kiri(
     svc_name: &str,
     node: &Node,
     svc: &mut ServiceSpec,
     explicit_update_order: &mut bool,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let base = format!("services.{svc_name}.x-kiri");
@@ -32,21 +38,36 @@ pub(crate) fn apply_service_x_kiri(
     for (key, val) in map {
         let path = format!("{base}.{key}");
         match key.as_str() {
-            "domains" => parse_domains(&path, val, &mut svc.domains, env, diags)?,
-            "gpu" => parse_x_kiri_gpu(&path, val, &mut svc.gpu, env, diags)?,
-            "schedule" => parse_schedule(&path, val, &mut svc.schedule, env, diags)?,
-            "scale" => parse_scale(&path, val, &mut svc.scale, env, diags)?,
-            "spread" => parse_spread(&path, val, &mut svc.placement.spread, env, diags)?,
+            "domains" => parse_domains(&path, val, &mut svc.domains, env, budget, diags)?,
+            "gpu" => parse_x_kiri_gpu(&path, val, &mut svc.gpu, env, budget, diags)?,
+            "schedule" => parse_schedule(&path, val, &mut svc.schedule, env, budget, diags)?,
+            "scale" => parse_scale(&path, val, &mut svc.scale, env, budget, diags)?,
+            "spread" => parse_spread(&path, val, &mut svc.placement.spread, env, budget, diags)?,
             "node" => {
-                if let Some(s) = scalar_interp(val, env, &path)? {
-                    svc.placement.node = Some(s);
-                } else {
-                    diags.push(Diagnostic::error(
-                        path,
-                        "invalid_x_kiri_node",
-                        "x-kiri.node must be a string machine ID",
-                        "Set x-kiri.node to a worker machine ID such as \"worker-1\".",
-                    ));
+                if let Some(s) = require_scalar_interp(
+                    val,
+                    env,
+                    &path,
+                    "invalid_x_kiri_node",
+                    "x-kiri.node must be a string machine ID",
+                    "Set x-kiri.node to a worker machine ID such as \"worker-1\".",
+                    budget,
+                    diags,
+                )? {
+                    if let Some(existing) = &svc.placement.node
+                        && existing != &s
+                    {
+                        diags.push(Diagnostic::error(
+                            path,
+                            "conflicting_placement_node",
+                            format!(
+                                "`x-kiri.node` ({s:?}) conflicts with `deploy.placement` node constraint ({existing:?})"
+                            ),
+                            "Use the same node ID or remove the duplicate constraint.",
+                        ));
+                    } else {
+                        svc.placement.node = Some(s);
+                    }
                 }
             }
             "labels" => {
@@ -61,21 +82,36 @@ pub(crate) fn apply_service_x_kiri(
                 };
                 for (lk, lv) in lmap {
                     let lpath = format!("{path}.{lk}");
-                    if let Some(v) = scalar_interp(lv, env, &lpath)? {
-                        svc.placement.labels.insert(lk.clone(), v);
-                    } else {
-                        diags.push(Diagnostic::error(
-                            lpath,
-                            "invalid_x_kiri_labels",
-                            "placement label value must be a scalar",
-                            "Provide a string or scalar label value.",
-                        ));
+                    if let Some(v) = require_scalar_interp(
+                        lv,
+                        env,
+                        &lpath,
+                        "invalid_x_kiri_labels",
+                        "placement label value must be a scalar",
+                        "Provide a string or scalar label value.",
+                        budget,
+                        diags,
+                    )? {
+                        if let Some(existing) = svc.placement.labels.get(lk)
+                            && existing != &v
+                        {
+                            diags.push(Diagnostic::error(
+                                lpath,
+                                "conflicting_placement_label",
+                                format!(
+                                    "`x-kiri.labels.{lk}` ({v:?}) conflicts with `deploy.placement` label ({existing:?})"
+                                ),
+                                "Keep placement label values consistent.",
+                            ));
+                        } else {
+                            svc.placement.labels.insert(lk.clone(), v);
+                        }
                     }
                 }
             }
             "healthcheck" => {
                 let had_hc = svc.healthcheck.is_some();
-                if let Some(hc) = parse_x_kiri_healthcheck(&path, val, env, diags)? {
+                if let Some(hc) = parse_x_kiri_healthcheck(&path, val, env, budget, diags)? {
                     if had_hc {
                         diags.push(Diagnostic::info(
                             path,
@@ -93,6 +129,7 @@ pub(crate) fn apply_service_x_kiri(
                 &mut svc.update,
                 explicit_update_order,
                 env,
+                budget,
                 diags,
             )?,
             other => {
@@ -108,22 +145,12 @@ pub(crate) fn apply_service_x_kiri(
     Ok(())
 }
 
-fn scalar_interp(
-    node: &Node,
-    env: &BTreeMap<String, String>,
-    path: &str,
-) -> Result<Option<String>, ComposeError> {
-    let Some(raw) = node.as_scalar_string() else {
-        return Ok(None);
-    };
-    Ok(Some(interpolate_str(&raw, env, path)?))
-}
-
 fn parse_domains(
     path: &str,
     val: &Node,
     out: &mut Vec<DomainSpec>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let Some(seq) = val.as_seq() else {
@@ -138,7 +165,7 @@ fn parse_domains(
 
     for (idx, item) in seq.iter().enumerate() {
         let ipath = format!("{path}[{idx}]");
-        if let Some(raw) = scalar_interp(item, env, &ipath)? {
+        if let Some(raw) = scalar_interp_opt(item, env, &ipath, budget, diags)? {
             let Some((host, port_str)) = raw.rsplit_once(':') else {
                 diags.push(Diagnostic::error(
                     ipath,
@@ -148,7 +175,14 @@ fn parse_domains(
                 ));
                 continue;
             };
-            let Ok(port) = port_str.trim().parse::<u16>() else {
+            let trimmed_port = port_str.trim();
+            let port =
+                if !trimmed_port.is_empty() && trimmed_port.bytes().all(|b| b.is_ascii_digit()) {
+                    trimmed_port.parse::<u16>().ok().filter(|p| *p > 0)
+                } else {
+                    None
+                };
+            let Some(port) = port else {
                 diags.push(Diagnostic::error(
                     ipath,
                     "invalid_domain",
@@ -179,27 +213,49 @@ fn parse_domains(
         let mut port = None;
         let mut tls = TlsMode::Auto;
         let mut proxy_protocol = false;
+        let mut saw_host_key = false;
+        let mut saw_port_key = false;
 
         for (dk, dv) in dmap {
             let dpath = format!("{ipath}.{dk}");
             match dk.as_str() {
-                "host" => host = scalar_interp(dv, env, &dpath)?,
+                "host" => {
+                    saw_host_key = true;
+                    host = require_scalar_interp(
+                        dv,
+                        env,
+                        &dpath,
+                        "invalid_domain",
+                        "domain `host` must be a hostname string",
+                        "Example: `host: api.example.com`.",
+                        budget,
+                        diags,
+                    )?;
+                }
                 "port" => {
-                    if let Some(s) = scalar_interp(dv, env, &dpath)?
-                        && let Ok(p) = s.trim().parse::<u16>()
-                    {
-                        port = Some(p);
-                    } else {
-                        diags.push(Diagnostic::error(
-                            dpath,
-                            "invalid_domain",
-                            "domain port must be an integer (1..=65535)",
-                            "Set `port: 8080`.",
-                        ));
-                    }
+                    saw_port_key = true;
+                    port = require_u16_nonzero_interp(
+                        dv,
+                        env,
+                        &dpath,
+                        "invalid_domain",
+                        "domain port must be an integer (1..=65535)",
+                        "Set `port: 8080`.",
+                        budget,
+                        diags,
+                    )?;
                 }
                 "tls" => {
-                    if let Some(s) = scalar_interp(dv, env, &dpath)? {
+                    if let Some(s) = require_scalar_interp(
+                        dv,
+                        env,
+                        &dpath,
+                        "invalid_domain",
+                        "tls must be `auto` or `off`",
+                        "Use `tls: auto` or `tls: off`.",
+                        budget,
+                        diags,
+                    )? {
                         match s.trim().to_ascii_lowercase().as_str() {
                             "auto" | "true" => tls = TlsMode::Auto,
                             "off" | "false" => tls = TlsMode::Off,
@@ -210,25 +266,20 @@ fn parse_domains(
                                 "Use `auto` or `off`.",
                             )),
                         }
-                    } else {
-                        diags.push(Diagnostic::error(
-                            dpath,
-                            "invalid_domain",
-                            "tls must be `auto` or `off`",
-                            "Use `tls: auto` or `tls: off`.",
-                        ));
                     }
                 }
                 "proxy_protocol" => {
-                    if let Some(b) = dv.as_bool_strict() {
+                    if let Some(b) = require_bool_interp(
+                        dv,
+                        env,
+                        &dpath,
+                        "invalid_domain",
+                        "proxy_protocol must be a boolean",
+                        "Set `proxy_protocol: true` or `false`.",
+                        budget,
+                        diags,
+                    )? {
                         proxy_protocol = b;
-                    } else {
-                        diags.push(Diagnostic::error(
-                            dpath,
-                            "invalid_domain",
-                            "proxy_protocol must be a boolean",
-                            "Set `proxy_protocol: true` or `false`.",
-                        ));
                     }
                 }
                 other => {
@@ -248,12 +299,13 @@ fn parse_domains(
                 tls,
                 proxy_protocol,
             }),
-            _ => diags.push(Diagnostic::error(
+            _ if !saw_host_key || !saw_port_key => diags.push(Diagnostic::error(
                 ipath,
                 "invalid_domain",
                 "domain object requires both `host` and `port`",
                 "Example: `{ host: api.example.com, port: 8080 }`.",
             )),
+            _ => {}
         }
     }
     Ok(())
@@ -264,6 +316,7 @@ fn parse_x_kiri_gpu(
     val: &Node,
     out: &mut Option<GpuRequirement>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let Some(map) = val.as_map() else {
@@ -278,13 +331,24 @@ fn parse_x_kiri_gpu(
     let mut vendor = None;
     let mut model = None;
     let mut min_vram_mib = None;
-    let mut count = 1u32;
+    let mut count: Option<u32> = None;
+    let mut saw_vendor_key = false;
 
     for (k, v) in map {
         let kpath = format!("{path}.{k}");
         match k.as_str() {
             "vendor" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
+                saw_vendor_key = true;
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_gpu",
+                    "gpu vendor must be a string",
+                    "Use nvidia, amd, or intel.",
+                    budget,
+                    diags,
+                )? {
                     match parse_gpu_vendor(&s) {
                         Ok(gv) => vendor = Some(gv),
                         Err(msg) => {
@@ -296,39 +360,68 @@ fn parse_x_kiri_gpu(
                             ));
                         }
                     }
-                } else {
-                    diags.push(Diagnostic::error(
-                        kpath,
-                        "invalid_gpu",
-                        "gpu vendor must be a string",
-                        "Use nvidia, amd, or intel.",
-                    ));
                 }
             }
-            "model" => model = scalar_interp(v, env, &kpath)?,
+            "model" => {
+                model = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_gpu",
+                    "x-kiri.gpu.model must be a string",
+                    "Example: `model: \"RTX 4090\"`.",
+                    budget,
+                    diags,
+                )?;
+            }
             "min_vram_mib" => {
-                if let Some(n) = v.as_u64_strict() {
-                    min_vram_mib = Some(n);
-                } else {
-                    diags.push(Diagnostic::error(
-                        kpath,
-                        "invalid_gpu",
-                        "min_vram_mib must be a positive integer",
-                        "Example: `min_vram_mib: 24576`.",
-                    ));
+                if let Some(n) = require_u64_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_gpu",
+                    "min_vram_mib must be a positive integer",
+                    "Example: `min_vram_mib: 24576`.",
+                    budget,
+                    diags,
+                )? {
+                    if n == 0 {
+                        diags.push(Diagnostic::error(
+                            kpath,
+                            "invalid_gpu",
+                            "min_vram_mib must be greater than zero",
+                            "Example: `min_vram_mib: 24576`.",
+                        ));
+                    } else {
+                        min_vram_mib = Some(n);
+                    }
                 }
             }
             "count" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
-                    if s.trim().eq_ignore_ascii_case("all") {
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_gpu",
+                    "gpu count must be a positive integer",
+                    "Example: `count: 1`.",
+                    budget,
+                    diags,
+                )? {
+                    let trimmed = s.trim();
+                    if trimmed.eq_ignore_ascii_case("all") || trimmed == "-1" {
                         diags.push(Diagnostic::error(
                             kpath,
                             "gpu_count_all_unsupported",
                             "GPU count `all` is not allowed in multi-node stacks",
                             "Specify an explicit integer GPU count such as `count: 1` for exclusive scheduling.",
                         ));
-                    } else if let Ok(n) = s.trim().parse::<u32>() {
-                        count = n;
+                    } else if !trimmed.is_empty()
+                        && trimmed.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(n) = trimmed.parse::<u32>()
+                        && n > 0
+                    {
+                        count = Some(n);
                     } else {
                         diags.push(Diagnostic::error(
                             kpath,
@@ -337,13 +430,6 @@ fn parse_x_kiri_gpu(
                             "Specify a positive integer GPU count.",
                         ));
                     }
-                } else {
-                    diags.push(Diagnostic::error(
-                        kpath,
-                        "invalid_gpu",
-                        "gpu count must be a positive integer",
-                        "Example: `count: 1`.",
-                    ));
                 }
             }
             other => diags.push(Diagnostic::error(
@@ -355,14 +441,56 @@ fn parse_x_kiri_gpu(
         }
     }
 
+    // Merge cleanly with any existing `deploy.resources.reservations.devices` GPU reservation,
+    // rejecting conflicts rather than silently changing vendor or quantity.
+    if let Some(existing) = out.as_ref() {
+        if let Some(v) = vendor
+            && v != existing.vendor
+        {
+            diags.push(Diagnostic::error(
+                format!("{path}.vendor"),
+                "conflicting_gpu_vendor",
+                format!(
+                    "`x-kiri.gpu.vendor` ({v:?}) conflicts with `deploy.resources.reservations.devices` driver ({:?})",
+                    existing.vendor
+                ),
+                "Use the same GPU vendor in `deploy` and `x-kiri.gpu`.",
+            ));
+            return Ok(());
+        }
+        if let Some(c) = count
+            && c != existing.count
+        {
+            diags.push(Diagnostic::error(
+                format!("{path}.count"),
+                "conflicting_gpu_count",
+                format!(
+                    "`x-kiri.gpu.count` ({c}) conflicts with `deploy.resources.reservations.devices` count ({})",
+                    existing.count
+                ),
+                "Keep GPU count consistent between `deploy` and `x-kiri.gpu`, or omit `count` in `x-kiri.gpu` to inherit it.",
+            ));
+            return Ok(());
+        }
+        let merged_vendor = vendor.unwrap_or(existing.vendor);
+        let merged_count = count.unwrap_or(existing.count);
+        *out = Some(GpuRequirement {
+            vendor: merged_vendor,
+            model: model.or_else(|| existing.model.clone()),
+            min_vram_mib: min_vram_mib.or(existing.min_vram_mib),
+            count: merged_count,
+        });
+        return Ok(());
+    }
+
     if let Some(v) = vendor {
         *out = Some(GpuRequirement {
             vendor: v,
             model,
             min_vram_mib,
-            count,
+            count: count.unwrap_or(1),
         });
-    } else {
+    } else if !saw_vendor_key {
         diags.push(Diagnostic::error(
             path,
             "invalid_gpu",
@@ -378,9 +506,10 @@ fn parse_schedule(
     val: &Node,
     out: &mut Option<ScheduleSpec>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
-    if let Some(cron) = scalar_interp(val, env, path)? {
+    if let Some(cron) = scalar_interp_opt(val, env, path, budget, diags)? {
         *out = Some(ScheduleSpec {
             cron,
             concurrency: ConcurrencyPolicy::Forbid,
@@ -397,13 +526,35 @@ fn parse_schedule(
         return Ok(());
     };
     let mut cron = None;
+    let mut saw_cron_key = false;
     let mut concurrency = ConcurrencyPolicy::Forbid;
     for (k, v) in map {
         let kpath = format!("{path}.{k}");
         match k.as_str() {
-            "cron" => cron = scalar_interp(v, env, &kpath)?,
+            "cron" => {
+                saw_cron_key = true;
+                cron = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_schedule",
+                    "x-kiri.schedule.cron must be a 5-field cron string",
+                    "Example: `cron: \"*/15 * * * *\"`.",
+                    budget,
+                    diags,
+                )?;
+            }
             "concurrency" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_schedule",
+                    "x-kiri.schedule.concurrency must be `forbid` or `replace`",
+                    "Use `forbid` or `replace`.",
+                    budget,
+                    diags,
+                )? {
                     match s.trim().to_ascii_lowercase().as_str() {
                         "forbid" => concurrency = ConcurrencyPolicy::Forbid,
                         "replace" => concurrency = ConcurrencyPolicy::Replace,
@@ -429,7 +580,7 @@ fn parse_schedule(
             cron: c,
             concurrency,
         });
-    } else {
+    } else if !saw_cron_key {
         diags.push(Diagnostic::error(
             path,
             "invalid_schedule",
@@ -444,7 +595,8 @@ fn parse_scale(
     path: &str,
     val: &Node,
     out: &mut Option<ScaleBounds>,
-    _env: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let Some(map) = val.as_map() else {
@@ -458,11 +610,37 @@ fn parse_scale(
     };
     let mut min = None;
     let mut max = None;
+    let mut saw_min_key = false;
+    let mut saw_max_key = false;
     for (k, v) in map {
         let kpath = format!("{path}.{k}");
         match k.as_str() {
-            "min" => min = v.as_u32_strict(),
-            "max" => max = v.as_u32_strict(),
+            "min" => {
+                saw_min_key = true;
+                min = require_u32_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_scale",
+                    "x-kiri.scale.min must be a positive integer",
+                    "Example: `min: 1`.",
+                    budget,
+                    diags,
+                )?;
+            }
+            "max" => {
+                saw_max_key = true;
+                max = require_u32_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_scale",
+                    "x-kiri.scale.max must be a positive integer",
+                    "Example: `max: 10`.",
+                    budget,
+                    diags,
+                )?;
+            }
             other => diags.push(Diagnostic::error(
                 kpath,
                 "unknown_scale_key",
@@ -473,12 +651,13 @@ fn parse_scale(
     }
     match (min, max) {
         (Some(mn), Some(mx)) => *out = Some(ScaleBounds { min: mn, max: mx }),
-        _ => diags.push(Diagnostic::error(
+        _ if !saw_min_key || !saw_max_key => diags.push(Diagnostic::error(
             path,
             "invalid_scale",
             "x-kiri.scale requires integer `min` and `max`",
             "Example: `{ min: 1, max: 10 }`.",
         )),
+        _ => {}
     }
     Ok(())
 }
@@ -488,11 +667,12 @@ fn parse_spread(
     val: &Node,
     out: &mut Option<SpreadStrategy>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
-    if let Some(s) = scalar_interp(val, env, path)? {
+    let parsed = if let Some(s) = scalar_interp_opt(val, env, path, budget, diags)? {
         if s.trim().eq_ignore_ascii_case("node") {
-            *out = Some(SpreadStrategy::Node);
+            Some(SpreadStrategy::Node)
         } else {
             diags.push(Diagnostic::error(
                 path,
@@ -500,53 +680,111 @@ fn parse_spread(
                 format!("unsupported x-kiri.spread value {s:?}"),
                 "Use `node` or `{ by: label, key: zone }`.",
             ));
+            None
         }
-        return Ok(());
-    }
-    let Some(map) = val.as_map() else {
+    } else if let Some(map) = val.as_map() {
+        let mut by = None;
+        let mut key = None;
+        let mut saw_by_key = false;
+        let mut saw_key_key = false;
+        for (k, v) in map {
+            let kpath = format!("{path}.{k}");
+            match k.as_str() {
+                "by" => {
+                    saw_by_key = true;
+                    by = require_scalar_interp(
+                        v,
+                        env,
+                        &kpath,
+                        "invalid_spread",
+                        "x-kiri.spread.by must be `node` or `label`",
+                        "Use `by: node` or `by: label`.",
+                        budget,
+                        diags,
+                    )?;
+                }
+                "key" => {
+                    saw_key_key = true;
+                    key = require_scalar_interp(
+                        v,
+                        env,
+                        &kpath,
+                        "invalid_spread",
+                        "x-kiri.spread.key must be a label key string",
+                        "Example: `key: zone`.",
+                        budget,
+                        diags,
+                    )?;
+                }
+                other => diags.push(Diagnostic::error(
+                    kpath,
+                    "unknown_spread_key",
+                    format!("unknown x-kiri.spread key {other:?}"),
+                    "Supported keys are by and key.",
+                )),
+            }
+        }
+        match by.as_deref() {
+            Some("node") => Some(SpreadStrategy::Node),
+            Some("label") => {
+                if let Some(k) = key {
+                    Some(SpreadStrategy::Label { key: k })
+                } else {
+                    if !saw_key_key {
+                        diags.push(Diagnostic::error(
+                            path,
+                            "invalid_spread",
+                            "spread `by: label` requires `key`",
+                            "Example: `{ by: label, key: zone }`.",
+                        ));
+                    }
+                    None
+                }
+            }
+            Some(other) => {
+                diags.push(Diagnostic::error(
+                    path,
+                    "invalid_spread",
+                    format!("unsupported x-kiri.spread `by: {other}`"),
+                    "Example: `{ by: label, key: zone }`.",
+                ));
+                None
+            }
+            None => {
+                if !saw_by_key {
+                    diags.push(Diagnostic::error(
+                        path,
+                        "invalid_spread",
+                        "x-kiri.spread requires `by: node` or `by: label`",
+                        "Example: `{ by: label, key: zone }`.",
+                    ));
+                }
+                None
+            }
+        }
+    } else {
         diags.push(Diagnostic::error(
             path,
             "invalid_spread",
             "x-kiri.spread must be `node` or `{ by: label, key: <label> }`",
             "Example: `spread: node`.",
         ));
-        return Ok(());
+        None
     };
-    let mut by = None;
-    let mut key = None;
-    for (k, v) in map {
-        let kpath = format!("{path}.{k}");
-        match k.as_str() {
-            "by" => by = scalar_interp(v, env, &kpath)?,
-            "key" => key = scalar_interp(v, env, &kpath)?,
-            other => diags.push(Diagnostic::error(
-                kpath,
-                "unknown_spread_key",
-                format!("unknown x-kiri.spread key {other:?}"),
-                "Supported keys are by and key.",
-            )),
+
+    if let Some(sp) = parsed {
+        if let Some(existing) = out.as_ref()
+            && existing != &sp
+        {
+            diags.push(Diagnostic::error(
+                path,
+                "conflicting_spread",
+                "`x-kiri.spread` conflicts with `deploy.placement.preferences` spread",
+                "Keep the spread strategy consistent or specify it in only one place.",
+            ));
+        } else {
+            *out = Some(sp);
         }
-    }
-    match by.as_deref() {
-        Some("node") => *out = Some(SpreadStrategy::Node),
-        Some("label") => {
-            if let Some(k) = key {
-                *out = Some(SpreadStrategy::Label { key: k });
-            } else {
-                diags.push(Diagnostic::error(
-                    path,
-                    "invalid_spread",
-                    "spread `by: label` requires `key`",
-                    "Example: `{ by: label, key: zone }`.",
-                ));
-            }
-        }
-        _ => diags.push(Diagnostic::error(
-            path,
-            "invalid_spread",
-            "x-kiri.spread requires `by: node` or `by: label`",
-            "Example: `{ by: label, key: zone }`.",
-        )),
     }
     Ok(())
 }
@@ -555,6 +793,7 @@ fn parse_x_kiri_healthcheck(
     path: &str,
     val: &Node,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<Option<HealthcheckSpec>, ComposeError> {
     let Some(map) = val.as_map() else {
@@ -568,6 +807,7 @@ fn parse_x_kiri_healthcheck(
     };
 
     let mut probe = None;
+    let mut saw_probe_error = false;
     let mut interval_secs = 5u32;
     let mut timeout_secs = 2u32;
     let mut retries = 3u32;
@@ -587,6 +827,7 @@ fn parse_x_kiri_healthcheck(
                     continue;
                 }
                 let Some(hmap) = v.as_map() else {
+                    saw_probe_error = true;
                     diags.push(Diagnostic::error(
                         kpath,
                         "invalid_healthcheck",
@@ -597,16 +838,36 @@ fn parse_x_kiri_healthcheck(
                 };
                 let mut hpath = None;
                 let mut hport = None;
+                let mut saw_path_key = false;
+                let mut saw_port_key = false;
                 for (hk, hv) in hmap {
                     let hkpath = format!("{kpath}.{hk}");
                     match hk.as_str() {
-                        "path" => hpath = scalar_interp(hv, env, &hkpath)?,
+                        "path" => {
+                            saw_path_key = true;
+                            hpath = require_scalar_interp(
+                                hv,
+                                env,
+                                &hkpath,
+                                "invalid_healthcheck",
+                                "http probe `path` must be a string",
+                                "Example: `path: /healthz`.",
+                                budget,
+                                diags,
+                            )?;
+                        }
                         "port" => {
-                            if let Some(s) = scalar_interp(hv, env, &hkpath)?
-                                && let Ok(p) = s.trim().parse::<u16>()
-                            {
-                                hport = Some(p);
-                            }
+                            saw_port_key = true;
+                            hport = require_u16_nonzero_interp(
+                                hv,
+                                env,
+                                &hkpath,
+                                "invalid_healthcheck",
+                                "http probe `port` must be an integer (1..=65535)",
+                                "Example: `port: 8080`.",
+                                budget,
+                                diags,
+                            )?;
                         }
                         other => diags.push(Diagnostic::error(
                             hkpath,
@@ -618,12 +879,17 @@ fn parse_x_kiri_healthcheck(
                 }
                 match (hpath, hport) {
                     (Some(p), Some(port)) => probe = Some(HealthProbe::Http { path: p, port }),
-                    _ => diags.push(Diagnostic::error(
-                        kpath,
-                        "invalid_healthcheck",
-                        "http probe requires `path` and `port`",
-                        "Example: `{ path: /healthz, port: 8080 }`.",
-                    )),
+                    _ => {
+                        saw_probe_error = true;
+                        if !saw_path_key || !saw_port_key {
+                            diags.push(Diagnostic::error(
+                                kpath,
+                                "invalid_healthcheck",
+                                "http probe requires `path` and `port`",
+                                "Example: `{ path: /healthz, port: 8080 }`.",
+                            ));
+                        }
+                    }
                 }
             }
             "tcp" => {
@@ -636,17 +902,31 @@ fn parse_x_kiri_healthcheck(
                     ));
                     continue;
                 }
-                let port = if let Some(s) = scalar_interp(v, env, &kpath)? {
-                    s.trim().parse::<u16>().ok()
+                let port = if let Some(s) = scalar_interp_opt(v, env, &kpath, budget, diags)? {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                        trimmed.parse::<u16>().ok().filter(|p| *p > 0)
+                    } else {
+                        None
+                    }
                 } else if let Some(tmap) = v.as_map() {
                     let mut p = None;
+                    let mut saw_port_key = false;
                     for (tk, tv) in tmap {
                         let tkpath = format!("{kpath}.{tk}");
                         match tk.as_str() {
                             "port" => {
-                                if let Some(s) = scalar_interp(tv, env, &tkpath)? {
-                                    p = s.trim().parse::<u16>().ok();
-                                }
+                                saw_port_key = true;
+                                p = require_u16_nonzero_interp(
+                                    tv,
+                                    env,
+                                    &tkpath,
+                                    "invalid_healthcheck",
+                                    "tcp probe `port` must be an integer (1..=65535)",
+                                    "Example: `port: 5432`.",
+                                    budget,
+                                    diags,
+                                )?;
                             }
                             other => diags.push(Diagnostic::error(
                                 tkpath,
@@ -656,6 +936,10 @@ fn parse_x_kiri_healthcheck(
                             )),
                         }
                     }
+                    if p.is_none() && saw_port_key {
+                        saw_probe_error = true;
+                        continue;
+                    }
                     p
                 } else {
                     None
@@ -663,6 +947,7 @@ fn parse_x_kiri_healthcheck(
                 if let Some(port) = port {
                     probe = Some(HealthProbe::Tcp { port });
                 } else {
+                    saw_probe_error = true;
                     diags.push(Diagnostic::error(
                         kpath,
                         "invalid_healthcheck",
@@ -685,9 +970,10 @@ fn parse_x_kiri_healthcheck(
                     let mut cmd = Vec::with_capacity(seq.len());
                     for (idx, item) in seq.iter().enumerate() {
                         let ipath = format!("{kpath}[{idx}]");
-                        if let Some(s) = scalar_interp(item, env, &ipath)? {
+                        if let Some(s) = scalar_interp_opt(item, env, &ipath, budget, diags)? {
                             cmd.push(s);
                         } else {
+                            saw_probe_error = true;
                             diags.push(Diagnostic::error(
                                 ipath,
                                 "invalid_healthcheck",
@@ -697,10 +983,11 @@ fn parse_x_kiri_healthcheck(
                         }
                     }
                     probe = Some(HealthProbe::Exec { command: cmd });
-                } else if let Some(s) = scalar_interp(v, env, &kpath)? {
+                } else if let Some(s) = scalar_interp_opt(v, env, &kpath, budget, diags)? {
                     match split_shell_words(&s) {
                         Ok(cmd) => probe = Some(HealthProbe::Exec { command: cmd }),
                         Err(msg) => {
+                            saw_probe_error = true;
                             diags.push(Diagnostic::error(
                                 kpath,
                                 "invalid_healthcheck",
@@ -710,6 +997,7 @@ fn parse_x_kiri_healthcheck(
                         }
                     }
                 } else {
+                    saw_probe_error = true;
                     diags.push(Diagnostic::error(
                         kpath,
                         "invalid_healthcheck",
@@ -719,8 +1007,17 @@ fn parse_x_kiri_healthcheck(
                 }
             }
             "interval" | "interval_secs" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
-                    match parse_duration_secs(&s) {
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_duration",
+                    "`x-kiri.healthcheck.interval` must be a duration string or integer seconds",
+                    "Use a duration like `5s`.",
+                    budget,
+                    diags,
+                )? {
+                    match parse_duration_secs(&s, false) {
                         Ok(d) => interval_secs = d,
                         Err(msg) => diags.push(Diagnostic::error(
                             kpath,
@@ -732,8 +1029,17 @@ fn parse_x_kiri_healthcheck(
                 }
             }
             "timeout" | "timeout_secs" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
-                    match parse_duration_secs(&s) {
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_duration",
+                    "`x-kiri.healthcheck.timeout` must be a duration string or integer seconds",
+                    "Use a duration like `2s`.",
+                    budget,
+                    diags,
+                )? {
+                    match parse_duration_secs(&s, false) {
                         Ok(d) => timeout_secs = d,
                         Err(msg) => diags.push(Diagnostic::error(
                             kpath,
@@ -745,31 +1051,47 @@ fn parse_x_kiri_healthcheck(
                 }
             }
             "retries" => {
-                if let Some(r) = v.as_u32_strict() {
-                    retries = r;
-                } else {
-                    diags.push(Diagnostic::error(
-                        kpath,
-                        "invalid_healthcheck",
-                        "retries must be a positive integer",
-                        "Example: `retries: 3`.",
-                    ));
+                if let Some(r) = require_u32_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_healthcheck",
+                    "retries must be a positive integer",
+                    "Example: `retries: 3`.",
+                    budget,
+                    diags,
+                )? {
+                    if r == 0 {
+                        diags.push(Diagnostic::error(
+                            kpath,
+                            "invalid_healthcheck",
+                            "retries must be greater than zero",
+                            "Example: `retries: 3`.",
+                        ));
+                    } else {
+                        retries = r;
+                    }
                 }
             }
             "start_period" | "start_period_secs" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
-                    if s.trim() == "0" || s.trim() == "0s" {
-                        start_period_secs = 0;
-                    } else {
-                        match parse_duration_secs(&s) {
-                            Ok(d) => start_period_secs = d,
-                            Err(msg) => diags.push(Diagnostic::error(
-                                kpath,
-                                "invalid_duration",
-                                msg,
-                                "Use a duration like `10s`.",
-                            )),
-                        }
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_duration",
+                    "`x-kiri.healthcheck.start_period` must be a duration string or integer seconds",
+                    "Use a duration like `10s` or `0s`.",
+                    budget,
+                    diags,
+                )? {
+                    match parse_duration_secs(&s, true) {
+                        Ok(d) => start_period_secs = d,
+                        Err(msg) => diags.push(Diagnostic::error(
+                            kpath,
+                            "invalid_duration",
+                            msg,
+                            "Use a duration like `10s` or `0s`.",
+                        )),
                     }
                 }
             }
@@ -783,12 +1105,14 @@ fn parse_x_kiri_healthcheck(
     }
 
     let Some(probe) = probe else {
-        diags.push(Diagnostic::error(
-            path,
-            "invalid_healthcheck",
-            "x-kiri.healthcheck requires one of `http`, `tcp`, or `exec`",
-            "Example: `{ http: { path: /healthz, port: 8080 } }`.",
-        ));
+        if !saw_probe_error {
+            diags.push(Diagnostic::error(
+                path,
+                "invalid_healthcheck",
+                "x-kiri.healthcheck requires one of `http`, `tcp`, or `exec`",
+                "Example: `{ http: { path: /healthz, port: 8080 } }`.",
+            ));
+        }
         return Ok(None);
     };
     Ok(Some(HealthcheckSpec {
@@ -806,6 +1130,7 @@ fn parse_x_kiri_update(
     out: &mut kiri_stacks_proto::UpdatePolicy,
     explicit_update_order: &mut bool,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     let Some(map) = val.as_map() else {
@@ -821,7 +1146,16 @@ fn parse_x_kiri_update(
         let kpath = format!("{path}.{k}");
         match k.as_str() {
             "order" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_update",
+                    "x-kiri.update.order must be `start-first` or `stop-first`",
+                    "Use `start-first` or `stop-first`.",
+                    budget,
+                    diags,
+                )? {
                     match s.trim().to_ascii_lowercase().as_str() {
                         "start-first" => {
                             out.order = UpdateOrder::StartFirst;
@@ -841,43 +1175,83 @@ fn parse_x_kiri_update(
                 }
             }
             "parallelism" => {
-                if let Some(n) = v.as_u32_strict() {
-                    out.parallelism = n;
-                } else {
-                    diags.push(Diagnostic::error(
-                        kpath,
-                        "invalid_update",
-                        "parallelism must be a positive integer",
-                        "Example: `parallelism: 1`.",
-                    ));
+                if let Some(n) = require_u32_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_update",
+                    "parallelism must be a positive integer",
+                    "Example: `parallelism: 1`.",
+                    budget,
+                    diags,
+                )? {
+                    if n == 0 {
+                        diags.push(Diagnostic::error(
+                            kpath,
+                            "invalid_update",
+                            "parallelism must be greater than zero",
+                            "Example: `parallelism: 1`.",
+                        ));
+                    } else {
+                        out.parallelism = n;
+                    }
                 }
             }
             "monitor" | "monitor_secs" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
-                    if s.trim() == "0" || s.trim() == "0s" {
-                        out.monitor_secs = 0;
-                    } else {
-                        match parse_duration_secs(&s) {
-                            Ok(d) => out.monitor_secs = d,
-                            Err(msg) => diags.push(Diagnostic::error(kpath, "invalid_duration", msg, "Use a duration like `30s`.")),
-                        }
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_duration",
+                    "x-kiri.update.monitor must be a duration string or integer seconds",
+                    "Use a duration like `30s` or `0s`.",
+                    budget,
+                    diags,
+                )? {
+                    match parse_duration_secs(&s, true) {
+                        Ok(d) => out.monitor_secs = d,
+                        Err(msg) => diags.push(Diagnostic::error(
+                            kpath,
+                            "invalid_duration",
+                            msg,
+                            "Use a duration like `30s` or `0s`.",
+                        )),
                     }
                 }
             }
             "drain_timeout" | "drain_timeout_secs" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
-                    if s.trim() == "0" || s.trim() == "0s" {
-                        out.drain_timeout_secs = 0;
-                    } else {
-                        match parse_duration_secs(&s) {
-                            Ok(d) => out.drain_timeout_secs = d,
-                            Err(msg) => diags.push(Diagnostic::error(kpath, "invalid_duration", msg, "Use a duration like `30s`.")),
-                        }
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_duration",
+                    "x-kiri.update.drain_timeout must be a duration string or integer seconds",
+                    "Use a duration like `30s` or `0s`.",
+                    budget,
+                    diags,
+                )? {
+                    match parse_duration_secs(&s, true) {
+                        Ok(d) => out.drain_timeout_secs = d,
+                        Err(msg) => diags.push(Diagnostic::error(
+                            kpath,
+                            "invalid_duration",
+                            msg,
+                            "Use a duration like `30s` or `0s`.",
+                        )),
                     }
                 }
             }
             "failure_action" => {
-                if let Some(s) = scalar_interp(v, env, &kpath)? {
+                if let Some(s) = require_scalar_interp(
+                    v,
+                    env,
+                    &kpath,
+                    "invalid_update",
+                    "x-kiri.update.failure_action must be `rollback` or `pause`",
+                    "Use `rollback` or `pause`.",
+                    budget,
+                    diags,
+                )? {
                     match s.trim().to_ascii_lowercase().as_str() {
                         "rollback" => out.failure_action = FailureAction::Rollback,
                         "pause" => out.failure_action = FailureAction::Pause,

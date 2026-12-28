@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kiri_stacks_proto::{
     GpuRequirement, HealthcheckSpec, PlacementSpec, ResourceSpec, ServiceSpec, StackSpec,
-    UpdateOrder, UpdatePolicy,
+    UpdateOrder, UpdatePolicy, validate_name, validate_secret_name,
 };
 
 use crate::deploy::parse_deploy;
@@ -10,17 +10,21 @@ use crate::diagnostic::{
     ComposeError, Diagnostic, DiagnosticSeverity, MigrationReport, SecretCandidate,
     TranslateOptions, TranslateResult,
 };
-use crate::parse_values::{normalize_stack_name, parse_duration_secs, parse_platform_arch};
+use crate::env::InterpBudget;
+use crate::parse_values::{
+    normalize_stack_name, parse_duration_secs, parse_platform_arch, shell_quote,
+};
 use crate::service_fields::{
     parse_argv, parse_compose_healthcheck, parse_environment, parse_expose, parse_labels,
-    parse_ports, parse_service_secrets, parse_service_volumes, scalar_interp,
+    parse_ports, parse_service_secrets, parse_service_volumes, require_bool_interp,
+    require_scalar_interp, require_u32_interp,
 };
 use crate::x_kiri::apply_service_x_kiri;
 use crate::yaml_util::{Node, load_compose_yaml};
 
 /// Translates a Docker Compose or Swarm YAML document into a validated [`StackSpec`].
 ///
-/// Any blocking unsupported feature (such as `build:`, `privileged:`, host bind mounts, or
+/// Any blocking unsupported feature (such as `build:`, `privileged: true`, host bind mounts, or
 /// unknown keys) returns [`ComposeError::Unsupported`] listing every diagnostic rather than
 /// silently ignoring fields.
 pub fn translate_compose(
@@ -52,7 +56,8 @@ pub fn translate_compose(
 /// Analyzes a Compose or Swarm YAML document for migration to Kiri Stacks without stopping at
 /// the first unsupported field.
 ///
-/// Returns every error, warning, informational note, and detected plaintext secret candidate.
+/// Returns every error, warning, informational note, and detected plaintext secret candidate,
+/// including Phase 1 invariant violations even when earlier unsupported Compose fields are present.
 /// If zero blocking errors occurred and Phase 1 validation succeeds, `report.spec` is `Some`.
 pub fn analyze_migration(yaml: &str, opts: &TranslateOptions) -> MigrationReport {
     match analyze_migration_inner(yaml, opts) {
@@ -79,6 +84,7 @@ fn analyze_migration_inner(
         .as_map()
         .ok_or_else(|| ComposeError::Yaml("compose YAML root must be a mapping".to_owned()))?;
 
+    let mut budget = InterpBudget::default();
     let mut diags = Vec::new();
     let mut secret_candidates = Vec::new();
 
@@ -90,16 +96,16 @@ fn analyze_migration_inner(
     for (key, val) in root_map {
         match key.as_str() {
             "name" => {
-                if let Some(s) = scalar_interp(val, &opts.env, "name")? {
-                    file_stack_name = Some(s);
-                } else {
-                    diags.push(Diagnostic::error(
-                        "name",
-                        "invalid_stack_name",
-                        "top-level `name` must be a string",
-                        "Use a DNS-safe lowercase stack name such as `name: billing`.",
-                    ));
-                }
+                file_stack_name = require_scalar_interp(
+                    val,
+                    &opts.env,
+                    "name",
+                    "invalid_stack_name",
+                    "top-level `name` must be a string",
+                    "Use a DNS-safe lowercase stack name such as `name: billing`.",
+                    &mut budget,
+                    &mut diags,
+                )?;
             }
             "version" => {
                 diags.push(Diagnostic::info(
@@ -111,13 +117,22 @@ fn analyze_migration_inner(
             }
             "services" => {}
             "volumes" => parse_top_volumes(val, &mut declared_volumes, &mut diags),
-            "secrets" => parse_top_secrets(val, &mut declared_secrets, &opts.env, &mut diags)?,
+            "secrets" => parse_top_secrets(
+                val,
+                &mut declared_secrets,
+                &opts.env,
+                &mut budget,
+                &mut diags,
+            )?,
             "networks" => {
                 diags.push(Diagnostic::info(
                     "networks",
                     "networks_automatic",
                     "Kiri Stacks automatically attaches all services in a stack to the Fleet mesh with private service DNS",
-                    Some("Custom top-level `networks:` definitions are not required in Phase 1.".to_owned()),
+                    Some(
+                        "Custom top-level `networks:` definitions are not required in Phase 1."
+                            .to_owned(),
+                    ),
                 ));
             }
             "configs" => {
@@ -136,13 +151,21 @@ fn analyze_migration_inner(
                     "Merge included Compose files first (`docker compose config`) before importing.",
                 ));
             }
+            "x-kiri" => {
+                diags.push(Diagnostic::error(
+                    "x-kiri",
+                    "misplaced_top_level_x_kiri",
+                    "top-level `x-kiri:` is not supported; Kiri extensions belong under each service",
+                    "Move `x-kiri:` under `services.<name>.x-kiri`.",
+                ));
+            }
             k if k.starts_with("x-") => {}
             other => {
                 diags.push(Diagnostic::error(
                     other,
                     "unknown_top_level_key",
                     format!("unknown or unsupported top-level key {other:?}"),
-                    "Remove this key or move Kiri-specific settings under `x-kiri`.",
+                    "Remove this key or move Kiri-specific settings under `services.<name>.x-kiri`.",
                 ));
             }
         }
@@ -154,7 +177,9 @@ fn analyze_migration_inner(
         .clone()
         .or(file_stack_name)
         .unwrap_or_default();
+    let mut missing_name = false;
     let stack_name = if raw_name.is_empty() {
+        missing_name = true;
         diags.push(Diagnostic::error(
             "name",
             "missing_stack_name",
@@ -195,6 +220,7 @@ fn analyze_migration_inner(
                         &declared_volumes,
                         &declared_secrets,
                         &opts.env,
+                        &mut budget,
                         &mut diags,
                         &mut secret_candidates,
                     )? {
@@ -220,6 +246,18 @@ fn analyze_migration_inner(
         }
     }
 
+    let spec = StackSpec {
+        name: stack_name,
+        services,
+        volumes: declared_volumes,
+        secrets: declared_secrets,
+    };
+
+    // 4. Always run Phase 1 invariant validation so `analyze_migration` surfaces all issues
+    //    (e.g. unpinned writable volumes, duplicate domains, shared writable volumes) in one pass
+    //    even when earlier Compose errors like `build:` are present.
+    collect_phase1_validation_diagnostics(&spec, missing_name, &mut diags);
+
     let has_errors = diags
         .iter()
         .any(|d| d.severity == DiagnosticSeverity::Error);
@@ -231,13 +269,7 @@ fn analyze_migration_inner(
         });
     }
 
-    let spec = StackSpec {
-        name: stack_name,
-        services,
-        volumes: declared_volumes,
-        secrets: declared_secrets,
-    };
-
+    // Authoritative final gate against `StackSpec::validate()`.
     if let Err(verr) = spec.validate() {
         let hint = validation_hint(&verr);
         diags.push(Diagnostic::error(
@@ -258,6 +290,89 @@ fn analyze_migration_inner(
         diagnostics: diags,
         secret_candidates,
     })
+}
+
+fn collect_phase1_validation_diagnostics(
+    spec: &StackSpec,
+    missing_name: bool,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if !missing_name && let Err(verr) = validate_name("stack", &spec.name) {
+        diags.push(Diagnostic::error(
+            "name",
+            "phase1_invariant_violation",
+            verr.to_string(),
+            validation_hint(&verr),
+        ));
+    }
+    for vol in &spec.volumes {
+        if let Err(verr) = validate_name("volume", vol) {
+            diags.push(Diagnostic::error(
+                format!("volumes.{vol}"),
+                "phase1_invariant_violation",
+                verr.to_string(),
+                validation_hint(&verr),
+            ));
+        }
+    }
+    for secret in &spec.secrets {
+        if let Err(verr) = validate_secret_name(secret) {
+            diags.push(Diagnostic::error(
+                format!("secrets.{secret}"),
+                "phase1_invariant_violation",
+                verr.to_string(),
+                validation_hint(&verr),
+            ));
+        }
+    }
+
+    let mut claimed_hosts = BTreeSet::new();
+    let mut writable_volumes: BTreeMap<String, String> = BTreeMap::new();
+    for (svc_name, svc) in &spec.services {
+        let svc_path = format!("services.{svc_name}");
+        if let Err(verr) = validate_name("service", svc_name) {
+            diags.push(Diagnostic::error(
+                svc_path.clone(),
+                "phase1_invariant_violation",
+                verr.to_string(),
+                validation_hint(&verr),
+            ));
+        }
+        if let Err(verr) = svc.validate(svc_name, &spec.volumes, &spec.secrets) {
+            diags.push(Diagnostic::error(
+                svc_path.clone(),
+                "phase1_invariant_violation",
+                verr.to_string(),
+                validation_hint(&verr),
+            ));
+        }
+        for domain in &svc.domains {
+            if !claimed_hosts.insert(domain.host.clone()) {
+                diags.push(Diagnostic::error(
+                    format!("{svc_path}.x-kiri.domains"),
+                    "phase1_invariant_violation",
+                    format!("duplicate domain host {:?} across services", domain.host),
+                    "Assign each public hostname to a single service in the stack.",
+                ));
+            }
+        }
+        for vol in &svc.volumes {
+            if !vol.read_only
+                && let Some(prev_svc) =
+                    writable_volumes.insert(vol.volume.clone(), svc_name.clone())
+            {
+                diags.push(Diagnostic::error(
+                    format!("{svc_path}.volumes"),
+                    "phase1_invariant_violation",
+                    format!(
+                        "writable volume {:?} cannot be mounted by both {:?} and {:?} (single-writer invariant)",
+                        vol.volume, prev_svc, svc_name
+                    ),
+                    "Mount the volume read-only on secondary services or use separate named volumes.",
+                ));
+            }
+        }
+    }
 }
 
 fn validation_hint(err: &kiri_stacks_proto::ValidationError) -> String {
@@ -290,34 +405,44 @@ fn parse_top_volumes(node: &Node, out: &mut BTreeSet<String>, diags: &mut Vec<Di
     };
     for (vname, vval) in map {
         out.insert(vname.clone());
-        if let Some(vmap) = vval.as_map() {
-            for (vk, _) in vmap {
-                match vk.as_str() {
-                    "driver" | "driver_opts" | "labels" => {
-                        diags.push(Diagnostic::warning(
-                            format!("volumes.{vname}.{vk}"),
-                            "volume_option_ignored",
-                            format!("volume option `{vk}` is ignored; Kiri Stacks manages local persistent volumes natively"),
-                            None,
-                        ));
-                    }
-                    "external" | "name" => {
-                        diags.push(Diagnostic::info(
-                            format!("volumes.{vname}.{vk}"),
-                            "volume_external_info",
-                            format!(
-                                "volume `{vname}` will be mounted by its Kiri Stacks volume name"
-                            ),
-                            None,
-                        ));
-                    }
-                    other => diags.push(Diagnostic::error(
-                        format!("volumes.{vname}.{other}"),
-                        "unknown_volume_key",
-                        format!("unsupported top-level volume key {other:?}"),
-                        "Use empty mapping `{}` for Kiri Stacks named volumes.",
-                    )),
+        if matches!(vval, Node::Null) {
+            continue;
+        }
+        let Some(vmap) = vval.as_map() else {
+            diags.push(Diagnostic::error(
+                format!("volumes.{vname}"),
+                "invalid_volumes",
+                format!("top-level volume `{vname}` must be a mapping or null"),
+                format!("Declare it as `{vname}: {{}}`."),
+            ));
+            continue;
+        };
+        for (vk, _) in vmap {
+            match vk.as_str() {
+                "driver" | "driver_opts" | "labels" => {
+                    diags.push(Diagnostic::warning(
+                        format!("volumes.{vname}.{vk}"),
+                        "volume_option_ignored",
+                        format!(
+                            "volume option `{vk}` is ignored; Kiri Stacks manages local persistent volumes natively"
+                        ),
+                        None,
+                    ));
                 }
+                "external" | "name" => {
+                    diags.push(Diagnostic::info(
+                        format!("volumes.{vname}.{vk}"),
+                        "volume_external_info",
+                        format!("volume `{vname}` will be mounted by its Kiri Stacks volume name"),
+                        None,
+                    ));
+                }
+                other => diags.push(Diagnostic::error(
+                    format!("volumes.{vname}.{other}"),
+                    "unknown_volume_key",
+                    format!("unsupported top-level volume key {other:?}"),
+                    "Use empty mapping `{}` for Kiri Stacks named volumes.",
+                )),
             }
         }
     }
@@ -327,6 +452,7 @@ fn parse_top_secrets(
     node: &Node,
     out: &mut BTreeSet<String>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(), ComposeError> {
     if matches!(node, Node::Null) {
@@ -343,36 +469,97 @@ fn parse_top_secrets(
     };
     for (sname, sval) in map {
         out.insert(sname.clone());
-        if let Some(smap) = sval.as_map() {
-            for (sk, sv) in smap {
-                let spath = format!("secrets.{sname}.{sk}");
-                match sk.as_str() {
-                    "external" => {}
-                    "file" => {
-                        let file_hint =
-                            scalar_interp(sv, env, &spath)?.unwrap_or_else(|| "<path>".to_owned());
+        if matches!(sval, Node::Null) {
+            continue;
+        }
+        let Some(smap) = sval.as_map() else {
+            diags.push(Diagnostic::error(
+                format!("secrets.{sname}"),
+                "invalid_secrets",
+                format!("top-level secret `{sname}` must be a mapping or null"),
+                format!("Declare it as `{sname}: {{ external: true }}`."),
+            ));
+            continue;
+        };
+        let mut external_val: Option<bool> = None;
+        let mut has_source = false;
+        for (sk, sv) in smap {
+            let spath = format!("secrets.{sname}.{sk}");
+            match sk.as_str() {
+                "external" => {
+                    external_val = require_bool_interp(
+                        sv,
+                        env,
+                        &spath,
+                        "invalid_secrets",
+                        "`secrets.<name>.external` must be a boolean",
+                        "Set `external: true`.",
+                        budget,
+                        diags,
+                    )?;
+                }
+                "file" => {
+                    has_source = true;
+                    if let Some(file_hint) = require_scalar_interp(
+                        sv,
+                        env,
+                        &spath,
+                        "invalid_secrets",
+                        "`secrets.<name>.file` must be a file path string",
+                        "Set `external: true` and upload the secret via `kiri secret set`.",
+                        budget,
+                        diags,
+                    )? {
+                        let quoted_file = shell_quote(&file_hint);
+                        let quoted_name = shell_quote(sname);
                         diags.push(Diagnostic::warning(
                             spath,
                             "secret_file_upload_required",
                             format!("local secret file {file_hint:?} is not read from worker nodes"),
                             Some(format!(
-                                "Upload this secret to the control plane before deploying: `kiri secret set {sname} < {file_hint}`."
+                                "Upload this secret to the control plane before deploying: `kiri secret set {quoted_name} < {quoted_file}`."
                             )),
                         ));
                     }
-                    "environment" => {
-                        let var_hint =
-                            scalar_interp(sv, env, &spath)?.unwrap_or_else(|| "VAR".to_owned());
+                }
+                "environment" => {
+                    has_source = true;
+                    if let Some(var_hint) = require_scalar_interp(
+                        sv,
+                        env,
+                        &spath,
+                        "invalid_secrets",
+                        "`secrets.<name>.environment` must be an environment variable name string",
+                        "Set `external: true` and upload the secret via `kiri secret set`.",
+                        budget,
+                        diags,
+                    )? {
+                        let quoted_name = shell_quote(sname);
                         diags.push(Diagnostic::warning(
                             spath,
                             "secret_env_upload_required",
-                            format!("secret sourced from host env `{var_hint}` must be stored in Kiri Stacks"),
+                            format!(
+                                "secret sourced from host env `{var_hint}` must be stored in Kiri Stacks"
+                            ),
                             Some(format!(
-                                "Store it once via `printf '%s' \"${var_hint}\" | kiri secret set {sname}`."
+                                "Store it once via `printf '%s' \"${var_hint}\" | kiri secret set {quoted_name}`."
                             )),
                         ));
                     }
-                    "name" => {
+                }
+                "name" => {
+                    if require_scalar_interp(
+                        sv,
+                        env,
+                        &spath,
+                        "invalid_secrets",
+                        "`secrets.<name>.name` must be a string",
+                        "Use the secret key name or remove `name`.",
+                        budget,
+                        diags,
+                    )?
+                    .is_some()
+                    {
                         diags.push(Diagnostic::info(
                             spath,
                             "secret_name_info",
@@ -382,14 +569,22 @@ fn parse_top_secrets(
                             None,
                         ));
                     }
-                    other => diags.push(Diagnostic::error(
-                        spath,
-                        "unknown_secret_key",
-                        format!("unsupported top-level secret key {other:?}"),
-                        "Declare Kiri Stacks secrets with `external: true`.",
-                    )),
                 }
+                other => diags.push(Diagnostic::error(
+                    spath,
+                    "unknown_secret_key",
+                    format!("unsupported top-level secret key {other:?}"),
+                    "Declare Kiri Stacks secrets with `external: true`.",
+                )),
             }
+        }
+        if external_val == Some(false) && !has_source {
+            diags.push(Diagnostic::error(
+                format!("secrets.{sname}.external"),
+                "invalid_secrets",
+                format!("secret `{sname}` sets `external: false` without `file` or `environment`"),
+                "Set `external: true` and upload the secret via `kiri secret set`.",
+            ));
         }
     }
     Ok(())
@@ -402,6 +597,7 @@ fn translate_service(
     declared_volumes: &BTreeSet<String>,
     declared_secrets: &BTreeSet<String>,
     env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
     diags: &mut Vec<Diagnostic>,
     secret_candidates: &mut Vec<SecretCandidate>,
 ) -> Result<Option<ServiceSpec>, ComposeError> {
@@ -417,6 +613,7 @@ fn translate_service(
     };
 
     let mut image: Option<String> = None;
+    let mut saw_image_key = false;
     let mut entrypoint = Vec::new();
     let mut command = Vec::new();
     let mut svc_env = BTreeMap::new();
@@ -424,7 +621,8 @@ fn translate_service(
     let mut secrets = Vec::new();
     let mut volumes = Vec::new();
     let mut labels = BTreeMap::new();
-    let mut replicas = 1u32;
+    let mut scale_replicas: Option<u32> = None;
+    let mut deploy_replicas: Option<u32> = None;
     let mut healthcheck: Option<HealthcheckSpec> = None;
     let mut gpu: Option<GpuRequirement> = None;
     let mut placement = PlacementSpec::default();
@@ -438,19 +636,20 @@ fn translate_service(
         let path = format!("{base}.{key}");
         match key.as_str() {
             "image" => {
-                if let Some(s) = scalar_interp(val, env, &path)? {
-                    image = Some(s);
-                } else {
-                    diags.push(Diagnostic::error(
-                        path,
-                        "invalid_image",
-                        "`image` must be a string image reference",
-                        "Example: `image: ghcr.io/acme/api:1.4.2`.",
-                    ));
-                }
+                saw_image_key = true;
+                image = require_scalar_interp(
+                    val,
+                    env,
+                    &path,
+                    "invalid_image",
+                    "`image` must be a string image reference",
+                    "Example: `image: ghcr.io/acme/api:1.4.2`.",
+                    budget,
+                    diags,
+                )?;
             }
-            "entrypoint" => parse_argv(&path, val, &mut entrypoint, env, diags)?,
-            "command" => parse_argv(&path, val, &mut command, env, diags)?,
+            "entrypoint" => parse_argv(&path, val, &mut entrypoint, env, budget, diags)?,
+            "command" => parse_argv(&path, val, &mut command, env, budget, diags)?,
             "environment" => {
                 parse_environment(
                     svc_name,
@@ -458,6 +657,7 @@ fn translate_service(
                     val,
                     &mut svc_env,
                     env,
+                    budget,
                     diags,
                     secret_candidates,
                 )?;
@@ -470,22 +670,34 @@ fn translate_service(
                     Some("Load `.env` via `kiri stack deploy --env-file` or `parse_dotenv()`, and move credentials to Kiri `secrets:`.".to_owned()),
                 ));
             }
-            "expose" => parse_expose(&path, val, &mut expose_set, env, diags)?,
-            "ports" => parse_ports(&path, val, &mut expose_set, env, diags)?,
-            "volumes" => {
-                parse_service_volumes(&path, val, declared_volumes, &mut volumes, env, diags)?
-            }
-            "secrets" => {
-                parse_service_secrets(&path, val, declared_secrets, &mut secrets, env, diags)?
-            }
-            "labels" => parse_labels(&path, val, &mut labels, env, diags)?,
+            "expose" => parse_expose(&path, val, &mut expose_set, env, budget, diags)?,
+            "ports" => parse_ports(&path, val, &mut expose_set, env, budget, diags)?,
+            "volumes" => parse_service_volumes(
+                &path,
+                val,
+                declared_volumes,
+                &mut volumes,
+                env,
+                budget,
+                diags,
+            )?,
+            "secrets" => parse_service_secrets(
+                &path,
+                val,
+                declared_secrets,
+                &mut secrets,
+                env,
+                budget,
+                diags,
+            )?,
+            "labels" => parse_labels(&path, val, &mut labels, env, budget, diags)?,
             "healthcheck" => {
-                healthcheck = parse_compose_healthcheck(&path, val, env, diags)?;
+                healthcheck = parse_compose_healthcheck(&path, val, env, budget, diags)?;
             }
             "deploy" => parse_deploy(
                 &path,
                 val,
-                &mut replicas,
+                &mut deploy_replicas,
                 &mut resources,
                 &mut gpu,
                 &mut placement,
@@ -493,30 +705,57 @@ fn translate_service(
                 &mut explicit_update_order,
                 &mut arch,
                 env,
+                budget,
                 diags,
             )?,
             "scale" => {
-                if let Some(n) = val.as_u32_strict() {
-                    replicas = n;
+                if let Some(n) = require_u32_interp(
+                    val,
+                    env,
+                    &path,
+                    "invalid_scale",
+                    "`scale` must be a non-negative integer",
+                    "Use `deploy.replicas: 2`.",
+                    budget,
+                    diags,
+                )? {
+                    scale_replicas = Some(n);
                     diags.push(Diagnostic::info(
                         path,
                         "deprecated_scale_key",
                         "mapped Compose `scale:` to `replicas`",
                         Some("Prefer `deploy.replicas` in new files.".to_owned()),
                     ));
-                } else {
-                    diags.push(Diagnostic::error(
-                        path,
-                        "invalid_scale",
-                        "`scale` must be a non-negative integer",
-                        "Use `deploy.replicas: 2`.",
-                    ));
                 }
             }
             "platform" => {
-                if let Some(s) = scalar_interp(val, env, &path)? {
+                if let Some(s) = require_scalar_interp(
+                    val,
+                    env,
+                    &path,
+                    "unsupported_platform",
+                    "`platform` must be a string such as `linux/amd64` or `linux/arm64`",
+                    "Use `linux/amd64` or `linux/arm64`.",
+                    budget,
+                    diags,
+                )? {
                     match parse_platform_arch(&s) {
-                        Ok(a) => arch = Some(a),
+                        Ok(a) => {
+                            if let Some(existing) = arch.as_deref()
+                                && existing != a
+                            {
+                                diags.push(Diagnostic::error(
+                                    path,
+                                    "conflicting_arch",
+                                    format!(
+                                        "`platform` ({a:?}) conflicts with `deploy.placement` arch ({existing:?})"
+                                    ),
+                                    "Keep `platform` and `node.platform.arch` consistent.",
+                                ));
+                            } else {
+                                arch = Some(a);
+                            }
+                        }
                         Err(msg) => diags.push(Diagnostic::error(
                             path,
                             "unsupported_platform",
@@ -527,19 +766,24 @@ fn translate_service(
                 }
             }
             "stop_grace_period" => {
-                if let Some(s) = scalar_interp(val, env, &path)? {
-                    if s.trim() == "0" || s.trim() == "0s" {
-                        update.drain_timeout_secs = 0;
-                    } else {
-                        match parse_duration_secs(&s) {
-                            Ok(d) => update.drain_timeout_secs = d,
-                            Err(msg) => diags.push(Diagnostic::error(
-                                path,
-                                "invalid_duration",
-                                msg,
-                                "Use a duration such as `30s`.",
-                            )),
-                        }
+                if let Some(s) = require_scalar_interp(
+                    val,
+                    env,
+                    &path,
+                    "invalid_duration",
+                    "`stop_grace_period` must be a duration string",
+                    "Use a duration such as `30s` or `0s`.",
+                    budget,
+                    diags,
+                )? {
+                    match parse_duration_secs(&s, true) {
+                        Ok(d) => update.drain_timeout_secs = d,
+                        Err(msg) => diags.push(Diagnostic::error(
+                            path,
+                            "invalid_duration",
+                            msg,
+                            "Use a duration such as `30s` or `0s`.",
+                        )),
                     }
                 }
             }
@@ -556,7 +800,10 @@ fn translate_service(
                     path,
                     "depends_on_info",
                     "`depends_on` startup ordering is not enforced across distributed nodes",
-                    Some("Configure readiness `healthcheck:` probes and retry connections on startup.".to_owned()),
+                    Some(
+                        "Configure readiness `healthcheck:` probes and retry connections on startup."
+                            .to_owned(),
+                    ),
                 ));
             }
             "networks" => {
@@ -596,12 +843,24 @@ fn translate_service(
                 ));
             }
             "privileged" => {
-                diags.push(Diagnostic::error(
-                    path,
+                if let Some(is_priv) = require_bool_interp(
+                    val,
+                    env,
+                    &path,
                     "unsupported_privileged",
-                    "`privileged: true` is forbidden in Kiri Stacks for host isolation",
-                    "Remove `privileged` and request specific capabilities or hook-free GPUs instead.",
-                ));
+                    "`privileged` must be a boolean (`false` only in Kiri Stacks)",
+                    "Remove `privileged` or set `privileged: false`.",
+                    budget,
+                    diags,
+                )? && is_priv
+                {
+                    diags.push(Diagnostic::error(
+                        path,
+                        "unsupported_privileged",
+                        "`privileged: true` is forbidden in Kiri Stacks for host isolation",
+                        "Remove `privileged` and request specific capabilities or hook-free GPUs instead.",
+                    ));
+                }
             }
             "network_mode" | "pid" | "ipc" | "uts" | "userns_mode" => {
                 diags.push(Diagnostic::error(
@@ -654,18 +913,38 @@ fn translate_service(
         }
     }
 
-    let Some(image) = image else {
+    if let (Some(s_rep), Some(d_rep)) = (scale_replicas, deploy_replicas)
+        && s_rep != d_rep
+    {
         diags.push(Diagnostic::error(
-            format!("{base}.image"),
-            "missing_image",
-            format!("service {svc_name:?} is missing required `image:`"),
-            "Specify a registry image such as `image: ghcr.io/acme/app:1.0`.",
+            format!("{base}.scale"),
+            "conflicting_replicas",
+            format!("service `scale: {s_rep}` conflicts with `deploy.replicas: {d_rep}`"),
+            "Remove the deprecated `scale:` key and keep `deploy.replicas`.",
         ));
-        return Ok(None);
+    }
+    let replicas = deploy_replicas.or(scale_replicas).unwrap_or(1);
+
+    let effective_image = match image {
+        Some(img) => img,
+        None => {
+            if !saw_image_key {
+                diags.push(Diagnostic::error(
+                    format!("{base}.image"),
+                    "missing_image",
+                    format!("service {svc_name:?} is missing required `image:`"),
+                    "Specify a registry image such as `image: ghcr.io/acme/app:1.0`.",
+                ));
+            }
+            // Placeholder used only so Phase 1 invariant checks still audit this service's
+            // volumes, domains, placement, etc. in `analyze_migration`; `spec` remains `None`
+            // because an Error diagnostic has already been emitted above.
+            "placeholder:latest".to_owned()
+        }
     };
 
     let mut spec = ServiceSpec {
-        image,
+        image: effective_image,
         entrypoint,
         command,
         env: svc_env,
@@ -692,6 +971,7 @@ fn translate_service(
             &mut spec,
             &mut explicit_update_order,
             env,
+            budget,
             diags,
         )?;
     }

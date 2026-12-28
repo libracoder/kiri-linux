@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::diagnostic::ComposeError;
+use crate::diagnostic::{ComposeError, Diagnostic};
 
 /// Maximum `.env` file size accepted (256 KiB).
 pub const MAX_DOTENV_BYTES: usize = 256 * 1024;
@@ -8,15 +8,39 @@ pub const MAX_DOTENV_BYTES: usize = 256 * 1024;
 /// Maximum expanded output bytes for a single interpolated YAML scalar (64 KiB).
 pub const MAX_INTERPOLATED_BYTES: usize = 64 * 1024;
 
+/// Maximum cumulative interpolated bytes across one Compose document (4 MiB).
+pub const MAX_TOTAL_INTERPOLATED_BYTES: usize = 4 * 1024 * 1024;
+
 /// Maximum nested `${A:-${B:-c}}` interpolation depth.
 const MAX_INTERP_DEPTH: usize = 8;
 
+/// Tracks cumulative interpolated output across an entire Compose document.
+#[derive(Debug, Default)]
+pub(crate) struct InterpBudget {
+    total_bytes: usize,
+}
+
+impl InterpBudget {
+    pub(crate) fn charge(&mut self, bytes: usize, path: &str) -> Result<(), ComposeError> {
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        if self.total_bytes > MAX_TOTAL_INTERPOLATED_BYTES {
+            return Err(ComposeError::LimitExceeded(format!(
+                "cumulative interpolated output at {path} exceeds maximum document budget ({MAX_TOTAL_INTERPOLATED_BYTES} bytes)"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Parses a `.env` file into a deterministic `BTreeMap`.
 ///
-/// Supports `#` comments, optional `export ` prefix, unquoted values (with trailing `#` comment
-/// stripping after whitespace), single-quoted raw strings, and double-quoted strings with
-/// standard escapes (`\n`, `\r`, `\t`, `\"`, `\\`, `\$`). Rejects NUL bytes and invalid keys.
+/// Supports UTF-8 BOM, CRLF/LF line endings, `#` comments, optional `export ` prefix, unquoted
+/// values (with trailing `#` comment stripping after whitespace), single-quoted multiline raw
+/// strings (plus `\'` escape compatibility), double-quoted multiline strings with standard
+/// escapes (`\n`, `\r`, `\t`, `\"`, `\\`, `\$`), and single-pass `${VAR}` expansion for unquoted
+/// and double-quoted values referencing earlier entries. Rejects NUL bytes and invalid keys.
 pub fn parse_dotenv(content: &str) -> Result<BTreeMap<String, String>, ComposeError> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     if content.len() > MAX_DOTENV_BYTES {
         return Err(ComposeError::LimitExceeded(format!(
             ".env file exceeds maximum size of {MAX_DOTENV_BYTES} bytes"
@@ -30,112 +54,237 @@ pub fn parse_dotenv(content: &str) -> Result<BTreeMap<String, String>, ComposeEr
     }
 
     let mut out = BTreeMap::new();
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line_no = idx + 1;
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    let mut budget = InterpBudget::default();
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    let mut line_no = 1usize;
+
+    while i < bytes.len() {
+        // Skip leading horizontal whitespace and empty/comment lines.
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\r') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'\n' {
+            i += 1;
+            line_no += 1;
             continue;
         }
-        let body = trimmed
-            .strip_prefix("export")
-            .filter(|rest| rest.starts_with(char::is_whitespace))
-            .map_or(trimmed, str::trim_start);
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
 
-        let Some((raw_key, raw_val)) = body.split_once('=') else {
+        let entry_line = line_no;
+        // Optional `export` prefix followed by whitespace.
+        if content[i..].starts_with("export")
+            && bytes.get(i + 6).is_some_and(|b| *b == b' ' || *b == b'\t')
+        {
+            i += 6;
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+        }
+
+        // Read key up to `=` or newline.
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
             return Err(ComposeError::InvalidDotenv {
-                line: line_no,
+                line: entry_line,
                 message: "expected KEY=VALUE assignment".to_owned(),
             });
-        };
-        let key = raw_key.trim();
+        }
+        let key = content[key_start..i].trim();
         if !is_valid_env_name(key) {
             return Err(ComposeError::InvalidDotenv {
-                line: line_no,
+                line: entry_line,
                 message: format!("invalid variable name {key:?}"),
             });
         }
-        let val = parse_dotenv_value(raw_val.trim_start(), line_no)?;
-        out.insert(key.to_owned(), val);
-    }
-    Ok(out)
-}
+        i += 1; // skip `=`
 
-fn parse_dotenv_value(raw: &str, line: usize) -> Result<String, ComposeError> {
-    if let Some(rest) = raw.strip_prefix('\'') {
-        let Some(end) = rest.find('\'') else {
-            return Err(ComposeError::InvalidDotenv {
-                line,
-                message: "unterminated single-quoted value".to_owned(),
-            });
-        };
-        let trailing = rest[end + 1..].trim();
-        if !trailing.is_empty() && !trailing.starts_with('#') {
-            return Err(ComposeError::InvalidDotenv {
-                line,
-                message: "unexpected characters after closing single quote".to_owned(),
-            });
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
         }
-        return Ok(rest[..end].to_owned());
-    }
 
-    if let Some(rest) = raw.strip_prefix('"') {
-        let mut out = String::new();
-        let mut chars = rest.chars();
-        let mut closed = false;
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => {
+        let (val, should_expand) = if i < bytes.len() && bytes[i] == b'\'' {
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    s.push('\'');
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
                     closed = true;
                     break;
                 }
-                '\\' => {
-                    let Some(esc) = chars.next() else {
+                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                    s.push('\n');
+                    i += 2;
+                    line_no += 1;
+                    continue;
+                }
+                let ch = content[i..].chars().next().unwrap();
+                if ch == '\n' {
+                    line_no += 1;
+                }
+                s.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(ComposeError::InvalidDotenv {
+                    line: entry_line,
+                    message: "unterminated single-quoted value".to_owned(),
+                });
+            }
+            consume_dotenv_trailing(content, &mut i, &mut line_no, entry_line, "single")?;
+            (s, false)
+        } else if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i >= bytes.len() {
                         return Err(ComposeError::InvalidDotenv {
-                            line,
+                            line: entry_line,
                             message: "trailing backslash in double-quoted value".to_owned(),
                         });
-                    };
+                    }
+                    let esc = content[i..].chars().next().unwrap();
+                    i += esc.len_utf8();
                     match esc {
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        't' => out.push('\t'),
-                        '"' => out.push('"'),
-                        '\\' => out.push('\\'),
-                        '$' => out.push('$'),
+                        'n' => s.push('\n'),
+                        'r' => s.push('\r'),
+                        't' => s.push('\t'),
+                        '"' => s.push('"'),
+                        '\\' => s.push('\\'),
+                        '$' => s.push_str("$$"),
                         other => {
-                            out.push('\\');
-                            out.push(other);
+                            if other == '\n' {
+                                line_no += 1;
+                            }
+                            s.push('\\');
+                            s.push(other);
                         }
                     }
+                    continue;
                 }
-                other => out.push(other),
+                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                    s.push('\n');
+                    i += 2;
+                    line_no += 1;
+                    continue;
+                }
+                let ch = content[i..].chars().next().unwrap();
+                if ch == '\n' {
+                    line_no += 1;
+                }
+                s.push(ch);
+                i += ch.len_utf8();
             }
-        }
-        if !closed {
-            return Err(ComposeError::InvalidDotenv {
-                line,
-                message: "unterminated double-quoted value".to_owned(),
-            });
-        }
-        let trailing = chars.as_str().trim();
-        if !trailing.is_empty() && !trailing.starts_with('#') {
-            return Err(ComposeError::InvalidDotenv {
-                line,
-                message: "unexpected characters after closing double quote".to_owned(),
-            });
-        }
-        return Ok(out);
+            if !closed {
+                return Err(ComposeError::InvalidDotenv {
+                    line: entry_line,
+                    message: "unterminated double-quoted value".to_owned(),
+                });
+            }
+            consume_dotenv_trailing(content, &mut i, &mut line_no, entry_line, "double")?;
+            (s, true)
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            let raw_line = &content[val_start..i];
+            if i < bytes.len() && bytes[i] == b'\r' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+                line_no += 1;
+            }
+            let mut prev_ws = false;
+            let mut cut = raw_line.len();
+            for (idx, c) in raw_line.char_indices() {
+                if c == '#' && prev_ws {
+                    cut = idx;
+                    break;
+                }
+                prev_ws = c.is_whitespace();
+            }
+            (raw_line[..cut].trim_end().to_owned(), true)
+        };
+
+        let final_val = if should_expand && val.contains('$') {
+            let mut unused_diags = Vec::new();
+            interpolate_str(
+                &val,
+                &out,
+                &format!(".env:{entry_line}:{key}"),
+                &mut budget,
+                &mut unused_diags,
+            )
+            .map_err(|err| match err {
+                ComposeError::Yaml(message) => ComposeError::InvalidDotenv {
+                    line: entry_line,
+                    message,
+                },
+                other => other,
+            })?
+        } else {
+            val
+        };
+        out.insert(key.to_owned(), final_val);
     }
 
-    // Unquoted value: strip `# comment` only when preceded by whitespace.
-    let mut prev_ws = false;
-    for (idx, c) in raw.char_indices() {
-        if c == '#' && prev_ws {
-            return Ok(raw[..idx].trim_end().to_owned());
-        }
-        prev_ws = c.is_whitespace();
+    Ok(out)
+}
+
+fn consume_dotenv_trailing(
+    content: &str,
+    i: &mut usize,
+    line_no: &mut usize,
+    entry_line: usize,
+    quote_kind: &str,
+) -> Result<(), ComposeError> {
+    let bytes = content.as_bytes();
+    let rest_start = *i;
+    while *i < bytes.len() && bytes[*i] != b'\n' && bytes[*i] != b'\r' {
+        *i += 1;
     }
-    Ok(raw.trim_end().to_owned())
+    let trailing = content[rest_start..*i].trim();
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return Err(ComposeError::InvalidDotenv {
+            line: entry_line,
+            message: format!("unexpected characters after closing {quote_kind} quote"),
+        });
+    }
+    if *i < bytes.len() && bytes[*i] == b'\r' {
+        *i += 1;
+    }
+    if *i < bytes.len() && bytes[*i] == b'\n' {
+        *i += 1;
+        *line_no += 1;
+    }
+    Ok(())
 }
 
 /// Validates a POSIX/Compose environment variable name (`[A-Za-z_][A-Za-z0-9_]*`).
@@ -154,13 +303,23 @@ pub(crate) fn is_valid_env_name(name: &str) -> bool {
 ///
 /// Supports `$$`, `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR-default}`, `${VAR:+alt}`,
 /// `${VAR+alt}`, `${VAR:?err}`, and `${VAR?err}`. Values fetched from `env` are inserted
-/// verbatim without re-interpolation.
+/// verbatim without re-interpolation. Unset variables referenced without a default emit a
+/// non-blocking `unset_variable` warning diagnostic.
 pub(crate) fn interpolate_str(
     input: &str,
     env: &BTreeMap<String, String>,
     path: &str,
+    budget: &mut InterpBudget,
+    diags: &mut Vec<Diagnostic>,
 ) -> Result<String, ComposeError> {
-    interpolate_depth(input, env, path, 0)
+    let out = interpolate_depth(input, env, path, 0, diags)?;
+    if out.len() > MAX_INTERPOLATED_BYTES {
+        return Err(ComposeError::LimitExceeded(format!(
+            "scalar value at {path} exceeds maximum size of {MAX_INTERPOLATED_BYTES} bytes"
+        )));
+    }
+    budget.charge(out.len(), path)?;
+    Ok(out)
 }
 
 fn interpolate_depth(
@@ -168,6 +327,7 @@ fn interpolate_depth(
     env: &BTreeMap<String, String>,
     path: &str,
     depth: usize,
+    diags: &mut Vec<Diagnostic>,
 ) -> Result<String, ComposeError> {
     if depth > MAX_INTERP_DEPTH {
         return Err(ComposeError::LimitExceeded(format!(
@@ -175,11 +335,16 @@ fn interpolate_depth(
         )));
     }
     if !input.contains('$') {
+        if input.len() > MAX_INTERPOLATED_BYTES {
+            return Err(ComposeError::LimitExceeded(format!(
+                "scalar value at {path} exceeds maximum size of {MAX_INTERPOLATED_BYTES} bytes"
+            )));
+        }
         return Ok(input.to_owned());
     }
 
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(MAX_INTERPOLATED_BYTES));
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -203,7 +368,7 @@ fn interpolate_depth(
         // Handle `${...}`.
         if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
             let (inner, next_idx) = find_braced_expr(input, i + 2, path)?;
-            let expanded = eval_braced_expr(inner, env, path, depth)?;
+            let expanded = eval_braced_expr(inner, env, path, depth, diags)?;
             push_bounded(&mut out, &expanded, path)?;
             i = next_idx;
             continue;
@@ -219,6 +384,15 @@ fn interpolate_depth(
             let name = &input[name_start..end];
             if let Some(val) = env.get(name) {
                 push_bounded(&mut out, val, path)?;
+            } else {
+                diags.push(Diagnostic::warning(
+                    path,
+                    "unset_variable",
+                    format!("variable `{name}` is not set; defaulting to empty string"),
+                    Some(format!(
+                        "Set `{name}` in `.env` or use `${{{name}:-default}}`."
+                    )),
+                ));
             }
             i = end;
             continue;
@@ -255,9 +429,9 @@ fn find_braced_expr<'a>(
             i += 2;
             continue;
         }
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+        if bytes[i] == b'{' {
             depth += 1;
-            i += 2;
+            i += 1;
             continue;
         }
         if bytes[i] == b'}' {
@@ -278,6 +452,7 @@ fn eval_braced_expr(
     env: &BTreeMap<String, String>,
     path: &str,
     depth: usize,
+    diags: &mut Vec<Diagnostic>,
 ) -> Result<String, ComposeError> {
     let bytes = inner.as_bytes();
     let mut name_end = 0usize;
@@ -295,7 +470,18 @@ fn eval_braced_expr(
 
     let rest = &inner[name_end..];
     if rest.is_empty() {
-        return Ok(env.get(var).cloned().unwrap_or_default());
+        if let Some(v) = env.get(var) {
+            return Ok(v.clone());
+        }
+        diags.push(Diagnostic::warning(
+            path,
+            "unset_variable",
+            format!("variable `{var}` is not set; defaulting to empty string"),
+            Some(format!(
+                "Set `{var}` in `.env` or use `${{{var}:-default}}`."
+            )),
+        ));
+        return Ok(String::new());
     }
 
     let (op, arg) = if let Some(a) = rest.strip_prefix(":-") {
@@ -325,26 +511,26 @@ fn eval_braced_expr(
             if is_non_empty {
                 Ok(val.cloned().unwrap_or_default())
             } else {
-                interpolate_depth(arg, env, path, depth + 1)
+                interpolate_depth(arg, env, path, depth + 1, diags)
             }
         }
         "-" => {
             if is_set {
                 Ok(val.cloned().unwrap_or_default())
             } else {
-                interpolate_depth(arg, env, path, depth + 1)
+                interpolate_depth(arg, env, path, depth + 1, diags)
             }
         }
         ":+" => {
             if is_non_empty {
-                interpolate_depth(arg, env, path, depth + 1)
+                interpolate_depth(arg, env, path, depth + 1, diags)
             } else {
                 Ok(String::new())
             }
         }
         "+" => {
             if is_set {
-                interpolate_depth(arg, env, path, depth + 1)
+                interpolate_depth(arg, env, path, depth + 1, diags)
             } else {
                 Ok(String::new())
             }
@@ -356,7 +542,7 @@ fn eval_braced_expr(
                 let msg = if arg.is_empty() {
                     "required variable is unset or empty".to_owned()
                 } else {
-                    interpolate_depth(arg, env, path, depth + 1)?
+                    interpolate_depth(arg, env, path, depth + 1, diags)?
                 };
                 Err(ComposeError::MissingVariable {
                     path: path.to_owned(),
@@ -372,7 +558,7 @@ fn eval_braced_expr(
                 let msg = if arg.is_empty() {
                     "required variable is unset".to_owned()
                 } else {
-                    interpolate_depth(arg, env, path, depth + 1)?
+                    interpolate_depth(arg, env, path, depth + 1, diags)?
                 };
                 Err(ComposeError::MissingVariable {
                     path: path.to_owned(),

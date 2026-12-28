@@ -1,14 +1,20 @@
 use kiri_stacks_proto::{GpuVendor, SpreadStrategy};
 
-/// Parses a Docker Compose duration string (e.g. `30s`, `1m30s`, `500ms`, `2h`, or plain seconds)
-/// into positive whole seconds (sub-second positive durations round up to 1s).
-pub(crate) fn parse_duration_secs(raw: &str) -> Result<u32, String> {
+/// Parses a Docker Compose duration string (e.g. `30s`, `1.5s`, `1m30s`, `500ms`, `2h`, `0ms`,
+/// or plain seconds) into whole seconds (non-zero sub-second values round up to 1s).
+/// Rejects negative or `+`-prefixed durations.
+pub(crate) fn parse_duration_secs(raw: &str, allow_zero: bool) -> Result<u32, String> {
     let s = raw.trim();
-    if s.is_empty() {
-        return Err("duration must not be empty".to_owned());
+    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+        return Err(format!("invalid duration {raw:?}"));
     }
-    if let Ok(plain) = s.parse::<u32>() {
-        if plain == 0 {
+
+    // Plain integer seconds (digits only).
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        let plain: u32 = s
+            .parse()
+            .map_err(|_| format!("duration {raw:?} exceeds u32 seconds"))?;
+        if plain == 0 && !allow_zero {
             return Err("duration must be positive".to_owned());
         }
         return Ok(plain);
@@ -20,15 +26,20 @@ pub(crate) fn parse_duration_secs(raw: &str) -> Result<u32, String> {
 
     while i < bytes.len() {
         let num_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        let mut saw_dot = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            if bytes[i] == b'.' {
+                if saw_dot {
+                    return Err(format!("invalid duration decimal in {raw:?}"));
+                }
+                saw_dot = true;
+            }
             i += 1;
         }
-        if i == num_start {
+        let num_str = &s[num_start..i];
+        if num_str.is_empty() || num_str == "." {
             return Err(format!("invalid duration {raw:?}"));
         }
-        let val: u128 = s[num_start..i]
-            .parse()
-            .map_err(|_| format!("invalid duration number in {raw:?}"))?;
 
         let unit_start = i;
         while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
@@ -44,29 +55,92 @@ pub(crate) fn parse_duration_secs(raw: &str) -> Result<u32, String> {
             "h" => 3600 * 1_000_000_000,
             _ => return Err(format!("unsupported duration unit {unit:?} in {raw:?}")),
         };
-        let part = val
-            .checked_mul(mult_ns)
-            .ok_or_else(|| format!("duration overflow in {raw:?}"))?;
+
+        let part =
+            scale_decimal_u128(num_str, mult_ns).map_err(|e| format!("{e} in duration {raw:?}"))?;
         total_ns = total_ns
             .checked_add(part)
             .ok_or_else(|| format!("duration overflow in {raw:?}"))?;
     }
 
     if total_ns == 0 {
+        if allow_zero {
+            return Ok(0);
+        }
         return Err("duration must be positive".to_owned());
     }
     let secs = total_ns.div_ceil(1_000_000_000);
     u32::try_from(secs).map_err(|_| format!("duration {raw:?} exceeds u32 seconds"))
 }
 
-/// Parses a Compose CPU reservation (`"0.5"`, `"2"`, `"250m"`) into exact millicores without float
-/// rounding error.
+/// Exact decimal scaling: computes `ceil(decimal * scale)` in `u128` without floating-point error.
+fn scale_decimal_u128(num_str: &str, scale: u128) -> Result<u128, String> {
+    let (whole_str, frac_str) = match num_str.split_once('.') {
+        Some((w, f)) => {
+            if w.is_empty() && f.is_empty() {
+                return Err("empty decimal".to_owned());
+            }
+            (w, f)
+        }
+        None => (num_str, ""),
+    };
+    if !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid digits".to_owned());
+    }
+    let whole: u128 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str
+            .parse()
+            .map_err(|_| "number overflow".to_owned())?
+    };
+    let mut total = whole
+        .checked_mul(scale)
+        .ok_or_else(|| "value overflow".to_owned())?;
+
+    if !frac_str.is_empty() {
+        // Compute ceil(frac * scale / 10^len) using at most 18 fractional digits.
+        let mut frac_num: u128 = 0;
+        let mut denom: u128 = 1;
+        let mut extra_nonzero = false;
+        for b in frac_str.bytes() {
+            let d = u128::from(b - b'0');
+            if denom <= 1_000_000_000_000_000_000 {
+                frac_num = frac_num * 10 + d;
+                denom *= 10;
+            } else if d > 0 {
+                extra_nonzero = true;
+            }
+        }
+        let numer = frac_num
+            .checked_mul(scale)
+            .ok_or_else(|| "fractional overflow".to_owned())?;
+        let mut frac_scaled = numer / denom;
+        if numer % denom != 0 || extra_nonzero {
+            frac_scaled = frac_scaled
+                .checked_add(1)
+                .ok_or_else(|| "fractional overflow".to_owned())?;
+        }
+        total = total
+            .checked_add(frac_scaled)
+            .ok_or_else(|| "value overflow".to_owned())?;
+    }
+    Ok(total)
+}
+
+/// Parses a Compose CPU reservation (`"0.5"`, `".5"`, `"2"`, `"250m"`) into exact millicores
+/// without float rounding error.
 pub(crate) fn parse_cpu_millicores(raw: &str) -> Result<u32, String> {
     let s = raw.trim();
-    if s.is_empty() {
-        return Err("CPU reservation must not be empty".to_owned());
+    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+        return Err(format!("invalid CPU value {raw:?}"));
     }
     if let Some(milli) = s.strip_suffix('m') {
+        if milli.is_empty() || !milli.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid millicore CPU value {raw:?}"));
+        }
         let v: u32 = milli
             .parse()
             .map_err(|_| format!("invalid millicore CPU value {raw:?}"))?;
@@ -75,89 +149,53 @@ pub(crate) fn parse_cpu_millicores(raw: &str) -> Result<u32, String> {
         }
         return Ok(v);
     }
-    if s.starts_with('-') || s.starts_with('+') {
-        return Err(format!("invalid CPU value {raw:?}"));
+    if s == "." || s.matches('.').count() > 1 {
+        return Err(format!("invalid CPU decimal {raw:?}"));
     }
-
-    let (whole_str, frac_str) = match s.split_once('.') {
-        Some((w, f)) => {
-            if f.is_empty() || f.contains('.') {
-                return Err(format!("invalid CPU decimal {raw:?}"));
-            }
-            (w, f)
-        }
-        None => (s, ""),
-    };
-    if whole_str.is_empty()
-        || !whole_str.bytes().all(|b| b.is_ascii_digit())
-        || !frac_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(format!("invalid CPU value {raw:?}"));
-    }
-
-    let whole: u64 = whole_str
-        .parse()
-        .map_err(|_| format!("CPU value overflow in {raw:?}"))?;
-    let mut frac_milli: u64 = 0;
-    let mut place: u64 = 100;
-    let mut extra_nonzero = false;
-    for b in frac_str.bytes() {
-        let digit = u64::from(b - b'0');
-        if place > 0 {
-            frac_milli += digit * place;
-            place /= 10;
-        } else if digit > 0 {
-            extra_nonzero = true;
-        }
-    }
-    if extra_nonzero {
-        frac_milli += 1;
-    }
-
-    let total = whole
-        .checked_mul(1000)
-        .and_then(|v| v.checked_add(frac_milli))
-        .ok_or_else(|| format!("CPU value overflow in {raw:?}"))?;
+    let total = scale_decimal_u128(s, 1000).map_err(|e| format!("{e} in CPU value {raw:?}"))?;
     if total == 0 {
         return Err("CPU reservation must be positive".to_owned());
     }
     u32::try_from(total).map_err(|_| format!("CPU value {raw:?} exceeds u32 millicores"))
 }
 
-/// Parses a Compose memory string (`512M`, `512Mi`, `2G`, `1024k`, `1048576b`) into MiB (rounding
-/// up non-zero sub-MiB values to 1 MiB).
+/// Parses a Compose memory string (`512M`, `1.5G`, `512Mi`, `1024k`, `1048576b`) into MiB
+/// (rounding up non-zero sub-MiB values to 1 MiB).
 pub(crate) fn parse_memory_mib(raw: &str) -> Result<u64, String> {
     let s = raw.trim();
     if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
         return Err(format!("invalid memory value {raw:?}"));
     }
-    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    if split == 0 {
+    let mut split = 0usize;
+    let mut saw_dot = false;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_ascii_digit() {
+            split = idx + 1;
+        } else if ch == '.' && !saw_dot {
+            saw_dot = true;
+            split = idx + 1;
+        } else {
+            break;
+        }
+    }
+    let num_str = &s[..split];
+    if num_str.is_empty() || num_str == "." {
         return Err(format!("invalid memory value {raw:?}"));
     }
-    let val: u128 = s[..split]
-        .parse()
-        .map_err(|_| format!("memory value overflow in {raw:?}"))?;
-    if val == 0 {
-        return Err("memory reservation must be positive".to_owned());
-    }
     let unit = s[split..].trim().to_ascii_lowercase();
-    let bytes: u128 = match unit.as_str() {
-        "" | "b" => val,
-        "k" | "kb" | "ki" | "kib" => val
-            .checked_mul(1024)
-            .ok_or_else(|| format!("memory overflow in {raw:?}"))?,
-        "m" | "mb" | "mi" | "mib" => val
-            .checked_mul(1024 * 1024)
-            .ok_or_else(|| format!("memory overflow in {raw:?}"))?,
-        "g" | "gb" | "gi" | "gib" => val
-            .checked_mul(1024 * 1024 * 1024)
-            .ok_or_else(|| format!("memory overflow in {raw:?}"))?,
-        "t" | "tb" | "ti" | "tib" => val
-            .checked_mul(1024u128 * 1024 * 1024 * 1024)
-            .ok_or_else(|| format!("memory overflow in {raw:?}"))?,
+    let unit_bytes: u128 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "ki" | "kib" => 1024,
+        "m" | "mb" | "mi" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gi" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "ti" | "tib" => 1024u128 * 1024 * 1024 * 1024,
         _ => return Err(format!("unsupported memory unit {unit:?} in {raw:?}")),
     };
+    let bytes = scale_decimal_u128(num_str, unit_bytes)
+        .map_err(|e| format!("{e} in memory value {raw:?}"))?;
+    if bytes == 0 {
+        return Err("memory reservation must be positive".to_owned());
+    }
     let mib = bytes.div_ceil(1024 * 1024);
     u64::try_from(mib).map_err(|_| format!("memory value {raw:?} exceeds u64 MiB"))
 }
@@ -215,6 +253,9 @@ pub(crate) fn split_shell_words(raw: &str) -> Result<Vec<String>, String> {
                 let Some(next) = chars.next() else {
                     return Err("trailing backslash in command".to_owned());
                 };
+                if next == '\n' {
+                    continue;
+                }
                 current.push(next);
                 in_word = true;
             }
@@ -248,8 +289,26 @@ pub(crate) struct ParsedPort {
     pub(crate) is_udp: bool,
 }
 
+pub(crate) fn validate_single_port(s: &str, raw: &str, label: &str) -> Result<u16, String> {
+    if s.contains('-') {
+        return Err(format!(
+            "port range {raw:?} is not supported; declare individual ports"
+        ));
+    }
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {label} in {raw:?}"));
+    }
+    let port: u16 = s
+        .parse()
+        .map_err(|_| format!("invalid {label} in {raw:?}"))?;
+    if port == 0 {
+        return Err(format!("{label} must be non-zero in {raw:?}"));
+    }
+    Ok(port)
+}
+
 /// Parses a Compose short-syntax `ports:` entry (`"8080"`, `"8080:80"`, `"127.0.0.1:8080:80/tcp"`,
-/// `"[::1]:8080:80/tcp"`). Rejects port ranges (`8000-8005`).
+/// `"[::1]:8080:80/tcp"`). Rejects port ranges and malformed host ports.
 pub(crate) fn parse_short_port(raw: &str) -> Result<ParsedPort, String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -265,35 +324,63 @@ pub(crate) fn parse_short_port(raw: &str) -> Result<ParsedPort, String> {
         _ => return Err(format!("unsupported port protocol {proto:?} in {raw:?}")),
     };
 
-    // Strip optional bracketed IPv6 host prefix `[...]:`.
-    let remainder = if let Some(rest) = body.strip_prefix('[') {
+    // Handle bracketed IPv6 host prefix `[...]:`.
+    let (has_ipv6_host, remainder) = if let Some(rest) = body.strip_prefix('[') {
         let Some((_, after_bracket)) = rest.split_once("]:") else {
             return Err(format!("invalid IPv6 port syntax {raw:?}"));
         };
-        after_bracket
+        (true, after_bracket)
     } else {
-        body
+        (false, body)
     };
 
     let parts: Vec<&str> = remainder.split(':').collect();
-    let (target_str, has_host_publish) = match parts.as_slice() {
-        [container] => (*container, false),
-        [_host_port, container] => (*container, true),
-        [_host_ip, _host_port, container] => (*container, true),
-        _ => return Err(format!("invalid port specification {raw:?}")),
+    let (container_str, host_port_opt, has_host_publish) = if has_ipv6_host {
+        match parts.as_slice() {
+            [host_port, container] => {
+                let hp = if host_port.is_empty() {
+                    None
+                } else {
+                    Some(*host_port)
+                };
+                (*container, hp, true)
+            }
+            _ => {
+                return Err(format!(
+                    "IPv6 host port mapping {raw:?} requires `[ip]:host_port:container_port`"
+                ));
+            }
+        }
+    } else {
+        match parts.as_slice() {
+            [container] => (*container, None, false),
+            [host_port, container] => {
+                let hp = if host_port.is_empty() {
+                    None
+                } else {
+                    Some(*host_port)
+                };
+                (*container, hp, true)
+            }
+            [host_ip, host_port, container] => {
+                if host_ip.trim().is_empty() {
+                    return Err(format!("empty host IP in {raw:?}"));
+                }
+                let hp = if host_port.is_empty() {
+                    None
+                } else {
+                    Some(*host_port)
+                };
+                (*container, hp, true)
+            }
+            _ => return Err(format!("invalid port specification {raw:?}")),
+        }
     };
 
-    if target_str.contains('-') {
-        return Err(format!(
-            "port range {raw:?} is not supported; declare individual ports"
-        ));
+    if let Some(hp) = host_port_opt {
+        validate_single_port(hp, raw, "host port")?;
     }
-    let container_port: u16 = target_str
-        .parse()
-        .map_err(|_| format!("invalid container port in {raw:?}"))?;
-    if container_port == 0 {
-        return Err(format!("container port must be non-zero in {raw:?}"));
-    }
+    let container_port = validate_single_port(container_str, raw, "container port")?;
 
     Ok(ParsedPort {
         container_port,
@@ -314,15 +401,7 @@ pub(crate) fn parse_expose_port(raw: &str) -> Result<(u16, bool), String> {
         "udp" => true,
         _ => return Err(format!("unsupported expose protocol {proto:?} in {raw:?}")),
     };
-    if port_str.contains('-') {
-        return Err(format!("exposed port range {raw:?} is not supported"));
-    }
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| format!("invalid exposed port {raw:?}"))?;
-    if port == 0 {
-        return Err("exposed port must be non-zero".to_owned());
-    }
+    let port = validate_single_port(port_str, raw, "exposed port")?;
     Ok((port, is_udp))
 }
 
@@ -363,16 +442,21 @@ pub(crate) enum ParsedConstraint {
 /// `node.hostname == worker-1`, `node.labels.gpu == true`, `node.platform.arch == amd64`).
 pub(crate) fn parse_placement_constraint(raw: &str) -> Result<ParsedConstraint, String> {
     let s = raw.trim();
-    if s.contains("!=") {
-        return Err(format!(
-            "negated placement constraint {raw:?} (`!=`) is not supported in Phase 1"
-        ));
-    }
     let Some((lhs, rhs)) = s.split_once("==") else {
+        if s.contains("!=") {
+            return Err(format!(
+                "negated placement constraint {raw:?} (`!=`) is not supported in Phase 1"
+            ));
+        }
         return Err(format!(
             "placement constraint {raw:?} must use `key == value` syntax"
         ));
     };
+    if lhs.contains("!=") {
+        return Err(format!(
+            "negated placement constraint {raw:?} (`!=`) is not supported in Phase 1"
+        ));
+    }
     let lhs = lhs.trim();
     let rhs = rhs.trim();
     if rhs.is_empty() {
@@ -422,42 +506,19 @@ pub(crate) fn parse_placement_spread(raw: &str) -> Result<SpreadStrategy, String
 /// Returns true if an environment variable looks like a plaintext secret that should be migrated
 /// to a Kiri Stacks secret (`/run/secrets/<name>`).
 pub(crate) fn is_likely_secret_env(key: &str, value: &str) -> bool {
-    if value.trim().is_empty() {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let upper = key.to_ascii_uppercase();
-    // Skip obviously non-secret flags or paths.
-    if upper.ends_with("_FILE")
-        || upper.ends_with("_PATH")
-        || upper.ends_with("_HOST")
-        || upper.ends_with("_PORT")
-        || upper.ends_with("_USER")
-        || upper.ends_with("_USERNAME")
-        || upper.ends_with("_ENABLED")
-    {
-        return false;
-    }
-    let key_sensitive = upper.contains("PASSWORD")
-        || upper.contains("PASSWD")
-        || upper.contains("SECRET")
-        || upper.contains("TOKEN")
-        || upper.contains("API_KEY")
-        || upper.contains("APIKEY")
-        || upper.contains("PRIVATE_KEY")
-        || upper.contains("ACCESS_KEY")
-        || upper == "AUTH"
-        || upper.ends_with("_KEY");
 
-    if key_sensitive {
-        return true;
-    }
-
-    // Connection strings containing embedded credentials (`scheme://user:pass@host`).
-    if let Some(idx) = value.find("://") {
-        let after = &value[idx + 3..];
-        let auth_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    // 1. Always inspect URL values for embedded credentials (`scheme://user:pass@host`) regardless
+    //    of the key suffix (catches e.g. `DB_HOST=postgres://u:p@h/d` and `#` inside passwords).
+    if let Some(idx) = trimmed.find("://") {
+        let after = &trimmed[idx + 3..];
+        let auth_end = after.find(['/', '?']).unwrap_or(after.len());
         let authority = &after[..auth_end];
-        if let Some((userinfo, _)) = authority.rsplit_once('@')
+        if let Some((userinfo, host_part)) = authority.rsplit_once('@')
+            && !host_part.is_empty()
             && let Some((_, pass)) = userinfo.split_once(':')
             && !pass.is_empty()
         {
@@ -465,7 +526,46 @@ pub(crate) fn is_likely_secret_env(key: &str, value: &str) -> bool {
         }
     }
 
-    false
+    let upper = key.to_ascii_uppercase();
+    // Skip non-secret flags, limits, counts, paths, and booleans.
+    if upper.ends_with("_FILE")
+        || upper.ends_with("_PATH")
+        || upper.ends_with("_HOST")
+        || upper.ends_with("_PORT")
+        || upper.ends_with("_USER")
+        || upper.ends_with("_USERNAME")
+        || upper.ends_with("_ENABLED")
+        || upper.ends_with("_LIMIT")
+        || upper.ends_with("_COUNT")
+        || upper.ends_with("_TOKENS")
+        || upper.starts_with("ALLOW_EMPTY_")
+        || upper.starts_with("MAX_")
+        || upper.starts_with("MIN_")
+    {
+        return false;
+    }
+    // Skip plain boolean toggle values on config-flag-like names.
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "true" | "false" | "yes" | "no" | "on" | "off"
+    ) {
+        return false;
+    }
+
+    upper.contains("PASSWORD")
+        || upper.contains("PASSWD")
+        || upper.ends_with("_PASS")
+        || upper == "PASS"
+        || upper.ends_with("_PWD")
+        || upper.contains("SECRET")
+        || upper.contains("TOKEN")
+        || upper.contains("API_KEY")
+        || upper.contains("APIKEY")
+        || upper.contains("PRIVATE_KEY")
+        || upper.contains("ACCESS_KEY")
+        || upper.contains("CREDENTIAL")
+        || upper == "AUTH"
+        || upper.ends_with("_KEY")
 }
 
 /// Converts an environment variable name (e.g. `POSTGRES_PASSWORD`) into a valid Kiri secret name
@@ -510,5 +610,20 @@ pub(crate) fn normalize_stack_name(raw: &str) -> String {
     while out.ends_with('-') {
         out.pop();
     }
+    out
+}
+
+/// Single-quotes a string safely for display in shell hints.
+pub(crate) fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
     out
 }

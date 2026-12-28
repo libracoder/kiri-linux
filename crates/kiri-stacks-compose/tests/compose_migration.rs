@@ -521,3 +521,610 @@ secrets:
     let rt = translate_compose(&rendered, &TranslateOptions::default()).unwrap();
     assert_eq!(rt.spec, res.spec);
 }
+
+#[test]
+fn v2_dos_defenses_block_sequence_overflow_and_large_scalar_alias_bomb() {
+    // 1. Deeply nested block sequences must return Err(LimitExceeded) without overflowing even a
+    //    small 512 KiB thread stack.
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let seq_bomb = "- ".repeat(100_000);
+            let err = translate_compose(&seq_bomb, &TranslateOptions::default()).unwrap_err();
+            assert!(
+                matches!(err, ComposeError::LimitExceeded(_)),
+                "expected LimitExceeded on 100k `- `, got {err:?}"
+            );
+
+            let anchor_seq_bomb = "- &a ".repeat(10_000);
+            let err =
+                translate_compose(&anchor_seq_bomb, &TranslateOptions::default()).unwrap_err();
+            assert!(
+                matches!(err, ComposeError::LimitExceeded(_)),
+                "expected LimitExceeded on anchor-interleaved `- &a `, got {err:?}"
+            );
+
+            let key_bomb = "? ".repeat(10_000);
+            let err = translate_compose(&key_bomb, &TranslateOptions::default()).unwrap_err();
+            assert!(
+                matches!(err, ComposeError::LimitExceeded(_)),
+                "expected LimitExceeded on 10k `? `, got {err:?}"
+            );
+
+            // Apostrophe in plain scalar must not blind the nesting pre-check.
+            let apostrophe_bypass = format!("x-a: don't\nx-b:\n{}", "- ".repeat(10_000));
+            let err =
+                translate_compose(&apostrophe_bypass, &TranslateOptions::default()).unwrap_err();
+            assert!(
+                matches!(err, ComposeError::LimitExceeded(_)),
+                "expected LimitExceeded after apostrophe plain scalar, got {err:?}"
+            );
+        })
+        .expect("spawn bounded stack thread");
+    handle
+        .join()
+        .expect("nested block sequences must never overflow the stack");
+
+    // 2. Alias-to-large-scalar bomb (small YAML expanding to > 4 MiB) must be rejected fast.
+    let big = "A".repeat(32 * 1024);
+    let mut scalar_bomb = format!(
+        "name: bomb\nx-big: &b \"{big}\"\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n"
+    );
+    for i in 0..200 {
+        scalar_bomb.push_str(&format!("      K{i}: *b\n"));
+    }
+    let err = translate_compose(&scalar_bomb, &TranslateOptions::default()).unwrap_err();
+    assert!(
+        matches!(err, ComposeError::LimitExceeded(_)),
+        "expected LimitExceeded on alias-to-large-scalar bomb, got {err:?}"
+    );
+
+    // 3. Cumulative interpolation output bomb (> 4 MiB across many env keys) must be rejected.
+    let mut interp_bomb =
+        String::from("name: ibomb\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n");
+    for i in 0..100 {
+        interp_bomb.push_str(&format!("      K{i}: \"${{BIG}}\"\n"));
+    }
+    let env = BTreeMap::from([("BIG".to_owned(), "X".repeat(60 * 1024))]);
+    let err = translate_compose(
+        &interp_bomb,
+        &TranslateOptions {
+            stack_name: None,
+            env,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ComposeError::LimitExceeded(_)),
+        "expected LimitExceeded on cumulative interpolation bomb, got {err:?}"
+    );
+
+    // 4. `.env` self-expansion bomb must also hit the 4 MiB cumulative budget.
+    let mut dotenv_bomb = format!("BIG={}\n", "Z".repeat(60 * 1024));
+    for i in 0..80 {
+        dotenv_bomb.push_str(&format!("V{i}=${{BIG}}\n"));
+    }
+    let err = parse_dotenv(&dotenv_bomb).unwrap_err();
+    assert!(
+        matches!(err, ComposeError::LimitExceeded(_)),
+        "expected LimitExceeded on .env expansion bomb, got {err:?}"
+    );
+
+    // 5. Valid Compose file with a block scalar containing apostrophes and 40 `[` characters
+    //    must NOT trip the nesting pre-check.
+    let block_scalar_yaml = format!(
+        "name: ok\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      SCRIPT: |\n        echo \"don't worry\"\n        echo '{}'\n",
+        "[".repeat(40)
+    );
+    let res = translate_compose(&block_scalar_yaml, &TranslateOptions::default())
+        .expect("block scalar content must not trigger nesting false positive");
+    assert!(res.spec.services["web"].env["SCRIPT"].contains("don't worry"));
+}
+
+#[test]
+fn v2_yaml_fidelity_quoted_merge_key_leading_zeros_and_bom() {
+    // 1. UTF-8 BOM in .env + multiline single/double-quoted values + self-expansion.
+    let dotenv = "\u{feff}BASE=hello\nEXPANDED=\"$BASE world\"\nMULTI_SINGLE='line1\nit\\'s line2'\nMULTI_DOUBLE=\"a\\nb\n$BASE\"\n";
+    let env = parse_dotenv(dotenv).expect("dotenv with BOM and multiline quotes should parse");
+    assert_eq!(env["EXPANDED"], "hello world");
+    assert_eq!(env["MULTI_SINGLE"], "line1\nit's line2");
+    assert_eq!(env["MULTI_DOUBLE"], "a\nb\nhello");
+
+    // 2. UTF-8 BOM in YAML, quoted "<<" literal key, and leading-zero integer preservation.
+    let yaml = "\u{feff}name: fidelity\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      \"<<\": literal-merge-val\n      UMASK: 0755\n      ZIP: 01234\n      AGENT: 007\n    labels:\n      \"<<\": label-val\n      CODE: 0042\n";
+    let res = translate_compose(yaml, &TranslateOptions::default())
+        .expect("BOM, quoted <<, and leading-zero ints should translate cleanly");
+    let web = &res.spec.services["web"];
+    assert_eq!(web.env["<<"], "literal-merge-val");
+    assert_eq!(web.env["UMASK"], "0755");
+    assert_eq!(web.env["ZIP"], "01234");
+    assert_eq!(web.env["AGENT"], "007");
+    assert_eq!(web.labels["<<"], "label-val");
+    assert_eq!(web.labels["CODE"], "0042");
+
+    // Round-trip preserves quoted "<<" and leading zeros.
+    let rendered = render_compose_yaml(&res.spec);
+    let rt = translate_compose(&rendered, &TranslateOptions::default()).unwrap();
+    assert_eq!(rt.spec, res.spec);
+
+    // 3. Duplicate unquoted merge keys in one mapping must be rejected.
+    let dup_merge = r#"
+name: dup-merge
+x-a: &a { restart: always }
+x-b: &b { restart: unless-stopped }
+services:
+  web:
+    <<: *a
+    <<: *b
+    image: nginx:1.27
+"#;
+    let err = translate_compose(dup_merge, &TranslateOptions::default()).unwrap_err();
+    assert!(matches!(err, ComposeError::Yaml(_)));
+}
+
+#[test]
+fn v2_interpolation_braces_warnings_typed_fields_and_compose_defaults() {
+    let env = BTreeMap::from([
+        ("SET".to_owned(), "val".to_owned()),
+        ("REPLICAS".to_owned(), "3".to_owned()),
+        ("RO".to_owned(), "true".to_owned()),
+        ("RETRIES".to_owned(), "4".to_owned()),
+        ("PAR".to_owned(), "2".to_owned()),
+        ("PROXY".to_owned(), "true".to_owned()),
+        ("VRAM".to_owned(), "16384".to_owned()),
+        ("MIN_S".to_owned(), "1".to_owned()),
+        ("MAX_S".to_owned(), "5".to_owned()),
+    ]);
+
+    let yaml = r#"
+name: interp-v2
+services:
+  api:
+    image: nginx:1.27
+    environment:
+      ESC_UNSET: "${A:-$${B}}"
+      ESC_SET: "${SET:-$${LITERAL}-suffix}"
+      ESC_UNSET_SUFFIX: "${UNSET2:-$${LITERAL}-suffix}"
+      WARN_ME: "${MISSING_NO_DEFAULT}"
+    volumes:
+      - type: volume
+        source: assets
+        target: /assets
+        read_only: "${RO}"
+    healthcheck:
+      test: ["CMD", "true"]
+      retries: "${RETRIES}"
+      start_period: 0ms
+    stop_grace_period: 1.5s
+    deploy:
+      replicas: "${REPLICAS}"
+      resources:
+        reservations:
+          cpus: ".5"
+          memory: 1.5G
+      update_config:
+        parallelism: "${PAR}"
+        monitor: 0m
+    x-kiri:
+      domains:
+        - host: api.example.com
+          port: 8080
+          proxy_protocol: "${PROXY}"
+      scale:
+        min: "${MIN_S}"
+        max: "${MAX_S}"
+      gpu:
+        vendor: nvidia
+        min_vram_mib: "${VRAM}"
+volumes:
+  assets: {}
+"#;
+    let res = translate_compose(
+        yaml,
+        &TranslateOptions {
+            stack_name: None,
+            env,
+        },
+    )
+    .expect("typed interpolation and escaped braced defaults should translate cleanly");
+
+    let api = &res.spec.services["api"];
+    assert_eq!(api.env["ESC_UNSET"], "${B}");
+    assert_eq!(api.env["ESC_SET"], "val");
+    assert_eq!(api.env["ESC_UNSET_SUFFIX"], "${LITERAL}-suffix");
+    assert_eq!(api.env["WARN_ME"], "");
+    assert!(api.volumes[0].read_only);
+    assert_eq!(api.replicas, 3);
+    assert_eq!(api.resources.cpu_millicores, Some(500));
+    assert_eq!(api.resources.memory_mib, Some(1536));
+    assert_eq!(api.update.parallelism, 2);
+    assert_eq!(api.update.monitor_secs, 0);
+    assert_eq!(api.update.drain_timeout_secs, 2); // ceil(1.5s) = 2s
+    assert!(api.domains[0].proxy_protocol);
+    assert_eq!(api.gpu.as_ref().unwrap().min_vram_mib, Some(16_384));
+    assert_eq!(api.scale.unwrap().min, 1);
+    assert_eq!(api.scale.unwrap().max, 5);
+
+    // Docker Compose healthcheck defaults: 30s interval, 30s timeout.
+    let hc = api.healthcheck.as_ref().unwrap();
+    assert_eq!(hc.interval_secs, 30);
+    assert_eq!(hc.timeout_secs, 30);
+    assert_eq!(hc.retries, 4);
+    assert_eq!(hc.start_period_secs, 0);
+
+    // Exactly one `unset_variable` warning (for MISSING_NO_DEFAULT, not for A or UNSET2).
+    let unset_warns: Vec<_> = res
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "unset_variable")
+        .collect();
+    assert_eq!(unset_warns.len(), 1);
+    assert!(unset_warns[0].message.contains("MISSING_NO_DEFAULT"));
+}
+
+#[test]
+fn v2_zero_silent_drops_rejects_non_scalars_and_unsupported_subfields() {
+    let yaml = r#"
+name: strict
+x-kiri:
+  domains: ["bad.example.com:80"]
+services:
+  web:
+    image: nginx:1.27
+    platform: []
+    stop_grace_period: {}
+    entrypoint: []
+    command: ""
+    privileged: "not-a-bool"
+    environment:
+      - ""
+    ports:
+      - "8000-8005:80"
+      - "garbage:81"
+      - "[::1]:82"
+      - target: 83
+        published: "9000-9005"
+      - target: 53
+        protocol: sctp
+    volumes:
+      - type: []
+        source: data
+        target: /data
+      - type: volume
+        source: data
+        target: /logs
+        volume:
+          subpath: logs
+          nocopy: true
+    healthcheck:
+      test: ["CMD", "true"]
+      interval: [1s]
+    deploy:
+      mode: [global]
+      resources:
+        reservations:
+          cpus: [4]
+          memory: {}
+          devices:
+            - driver: [amd]
+              count: [4]
+              capabilities: [gpu, compute]
+              options:
+                foo: bar
+      placement:
+        preferences:
+          - spread: [x]
+      update_config:
+        order: [stop-first]
+        monitor: [1]
+        failure_action: [pause]
+    x-kiri:
+      gpu:
+        vendor: nvidia
+        model: [bad]
+      schedule:
+        cron: "0 3 * * *"
+        concurrency: [replace]
+volumes:
+  data: {}
+  badvol: "not-a-map"
+secrets:
+  badsec: 123
+  localonly:
+    external: false
+"#;
+
+    let report = analyze_migration(yaml, &TranslateOptions::default());
+    assert!(!report.is_deployable());
+    let err_codes: Vec<&str> = report.errors().iter().map(|d| d.code.as_str()).collect();
+    for code in [
+        "misplaced_top_level_x_kiri",
+        "unsupported_platform",
+        "invalid_duration",
+        "empty_override_unsupported",
+        "unsupported_privileged",
+        "invalid_env",
+        "invalid_port",
+        "invalid_volume_mount",
+        "unsupported_volume_subpath",
+        "unsupported_volume_option",
+        "invalid_deploy_mode",
+        "invalid_cpu",
+        "invalid_memory",
+        "invalid_gpu",
+        "unsupported_device_capability",
+        "unsupported_device_options",
+        "invalid_spread",
+        "invalid_update_config",
+        "invalid_schedule",
+        "invalid_volumes",
+        "invalid_secrets",
+    ] {
+        assert!(
+            err_codes.contains(&code),
+            "expected error code {code:?} in {err_codes:?}"
+        );
+    }
+
+    // `privileged: false` and long-form UDP port are accepted cleanly (with udp_port_note warning),
+    // and map-form unset env emits `unset_env_passthrough` warning.
+    let ok_yaml = r#"
+name: ok-priv
+services:
+  dns:
+    image: coredns/coredns:1.11.1
+    privileged: false
+    environment:
+      UNSET_KEY:
+    ports:
+      - target: 53
+        protocol: udp
+"#;
+    let res = translate_compose(ok_yaml, &TranslateOptions::default())
+        .expect("privileged: false and udp port should succeed");
+    assert!(res.diagnostics.iter().any(|d| d.code == "udp_port_note"));
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "unset_env_passthrough")
+    );
+}
+
+#[test]
+fn v2_gpu_quantity_inheritance_and_conflict_rejection() {
+    // 1. Omitting `count` in Compose `reservations.devices` must fail with `gpu_count_required`.
+    let omit_count = r#"
+name: gpu-omit
+services:
+  ai:
+    image: vllm/vllm-openai:v0.6.0
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              capabilities: [gpu]
+"#;
+    let err = translate_compose(omit_count, &TranslateOptions::default()).unwrap_err();
+    match err {
+        ComposeError::Unsupported { diagnostics } => {
+            assert!(diagnostics.iter().any(|d| d.code == "gpu_count_required"));
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+
+    // 2. `deploy` count=4 + `x-kiri.gpu` omitting `count` (and `vendor`) inherits both cleanly.
+    let inherit_yaml = r#"
+name: gpu-inherit
+services:
+  ai:
+    image: vllm/vllm-openai:v0.6.0
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 4
+              capabilities: [gpu]
+    x-kiri:
+      gpu:
+        model: H100
+        min_vram_mib: 81920
+"#;
+    let res = translate_compose(inherit_yaml, &TranslateOptions::default()).unwrap();
+    let gpu = res.spec.services["ai"].gpu.as_ref().unwrap();
+    assert_eq!(gpu.vendor, GpuVendor::Nvidia);
+    assert_eq!(gpu.count, 4);
+    assert_eq!(gpu.model.as_deref(), Some("H100"));
+    assert_eq!(gpu.min_vram_mib, Some(81_920));
+
+    // 3. Conflicting GPU count/vendor, placement node/label/spread, arch, and scale vs replicas.
+    let conflicts = r#"
+name: conflicts
+services:
+  svc:
+    image: nginx:1.27
+    platform: linux/amd64
+    scale: 2
+    deploy:
+      replicas: 3
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 2
+              capabilities: [gpu]
+      placement:
+        constraints:
+          - node.hostname == worker-1
+          - node.hostname == worker-2
+          - node.labels.tier == web
+          - node.labels.tier == db
+          - node.platform.arch == arm64
+        preferences:
+          - spread: node
+          - spread: node.labels.zone
+    x-kiri:
+      node: worker-3
+      labels:
+        tier: cache
+      spread:
+        by: label
+        key: rack
+      gpu:
+        vendor: amd
+        count: 1
+"#;
+    let report = analyze_migration(conflicts, &TranslateOptions::default());
+    let codes: Vec<&str> = report.errors().iter().map(|d| d.code.as_str()).collect();
+    for expected in [
+        "conflicting_replicas",
+        "conflicting_placement_node",
+        "conflicting_placement_label",
+        "conflicting_arch",
+        "conflicting_spread",
+        "conflicting_gpu_vendor",
+    ] {
+        assert!(
+            codes.contains(&expected),
+            "expected conflict code {expected:?} in {codes:?}"
+        );
+    }
+
+    // Separate check for conflicting_gpu_count when vendors match.
+    let gpu_count_conflict = r#"
+name: gpu-cnt
+services:
+  ai:
+    image: vllm/vllm-openai:v0.6.0
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 4
+              capabilities: [gpu]
+    x-kiri:
+      gpu:
+        vendor: nvidia
+        count: 2
+"#;
+    let report = analyze_migration(gpu_count_conflict, &TranslateOptions::default());
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|d| d.code == "conflicting_gpu_count")
+    );
+}
+
+#[test]
+fn v2_secret_detection_shell_quoting_complete_report_and_render_validity() {
+    // 1. Secret detection precision + safe shell quoting + complete MigrationReport.
+    let yaml = r#"
+name: audit-all
+services:
+  web:
+    build: .
+    environment:
+      DB_PASS: secret1
+      MYSQL_PWD: secret2
+      API_CREDENTIAL: secret3
+      DB_HOST: postgres://admin:p#1@db:5432/app
+      MAX_TOKENS: "4096"
+      ALLOW_EMPTY_PASSWORD: "yes"
+      PWD: "/app"
+      AUTH_ENABLED: "true"
+    volumes:
+      - shared:/data
+  worker:
+    image: alpine:3.20
+    volumes:
+      - shared:/data
+volumes:
+  shared: {}
+secrets:
+  tls_key:
+    file: "./my 'sec';rm -rf /.pem"
+"#;
+    let report = analyze_migration(yaml, &TranslateOptions::default());
+    assert!(!report.is_deployable());
+
+    let flagged: Vec<&str> = report
+        .secret_candidates
+        .iter()
+        .map(|s| s.env_key.as_str())
+        .collect();
+    assert_eq!(
+        flagged,
+        vec!["DB_PASS", "MYSQL_PWD", "API_CREDENTIAL", "DB_HOST"]
+    );
+
+    // Shell hint must single-quote the untrusted path safely.
+    let file_diag = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "secret_file_upload_required")
+        .expect("expected secret_file_upload_required");
+    assert!(
+        file_diag
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("'./my '\\''sec'\\'';rm -rf /.pem'"),
+        "expected safely single-quoted hint, got {:?}",
+        file_diag.hint
+    );
+
+    // Complete MigrationReport must surface BOTH build/missing_image AND Phase 1 invariant errors
+    // (unpinned writable volume + shared writable volume) in one pass.
+    let err_codes: Vec<&str> = report.errors().iter().map(|d| d.code.as_str()).collect();
+    assert!(err_codes.contains(&"unsupported_build"));
+    assert!(err_codes.contains(&"missing_image"));
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|d| d.code == "phase1_invariant_violation" && d.message.contains("placement.node"))
+    );
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|d| d.code == "phase1_invariant_violation" && d.message.contains("single-writer"))
+    );
+
+    // 2. Rendered YAML uses Docker Compose-valid cpus ("0.75") & memory ("512M") and round-trips
+    //    special characters (`!=`, `==`) in placement node/labels.
+    let special_yaml = r#"
+name: render-check
+services:
+  app:
+    image: nginx:1.27
+    deploy:
+      resources:
+        reservations:
+          cpus: "0.75"
+          memory: 512M
+    x-kiri:
+      node: "worker!=1"
+      labels:
+        "a==b": "c!=d"
+"#;
+    let res = translate_compose(special_yaml, &TranslateOptions::default()).unwrap();
+    let rendered = render_compose_yaml(&res.spec);
+    assert!(
+        rendered.contains("cpus: \"0.75\""),
+        "expected decimal cpus in rendered YAML:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("memory: \"512M\""),
+        "expected M-suffixed memory in rendered YAML:\n{rendered}"
+    );
+    assert!(!rendered.contains("750m"));
+    assert!(!rendered.contains("512Mi"));
+
+    let rt = translate_compose(&rendered, &TranslateOptions::default())
+        .expect("rendered YAML with special placement tokens must round-trip cleanly");
+    assert_eq!(rt.spec, res.spec);
+}

@@ -5,10 +5,13 @@ use kiri_stacks_proto::{
     StackSpec, TlsMode, UpdateOrder, UpdatePolicy,
 };
 
-/// Renders a [`StackSpec`] into a deterministic, valid Docker Compose YAML document with
+/// Renders a validated [`StackSpec`] into a deterministic Docker Compose YAML document with
 /// `x-kiri:` extensions for Kiri-native features.
 ///
-/// Escapes literal `$` signs as `$$` and double-quotes scalar strings so re-running
+/// The emitted YAML uses Docker Compose-valid resource syntax (decimal `cpus` such as `"0.75"`
+/// and `M`-suffixed `memory` such as `"512M"`) and escapes literal `$` signs as `$$`. For any
+/// validated Phase 1 spec using standard `amd64`/`arm64` architecture, non-zero resource
+/// reservations when set, sorted unique `expose` ports, and deduplicated `secrets`, re-running
 /// [`crate::translate_compose`] on the rendered output round-trips back to an equal [`StackSpec`].
 pub fn render_compose_yaml(spec: &StackSpec) -> String {
     let mut out = String::new();
@@ -35,6 +38,30 @@ pub fn render_compose_yaml(spec: &StackSpec) -> String {
     }
 
     out
+}
+
+fn format_cpus_decimal(millicores: u32) -> String {
+    let whole = millicores / 1000;
+    let frac = millicores % 1000;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let frac_str = format!("{frac:03}");
+    let trimmed = frac_str.trim_end_matches('0');
+    format!("{whole}.{trimmed}")
+}
+
+fn needs_x_kiri_placement(svc: &ServiceSpec) -> bool {
+    let unsafe_token = |s: &str| {
+        s.contains("==") || s.contains("!=") || s.trim() != s || s.chars().any(char::is_whitespace)
+    };
+    if svc.placement.node.as_deref().is_some_and(unsafe_token) {
+        return true;
+    }
+    svc.placement
+        .labels
+        .iter()
+        .any(|(k, v)| unsafe_token(k) || unsafe_token(v))
 }
 
 fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
@@ -141,15 +168,16 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
     let has_resources = svc.resources.cpu_millicores.is_some()
         || svc.resources.memory_mib.is_some()
         || has_compose_gpu;
-    let has_placement = svc.placement.node.is_some()
-        || !svc.placement.labels.is_empty()
-        || svc.placement.spread.is_some();
+    let use_x_kiri_placement = needs_x_kiri_placement(svc);
+    let has_deploy_constraints =
+        !use_x_kiri_placement && (svc.placement.node.is_some() || !svc.placement.labels.is_empty());
+    let has_deploy_placement = has_deploy_constraints || svc.placement.spread.is_some();
     let has_update_cfg = svc.update.order != default_update.order
         || svc.update.parallelism != default_update.parallelism
         || svc.update.monitor_secs != default_update.monitor_secs
         || svc.update.failure_action != default_update.failure_action;
 
-    if svc.replicas != 1 || has_resources || has_placement || has_update_cfg {
+    if svc.replicas != 1 || has_resources || has_deploy_placement || has_update_cfg {
         let _ = writeln!(out, "    deploy:");
         if svc.replicas != 1 {
             let _ = writeln!(out, "      replicas: {}", svc.replicas);
@@ -158,10 +186,10 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
             let _ = writeln!(out, "      resources:");
             let _ = writeln!(out, "        reservations:");
             if let Some(cpu) = svc.resources.cpu_millicores {
-                let _ = writeln!(out, "          cpus: \"{}m\"", cpu);
+                let _ = writeln!(out, "          cpus: \"{}\"", format_cpus_decimal(cpu));
             }
             if let Some(mem) = svc.resources.memory_mib {
-                let _ = writeln!(out, "          memory: \"{}Mi\"", mem);
+                let _ = writeln!(out, "          memory: \"{mem}M\"");
             }
             if has_compose_gpu && let Some(gpu) = &svc.gpu {
                 let _ = writeln!(out, "          devices:");
@@ -170,9 +198,9 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
                 let _ = writeln!(out, "              capabilities: [\"gpu\"]");
             }
         }
-        if has_placement {
+        if has_deploy_placement {
             let _ = writeln!(out, "      placement:");
-            if svc.placement.node.is_some() || !svc.placement.labels.is_empty() {
+            if has_deploy_constraints {
                 let _ = writeln!(out, "        constraints:");
                 if let Some(node) = &svc.placement.node {
                     let _ = writeln!(
@@ -215,14 +243,26 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
         }
     }
 
-    // `x-kiri:` block for Kiri-native upgrades.
+    // `x-kiri:` block for Kiri-native upgrades (and lossless placement tokens containing `==`/`!=`).
     let has_x_kiri = !svc.domains.is_empty()
         || svc.scale.is_some()
         || svc.schedule.is_some()
         || use_x_kiri_gpu
+        || use_x_kiri_placement
         || x_kiri_hc;
     if has_x_kiri {
         let _ = writeln!(out, "    x-kiri:");
+        if use_x_kiri_placement {
+            if let Some(node) = &svc.placement.node {
+                let _ = writeln!(out, "      node: {}", yaml_str(node));
+            }
+            if !svc.placement.labels.is_empty() {
+                let _ = writeln!(out, "      labels:");
+                for (k, v) in &svc.placement.labels {
+                    let _ = writeln!(out, "        {}: {}", yaml_key(k), yaml_str(v));
+                }
+            }
+        }
         if !svc.domains.is_empty() {
             let _ = writeln!(out, "      domains:");
             for d in &svc.domains {
