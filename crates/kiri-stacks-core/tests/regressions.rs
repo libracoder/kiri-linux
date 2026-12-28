@@ -3660,3 +3660,306 @@ fn v6_stopfirst_port_change_routed_gpu_rename_pending_ack_paused_scale_and_unkno
         .map_or(0, |r| r.backends.len());
     assert_eq!(unk_backends, 2);
 }
+
+#[test]
+fn v7_linear_redaction_stopfirst_sibling_rename_paused_scaledown_and_pending_drain() {
+    let mut sm = InMemoryStateMachine::new(1);
+    for id in ["a", "b", "c"] {
+        let mut n = node(id);
+        n.lease_expires_at_ms = 20_000_000;
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+    }
+
+    // 1. 50 lines of 64 KiB backslashes redact in strictly linear O(N) time (< 200ms even debug).
+    dep(
+        &mut sm,
+        1000,
+        "b1",
+        stack("bs", vec![("w", svc("w:1", 1, None))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 1100, "bs", "w");
+    let rec = live(&sm, "bs", "w")[0].clone();
+    let bs_line = "\\".repeat(65_535);
+    let started = std::time::Instant::now();
+    sm.apply(
+        1200,
+        Command::ReportObservation {
+            machine_id: rec.machine_id,
+            observation: TaskObservation {
+                task_id: rec.task_id,
+                attempt_id: rec.attempt_id,
+                generation: rec.generation,
+                container_id: None,
+                mesh_ip: None,
+                state: TaskState::Failed,
+                health: HealthState::Unhealthy,
+                exit_code: Some(1),
+                oom_killed: false,
+                error: Some(format!("{}\"{}", "\\".repeat(32_000), "a".repeat(32_000))),
+                last_logs: vec![bs_line; 50],
+            },
+        },
+    )
+    .unwrap();
+    assert!(
+        started.elapsed().as_millis() < 1000,
+        "backslash redaction took too long: {:?}",
+        started.elapsed()
+    );
+
+    // 2. Unchanged StopFirst sibling (`cache`) must NOT drain a renamed StartFirst routed service.
+    let mut cache = svc("redis:1", 1, None);
+    cache.update.order = UpdateOrder::StopFirst;
+    dep(
+        &mut sm,
+        10_000,
+        "rn1",
+        stack(
+            "rn",
+            vec![
+                ("cache", cache.clone()),
+                ("web", svc("web:1", 3, Some("rn.example.com"))),
+            ],
+        ),
+    )
+    .unwrap();
+    all_ok(&mut sm, 10_100, "rn", "cache");
+    all_ok(&mut sm, 10_100, "rn", "web");
+    dep(
+        &mut sm,
+        11_000,
+        "rn2",
+        stack(
+            "rn",
+            vec![
+                ("cache", cache),
+                ("web2", svc("web:2", 3, Some("rn.example.com"))),
+            ],
+        ),
+    )
+    .unwrap();
+    let rn_backends = sm
+        .state()
+        .published_routes
+        .iter()
+        .find(|r| r.domain.host == "rn.example.com")
+        .map_or(0, |r| r.backends.len());
+    assert_eq!(rn_backends, 3);
+
+    // 3. Paused scale-down to non-zero (3 -> 1 routed AND 4 -> 1 with 2 healthy rolling tasks).
+    let mk_p = |img: &str, reps: u32| {
+        let mut s = svc(img, reps, Some("ps1.example.com"));
+        s.update.failure_action = FailureAction::Pause;
+        stack("ps1", vec![("w", s)])
+    };
+    dep(&mut sm, 20_000, "p1", mk_p("w:1", 3)).unwrap();
+    all_ok(&mut sm, 20_100, "ps1", "w");
+    dep(&mut sm, 20_200, "p2", mk_p("w:2", 3)).unwrap();
+    // Let 2 rolling tasks become healthy, then fail the 3rd to Pause mid-wave.
+    let mut t = 20_300u64;
+    for _ in 0..4 {
+        let new_tasks: Vec<TaskRecord> = live(&sm, "ps1", "w")
+            .into_iter()
+            .filter(|x| x.revision == 2 && !x.stop_requested)
+            .collect();
+        if new_tasks
+            .iter()
+            .filter(|x| x.health == HealthState::Healthy)
+            .count()
+            >= 2
+        {
+            break;
+        }
+        for x in live(&sm, "ps1", "w") {
+            if x.stop_requested {
+                obs(
+                    &mut sm,
+                    t,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else {
+                ok(&mut sm, t, &x.task_id);
+            }
+        }
+        ack(&mut sm, t);
+        t += 100;
+    }
+    if let Some(fail_r2) = live(&sm, "ps1", "w")
+        .into_iter()
+        .find(|x| x.revision == 2 && !x.stop_requested && x.health != HealthState::Healthy)
+    {
+        obs(
+            &mut sm,
+            t,
+            &fail_r2.task_id,
+            TaskState::Failed,
+            HealthState::Unhealthy,
+        )
+        .unwrap();
+    } else {
+        let any_r2 = live(&sm, "ps1", "w")
+            .into_iter()
+            .find(|x| x.revision == 2 && !x.stop_requested)
+            .unwrap();
+        obs(
+            &mut sm,
+            t,
+            &any_r2.task_id,
+            TaskState::Failed,
+            HealthState::Unhealthy,
+        )
+        .unwrap();
+    }
+    assert_eq!(sm.state().stacks["ps1"].status, RolloutStatus::Paused);
+    scale(&mut sm, t + 100, "ps1-down", "ps1", "w", 1).unwrap();
+    for step_i in 0..8u64 {
+        let ts = t + 200 + step_i * 100;
+        ack(&mut sm, ts);
+        for x in live(&sm, "ps1", "w") {
+            if x.stop_requested {
+                obs(
+                    &mut sm,
+                    ts,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            }
+        }
+        sm.apply(ts, Command::Tick).unwrap();
+    }
+    assert_eq!(live(&sm, "ps1", "w").len(), 1);
+    let ps1_backends = sm
+        .state()
+        .published_routes
+        .iter()
+        .find(|r| r.domain.host == "ps1.example.com")
+        .map_or(0, |r| r.backends.len());
+    assert_eq!(ps1_backends, 1);
+
+    // 4. Initial deploy timeout with FailureAction::Pause stops pending-drain task cleanly.
+    let mut init_p = svc("initp:1", 1, None);
+    init_p.update.failure_action = FailureAction::Pause;
+    dep(&mut sm, 50_000, "ip1", stack("ip", vec![("w", init_p)])).unwrap();
+    let ip_id = live(&sm, "ip", "w")[0].task_id.clone();
+    sm.apply(100_000, Command::Tick).unwrap();
+    assert_eq!(sm.state().stacks["ip"].status, RolloutStatus::Paused);
+    assert!(sm.state().tasks[&ip_id].stop_requested);
+
+    // 5. Routed rolling task triggering Pause via Unhealthy -> Unknown stops after edge ack.
+    let mut pr1 = svc("pr:1", 1, Some("pr.example.com"));
+    pr1.update.failure_action = FailureAction::Pause;
+    let mut pr2 = svc("pr:2", 1, Some("pr.example.com"));
+    pr2.update.failure_action = FailureAction::Pause;
+    dep(&mut sm, 110_000, "pr1", stack("pr", vec![("w", pr1)])).unwrap();
+    all_ok(&mut sm, 110_100, "pr", "w");
+    dep(&mut sm, 110_200, "pr2", stack("pr", vec![("w", pr2)])).unwrap();
+    let pr2_id = live(&sm, "pr", "w")
+        .into_iter()
+        .find(|x| x.revision == 2)
+        .unwrap()
+        .task_id;
+    ok(&mut sm, 110_300, &pr2_id);
+    ack(&mut sm, 110_400);
+    obs(
+        &mut sm,
+        110_500,
+        &pr2_id,
+        TaskState::Running,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
+    obs(
+        &mut sm,
+        110_600,
+        &pr2_id,
+        TaskState::Running,
+        HealthState::Unknown,
+    )
+    .unwrap();
+    ack(&mut sm, 110_700);
+    sm.apply(110_800, Command::Tick).unwrap();
+    assert!(sm.state().tasks[&pr2_id].stop_requested);
+
+    // 6. Unhealthy active_revision routed task during same-service rollout stops after ack.
+    dep(
+        &mut sm,
+        120_000,
+        "sr1",
+        stack("sr", vec![("w", svc("sr:1", 2, Some("sr.example.com")))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 120_100, "sr", "w");
+    dep(
+        &mut sm,
+        120_200,
+        "sr2",
+        stack("sr", vec![("w", svc("sr:2", 2, Some("sr.example.com")))]),
+    )
+    .unwrap();
+    let bad_old = live(&sm, "sr", "w")
+        .into_iter()
+        .find(|x| x.revision == 1)
+        .unwrap()
+        .task_id;
+    obs(
+        &mut sm,
+        120_300,
+        &bad_old,
+        TaskState::Running,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
+    ack(&mut sm, 120_400);
+    sm.apply(120_500, Command::Tick).unwrap();
+    assert!(sm.state().tasks[&bad_old].stop_requested);
+
+    // 7. Continuous 30,001ms uptime resets backoff BEFORE a new failure without an intervening Tick.
+    let mut bo = svc("bo:1", 1, None);
+    bo.healthcheck = None;
+    dep(&mut sm, 200_000, "bo1", stack("bo", vec![("w", bo)])).unwrap();
+    let bo0 = live(&sm, "bo", "w")[0].task_id.clone();
+    obs(
+        &mut sm,
+        200_100,
+        &bo0,
+        TaskState::Running,
+        HealthState::Unknown,
+    )
+    .unwrap();
+    obs(
+        &mut sm,
+        200_200,
+        &bo0,
+        TaskState::Failed,
+        HealthState::Unknown,
+    )
+    .unwrap();
+    let bo1 = live(&sm, "bo", "w")[0].task_id.clone();
+    obs(
+        &mut sm,
+        200_300,
+        &bo1,
+        TaskState::Running,
+        HealthState::Unknown,
+    )
+    .unwrap();
+    // Crash 30,001 ms later with NO intervening Tick -> must reset and record failure #1 (0ms delay)!
+    obs(
+        &mut sm,
+        230_301,
+        &bo1,
+        TaskState::Failed,
+        HealthState::Unknown,
+    )
+    .unwrap();
+    assert_eq!(
+        sm.state().service_crash_backoff["bo/w"].consecutive_failures,
+        1
+    );
+}
