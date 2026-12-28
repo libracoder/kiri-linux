@@ -232,9 +232,9 @@ pub fn validate_image_ref(image: &str) -> Result<(), &'static str> {
             return Err("image digest must be in '<algorithm>:<hex>' format");
         };
         if algo.is_empty()
-            || !algo
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+            || !algo.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+            })
         {
             return Err("image digest algorithm is invalid");
         }
@@ -253,9 +253,10 @@ pub fn validate_image_ref(image: &str) -> Result<(), &'static str> {
 
     let last_slash = name_and_tag.rfind('/');
     let (repo_part, tag_part) = match name_and_tag.rfind(':') {
-        Some(colon_idx) if last_slash.is_none_or(|s| colon_idx > s) => {
-            (&name_and_tag[..colon_idx], Some(&name_and_tag[colon_idx + 1..]))
-        }
+        Some(colon_idx) if last_slash.is_none_or(|s| colon_idx > s) => (
+            &name_and_tag[..colon_idx],
+            Some(&name_and_tag[colon_idx + 1..]),
+        ),
         _ => (name_and_tag, None),
     };
 
@@ -282,7 +283,10 @@ pub fn validate_image_ref(image: &str) -> Result<(), &'static str> {
         if seg.is_empty() {
             return Err("image repository contains an empty path segment");
         }
-        if idx == 0 && (seg.contains('.') || seg.contains(':') || *seg == "localhost") && segments.len() > 1 {
+        if idx == 0
+            && (seg.contains('.') || seg.contains(':') || *seg == "localhost")
+            && segments.len() > 1
+        {
             // Registry hostname[:port]
             let (host, port) = match seg.split_once(':') {
                 Some((h, p)) => (h, Some(p)),
@@ -305,10 +309,9 @@ pub fn validate_image_ref(image: &str) -> Result<(), &'static str> {
             if seg.starts_with(['.', '-', '_']) || seg.ends_with(['.', '-', '_']) {
                 return Err("image repository segment must start and end with alphanumeric");
             }
-            if !seg
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
-            {
+            if !seg.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+            }) {
                 return Err("image repository segment contains invalid characters");
             }
             if seg.bytes().any(|b| b.is_ascii_alphanumeric()) {
@@ -324,9 +327,7 @@ pub fn validate_image_ref(image: &str) -> Result<(), &'static str> {
 
 /// Validates a non-empty single-line identifier or metadata string (no control chars).
 fn validate_token_str(value: &str, max_len: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_len
-        && !value.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    !value.is_empty() && value.len() <= max_len && !value.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 
 /// Parses an unsigned decimal integer strictly (ASCII digits only, no leading `+`).
@@ -340,20 +341,25 @@ fn parse_strict_u32(s: &str) -> Result<u32, &'static str> {
 /// Parsed 5-field UTC cron schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedCron {
-    minutes: u64,   // bits 0..=59
-    hours: u32,     // bits 0..=23
-    doms: u32,      // bits 1..=31
+    minutes: u64, // bits 0..=59
+    hours: u32,   // bits 0..=23
+    doms: u32,    // bits 1..=31
     dom_wild: bool,
-    months: u16,    // bits 1..=12
-    dows: u8,       // bits 0..=6 (0 = Sunday)
+    months: u16, // bits 1..=12
+    dows: u8,    // bits 0..=6 (0 = Sunday)
     dow_wild: bool,
 }
 
-fn parse_cron_field(field: &str, min: u32, max: u32, is_dow: bool) -> Result<(u64, bool), &'static str> {
+fn parse_cron_field(
+    field: &str,
+    min: u32,
+    max: u32,
+    is_dow: bool,
+) -> Result<(u64, bool), &'static str> {
     if field.is_empty() {
         return Err("cron field cannot be empty");
     }
-    let wildcard = field == "*";
+    let wildcard = field == "*" || field.starts_with("*/");
     let mut mask = 0u64;
     for part in field.split(',') {
         if part.is_empty() {
@@ -582,7 +588,8 @@ impl StackSpec {
             }
             for vol in &svc.volumes {
                 if !vol.read_only
-                    && let Some(prev_svc) = writable_volumes.insert(vol.volume.clone(), svc_name.clone())
+                    && let Some(prev_svc) =
+                        writable_volumes.insert(vol.volume.clone(), svc_name.clone())
                 {
                     return Err(ValidationError::InvalidStack {
                         stack: self.name.clone(),
@@ -692,6 +699,17 @@ impl ServiceSpec {
 
         validate_image_ref(&self.image).map_err(|r| err(r.to_owned()))?;
 
+        if self.entrypoint.iter().any(|a| a.contains('\0')) {
+            return Err(err(
+                "entrypoint arguments must not contain NUL bytes".to_owned()
+            ));
+        }
+        if self.command.iter().any(|a| a.contains('\0')) {
+            return Err(err(
+                "command arguments must not contain NUL bytes".to_owned()
+            ));
+        }
+
         if self.replicas > MAX_REPLICAS {
             return Err(err(format!(
                 "replicas ({}) exceeds maximum allowed ({MAX_REPLICAS})",
@@ -726,14 +744,18 @@ impl ServiceSpec {
                 )));
             }
             if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                return Err(err(format!("label value for {k:?} contains control characters")));
+                return Err(err(format!(
+                    "label value for {k:?} contains control characters"
+                )));
             }
         }
 
         for secret in &self.secrets {
             validate_secret_name(secret)?;
             if !declared_secrets.contains(secret) {
-                return Err(err(format!("secret {secret:?} is not declared in stack secrets")));
+                return Err(err(format!(
+                    "secret {secret:?} is not declared in stack secrets"
+                )));
             }
         }
 
@@ -741,20 +763,27 @@ impl ServiceSpec {
         for vol in &self.volumes {
             validate_name("volume", &vol.volume)?;
             if !declared_volumes.contains(&vol.volume) {
-                return Err(err(format!("volume {:?} is not declared in stack volumes", vol.volume)));
+                return Err(err(format!(
+                    "volume {:?} is not declared in stack volumes",
+                    vol.volume
+                )));
             }
             if !vol.target.starts_with('/')
                 || vol.target == "/"
+                || vol.target.contains("//")
                 || vol.target.bytes().any(|b| b < 0x20 || b == 0x7f)
                 || vol.target.split('/').any(|seg| seg == ".." || seg == ".")
             {
                 return Err(err(format!(
-                    "volume mount target {:?} must be a normalized non-root absolute path without '..' or control characters",
+                    "volume mount target {:?} must be a normalized non-root absolute path without '//', '..', or control characters",
                     vol.target
                 )));
             }
             let normalized = vol.target.trim_end_matches('/');
-            if normalized == "/run/secrets" || normalized.starts_with("/run/secrets/") {
+            if normalized == "/run"
+                || normalized == "/run/secrets"
+                || normalized.starts_with("/run/secrets/")
+            {
                 return Err(err(format!(
                     "volume mount target {:?} conflicts with reserved /run/secrets mount path",
                     vol.target
@@ -771,13 +800,18 @@ impl ServiceSpec {
         for domain in &self.domains {
             validate_host(&domain.host)?;
             if domain.port == 0 {
-                return Err(err(format!("domain {:?} target port must be non-zero", domain.host)));
+                return Err(err(format!(
+                    "domain {:?} target port must be non-zero",
+                    domain.host
+                )));
             }
         }
 
         if let Some(hc) = &self.healthcheck {
             if hc.interval_secs == 0 || hc.timeout_secs == 0 || hc.retries == 0 {
-                return Err(err("healthcheck interval, timeout, and retries must be positive".to_owned()));
+                return Err(err(
+                    "healthcheck interval, timeout, and retries must be positive".to_owned(),
+                ));
             }
             match &hc.probe {
                 HealthProbe::Http { path, port } => {
@@ -814,7 +848,9 @@ impl ServiceSpec {
             if let Some(model) = &gpu.model
                 && (model.trim().is_empty() || model.bytes().any(|b| b < 0x20 || b == 0x7f))
             {
-                return Err(err("gpu.model must be non-empty without control characters".to_owned()));
+                return Err(err(
+                    "gpu.model must be non-empty without control characters".to_owned(),
+                ));
             }
             if let Some(vram) = gpu.min_vram_mib
                 && vram == 0
@@ -826,7 +862,9 @@ impl ServiceSpec {
         if let Some(node) = &self.placement.node
             && !validate_token_str(node, 128)
         {
-            return Err(err("placement.node must be a non-empty identifier without whitespace".to_owned()));
+            return Err(err(
+                "placement.node must be a non-empty identifier without whitespace".to_owned(),
+            ));
         }
         for (k, v) in &self.placement.labels {
             if !validate_token_str(k, 128) || !validate_token_str(v, 128) {
@@ -836,7 +874,9 @@ impl ServiceSpec {
         if let Some(SpreadStrategy::Label { key }) = &self.placement.spread
             && !validate_token_str(key, 128)
         {
-            return Err(err("placement.spread.key must be non-empty without whitespace".to_owned()));
+            return Err(err(
+                "placement.spread.key must be non-empty without whitespace".to_owned(),
+            ));
         }
         if let Some(arch) = &self.arch
             && !validate_token_str(arch, 64)
@@ -868,7 +908,9 @@ impl ServiceSpec {
         if let Some(sched) = &self.schedule {
             validate_cron_5field(&sched.cron).map_err(|r| err(r.to_owned()))?;
             if !self.domains.is_empty() {
-                return Err(err("scheduled jobs cannot declare public domains".to_owned()));
+                return Err(err(
+                    "scheduled jobs cannot declare public domains".to_owned()
+                ));
             }
             if self.scale.is_some() {
                 return Err(err("scheduled jobs cannot declare scale bounds".to_owned()));
@@ -1548,7 +1590,9 @@ mod tests {
             volumes: volumes.clone(),
             secrets: BTreeSet::new(),
         };
-        valid.validate().expect("pinned stop-first volume must validate");
+        valid
+            .validate()
+            .expect("pinned stop-first volume must validate");
 
         // Two services mounting the same writable volume -> must fail.
         let mut services = BTreeMap::new();
@@ -1560,7 +1604,13 @@ mod tests {
             volumes,
             secrets: BTreeSet::new(),
         };
-        assert!(shared.validate().unwrap_err().to_string().contains("single-writer"));
+        assert!(
+            shared
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("single-writer")
+        );
     }
 
     #[test]
@@ -1570,7 +1620,10 @@ mod tests {
         // Malformed image
         let mut s = base();
         s.image = ":::@@".to_owned();
-        assert!(s.validate("api", &BTreeSet::new(), &BTreeSet::new()).is_err());
+        assert!(
+            s.validate("api", &BTreeSet::new(), &BTreeSet::new())
+                .is_err()
+        );
 
         // CRLF in HTTP healthcheck path
         let mut s = base();
@@ -1578,11 +1631,20 @@ mod tests {
             path: "/x HTTP/1.1\r\nHost: evil".to_owned(),
             port: 80,
         };
-        assert!(s.validate("api", &BTreeSet::new(), &BTreeSet::new()).is_err());
+        assert!(
+            s.validate("api", &BTreeSet::new(), &BTreeSet::new())
+                .is_err()
+        );
 
         // Path traversal & /run/secrets volume targets
         let vols: BTreeSet<String> = ["pg".to_owned()].into();
-        for bad_target in ["/", "/../etc", "/var/../etc", "/run/secrets", "/run/secrets/db"] {
+        for bad_target in [
+            "/",
+            "/../etc",
+            "/var/../etc",
+            "/run/secrets",
+            "/run/secrets/db",
+        ] {
             let mut s = base();
             s.volumes.push(VolumeMount {
                 volume: "pg".to_owned(),
@@ -1597,31 +1659,53 @@ mod tests {
 
         // Reserved io.kiri.* label
         let mut s = base();
-        s.labels.insert("io.kiri.task.id".to_owned(), "spoof".to_owned());
-        assert!(s.validate("api", &BTreeSet::new(), &BTreeSet::new()).is_err());
+        s.labels
+            .insert("io.kiri.task.id".to_owned(), "spoof".to_owned());
+        assert!(
+            s.validate("api", &BTreeSet::new(), &BTreeSet::new())
+                .is_err()
+        );
 
         // Port 0 in expose
         let mut s = base();
         s.expose = vec![0];
-        assert!(s.validate("api", &BTreeSet::new(), &BTreeSet::new()).is_err());
+        assert!(
+            s.validate("api", &BTreeSet::new(), &BTreeSet::new())
+                .is_err()
+        );
 
         // Excess replicas
         let mut s = base();
         s.replicas = u32::MAX;
-        assert!(s.validate("api", &BTreeSet::new(), &BTreeSet::new()).is_err());
+        assert!(
+            s.validate("api", &BTreeSet::new(), &BTreeSet::new())
+                .is_err()
+        );
 
         // NUL in env value
         let mut s = base();
         s.env.insert("A".to_owned(), "x\0y".to_owned());
-        assert!(s.validate("api", &BTreeSet::new(), &BTreeSet::new()).is_err());
+        assert!(
+            s.validate("api", &BTreeSet::new(), &BTreeSet::new())
+                .is_err()
+        );
 
         // IP literal domain
         assert!(validate_host("10.0.0.1").is_err());
         assert!(validate_host("api.example.com").is_ok());
 
         // Bad cron expressions
-        for bad in ["+5 * * * *", "0 0 31 2 *", "0 0 31 4 *", "0\t2 * * *", "0 2\n* * *"] {
-            assert!(validate_cron_5field(bad).is_err(), "must reject cron {bad:?}");
+        for bad in [
+            "+5 * * * *",
+            "0 0 31 2 *",
+            "0 0 31 4 *",
+            "0\t2 * * *",
+            "0 2\n* * *",
+        ] {
+            assert!(
+                validate_cron_5field(bad).is_err(),
+                "must reject cron {bad:?}"
+            );
         }
         assert!(validate_cron_5field("0 2 * * *").is_ok());
         assert!(validate_cron_5field("*/15 0-6 * 2 0,7").is_ok());
@@ -1633,8 +1717,10 @@ mod tests {
 
         // Unknown fields rejected by serde
         assert!(
-            serde_json::from_str::<ServiceSpec>(r#"{"image":"nginx","replica":5,"privileged":true}"#)
-                .is_err()
+            serde_json::from_str::<ServiceSpec>(
+                r#"{"image":"nginx","replica":5,"privileged":true}"#
+            )
+            .is_err()
         );
 
         // Secret digest validation & underscore secret names

@@ -136,8 +136,13 @@ fn ok(sm: &mut InMemoryStateMachine, t: u64, id: &str) -> Vec<Effect> {
 
 fn ack(sm: &mut InMemoryStateMachine, t: u64) -> Vec<Effect> {
     let g = sm.state().route_generation;
-    sm.apply(t, Command::AckRouteGeneration { route_generation: g })
-        .unwrap()
+    sm.apply(
+        t,
+        Command::AckRouteGeneration {
+            route_generation: g,
+        },
+    )
+    .unwrap()
 }
 
 fn live(sm: &InMemoryStateMachine, s: &str, v: &str) -> Vec<TaskRecord> {
@@ -209,17 +214,50 @@ fn scale(
 #[test]
 fn v1_rollback_unhealthy_db_waits_for_stop_before_respawning_rev1() {
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("db", db("pg:1", "a"))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("db", db("pg:1", "a"))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "db");
     let old = live(&sm, "s", "db")[0].task_id.clone();
-    dep(&mut sm, 1200, "2", stack("s", vec![("db", db("pg:2", "a"))])).unwrap();
-    obs(&mut sm, 1300, &old, TaskState::Stopped, HealthState::Unknown).unwrap();
+    dep(
+        &mut sm,
+        1200,
+        "2",
+        stack("s", vec![("db", db("pg:2", "a"))]),
+    )
+    .unwrap();
+    obs(
+        &mut sm,
+        1300,
+        &old,
+        TaskState::Stopped,
+        HealthState::Unknown,
+    )
+    .unwrap();
     let new = live(&sm, "s", "db")[0].task_id.clone();
-    let e = obs(&mut sm, 1400, &new, TaskState::Running, HealthState::Unhealthy).unwrap();
+    let e = obs(
+        &mut sm,
+        1400,
+        &new,
+        TaskState::Running,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
     assert!(dispatched(&e).is_empty());
 
     // Once rev 2 finishes stopping, rev 1 is cleanly restored.
-    let e2 = obs(&mut sm, 1500, &new, TaskState::Stopped, HealthState::Unknown).unwrap();
+    let e2 = obs(
+        &mut sm,
+        1500,
+        &new,
+        TaskState::Stopped,
+        HealthState::Unknown,
+    )
+    .unwrap();
     assert_eq!(dispatched(&e2).len(), 1);
     assert_eq!(live(&sm, "s", "db")[0].revision, 1);
 }
@@ -227,28 +265,53 @@ fn v1_rollback_unhealthy_db_waits_for_stop_before_respawning_rev1() {
 #[test]
 fn v2_scale_0_1_waits_for_draining_writer() {
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("db", db("pg:1", "a"))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("db", db("pg:1", "a"))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "db");
     let old = live(&sm, "s", "db")[0].task_id.clone();
     scale(&mut sm, 1200, "x", "s", "db", 0).unwrap();
     let e = scale(&mut sm, 1201, "y", "s", "db", 1).unwrap();
     assert!(dispatched(&e).is_empty());
 
-    let e2 = obs(&mut sm, 1300, &old, TaskState::Stopped, HealthState::Unknown).unwrap();
+    let e2 = obs(
+        &mut sm,
+        1300,
+        &old,
+        TaskState::Stopped,
+        HealthState::Unknown,
+    )
+    .unwrap();
     assert_eq!(dispatched(&e2).len(), 1);
 }
 
 #[test]
 fn v3_partition_then_repin_blocks_until_fenced() {
     let mut sm = newsm(&["a", "b"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("db", db("pg:1", "a"))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("db", db("pg:1", "a"))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "db");
     let mut b = node("b");
     b.lease_expires_at_ms = 999_999;
     sm.apply(50_000, Command::UpsertNode(b)).unwrap();
     sm.apply(61_000, Command::Tick).unwrap();
 
-    let e = dep(&mut sm, 61_001, "2", stack("s", vec![("db", db("pg:1", "b"))])).unwrap();
+    let e = dep(
+        &mut sm,
+        61_001,
+        "2",
+        stack("s", vec![("db", db("pg:1", "b"))]),
+    )
+    .unwrap();
     assert!(dispatched(&e).is_empty());
 
     // Explicit external fencing releases the lock and allows node b to start.
@@ -267,7 +330,13 @@ fn v3_partition_then_repin_blocks_until_fenced() {
 #[test]
 fn v4_remove_redeploy_waits_for_draining_writer_and_keeps_monotonic_revisions() {
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("db", db("pg:1", "a"))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("db", db("pg:1", "a"))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "db");
     let old = live(&sm, "s", "db")[0].task_id.clone();
     sm.apply(
@@ -278,11 +347,24 @@ fn v4_remove_redeploy_waits_for_draining_writer_and_keeps_monotonic_revisions() 
         },
     )
     .unwrap();
-    let e = dep(&mut sm, 1201, "2", stack("s", vec![("db", db("pg:1", "a"))])).unwrap();
+    let e = dep(
+        &mut sm,
+        1201,
+        "2",
+        stack("s", vec![("db", db("pg:1", "a"))]),
+    )
+    .unwrap();
     assert!(dispatched(&e).is_empty());
     assert!(sm.state().stacks["s"].rolling_revision.unwrap() > 1);
 
-    let e2 = obs(&mut sm, 1300, &old, TaskState::Stopped, HealthState::Unknown).unwrap();
+    let e2 = obs(
+        &mut sm,
+        1300,
+        &old,
+        TaskState::Stopped,
+        HealthState::Unknown,
+    )
+    .unwrap();
     assert_eq!(dispatched(&e2).len(), 1);
 }
 
@@ -298,21 +380,49 @@ fn v5_two_services_sharing_writable_volume_rejected() {
 #[test]
 fn v6_rename_service_stops_old_writer_before_starting_new() {
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("db", db("pg:1", "a"))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("db", db("pg:1", "a"))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "db");
     let old = live(&sm, "s", "db")[0].task_id.clone();
-    let e = dep(&mut sm, 1200, "2", stack("s", vec![("postgres", db("pg:1", "a"))])).unwrap();
+    let e = dep(
+        &mut sm,
+        1200,
+        "2",
+        stack("s", vec![("postgres", db("pg:1", "a"))]),
+    )
+    .unwrap();
     assert!(dispatched(&e).is_empty());
-    assert!(e.iter().any(|x| matches!(x, Effect::StopTask { task_id, .. } if task_id == &old)));
+    assert!(
+        e.iter()
+            .any(|x| matches!(x, Effect::StopTask { task_id, .. } if task_id == &old))
+    );
 
-    let e2 = obs(&mut sm, 1300, &old, TaskState::Stopped, HealthState::Unknown).unwrap();
+    let e2 = obs(
+        &mut sm,
+        1300,
+        &old,
+        TaskState::Stopped,
+        HealthState::Unknown,
+    )
+    .unwrap();
     assert_eq!(dispatched(&e2).len(), 1);
 }
 
 #[test]
 fn v7_confirmed_stateful_crash_restarts_on_healthy_pinned_node() {
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("db", db("pg:1", "a"))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("db", db("pg:1", "a"))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "db");
     let id = live(&sm, "s", "db")[0].task_id.clone();
     let e = obs(&mut sm, 1200, &id, TaskState::Failed, HealthState::Unknown).unwrap();
@@ -341,18 +451,22 @@ fn g1_lease_flap_never_double_books_gpu() {
     sm.apply(61_000, Command::Tick).unwrap();
     n.lease_expires_at_ms = 200_000;
     let return_effs = sm.apply(62_000, Command::UpsertNode(n)).unwrap();
-    assert!(return_effs
-        .iter()
-        .any(|e| matches!(e, Effect::StopTask { task_id, .. } if task_id == &id)));
+    assert!(
+        return_effs
+            .iter()
+            .any(|e| matches!(e, Effect::StopTask { task_id, .. } if task_id == &id))
+    );
 
     // Second stack cannot steal pci0 while lost task is unfenced.
     assert!(dep(&mut sm, 62_001, "2", stack("t", vec![("g", g)])).is_err());
 
     // Late Running report from zombie cannot resurrect it and re-emits StopTask.
     let zombie_effs = ok(&mut sm, 62_002, &id);
-    assert!(zombie_effs
-        .iter()
-        .any(|e| matches!(e, Effect::StopTask { task_id, .. } if task_id == &id)));
+    assert!(
+        zombie_effs
+            .iter()
+            .any(|e| matches!(e, Effect::StopTask { task_id, .. } if task_id == &id))
+    );
     let holders: Vec<_> = sm
         .state()
         .tasks
@@ -385,7 +499,14 @@ fn g2_stop_first_gpu_rollback_recovers_once_draining_task_stops() {
     dep(&mut sm, 1200, "2", mk("v2")).unwrap();
     obs(&mut sm, 1300, &o, TaskState::Stopped, HealthState::Unknown).unwrap();
     let x = live(&sm, "s", "g")[0].task_id.clone();
-    obs(&mut sm, 1400, &x, TaskState::Running, HealthState::Unhealthy).unwrap();
+    obs(
+        &mut sm,
+        1400,
+        &x,
+        TaskState::Running,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
     obs(&mut sm, 1500, &x, TaskState::Stopped, HealthState::Unknown).unwrap();
     assert_eq!(live(&sm, "s", "g").len(), 1);
     assert_eq!(live(&sm, "s", "g")[0].revision, 1);
@@ -394,14 +515,23 @@ fn g2_stop_first_gpu_rollback_recovers_once_draining_task_stops() {
 #[test]
 fn g3_late_running_never_resurrects_stopped_task() {
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("w", svc("i", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("i", 1, None))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "w");
     let id = live(&sm, "s", "w")[0].task_id.clone();
     scale(&mut sm, 1200, "z", "s", "w", 0).unwrap();
     obs(&mut sm, 1300, &id, TaskState::Stopped, HealthState::Unknown).unwrap();
     let e = ok(&mut sm, 1301, &id);
     assert!(live(&sm, "s", "w").is_empty());
-    assert!(e.iter().any(|x| matches!(x, Effect::StopTask { task_id, .. } if task_id == &id)));
+    assert!(
+        e.iter()
+            .any(|x| matches!(x, Effect::StopTask { task_id, .. } if task_id == &id))
+    );
 }
 
 // ---- Steady-state recovery & routing regressions
@@ -409,13 +539,29 @@ fn g3_late_running_never_resurrects_stopped_task() {
 #[test]
 fn r1_unhealthy_heartbeat_storm_stops_bad_task_and_bounds_replicas() {
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("w", svc("i", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("i", 1, None))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "w");
     let id = live(&sm, "s", "w")[0].task_id.clone();
     let mut stops = 0;
     for t in 0..20 {
-        let e = obs(&mut sm, 1200 + t, &id, TaskState::Running, HealthState::Unhealthy).unwrap();
-        stops += e.iter().filter(|x| matches!(x, Effect::StopTask { .. })).count();
+        let e = obs(
+            &mut sm,
+            1200 + t,
+            &id,
+            TaskState::Running,
+            HealthState::Unhealthy,
+        )
+        .unwrap();
+        stops += e
+            .iter()
+            .filter(|x| matches!(x, Effect::StopTask { .. }))
+            .count();
     }
     assert!(live(&sm, "s", "w").len() <= 2);
     assert_eq!(stops, 1);
@@ -465,7 +611,13 @@ fn r3_scale_up_published_to_routes() {
 #[test]
 fn r4_capacity_return_reconciles_missing_replicas() {
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("w", svc("i", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("i", 1, None))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "w");
     sm.apply(61_000, Command::Tick).unwrap();
     let mut n = node("a");
@@ -477,7 +629,13 @@ fn r4_capacity_return_reconciles_missing_replicas() {
 #[test]
 fn r5_unhealthy_node_still_fenced_when_lease_expires() {
     let mut sm = newsm(&["a", "b"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("w", svc("i", 2, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("i", 2, None))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "w");
     let mut a = node("a");
     a.healthy = false;
@@ -507,7 +665,13 @@ fn r6_heartbeat_preserves_operator_cordon() {
 #[test]
 fn r7_lost_draining_task_not_respawned() {
     let mut sm = newsm(&["a", "b"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("w", svc("i", 2, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("i", 2, None))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "w");
     scale(&mut sm, 1200, "k", "s", "w", 0).unwrap();
     let mut b = node("b");
@@ -571,7 +735,13 @@ fn o1_rollback_after_publish_republishes_rev1_routes() {
 #[test]
 fn o2_initial_deploy_failure_does_not_loop() {
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("w", svc("bad", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("bad", 1, None))]),
+    )
+    .unwrap();
     let id = live(&sm, "s", "w")[0].task_id.clone();
     let e = obs(&mut sm, 1100, &id, TaskState::Failed, HealthState::Unknown).unwrap();
     assert!(dispatched(&e).is_empty());
@@ -582,10 +752,28 @@ fn o2_initial_deploy_failure_does_not_loop() {
 #[test]
 fn o3_superseded_rollout_cleaned_up_on_rollback() {
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("w", svc("v1", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("v1", 1, None))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "w");
-    dep(&mut sm, 1200, "2", stack("s", vec![("w", svc("v2", 1, None))])).unwrap();
-    dep(&mut sm, 1300, "3", stack("s", vec![("w", svc("v3", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1200,
+        "2",
+        stack("s", vec![("w", svc("v2", 1, None))]),
+    )
+    .unwrap();
+    dep(
+        &mut sm,
+        1300,
+        "3",
+        stack("s", vec![("w", svc("v3", 1, None))]),
+    )
+    .unwrap();
     let n = live(&sm, "s", "w")
         .into_iter()
         .find(|t| t.revision == 3)
@@ -637,7 +825,13 @@ fn o5_recorded_tasks_always_match_dispatched_effects() {
     dep(&mut sm, 1200, "2", mk("v2", 1200)).unwrap();
     let mut disp = 0;
     for t in old {
-        if let Ok(e) = obs(&mut sm, 1300, &t.task_id, TaskState::Stopped, HealthState::Unknown) {
+        if let Ok(e) = obs(
+            &mut sm,
+            1300,
+            &t.task_id,
+            TaskState::Stopped,
+            HealthState::Unknown,
+        ) {
             disp += dispatched(&e).len();
         }
     }
@@ -655,17 +849,30 @@ fn o6_unchanged_service_not_restarted_on_deploy() {
     assert_eq!(p.services["db"], kiri_stacks_core::ServicePlanAction::Noop);
     let d = live(&sm, "s", "db")[0].task_id.clone();
     let e = dep(&mut sm, 1200, "2", mk("v2")).unwrap();
-    assert!(!e
-        .iter()
-        .any(|x| matches!(x, Effect::StopTask { task_id, .. } if task_id == &d)));
+    assert!(
+        !e.iter()
+            .any(|x| matches!(x, Effect::StopTask { task_id, .. } if task_id == &d))
+    );
 }
 
 #[test]
 fn o7_parallelism_enforced_wave_by_wave() {
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("w", svc("v1", 4, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("v1", 4, None))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "w");
-    let e = dep(&mut sm, 1200, "2", stack("s", vec![("w", svc("v2", 4, None))])).unwrap();
+    let e = dep(
+        &mut sm,
+        1200,
+        "2",
+        stack("s", vec![("w", svc("v2", 4, None))]),
+    )
+    .unwrap();
     assert_eq!(dispatched(&e).len(), 1);
 }
 
@@ -686,7 +893,10 @@ fn o8_future_route_ack_rejected() {
             route_generation: u64::MAX,
         },
     );
-    assert!(matches!(res, Err(ApplyError::InvalidRouteGeneration { .. })));
+    assert!(matches!(
+        res,
+        Err(ApplyError::InvalidRouteGeneration { .. })
+    ));
     assert!(sm.state().acked_route_generation <= sm.state().route_generation);
 }
 
@@ -744,7 +954,10 @@ fn o9_node_loss_between_publish_and_ack_never_stops_routed_task() {
             _ => None,
         })
         .collect();
-    assert!(stopped.is_empty(), "must wait for new route ack before stopping v1");
+    assert!(
+        stopped.is_empty(),
+        "must wait for new route ack before stopping v1"
+    );
     assert_eq!(last[0].backends[0].task_id, n2);
 }
 
@@ -759,7 +972,13 @@ fn o10_dropped_domain_withdrawn() {
     )
     .unwrap();
     all_ok(&mut sm, 1100, "s", "w");
-    dep(&mut sm, 1200, "2", stack("s", vec![("w", svc("v2", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1200,
+        "2",
+        stack("s", vec![("w", svc("v2", 1, None))]),
+    )
+    .unwrap();
     let n = live(&sm, "s", "w")
         .into_iter()
         .find(|t| t.revision == 2)
@@ -787,8 +1006,22 @@ fn o11_paused_rollout_does_not_respawn_failures() {
         .filter(|t| t.revision == 2)
         .map(|t| t.task_id)
         .collect();
-    obs(&mut sm, 1300, &n[0], TaskState::Failed, HealthState::Unknown).unwrap();
-    let e = obs(&mut sm, 1301, &n[1], TaskState::Failed, HealthState::Unknown).unwrap();
+    obs(
+        &mut sm,
+        1300,
+        &n[0],
+        TaskState::Failed,
+        HealthState::Unknown,
+    )
+    .unwrap();
+    let e = obs(
+        &mut sm,
+        1301,
+        &n[1],
+        TaskState::Failed,
+        HealthState::Unknown,
+    )
+    .unwrap();
     assert!(dispatched(&e).is_empty());
 }
 
@@ -798,15 +1031,32 @@ fn o11_paused_rollout_does_not_respawn_failures() {
 fn i1_to_i9_idempotency_concurrency_secrets_and_spread() {
     // i1: same key, different payload -> IdempotencyConflict
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "k", stack("s", vec![("w", svc("v1", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "k",
+        stack("s", vec![("w", svc("v1", 1, None))]),
+    )
+    .unwrap();
     assert!(matches!(
-        dep(&mut sm, 1100, "k", stack("other", vec![("w", svc("v9", 1, None))])),
+        dep(
+            &mut sm,
+            1100,
+            "k",
+            stack("other", vec![("w", svc("v9", 1, None))])
+        ),
         Err(ApplyError::IdempotencyConflict { .. })
     ));
 
     // i2: expected_revision race mid-rollout -> RevisionConflict
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("w", svc("v1", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("v1", 1, None))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "w");
     sm.apply(
         1200,
@@ -850,9 +1100,21 @@ fn i1_to_i9_idempotency_concurrency_secrets_and_spread() {
 
     // i4: compute_plan next_revision after rollback
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("w", svc("v1", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("v1", 1, None))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "w");
-    dep(&mut sm, 1200, "2", stack("s", vec![("w", svc("v2", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1200,
+        "2",
+        stack("s", vec![("w", svc("v2", 1, None))]),
+    )
+    .unwrap();
     let n = live(&sm, "s", "w")
         .into_iter()
         .find(|t| t.revision == 2)
@@ -862,20 +1124,41 @@ fn i1_to_i9_idempotency_concurrency_secrets_and_spread() {
     let s3 = stack("s", vec![("w", svc("v3", 1, None))]);
     let p = compute_plan(sm.state().stacks.get("s"), &s3).unwrap();
     dep(&mut sm, 1400, "3", s3).unwrap();
-    assert_eq!(Some(p.next_revision), sm.state().stacks["s"].rolling_revision);
+    assert_eq!(
+        Some(p.next_revision),
+        sm.state().stacks["s"].rolling_revision
+    );
 
     // i5: scale mid-rollout persists through convergence without mutating revisions history
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("w", svc("v1", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("v1", 1, None))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "w");
-    dep(&mut sm, 1200, "2", stack("s", vec![("w", svc("v2", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1200,
+        "2",
+        stack("s", vec![("w", svc("v2", 1, None))]),
+    )
+    .unwrap();
     scale(&mut sm, 1300, "k", "s", "w", 3).unwrap();
     all_ok(&mut sm, 1400, "s", "w");
     assert_eq!(
-        live(&sm, "s", "w").iter().filter(|t| t.revision == 2).count(),
+        live(&sm, "s", "w")
+            .iter()
+            .filter(|t| t.revision == 2)
+            .count(),
         3
     );
-    assert_eq!(sm.state().stacks["s"].revisions[&2].services["w"].replicas, 1);
+    assert_eq!(
+        sm.state().stacks["s"].revisions[&2].services["w"].replicas,
+        1
+    );
 
     // i6: scale rejects scheduled cron job
     let mut sm = newsm(&["a"]);
@@ -937,15 +1220,16 @@ fn i1_to_i9_idempotency_concurrency_secrets_and_spread() {
 
     // i8: plaintext secret digest rejected
     let mut sm = InMemoryStateMachine::new(1);
-    assert!(sm
-        .apply(
+    assert!(
+        sm.apply(
             1,
             Command::PutSecret {
                 name: "p".into(),
                 digest: "hunter2".into(),
             },
         )
-        .is_err());
+        .is_err()
+    );
 
     // i9: label spread treats unlabeled nodes as their own bucket
     let mut sm = InMemoryStateMachine::new(1);
@@ -969,11 +1253,23 @@ fn i1_to_i9_idempotency_concurrency_secrets_and_spread() {
 #[test]
 fn monitoring_window_failure_triggers_auto_rollback_and_readiness_deadline_fires() {
     let mut sm = newsm(&["a"]);
-    dep(&mut sm, 1000, "1", stack("s", vec![("w", svc("v1", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("v1", 1, None))]),
+    )
+    .unwrap();
     all_ok(&mut sm, 1100, "s", "w");
 
     // Deploy v2 and converge at t=2100 (monitor_secs=30 -> monitoring_until_ms = 32100).
-    dep(&mut sm, 2000, "2", stack("s", vec![("w", svc("v2", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        2000,
+        "2",
+        stack("s", vec![("w", svc("v2", 1, None))]),
+    )
+    .unwrap();
     let v2 = live(&sm, "s", "w")
         .into_iter()
         .find(|t| t.revision == 2)
@@ -983,7 +1279,14 @@ fn monitoring_window_failure_triggers_auto_rollback_and_readiness_deadline_fires
     assert_eq!(sm.state().stacks["s"].active_revision, 2);
 
     // Crash inside monitoring window -> auto-rollback to rev 1!
-    let e = obs(&mut sm, 10_000, &v2, TaskState::Failed, HealthState::Unhealthy).unwrap();
+    let e = obs(
+        &mut sm,
+        10_000,
+        &v2,
+        TaskState::Failed,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
     assert_eq!(sm.state().stacks["s"].active_revision, 1);
     assert!(e.iter().any(|x| matches!(
         x,
@@ -996,7 +1299,13 @@ fn monitoring_window_failure_triggers_auto_rollback_and_readiness_deadline_fires
     sm.apply(10_500, Command::UpsertNode(n)).unwrap();
     let v1_restored = live(&sm, "s", "w")[0].task_id.clone();
     ok(&mut sm, 10_600, &v1_restored);
-    dep(&mut sm, 11_000, "3", stack("s", vec![("w", svc("v3", 1, None))])).unwrap();
+    dep(
+        &mut sm,
+        11_000,
+        "3",
+        stack("s", vec![("w", svc("v3", 1, None))]),
+    )
+    .unwrap();
     let e_to = sm.apply(100_000, Command::Tick).unwrap();
     assert_eq!(sm.state().stacks["s"].active_revision, 1);
     assert!(e_to.iter().any(|x| matches!(
@@ -1125,7 +1434,8 @@ fn p1_proto_validators_reject_all_malformed_inputs() {
             bad.push(format!("cron {c}"));
         }
     }
-    if serde_json::from_str::<ServiceSpec>(r#"{"image":"i","replica":5,"privileged":true}"#).is_ok() {
+    if serde_json::from_str::<ServiceSpec>(r#"{"image":"i","replica":5,"privileged":true}"#).is_ok()
+    {
         bad.push("unknown fields dropped".into());
     }
     assert!(bad.is_empty(), "accepted: {bad:#?}");
@@ -1176,7 +1486,10 @@ fn deterministic_property_fuzz_preserves_volume_gpu_route_and_atomicity_invarian
                 Command::DeployStack {
                     idempotency_key: format!("k-db-{step}"),
                     expected_revision: None,
-                    spec: stack("dbstack", vec![("db", db(&format!("pg:v{}", step % 3), pin))]),
+                    spec: stack(
+                        "dbstack",
+                        vec![("db", db(&format!("pg:v{}", step % 3), pin))],
+                    ),
                 }
             }
             2 => Command::DeployStack {
@@ -1184,7 +1497,14 @@ fn deterministic_property_fuzz_preserves_volume_gpu_route_and_atomicity_invarian
                 expected_revision: None,
                 spec: stack(
                     "webstack",
-                    vec![("web", svc(&format!("web:v{}", step % 5), ((step % 3) + 1) as u32, Some("web.example.com")))],
+                    vec![(
+                        "web",
+                        svc(
+                            &format!("web:v{}", step % 5),
+                            ((step % 3) + 1) as u32,
+                            Some("web.example.com"),
+                        ),
+                    )],
                 ),
             },
             3 => {
@@ -1231,7 +1551,11 @@ fn deterministic_property_fuzz_preserves_volume_gpu_route_and_atomicity_invarian
                 let id = format!("n{}", (next_u64() % 3) + 1);
                 let mut n = node(&id);
                 n.gpus = vec![gpu((next_u64() % 3) as u32)];
-                n.lease_expires_at_ms = if next_u64() % 4 == 0 { now } else { now + 50_000 };
+                n.lease_expires_at_ms = if next_u64() % 4 == 0 {
+                    now
+                } else {
+                    now + 50_000
+                };
                 Command::UpsertNode(n)
             }
             7 => Command::Tick,
@@ -1292,12 +1616,592 @@ fn deterministic_property_fuzz_preserves_volume_gpu_route_and_atomicity_invarian
         for route in &sm.state().published_routes {
             for b in &route.backends {
                 let t = &sm.state().tasks[&b.task_id];
-                assert_eq!(t.state, TaskState::Running, "step {step}: non-running route backend");
+                assert_eq!(
+                    t.state,
+                    TaskState::Running,
+                    "step {step}: non-running route backend"
+                );
                 assert!(!t.stop_requested, "step {step}: draining route backend");
             }
         }
 
         // Invariant 5: acked_route_generation never exceeds route_generation.
         assert!(sm.state().acked_route_generation <= sm.state().route_generation);
+    }
+}
+
+// ---- v2 adversarial regressions (readiness timeouts, stop-first routing, cron replace, redaction, pause)
+
+fn stops(e: &[Effect]) -> Vec<String> {
+    e.iter()
+        .filter_map(|x| match x {
+            Effect::StopTask { task_id, .. } => Some(task_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn long_node(sm: &mut InMemoryStateMachine, t: u64, id: &str) {
+    let mut n = node(id);
+    n.lease_expires_at_ms = u64::MAX;
+    sm.apply(t, Command::UpsertNode(n)).unwrap();
+}
+
+fn big_sm(ns: &[&str]) -> InMemoryStateMachine {
+    let mut s = InMemoryStateMachine::new(1);
+    for n in ns {
+        long_node(&mut s, 1000, n);
+    }
+    s
+}
+
+#[test]
+fn v2_cron_snapshot_json_roundtrips_and_replace_waits_for_stop() {
+    let mut sm = big_sm(&["a"]);
+    let mut j = db("job", "a");
+    j.schedule = Some(ScheduleSpec {
+        cron: "* * * * *".into(),
+        concurrency: ConcurrencyPolicy::Replace,
+    });
+    dep(&mut sm, 1000, "1", stack("s", vec![("j", j)])).unwrap();
+    let e1 = sm.apply(60_000, Command::Tick).unwrap();
+    assert_eq!(dispatched(&e1).len(), 1);
+    let json = serde_json::to_string(&sm.snapshot()).expect("JSON snapshot after cron");
+    let snap: ClusterSnapshot = serde_json::from_str(&json).unwrap();
+    assert!(InMemoryStateMachine::try_from_snapshot(snap).is_ok());
+
+    let first = live(&sm, "s", "j")[0].task_id.clone();
+    ok(&mut sm, 60_100, &first);
+    let e2 = sm.apply(120_000, Command::Tick).unwrap();
+    assert_eq!(stops(&e2), vec![first.clone()]);
+    assert!(
+        dispatched(&e2).is_empty(),
+        "must wait for old run to stop before replacing"
+    );
+
+    let e3 = obs(
+        &mut sm,
+        121_000,
+        &first,
+        TaskState::Stopped,
+        HealthState::Unknown,
+    )
+    .unwrap();
+    assert_eq!(
+        dispatched(&e3).len(),
+        1,
+        "replacement dispatches once old stops"
+    );
+}
+
+#[test]
+fn v2_readiness_timeout_holds_locks_and_two_timeouts_keep_stable_rev() {
+    // 1. Timeout on DB + GPU must request stop and NOT release locks early.
+    let mut sm = InMemoryStateMachine::new(1);
+    let mut n = node("a");
+    n.lease_expires_at_ms = u64::MAX;
+    n.gpus = vec![gpu(0)];
+    sm.apply(1, Command::UpsertNode(n)).unwrap();
+    let mk = |img: &str| {
+        let mut s = db(img, "a");
+        s.gpu = Some(GpuRequirement {
+            vendor: GpuVendor::Nvidia,
+            model: None,
+            min_vram_mib: None,
+            count: 1,
+        });
+        stack("s", vec![("db", s)])
+    };
+    dep(&mut sm, 1000, "1", mk("pg:1")).unwrap();
+    all_ok(&mut sm, 1100, "s", "db");
+    let v1 = live(&sm, "s", "db")[0].task_id.clone();
+    dep(&mut sm, 1200, "2", mk("pg:2")).unwrap();
+    obs(&mut sm, 1300, &v1, TaskState::Stopped, HealthState::Unknown).unwrap();
+    let v2 = live(&sm, "s", "db")[0].task_id.clone();
+    obs(&mut sm, 1400, &v2, TaskState::Running, HealthState::Unknown).unwrap();
+
+    let e = sm.apply(40_000, Command::Tick).unwrap();
+    assert!(stops(&e).contains(&v2));
+    assert!(
+        dispatched(&e).is_empty(),
+        "must not double-book volume/GPU while v2 stopping"
+    );
+
+    // 2. Two simultaneous timeouts in one rollout must NOT kill healthy v1.
+    let mut sm = big_sm(&["a"]);
+    let mk2 = |v: &str| {
+        stack(
+            "s",
+            vec![
+                ("api", svc(v, 1, None)),
+                ("web", svc(v, 1, Some("x.example.com"))),
+            ],
+        )
+    };
+    dep(&mut sm, 1000, "1", mk2("v1")).unwrap();
+    all_ok(&mut sm, 1100, "s", "api");
+    all_ok(&mut sm, 1100, "s", "web");
+    dep(&mut sm, 1200, "2", mk2("v2")).unwrap();
+    sm.apply(40_000, Command::Tick).unwrap();
+    assert_eq!(sm.state().stacks["s"].status, RolloutStatus::RolledBack);
+    assert_eq!(sm.state().stacks["s"].active_revision, 1);
+    assert_eq!(
+        live(&sm, "s", "web")
+            .iter()
+            .filter(|t| t.revision == 1 && !t.stop_requested)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn v2_stopfirst_with_domain_and_unplaceable_precheck() {
+    // 1. StopFirst + domain withdraws route, waits for ack, stops v1, spawns v2.
+    let mut sm = big_sm(&["a"]);
+    let mk = |v: &str| {
+        let mut s = db(v, "a");
+        s.domains = svc(v, 1, Some("x.example.com")).domains;
+        stack("s", vec![("w", s)])
+    };
+    dep(&mut sm, 1000, "1", mk("v1")).unwrap();
+    all_ok(&mut sm, 1100, "s", "w");
+    let v1 = live(&sm, "s", "w")[0].task_id.clone();
+    let e1 = dep(&mut sm, 1200, "2", mk("v2")).unwrap();
+    assert!(
+        routes(&e1).is_some(),
+        "must publish route withdrawal before stopping v1"
+    );
+    assert!(
+        stops(&e1).is_empty(),
+        "must wait for edge ack before stopping v1"
+    );
+
+    let e2 = ack(&mut sm, 1300);
+    assert_eq!(stops(&e2), vec![v1.clone()]);
+    let e3 = obs(&mut sm, 1400, &v1, TaskState::Stopped, HealthState::Unknown).unwrap();
+    assert_eq!(dispatched(&e3).len(), 1);
+
+    // 2. Unplaceable StopFirst deploy fails atomically before stopping v1.
+    let mut sm = big_sm(&["a"]);
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("db", db("pg:1", "a"))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 1100, "s", "db");
+    let err = dep(
+        &mut sm,
+        1200,
+        "2",
+        stack("s", vec![("db", db("pg:2", "typo-node"))]),
+    );
+    assert!(matches!(err, Err(ApplyError::InsufficientCapacity { .. })));
+    assert_eq!(live(&sm, "s", "db").len(), 1);
+    assert!(!live(&sm, "s", "db")[0].stop_requested);
+}
+
+#[test]
+fn v2_scale_down_drains_routes_and_unacked_middle_tables_protected() {
+    // 1. Scale-down publishes reduced routes first and waits for ack before StopTask.
+    let mut sm = big_sm(&["a"]);
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("v1", 2, Some("x.example.com")))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 1100, "s", "w");
+    let e = scale(&mut sm, 1200, "2", "s", "w", 1).unwrap();
+    assert!(
+        stops(&e).is_empty(),
+        "must not stop routed replica before route ack"
+    );
+    assert_eq!(sm.state().published_routes[0].backends.len(), 1);
+    let e2 = ack(&mut sm, 1300);
+    assert_eq!(stops(&e2).len(), 1);
+
+    // 2. Task in intermediate unacked generation is not stopped until edge acks past it.
+    let mut sm = big_sm(&["a"]);
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("v1", 1, Some("x.example.com")))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 1100, "s", "w");
+    let x = live(&sm, "s", "w")[0].task_id.clone();
+    obs(&mut sm, 1200, &x, TaskState::Failed, HealthState::Unknown).unwrap();
+    let y = live(&sm, "s", "w")[0].task_id.clone();
+    ok(&mut sm, 1300, &y); // published in gen 3, unacked!
+    dep(
+        &mut sm,
+        1400,
+        "2",
+        stack("s", vec![("w", svc("v2", 1, Some("x.example.com")))]),
+    )
+    .unwrap();
+    let n = live(&sm, "s", "w")
+        .into_iter()
+        .find(|t| t.revision == 2)
+        .unwrap()
+        .task_id;
+    let e = ok(&mut sm, 1500, &n);
+    assert!(!stops(&e).contains(&y));
+}
+
+#[test]
+fn v2_downsize_rollout_domain_parallelism_and_scale_override_preserved() {
+    // 1. 3 -> 2 routed rollout converges cleanly.
+    let mut sm = big_sm(&["a"]);
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("v1", 3, Some("x.example.com")))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 1100, "s", "w");
+    dep(
+        &mut sm,
+        1200,
+        "2",
+        stack("s", vec![("w", svc("v2", 2, Some("x.example.com")))]),
+    )
+    .unwrap();
+    for t in 1..=6u64 {
+        all_ok(&mut sm, 1300 + t, "s", "w");
+        for a in live(&sm, "s", "w") {
+            if a.stop_requested {
+                obs(
+                    &mut sm,
+                    1300 + t,
+                    &a.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            }
+        }
+    }
+    assert_eq!(sm.state().stacks["s"].active_revision, 2);
+
+    // 2. Domain change still honors parallelism=1.
+    let e = dep(
+        &mut sm,
+        1400,
+        "3",
+        stack("s", vec![("w", svc("v3", 3, Some("alt.example.com")))]),
+    )
+    .unwrap();
+    assert_eq!(dispatched(&e).len(), 1);
+
+    // 3. Manual scale override preserved across failed deploy.
+    let mut sm = big_sm(&["a"]);
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("v1", 1, Some("x.example.com")))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 1100, "s", "w");
+    scale(&mut sm, 1200, "k", "s", "w", 5).unwrap();
+    all_ok(&mut sm, 1300, "s", "w");
+    dep(
+        &mut sm,
+        1400,
+        "2",
+        stack("s", vec![("w", svc("v2", 1, Some("x.example.com")))]),
+    )
+    .unwrap();
+    assert_eq!(sm.state().published_routes[0].backends.len(), 5);
+    let n = live(&sm, "s", "w")
+        .into_iter()
+        .find(|t| t.revision == 2)
+        .unwrap()
+        .task_id;
+    obs(&mut sm, 1500, &n, TaskState::Failed, HealthState::Unknown).unwrap();
+    assert_eq!(
+        live(&sm, "s", "w")
+            .iter()
+            .filter(|t| !t.stop_requested)
+            .count(),
+        5
+    );
+}
+
+#[test]
+fn v2_rollback_keeps_capacity_paused_heals_and_redaction_bounded() {
+    // 1. Monitoring window failure on 1 of 4 replicas keeps healthy backends routed.
+    let mut sm = big_sm(&["a", "b"]);
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("v1", 4, Some("x.example.com")))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 1100, "s", "w");
+    dep(
+        &mut sm,
+        1200,
+        "2",
+        stack("s", vec![("w", svc("v2", 4, Some("x.example.com")))]),
+    )
+    .unwrap();
+    for i in 0..12 {
+        all_ok(&mut sm, 1300 + i, "s", "w");
+    }
+    let bad = live(&sm, "s", "w")[0].task_id.clone();
+    obs(&mut sm, 2000, &bad, TaskState::Failed, HealthState::Unknown).unwrap();
+    assert!(sm.state().published_routes[0].backends.len() >= 3);
+
+    // 2. Duplicate GPU CDI IDs across distinct physical IDs cannot be double-booked.
+    let mut sm = InMemoryStateMachine::new(1);
+    let mut a = node("a");
+    let g0 = gpu(0);
+    let mut g1 = gpu(1);
+    g1.cdi_id = g0.cdi_id.clone();
+    a.gpus = vec![g0, g1];
+    sm.apply(1000, Command::UpsertNode(a)).unwrap();
+    let mut s = svc("v1", 2, None);
+    s.gpu = Some(GpuRequirement {
+        vendor: GpuVendor::Nvidia,
+        model: None,
+        min_vram_mib: None,
+        count: 1,
+    });
+    assert!(dep(&mut sm, 1100, "1", stack("s", vec![("w", s)])).is_err());
+
+    // 3. Log tail + Bearer/DB_PASSWORD redaction + 512-byte cap after redaction.
+    let mut sm = big_sm(&["a"]);
+    dep(
+        &mut sm,
+        1000,
+        "1",
+        stack("s", vec![("w", svc("v1", 1, None))]),
+    )
+    .unwrap();
+    let t = live(&sm, "s", "w")[0].clone();
+    let mut logs: Vec<String> = (0..80).map(|i| format!("line {i}")).collect();
+    logs.push("DB_PASSWORD=hunter2 Authorization: Bearer secret_tok".into());
+    logs.push("token=x ".repeat(64));
+    logs.push("panic: root cause".into());
+    let e = sm
+        .apply(
+            1100,
+            Command::ReportObservation {
+                machine_id: t.machine_id,
+                observation: TaskObservation {
+                    task_id: t.task_id,
+                    attempt_id: t.attempt_id,
+                    generation: t.generation,
+                    container_id: None,
+                    mesh_ip: None,
+                    state: TaskState::Failed,
+                    health: HealthState::Unknown,
+                    exit_code: Some(1),
+                    oom_killed: false,
+                    error: None,
+                    last_logs: logs,
+                },
+            },
+        )
+        .unwrap();
+    let ev_logs = e
+        .iter()
+        .find_map(|x| match x {
+            Effect::EmitEvent(ev) if !ev.last_logs.is_empty() => Some(ev.last_logs.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(ev_logs.len(), 50);
+    assert!(ev_logs.last().unwrap().contains("root cause"));
+    for line in &ev_logs {
+        assert!(line.len() <= 512, "line exceeded 512 bytes: {}", line.len());
+        assert!(!line.contains("hunter2") && !line.contains("secret_tok"));
+    }
+
+    // 4. Repeated slash mount targets & /run rejected; Vixie cron */2 ANDs with dow.
+    for target in ["//", "///", "//run/secrets", "/run//secrets", "/run"] {
+        let mut s = svc("i", 1, None);
+        s.volumes.push(VolumeMount {
+            volume: "pg".into(),
+            target: target.into(),
+            read_only: true,
+        });
+        assert!(stack("s", vec![("w", s)]).validate().is_err());
+    }
+    assert!(!kiri_stacks_proto::cron_matches_utc_minute("0 0 */2 * 5", 1440).unwrap());
+}
+
+#[test]
+fn simulated_worker_fuzz_checks_real_running_containers_and_json_roundtrip() {
+    // Tracks containers ACTUALLY running on simulated workers (not just manager lock records),
+    // verifying that no two real containers ever mount the same writable volume or physical GPU,
+    // and that every single step's snapshot serializes cleanly to JSON.
+    let mut seed: u64 = 0xD1CE_F00D_9876_5432;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    #[derive(Clone)]
+    struct SimContainer {
+        machine_id: String,
+        stack: String,
+        volumes: Vec<String>,
+        cdi_devs: Vec<String>,
+        stop_pending: bool,
+    }
+
+    let mut sm = InMemoryStateMachine::new(1);
+    for (idx, id) in ["w1", "w2"].iter().enumerate() {
+        let mut n = node(id);
+        n.lease_expires_at_ms = 5_000_000;
+        n.gpus = vec![gpu(idx as u32)];
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+    }
+
+    let mut running: BTreeMap<String, SimContainer> = BTreeMap::new();
+    let mut now = 1000u64;
+
+    for step in 0..200u64 {
+        now += 15_000;
+        let cmd = match next_u64() % 7 {
+            0 => {
+                let mut s = db(&format!("pg:v{}", step % 3), "w1");
+                s.domains = svc("pg", 1, Some("db.example.com")).domains;
+                Command::DeployStack {
+                    idempotency_key: format!("db-{step}"),
+                    expected_revision: None,
+                    spec: stack("dbstack", vec![("db", s)]),
+                }
+            }
+            1 => {
+                let mut g = svc(&format!("llm:v{}", step % 3), 1, Some("llm.example.com"));
+                g.update.order = UpdateOrder::StopFirst;
+                g.gpu = Some(GpuRequirement {
+                    vendor: GpuVendor::Nvidia,
+                    model: None,
+                    min_vram_mib: None,
+                    count: 1,
+                });
+                Command::DeployStack {
+                    idempotency_key: format!("gpu-{step}"),
+                    expected_revision: None,
+                    spec: stack("gpustack", vec![("infer", g)]),
+                }
+            }
+            2 => {
+                let mut job = db("backup:v1", "w2");
+                job.schedule = Some(ScheduleSpec {
+                    cron: "* * * * *".into(),
+                    concurrency: ConcurrencyPolicy::Replace,
+                });
+                Command::DeployStack {
+                    idempotency_key: format!("cron-{step}"),
+                    expected_revision: None,
+                    spec: stack("cronstack", vec![("job", job)]),
+                }
+            }
+            3 => {
+                let ids: Vec<String> = running.keys().cloned().collect();
+                if ids.is_empty() {
+                    Command::Tick
+                } else {
+                    let id = ids[(next_u64() as usize) % ids.len()].clone();
+                    let stop_pending = running[&id].stop_pending;
+                    let t = sm.state().tasks[&id].clone();
+                    let (st, h) = if stop_pending || next_u64() % 3 == 0 {
+                        running.remove(&id);
+                        (TaskState::Stopped, HealthState::Unknown)
+                    } else if next_u64() % 3 == 0 {
+                        (TaskState::Running, HealthState::Unhealthy)
+                    } else {
+                        (TaskState::Running, HealthState::Healthy)
+                    };
+                    Command::ReportObservation {
+                        machine_id: t.machine_id,
+                        observation: TaskObservation {
+                            task_id: t.task_id,
+                            attempt_id: t.attempt_id,
+                            generation: t.generation,
+                            container_id: Some("sim".into()),
+                            mesh_ip: Some(format!("10.44.0.{}", (t.generation % 200) + 10)),
+                            state: st,
+                            health: h,
+                            exit_code: Some(0),
+                            oom_killed: false,
+                            error: None,
+                            last_logs: vec![],
+                        },
+                    }
+                }
+            }
+            4 => Command::AckRouteGeneration {
+                route_generation: sm.state().route_generation,
+            },
+            _ => Command::Tick,
+        };
+
+        if let Ok(effects) = sm.apply(now, cmd) {
+            for eff in effects {
+                match eff {
+                    Effect::DispatchAssignment {
+                        machine_id,
+                        assignment,
+                    } => {
+                        running.insert(
+                            assignment.task_id.clone(),
+                            SimContainer {
+                                machine_id,
+                                stack: assignment.stack,
+                                volumes: assignment.spec.writable_volume_names(),
+                                cdi_devs: assignment.devices,
+                                stop_pending: false,
+                            },
+                        );
+                    }
+                    Effect::StopTask { task_id, .. } => {
+                        if let Some(c) = running.get_mut(&task_id) {
+                            c.stop_pending = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Real worker invariant 1: no two actually running containers share a writable volume.
+        let mut real_vols: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut real_gpus: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for (id, c) in &running {
+            for v in &c.volumes {
+                assert!(
+                    real_vols.insert((c.stack.as_str(), v.as_str())),
+                    "step {step}: two real containers writing {}/{v} ({id})",
+                    c.stack
+                );
+            }
+            for d in &c.cdi_devs {
+                assert!(
+                    real_gpus.insert((c.machine_id.as_str(), d.as_str())),
+                    "step {step}: two real containers using GPU {}/{d} ({id})",
+                    c.machine_id
+                );
+            }
+        }
+
+        // Snapshot invariant: every single step's snapshot must serialize cleanly to JSON.
+        let json = serde_json::to_string(&sm.snapshot()).expect("snapshot JSON serializable");
+        let parsed: ClusterSnapshot = serde_json::from_str(&json).expect("snapshot JSON parses");
+        assert_eq!(parsed, sm.snapshot());
     }
 }
