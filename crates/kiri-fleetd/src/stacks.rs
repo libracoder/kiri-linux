@@ -1,9 +1,10 @@
 //! Kiri Stacks control-plane integration inside `kiri-fleetd`.
 //!
 //! Persists the deterministic [`ClusterSnapshot`] reconciler, AES-256-GCM encrypted versioned
-//! secrets, per-edge route acknowledgements, and redacted deployment events atomically inside
-//! `FleetStore` (using compare-and-swap on `fleet_snapshot.rev` so both embedded SQLite WAL and
-//! multi-replica PostgreSQL HA deployments are linearizable with zero lost writes).
+//! secrets, per-edge route acknowledgements, revocation tombstones, and redacted deployment events
+//! atomically in `stacks_snapshot` (using compare-and-swap on `stacks_snapshot.rev` so both
+//! embedded SQLite WAL and multi-replica PostgreSQL HA deployments are linearizable with zero
+//! lost writes, isolated from ordinary Fleet writes).
 //!
 //! Worker directive delivery is strictly level-triggered from `snapshot.tasks`: there is no
 //! lossy imperative outbox queue. Any active `Assigned` task is delivered with the current
@@ -17,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use kiri_node_proto::fleet::MachineState;
+use kiri_node_proto::fleet::{AuditEvent, MachineState};
 use kiri_stacks_compose::{
     ComposeError, Diagnostic, MigrationReport, SecretCandidate, TranslateOptions,
     analyze_migration, translate_compose,
@@ -68,7 +69,7 @@ const fn default_true() -> bool {
     true
 }
 
-/// AES-256-GCM encrypted secret stored in `FleetStateData` (never plaintext on disk).
+/// AES-256-GCM encrypted secret stored in `stacks_snapshot` (never plaintext on disk).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct EncryptedSecretRecord {
     pub(crate) digest: String,
@@ -119,7 +120,7 @@ pub enum WorkerDirective {
     },
 }
 
-/// Persisted Kiri Stacks control-plane runtime state stored inside `FleetStateData`.
+/// Persisted Kiri Stacks control-plane runtime state stored in `stacks_snapshot`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StacksRuntimeState {
     #[serde(default = "default_cluster_snapshot")]
@@ -133,6 +134,10 @@ pub(crate) struct StacksRuntimeState {
     /// Global `acked_route_generation` only advances to the minimum across all live edge nodes.
     #[serde(default)]
     pub(crate) edge_acked_generations: BTreeMap<String, u64>,
+    /// Durable machine revocation tombstones stored inside `stacks_snapshot` so cross-replica
+    /// CAS checks linearize revocation against in-flight `stacks_worker_sync` requests.
+    #[serde(default)]
+    pub(crate) revoked_nodes: BTreeSet<String>,
     #[serde(default)]
     pub(crate) recent_events: Vec<DeploymentEvent>,
 }
@@ -143,6 +148,7 @@ impl Default for StacksRuntimeState {
             snapshot: default_cluster_snapshot(),
             encrypted_secrets: BTreeMap::new(),
             edge_acked_generations: BTreeMap::new(),
+            revoked_nodes: BTreeSet::new(),
             recent_events: Vec::new(),
         }
     }
@@ -166,10 +172,11 @@ impl StacksRuntimeState {
         }
     }
 
-    /// Immediately marks a revoked Fleet machine unapproved and removes it from live edge acks.
-    /// Returns `true` if any Stacks state changed.
+    /// Immediately records a durable revocation tombstone, marks any known Stacks node unapproved,
+    /// and removes it from live edge acks. Always returns `true` the first time a machine is
+    /// revoked so `stacks_snapshot.rev` advances and invalidates any in-flight worker sync CAS.
     pub(crate) fn revoke_machine(&mut self, machine_id: &str) -> bool {
-        let mut changed = false;
+        let mut changed = self.revoked_nodes.insert(machine_id.to_owned());
         if let Some(node) = self.snapshot.nodes.get_mut(machine_id)
             && (node.approved || node.healthy)
         {
@@ -181,6 +188,12 @@ impl StacksRuntimeState {
             changed = true;
         }
         changed
+    }
+
+    /// Clears a revocation tombstone when a machine is explicitly approved or re-enrolled with
+    /// auto-approval.
+    pub(crate) fn clear_revoked(&mut self, machine_id: &str) -> bool {
+        self.revoked_nodes.remove(machine_id)
     }
 }
 
@@ -1080,7 +1093,7 @@ impl FleetStore {
         let idempotency_key = self.resolve_idempotency_key(req.idempotency_key, "deploy", now_ms);
         let expected_revision = req.expected_revision;
 
-        let (stack_rec, tasks, effects_count, was_replay) = self.update_stacks_cas(|stacks| {
+        let (stack_rec, tasks, effects_count) = self.update_stacks_cas_audited(|stacks| {
             let prev_snap = stacks.snapshot.clone();
             let effects = apply_core_command(
                 stacks,
@@ -1110,23 +1123,19 @@ impl FleetStore {
                 .filter(|t| t.stack == stack_name)
                 .cloned()
                 .collect();
-            Ok((changed, (stack_rec, tasks, effects.len(), was_replay)))
-        })?;
-
-        if !was_replay {
-            let mut data = self.lock_state();
-            self.append_audit_locked(
-                &mut data,
-                actor,
-                "stack.deploy",
-                &stack_name,
-                format!(
+            let audit = (!was_replay).then(|| AuditEvent {
+                epoch_secs: now_ms / 1_000,
+                actor: actor.to_owned(),
+                action: "stack.deploy".to_owned(),
+                target: stack_name.clone(),
+                detail: format!(
                     "latest_revision={} status={:?}",
                     stack_rec.latest_revision(),
                     stack_rec.status
                 ),
-            );
-        }
+            });
+            Ok((changed, audit, (stack_rec, tasks, effects.len())))
+        })?;
 
         Ok(StackDeployResponse {
             stack: stack_rec,
@@ -1269,18 +1278,20 @@ impl FleetStore {
         cmd: Command,
         return_stack: Option<&str>,
     ) -> Result<StackActionResponse, (u16, String)> {
-        let (stack, effects_count, changed) = self.update_stacks_cas(|stacks| {
+        let (stack, effects_count) = self.update_stacks_cas_audited(|stacks| {
             let prev_snap = stacks.snapshot.clone();
             let effects = apply_core_command(stacks, now_ms, cmd.clone()).map_err(map_apply_err)?;
             let changed = stacks.snapshot != prev_snap || !effects.is_empty();
             let stack = return_stack.and_then(|s| stacks.snapshot.stacks.get(s).cloned());
-            Ok((changed, (stack, effects.len(), changed)))
+            let audit = changed.then(|| AuditEvent {
+                epoch_secs: now_ms / 1_000,
+                actor: actor.to_owned(),
+                action: audit_action.to_owned(),
+                target: audit_target.to_owned(),
+                detail: audit_detail.clone(),
+            });
+            Ok((changed, audit, (stack, effects.len())))
         })?;
-
-        if changed {
-            let mut data = self.lock_state();
-            self.append_audit_locked(&mut data, actor, audit_action, audit_target, audit_detail);
-        }
 
         Ok(StackActionResponse {
             ok: true,
@@ -1333,7 +1344,7 @@ impl FleetStore {
         let now_ms = now_epoch_ms();
         let digest_str = sha256_secret_digest(plaintext);
 
-        let next_version = self.update_stacks_cas(|stacks| {
+        let next_version = self.update_stacks_cas_audited(|stacks| {
             let next_version = stacks
                 .snapshot
                 .secrets
@@ -1368,17 +1379,15 @@ impl FleetStore {
                 },
             )
             .map_err(map_apply_err)?;
-            Ok((true, next_version))
+            let audit = AuditEvent {
+                epoch_secs: now_ms / 1_000,
+                actor: actor.to_owned(),
+                action: "stack.secret.set".to_owned(),
+                target: name.to_owned(),
+                detail: format!("version={next_version} bytes={}", plaintext.len()),
+            };
+            Ok((true, Some(audit), next_version))
         })?;
-
-        let mut data = self.lock_state();
-        self.append_audit_locked(
-            &mut data,
-            actor,
-            "stack.secret.set",
-            name,
-            format!("version={next_version} bytes={}", plaintext.len()),
-        );
 
         Ok(SecretMetadata {
             name: name.to_owned(),
@@ -1392,7 +1401,7 @@ impl FleetStore {
     /// Deletes an unreferenced Kiri Stacks secret (fails with 409 if any stack references it).
     pub fn stacks_delete_secret(&self, actor: &str, name: &str) -> Result<(), (u16, String)> {
         let now_ms = now_epoch_ms();
-        self.update_stacks_cas(|stacks| {
+        self.update_stacks_cas_audited(|stacks| {
             apply_core_command(
                 stacks,
                 now_ms,
@@ -1401,11 +1410,15 @@ impl FleetStore {
                 },
             )
             .map_err(map_apply_err)?;
-            Ok((true, ()))
+            let audit = AuditEvent {
+                epoch_secs: now_ms / 1_000,
+                actor: actor.to_owned(),
+                action: "stack.secret.delete".to_owned(),
+                target: name.to_owned(),
+                detail: "deleted".to_owned(),
+            };
+            Ok((true, Some(audit), ()))
         })?;
-
-        let mut data = self.lock_state();
-        self.append_audit_locked(&mut data, actor, "stack.secret.delete", name, "deleted");
         Ok(())
     }
 
@@ -1433,9 +1446,17 @@ impl FleetStore {
         }
 
         self.update_stacks_cas(|stacks| {
+            // Check the CAS-protected Stacks revocation tombstone FIRST so a cross-replica
+            // revocation linearizes strictly against any in-flight worker sync.
+            if stacks.revoked_nodes.contains(machine_id) {
+                return Err((
+                    403,
+                    "forbidden: machine has been revoked and cannot sync Kiri Stacks".to_owned(),
+                ));
+            }
             // Re-verify machine approval inside the CAS critical section (syncing fresh Fleet
-            // state on Postgres) so an in-flight sync can never re-approve a revoked machine
-            // or receive decrypted secrets after revocation.
+            // state on Postgres) and read strictly operator-assigned labels only (never
+            // machine-reported join labels or telemetry).
             let (approved_active, fleet_labels, fleet_arch) = {
                 let fleet_data = self.lock_state();
                 match fleet_data.machines.get(machine_id) {
@@ -1446,7 +1467,7 @@ impl FleetStore {
                         );
                         (
                             ok,
-                            stored.machine.labels.clone(),
+                            stored.operator_labels.clone(),
                             stored.machine.arch.clone(),
                         )
                     }
@@ -1463,6 +1484,7 @@ impl FleetStore {
             let mut changed = false;
             let mut zombie_stops: Vec<(String, String, u64, u32)> = Vec::new();
             let mut force_send_routes = false;
+            let explicit_non_edge = req.heartbeat.as_ref().is_some_and(|hb| !hb.edge_proxy);
 
             if let Some(hb) = req.heartbeat.clone() {
                 let mut arch = hb.arch;
@@ -1494,9 +1516,10 @@ impl FleetStore {
                         .edge_acked_generations
                         .entry(machine_id.to_owned())
                         .or_insert(0);
-                } else if req.edge_ack_generation.is_none() {
-                    // Node explicitly turned off edge proxy: remove it from edge quorum so
-                    // route cutovers do not stall indefinitely waiting on it.
+                } else {
+                    // Explicit `edge_proxy: false` always drops this node from the edge quorum
+                    // and supersedes any stale `edge_ack_generation` in the same request. If no
+                    // active edge proxies remain, route cutover waits safely until one joins.
                     stacks.edge_acked_generations.remove(machine_id);
                 }
                 changed = true;
@@ -1540,7 +1563,7 @@ impl FleetStore {
                 }
             }
 
-            if let Some(ack_gen) = req.edge_ack_generation {
+            if !explicit_non_edge && let Some(ack_gen) = req.edge_ack_generation {
                 if ack_gen > stacks.snapshot.route_generation {
                     // Worker is ahead (e.g. after a DB restore): do NOT fail the heartbeat;
                     // reset its ack to 0 and push the authoritative route table so it converges.

@@ -1787,3 +1787,389 @@ services:
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v4_operator_labels_stale_edge_ack_revocation_tombstone_and_atomic_audit() {
+    let dir = std::env::temp_dir().join(format!("kiri-stacks-v4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = FleetStoreConfig {
+        data_dir: dir.clone(),
+        fleet_name: "v4-fleet".to_owned(),
+        controller_url: "https://127.0.0.1:8443".to_owned(),
+        extra_sans: vec!["127.0.0.1".to_owned()],
+        admin_token_override: Some("kfa_v4_admin_token".to_owned()),
+        releases_dir: None,
+        database_url: None,
+        oidc: None,
+    };
+    let startup = FleetStore::open(cfg.clone()).expect("open FleetStore");
+    let store = startup.store;
+    let auth_admin = format!("Bearer {}", startup.admin_token);
+
+    // 1. Operator join-token labels are strictly isolated from self-reported join labels AND
+    //    telemetry `environment` writes: a worker enrolled with `environment=dev` that reports
+    //    `pool=apps` on join and posts telemetry `environment=prod` must NEVER match
+    //    `node.labels.environment == prod` or `node.labels.pool == apps`.
+    let tok_dev = store
+        .create_token(
+            CreateTokenRequest {
+                label: "dev-nodes".to_owned(),
+                labels: BTreeMap::from([("environment".to_owned(), "dev".to_owned())]),
+                ttl_secs: 3600,
+                max_uses: 10,
+                auto_approve: true,
+            },
+            "admin",
+        )
+        .unwrap();
+    let (w1_id, w1_tok) = enroll_machine(&store, &tok_dev.token, "dev-node-1", false);
+    let (w2_id, _w2_tok) = enroll_machine(&store, &tok_dev.token, "dev-node-2", false);
+
+    // Worker posts telemetry claiming `environment: "prod"`.
+    let (st, tel_body) = call_http(
+        &store,
+        "POST",
+        &format!("/api/v1/machines/{w1_id}/telemetry"),
+        &[
+            ("Authorization", &format!("Bearer {w1_tok}")),
+            ("X-Kiri-Machine-Id", &w1_id),
+        ],
+        Some(&json!({
+            "environment": "prod",
+            "cpu_pct": 12.0,
+            "mem_used_kib": 1024,
+            "mem_total_kib": 4096
+        })),
+    );
+    assert!(
+        st == 200 || st == 204,
+        "telemetry failed ({st}): {tel_body}"
+    );
+
+    // Sync w1 and w2 as healthy edge proxies; verify w1's Stacks node labels stay strictly
+    // `environment=dev` with NO `pool=apps` (self-reported in enroll_machine) and NO `prod`.
+    for mid in [&w1_id, &w2_id] {
+        store
+            .stacks_worker_sync(
+                mid,
+                WorkerSyncRequest {
+                    heartbeat: Some(WorkerHeartbeat {
+                        machine_id: mid.clone(),
+                        healthy: true,
+                        arch: "amd64".to_owned(),
+                        labels: BTreeMap::from([("environment".to_owned(), "prod".to_owned())]),
+                        cpu_millicores_total: 4000,
+                        memory_mib_total: 8192,
+                        gpus: Vec::new(),
+                        lease_ttl_ms: Some(60_000),
+                        edge_proxy: true,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let w1_node = store
+        .stacks_nodes()
+        .into_iter()
+        .find(|n| n.machine_id == w1_id)
+        .unwrap();
+    assert_eq!(
+        w1_node.labels,
+        BTreeMap::from([("environment".to_owned(), "dev".to_owned())]),
+        "Stacks node labels must strictly reflect operator_labels only"
+    );
+
+    // Put a prod secret and deploy a prod-constrained stack; w1 must NEVER receive it.
+    store
+        .stacks_put_secret("admin", "prod_key", b"super-prod-secret")
+        .unwrap();
+    let prod_compose = r#"
+name: prod-only
+secrets:
+  prod_key:
+    external: true
+services:
+  vault:
+    image: ghcr.io/acme/vault:1.0
+    secrets:
+      - prod_key
+    deploy:
+      placement:
+        constraints:
+          - node.labels.environment == prod
+"#;
+    let (st, dep_body) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "compose_yaml": prod_compose })),
+    );
+    assert_eq!(
+        st, 409,
+        "dev worker spoofing prod telemetry must not satisfy environment==prod: {dep_body}"
+    );
+    assert!(
+        dep_body.contains("insufficient capacity"),
+        "expected placement rejection, got: {dep_body}"
+    );
+    // Self-reported `pool=apps` from `enroll_machine` must also NOT satisfy placement.
+    let self_label_compose = prod_compose
+        .replace("name: prod-only", "name: pool-only")
+        .replace(
+            "node.labels.environment == prod",
+            "node.labels.pool == apps",
+        );
+    let (st, pool_body) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "compose_yaml": self_label_compose })),
+    );
+    assert_eq!(
+        st, 409,
+        "self-reported join label pool=apps must not satisfy placement: {pool_body}"
+    );
+    let w1_sync = store
+        .stacks_worker_sync(&w1_id, WorkerSyncRequest::default())
+        .unwrap();
+    assert!(
+        w1_sync.directives.is_empty(),
+        "dev worker spoofing prod telemetry must never receive prod secret directives"
+    );
+
+    // 2. Demoted edge (`edge_proxy: false`) sending a stale `edge_ack_generation: Some(0)`
+    //    must still be dropped from quorum so w1 can complete route cutover.
+    let routed_compose = r#"
+name: edge-demo
+services:
+  web:
+    image: nginx:1.27
+    x-kiri:
+      domains:
+        - host: edge-demo.example.com
+          port: 80
+"#;
+    let (st, dep_body) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "compose_yaml": routed_compose })),
+    );
+    assert_eq!(st, 200, "{dep_body}");
+    let dep: StackDeployResponse = serde_json::from_str(&dep_body).unwrap();
+    let t = &dep.tasks[0];
+    let assigned_node = t.machine_id.clone();
+    store
+        .stacks_worker_sync(
+            &assigned_node,
+            WorkerSyncRequest {
+                observations: vec![TaskObservation {
+                    task_id: t.task_id.clone(),
+                    attempt_id: t.attempt_id.clone(),
+                    generation: t.generation,
+                    container_id: Some("c-v4-1".to_owned()),
+                    mesh_ip: Some("100.88.0.41".to_owned()),
+                    state: TaskState::Running,
+                    health: HealthState::Healthy,
+                    exit_code: None,
+                    oom_killed: false,
+                    error: None,
+                    last_logs: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let route_gen = store.stacks_routes().generation;
+    assert!(route_gen >= 1);
+
+    // w1 acks the new route generation; w2 demotes itself WHILE sending a stale ack (Some(0)).
+    store
+        .stacks_worker_sync(
+            &w1_id,
+            WorkerSyncRequest {
+                edge_ack_generation: Some(route_gen),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .stacks_worker_sync(
+            &w2_id,
+            WorkerSyncRequest {
+                heartbeat: Some(WorkerHeartbeat {
+                    machine_id: w2_id.clone(),
+                    healthy: true,
+                    arch: "amd64".to_owned(),
+                    labels: BTreeMap::new(),
+                    cpu_millicores_total: 4000,
+                    memory_mib_total: 8192,
+                    gpus: Vec::new(),
+                    lease_ttl_ms: Some(60_000),
+                    edge_proxy: false,
+                }),
+                edge_ack_generation: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.stacks_routes().acked_generation,
+        route_gen,
+        "demoted edge sending stale ack must not block remaining edge cutover"
+    );
+
+    // Demoting the ONLY remaining edge (w1) must keep subsequent route cutovers waiting safely.
+    store
+        .stacks_worker_sync(
+            &w1_id,
+            WorkerSyncRequest {
+                heartbeat: Some(WorkerHeartbeat {
+                    machine_id: w1_id.clone(),
+                    healthy: true,
+                    arch: "amd64".to_owned(),
+                    labels: BTreeMap::new(),
+                    cpu_millicores_total: 4000,
+                    memory_mib_total: 8192,
+                    gpus: Vec::new(),
+                    lease_ttl_ms: Some(60_000),
+                    edge_proxy: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let routed_v2 = routed_compose.replace("nginx:1.27", "nginx:1.28");
+    let (st, dep2_body) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "compose_yaml": routed_v2 })),
+    );
+    assert_eq!(st, 200, "{dep2_body}");
+    let dep2: StackDeployResponse = serde_json::from_str(&dep2_body).unwrap();
+    let t2 = dep2
+        .tasks
+        .iter()
+        .find(|t| t.revision == 2)
+        .expect("rev 2 task");
+    let n2 = t2.machine_id.clone();
+    store
+        .stacks_worker_sync(
+            &n2,
+            WorkerSyncRequest {
+                observations: vec![TaskObservation {
+                    task_id: t2.task_id.clone(),
+                    attempt_id: t2.attempt_id.clone(),
+                    generation: t2.generation,
+                    container_id: Some("c-v4-2".to_owned()),
+                    mesh_ip: Some("100.88.0.42".to_owned()),
+                    state: TaskState::Running,
+                    health: HealthState::Healthy,
+                    exit_code: None,
+                    oom_killed: false,
+                    error: None,
+                    last_logs: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let routes_zero_edges = store.stacks_routes();
+    assert!(routes_zero_edges.generation > route_gen);
+    assert_eq!(
+        routes_zero_edges.acked_generation, route_gen,
+        "with zero active edge proxies, route cutover must wait safely"
+    );
+
+    // 3. Revocation before first Stacks sync records a tombstone, and re-enrolling clears it.
+    let (w3_id, _) = enroll_machine(&store, &tok_dev.token, "revoked-before-sync", false);
+    store.revoke_machine(&w3_id, "admin").unwrap();
+    let err = store
+        .stacks_worker_sync(
+            &w3_id,
+            WorkerSyncRequest {
+                heartbeat: Some(WorkerHeartbeat {
+                    machine_id: w3_id.clone(),
+                    healthy: true,
+                    arch: "amd64".to_owned(),
+                    labels: BTreeMap::new(),
+                    cpu_millicores_total: 4000,
+                    memory_mib_total: 8192,
+                    gpus: Vec::new(),
+                    lease_ttl_ms: Some(60_000),
+                    edge_proxy: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.0, 403);
+    assert!(store.stacks_nodes().iter().all(|n| n.machine_id != w3_id));
+    // Re-enrolling with a valid auto-approved token clears the tombstone cleanly.
+    let _ = enroll_machine(&store, &tok_dev.token, "revoked-before-sync", false);
+    assert!(
+        store
+            .stacks_worker_sync(
+                &w3_id,
+                WorkerSyncRequest {
+                    heartbeat: Some(WorkerHeartbeat {
+                        machine_id: w3_id.clone(),
+                        healthy: true,
+                        arch: "amd64".to_owned(),
+                        labels: BTreeMap::new(),
+                        cpu_millicores_total: 4000,
+                        memory_mib_total: 8192,
+                        gpus: Vec::new(),
+                        lease_ttl_ms: Some(60_000),
+                        edge_proxy: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+    );
+
+    // 4. Forced SQLite audit persistence failure must roll back the Stacks mutation atomically
+    //    and return HTTP 500 (never HTTP 200 with a silently dropped audit row).
+    let db_path = dir.join("fleet-state.db");
+    let raw_conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+    raw_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_audit_insert BEFORE INSERT ON audit_events
+             BEGIN SELECT RAISE(ABORT, 'forced audit write failure'); END;",
+        )
+        .unwrap();
+    let put_err = store
+        .stacks_put_secret("admin", "must_not_commit", b"secret-val")
+        .unwrap_err();
+    assert_eq!(put_err.0, 500, "audit failure must fail the API call");
+    assert!(
+        store
+            .stacks_list_secrets(true)
+            .iter()
+            .all(|s| s.name != "must_not_commit"),
+        "failed audit transaction must roll back the secret write"
+    );
+    raw_conn
+        .execute_batch("DROP TRIGGER fail_audit_insert;")
+        .unwrap();
+    drop(raw_conn);
+    drop(store);
+    let reopened = FleetStore::open(cfg).expect("reopen").store;
+    assert!(
+        reopened
+            .stacks_list_secrets(true)
+            .iter()
+            .all(|s| s.name != "must_not_commit"),
+        "rolled-back secret must not exist after reopen"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

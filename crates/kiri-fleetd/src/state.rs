@@ -163,6 +163,11 @@ pub(crate) struct StoredMachine {
     pub(crate) node_cert_pem: Option<String>,
     #[serde(default)]
     pub(crate) node_cert_rotated_at: Option<u64>,
+    /// Strictly operator-assigned labels (from join tokens or admin actions). Never mutated by
+    /// machine self-reported join labels or telemetry ingest, and used as the sole authoritative
+    /// label source for Kiri Stacks placement constraints and secret routing.
+    #[serde(default)]
+    pub(crate) operator_labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1066,21 +1071,50 @@ impl FleetStore {
         &self,
         mut f: impl FnMut(&mut crate::stacks::StacksRuntimeState) -> Result<(bool, T), (u16, String)>,
     ) -> Result<T, (u16, String)> {
+        self.update_stacks_cas_audited(|stacks| {
+            let (changed, val) = f(stacks)?;
+            Ok((changed, None, val))
+        })
+    }
+
+    /// Executes a transactional read-modify-write against `stacks_snapshot` and atomically commits
+    /// an optional [`AuditEvent`] into `audit_events` inside the exact same DB transaction.
+    pub(crate) fn update_stacks_cas_audited<T>(
+        &self,
+        mut f: impl FnMut(
+            &mut crate::stacks::StacksRuntimeState,
+        ) -> Result<(bool, Option<AuditEvent>, T), (u16, String)>,
+    ) -> Result<T, (u16, String)> {
         const MAX_CAS_RETRIES: usize = 16;
         for attempt in 0..MAX_CAS_RETRIES {
             let mut guard = self.lock_stacks();
             let expected_rev = self.stacks_rev.load(Ordering::Acquire);
             let mut next = guard.clone();
-            let (changed, val) = f(&mut next)?;
+            let (changed, audit_ev, val) = f(&mut next)?;
             if !changed {
                 return Ok(val);
             }
             let payload_json = serde_json::to_string(&next)
                 .map_err(|e| (500, format!("failed to serialize stacks state: {e}")))?;
-            match self.db.save_stacks_cas(expected_rev, &payload_json) {
+            match self
+                .db
+                .save_stacks_cas(expected_rev, &payload_json, audit_ev.as_ref())
+            {
                 Ok(new_rev) => {
                     *guard = next;
                     self.stacks_rev.store(new_rev, Ordering::Release);
+                    drop(guard);
+                    if let Some(ev) = audit_ev {
+                        if let Ok(line) = serde_json::to_string(&ev) {
+                            let _ = append_fsync_line(&self.audit_path, &line);
+                        }
+                        let mut data = self.lock_state();
+                        data.audit.push(ev);
+                        if data.audit.len() > MAX_AUDIT_IN_MEMORY {
+                            let excess = data.audit.len() - MAX_AUDIT_IN_MEMORY;
+                            data.audit.drain(0..excess);
+                        }
+                    }
                     return Ok(val);
                 }
                 Err(msg) if msg.contains(crate::db::PG_CAS_CONFLICT) => {
@@ -1681,6 +1715,9 @@ impl FleetStore {
         let machine_token_hash = sha256_hex(machine_token.as_bytes());
 
         // Operator-assigned join-token labels always override machine-supplied labels.
+        // Keep `operator_labels` strictly separate so self-reported join labels or telemetry
+        // can never influence Kiri Stacks placement constraints or secret routing.
+        let operator_labels = token_labels.clone();
         let mut merged_labels = req.labels;
         for (k, v) in token_labels {
             merged_labels.insert(k, v);
@@ -1816,6 +1853,7 @@ impl FleetStore {
                 logs: BTreeMap::new(),
                 node_cert_pem: Some(node_cert_pem.clone()),
                 node_cert_rotated_at: None,
+                operator_labels,
             },
         );
 
@@ -1830,6 +1868,10 @@ impl FleetStore {
         );
         self.persist_locked(&data)
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        drop(data);
+        if approved {
+            self.update_stacks_cas(|s| Ok((s.clear_revoked(&req.machine_id), ())))?;
+        }
 
         Ok(MachineJoinResponse {
             machine_id: req.machine_id,
@@ -2457,6 +2499,8 @@ impl FleetStore {
         );
         self.persist_locked(&data)
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        drop(data);
+        self.update_stacks_cas(|s| Ok((s.clear_revoked(id), ())))?;
         Ok(machine)
     }
 
@@ -2534,11 +2578,13 @@ impl FleetStore {
         self.persist_locked(&data)
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
         drop(data);
-        // Immediately block new Kiri Stacks scheduling onto this revoked machine.
-        let _ = self.update_stacks_cas(|s| {
+        // Atomically record a Stacks revocation tombstone (`revoked_nodes`) and fence any
+        // existing node state so in-flight worker syncs on any replica cannot race and commit
+        // `approved=true` after revocation.
+        self.update_stacks_cas(|s| {
             let changed = s.revoke_machine(id);
             Ok((changed, ()))
-        });
+        })?;
         Ok(machine)
     }
 
@@ -6734,6 +6780,96 @@ dhcp = true
             .expect("replica A must authenticate user created on replica B");
         assert_eq!(principal.name, "sre-b");
 
+        // Stacks HA isolation + cross-replica CAS + revocation tombstone:
+        // Replica A writes a Stacks secret while Replica B writes an ordinary Fleet token and
+        // a second Stacks secret; both secrets and the Fleet token survive without lost writes.
+        rep_a
+            .store
+            .stacks_put_secret("admin", "pg_ha_a", b"secret-a")
+            .expect("put secret A on replica A");
+        let _tok_b = rep_b
+            .store
+            .create_token(
+                CreateTokenRequest {
+                    label: "fleet-write-b".into(),
+                    labels: BTreeMap::new(),
+                    ttl_secs: 600,
+                    max_uses: 5,
+                    auto_approve: true,
+                },
+                "admin",
+            )
+            .expect("create token on B");
+        rep_b
+            .store
+            .stacks_put_secret("admin", "pg_ha_b", b"secret-b")
+            .expect("put secret B on replica B");
+        let secrets_a: Vec<String> = rep_a
+            .store
+            .stacks_list_secrets(true)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let secrets_b: Vec<String> = rep_b
+            .store
+            .stacks_list_secrets(true)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(secrets_a, vec!["pg_ha_a", "pg_ha_b"]);
+        assert_eq!(secrets_b, vec!["pg_ha_a", "pg_ha_b"]);
+
+        // Revoking a machine on Replica B before its first Stacks sync must record a durable
+        // tombstone in `stacks_snapshot` so Replica A cannot race and persist `approved=true`.
+        let rev_id = "km-pg-revoked-before-sync";
+        rep_a
+            .store
+            .join_machine(
+                sample_join(
+                    rev_id,
+                    "rev-node",
+                    "pubREV",
+                    &tok.token,
+                    "192.168.77.11:51820",
+                ),
+                None,
+            )
+            .unwrap();
+        // Force Replica A's cached stacks_rev behind so it hits CAS conflict against Replica B.
+        rep_b
+            .store
+            .revoke_machine(rev_id, "admin")
+            .expect("revoke on replica B");
+        let sync_err = rep_a
+            .store
+            .stacks_worker_sync(
+                rev_id,
+                crate::stacks::WorkerSyncRequest {
+                    heartbeat: Some(crate::stacks::WorkerHeartbeat {
+                        machine_id: rev_id.to_owned(),
+                        healthy: true,
+                        arch: "amd64".to_owned(),
+                        labels: BTreeMap::new(),
+                        cpu_millicores_total: 4000,
+                        memory_mib_total: 4096,
+                        gpus: Vec::new(),
+                        lease_ttl_ms: Some(60_000),
+                        edge_proxy: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(sync_err.0, 403);
+        assert!(
+            rep_b
+                .store
+                .stacks_nodes()
+                .into_iter()
+                .all(|n| n.machine_id != rev_id || !n.approved),
+            "revoked machine must never be persisted as approved across replicas"
+        );
+
         drop(rep_a);
         drop(rep_b);
         stop.store(true, Ordering::Relaxed);
@@ -6742,5 +6878,37 @@ dhcp = true
         }
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn stacks_cas_returns_409_when_retries_exhausted() {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("kiri-stacks-cas-409-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = FleetStore::open(FleetStoreConfig {
+            data_dir: dir.clone(),
+            fleet_name: "CAS Test".into(),
+            controller_url: "https://fleet.internal:8443".into(),
+            extra_sans: vec!["127.0.0.1".into()],
+            admin_token_override: Some("kfa_cas_409_secret".into()),
+            releases_dir: None,
+            database_url: None,
+            oidc: None,
+        })
+        .expect("open store")
+        .store;
+
+        // Every closure invocation bumps the underlying DB rev directly so CAS always conflicts.
+        let err = store
+            .update_stacks_cas(|s| {
+                let cur = store.db().current_stacks_rev().unwrap();
+                let payload = serde_json::to_string(s).unwrap();
+                let _ = store.db().save_stacks_cas(cur, &payload, None).unwrap();
+                Ok((true, ()))
+            })
+            .unwrap_err();
+        assert_eq!(err.0, 409, "CAS exhaustion must return HTTP 409 Conflict");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

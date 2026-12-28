@@ -425,7 +425,20 @@ fn run_migrate(args: &[String]) -> Result<(), String> {
         .filter_map(|c| serde_json::to_value(c).ok())
         .collect();
 
-    // Always emit diagnostics before attempting `--write` so write I/O failures never hide them.
+    // Attempt `--write` before rendering JSON so `written_to` is only reported when the file
+    // actually wrote, while still printing diagnostics before returning any write I/O error.
+    let mut written_to: Option<String> = None;
+    let mut write_err: Option<String> = None;
+    if deployable
+        && let Some(out_path) = &cfg.write_path
+        && let Some(yaml) = &rendered
+    {
+        match fs::write(out_path, yaml) {
+            Ok(()) => written_to = Some(out_path.display().to_string()),
+            Err(e) => write_err = Some(format!("failed to write {}: {e}", out_path.display())),
+        }
+    }
+
     if cfg.json_out {
         println!(
             "{}",
@@ -434,7 +447,7 @@ fn run_migrate(args: &[String]) -> Result<(), String> {
                 "spec": spec_json,
                 "diagnostics": report.diagnostics,
                 "secret_candidates": candidate_rows,
-                "written_to": cfg.write_path.as_ref().filter(|_| deployable).map(|p| p.display().to_string()),
+                "written_to": written_to,
             }))
             .unwrap_or_default()
         );
@@ -467,14 +480,13 @@ fn run_migrate(args: &[String]) -> Result<(), String> {
         return Err(format!("migration found {errs} blocking error(s)"));
     }
 
-    if let Some(out_path) = &cfg.write_path
-        && let Some(yaml) = &rendered
+    if let Some(err) = write_err {
+        return Err(err);
+    }
+    if !cfg.json_out
+        && let Some(dest) = &written_to
     {
-        fs::write(out_path, yaml)
-            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
-        if !cfg.json_out {
-            println!("Wrote normalized Compose file to {}.", out_path.display());
-        }
+        println!("Wrote normalized Compose file to {dest}.");
     }
     Ok(())
 }

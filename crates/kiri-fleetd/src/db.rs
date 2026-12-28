@@ -976,11 +976,14 @@ impl FleetDb {
     }
 
     /// Saves `stacks_snapshot` atomically with compare-and-swap (`rev == expected_rev`) on both
-    /// SQLite WAL and PostgreSQL HA (using `pg_advisory_xact_lock(PG_STACKS_LOCK_KEY)`).
+    /// SQLite WAL and PostgreSQL HA (using `pg_advisory_xact_lock(PG_STACKS_LOCK_KEY)`). When an
+    /// `AuditEvent` is supplied, the audit row commits in the exact same database transaction so
+    /// an audit write failure rolls back the Stacks state change cleanly.
     pub(crate) fn save_stacks_cas(
         &self,
         expected_rev: u64,
         payload_json: &str,
+        audit: Option<&AuditEvent>,
     ) -> Result<u64, String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1013,6 +1016,9 @@ impl FleetDb {
                     params![next_rev, now, payload_json],
                 )
                 .map_err(|e| format!("upsert sqlite stacks_snapshot: {e}"))?;
+                if let Some(ev) = audit {
+                    Self::insert_audit_sqlite(&tx, ev)?;
+                }
                 tx.commit()
                     .map_err(|e| format!("commit sqlite stacks tx: {e}"))?;
                 Ok(next_rev as u64)
@@ -1055,6 +1061,20 @@ impl FleetDb {
                             Some(payload_json),
                         ],
                     )?;
+                    if let Some(ev) = audit {
+                        let epoch = (ev.epoch_secs as i64).to_string();
+                        tx.execute(
+                            "INSERT INTO audit_events (epoch_secs, actor, action, target, detail)
+                             VALUES ($1::bigint, $2, $3, $4, $5)",
+                            &[
+                                Some(epoch.as_str()),
+                                Some(ev.actor.as_str()),
+                                Some(ev.action.as_str()),
+                                Some(ev.target.as_str()),
+                                Some(ev.detail.as_str()),
+                            ],
+                        )?;
+                    }
                     let new_rev = rev_rows
                         .into_iter()
                         .next()
