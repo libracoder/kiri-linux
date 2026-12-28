@@ -3,10 +3,13 @@
 crates/kiri-initd/src/ab.rs::install_bundle_rejects_path_traversal_absolute_and_nested_entries	32a7438	A/B upgrade bundle unpacker must reject path traversal, absolute paths, and nested entries
 crates/kiri-initd/src/ab.rs::install_bundle_rejects_symlinks_and_missing_kernel	32a7438	A/B upgrade bundle unpacker must reject symlink entries and bundles missing a kernel image
 crates/kiri-initd/src/ab.rs::install_bundle_rejects_wrong_sha_and_leaves_slot_untouched	32a7438	mismatched A/B bundle SHA-256 digest must leave the inactive boot slot untouched
+crates/kiri-initd/src/cdi.rs::single_gpu_rejects_aggregate_all_and_empty_device_names	#17	hook-free CDI discovery could advertise aggregate all alias ahead of specific device ID on single-GPU hosts
 crates/kiri-initd/src/ebpf.rs::cgroup_skb_deny_with_flow_map_passes_static_checks_and_uses_atomics	f6057d7	cgroup_skb flow counter updates used non-atomic stores and failed kernel eBPF verifier checks
 crates/kiri-initd/src/ebpf.rs::flow_tracker_skips_ports_on_non_initial_ipv4_fragments_and_keeps_df_and_first_fragment	f6057d7	eBPF flow tracker misread transport ports on non-initial IPv4 fragments or dropped DF-flagged first fragments
 crates/kiri-initd/src/ebpf.rs::interpreter_rejects_uninitialized_flow_key_padding_bytes	f6057d7	eBPF flow key struct padding bytes could be left uninitialized before map lookup
 crates/kiri-initd/src/edge_proxy.rs::cutover_under_load_loses_no_request_and_then_advances_the_ack	#17	kiri-edge route cutover must swap atomically under load and only advance acked generation once live
+crates/kiri-initd/src/edge_proxy.rs::default_limits_block_ssrf_and_isolate_bad_backends_from_healthy_routes	#17	kiri-edge must reject loopback, link-local IMDS, broadcast, and IPv4-mapped bypasses while isolating bad backends from healthy stacks
+crates/kiri-initd/src/edge_proxy.rs::full_duplex_large_echo_does_not_deadlock	#17	kiri-edge must stream request bodies and upstream responses concurrently so large streaming echoes do not deadlock TCP buffers
 crates/kiri-initd/src/edge_proxy.rs::refuses_malformed_ambiguous_and_oversized_requests	#17	kiri-edge HTTP proxy must reject malformed, request-smuggling, and oversized HTTP requests
 crates/kiri-initd/src/edge_proxy.rs::shutdown_finishes_running_requests_and_withdraws_the_ack	#17	kiri-edge shutdown must drain active requests and stop advertising route acknowledgement
 crates/kiri-initd/src/firewall.rs::rejects_injection_in_interface_or_comment	de6360d	nftables and iptables rule rendering must reject newline or syntax injection in interface names and comments
@@ -21,6 +24,7 @@ crates/kiri-initd/src/seccomp.rs::container_filter_blocks_clone_namespaces_clone
 crates/kiri-initd/src/services.rs::expands_all_template_variables_without_double_expansion	287c97a	services.d template substitution could double-expand values containing template markers
 crates/kiri-initd/src/services.rs::rejects_relative_and_traversal_exec_paths	287c97a	services.d supervisor accepted relative or traversal executable paths
 crates/kiri-initd/src/services.rs::writable_spec_mode_checks_ownership_and_write_bits	287c97a	services.d supervisor loaded drop-in unit specs writable by non-root users or groups
+crates/kiri-initd/src/stacks_worker.rs::journal_write_failure_refuses_to_launch_untracked_container	#17	Stacks worker must refuse to launch a container when task journal persistence fails so crashes cannot hide untracked tasks
 crates/kiri-initd/src/stacks_worker.rs::revocation_kills_tasks_wipes_secrets_and_clears_routes	#17	revoking a Stacks worker must immediately stop running tasks, zeroize secret files, and clear edge routes
 crates/kiri-initd/src/stacks_worker.rs::secrets_are_private_files_and_vanish_on_stop	#17	Stacks worker must materialize secrets as private tmpfs files and zeroize them on stop
 crates/kiri-initd/src/stacks_worker.rs::stale_epoch_and_superseded_generation_are_ignored	#17	Stacks worker must fence directives from older manager epochs or superseded generations

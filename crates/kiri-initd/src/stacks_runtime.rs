@@ -8,9 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use kiri_initd::edge_proxy::EdgeProxy;
@@ -19,7 +19,7 @@ use kiri_initd::stacks_worker::{
 };
 use kiri_node_config::ContainerWorkload;
 use kiri_node_proto::fleet::sha256_hex;
-use kiri_stacks_proto::{Assignment, HealthProbe, ResourceSpec, ServiceSpec};
+use kiri_stacks_proto::{Assignment, ResourceSpec, ServiceSpec};
 
 use crate::cdi::{self, CdiGpu};
 use crate::container::{TaskContainer, TaskExtras, TaskMount};
@@ -29,6 +29,8 @@ use crate::{NodeEngine, oci, telemetry};
 
 const SECRETS_ROOT: &str = "/run/kiri-stacks/secrets";
 const LEASE_TTL: Duration = Duration::from_secs(60);
+/// Independent heartbeat/sync cadence on the dedicated Stacks sync thread (well under `LEASE_TTL`).
+const SYNC_INTERVAL: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const GPU_RESCAN: Duration = Duration::from_secs(30);
 /// How long revocation holds up the fleet loop. Killing continues in the background after it.
@@ -40,15 +42,28 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The Stacks side of the fleet loop: one worker, and the edge proxy if this node has one.
+#[derive(Debug, Default)]
+struct SyncLoopState {
+    approved: bool,
+    revoked: bool,
+    stopped: bool,
+    machine_token: Option<String>,
+    mesh_ip: Option<IpAddr>,
+    wake_seq: u64,
+}
+
+#[derive(Debug)]
+struct SyncLoopShared {
+    state: Mutex<SyncLoopState>,
+    wake: Condvar,
+}
+
+/// The Stacks side of the fleet loop: runs on its own dedicated sync thread so lengthy Fleet
+/// operations (K3s binary downloads, A/B release flashing) can never starve the 60s Stacks lease.
 #[derive(Debug)]
 pub struct StacksAgent {
-    machine_id: String,
     worker: StacksWorker,
-    edge_bind: Option<SocketAddr>,
-    edge: Option<Arc<EdgeProxy>>,
-    /// Logged once instead of every two seconds.
-    last_error: Option<String>,
+    shared: Arc<SyncLoopShared>,
 }
 
 impl StacksAgent {
@@ -69,60 +84,153 @@ impl StacksAgent {
             },
             Arc::new(ContainerRuntime::new(engine, store_root)),
         );
-        Self {
-            machine_id: machine_id.to_owned(),
-            worker,
-            edge_bind: boot.edge_bind,
-            edge: None,
-            last_error: None,
+        let shared = Arc::new(SyncLoopShared {
+            state: Mutex::new(SyncLoopState::default()),
+            wake: Condvar::new(),
+        });
+        let thread_worker = worker.clone();
+        let thread_shared = Arc::clone(&shared);
+        let thread_boot = boot.clone();
+        let thread_machine_id = machine_id.to_owned();
+        let edge_bind = boot.edge_bind;
+        if let Err(e) = std::thread::Builder::new()
+            .name("stacks-sync".into())
+            .spawn(move || {
+                run_sync_loop(
+                    thread_worker,
+                    thread_shared,
+                    thread_boot,
+                    thread_machine_id,
+                    edge_bind,
+                )
+            })
+        {
+            eprintln!("stacks: could not start dedicated sync thread: {e}");
+        }
+        Self { worker, shared }
+    }
+
+    /// Updates approval, credentials, and WireGuard mesh IP from the Fleet loop without blocking.
+    /// Wakes the dedicated Stacks sync thread immediately when state changes.
+    pub fn update_credentials(
+        &self,
+        approved: bool,
+        machine_token: Option<&str>,
+        mesh_ip: Option<&str>,
+    ) {
+        let parsed_ip = mesh_ip.and_then(|ip| ip.parse().ok());
+        let mut st = lock(&self.shared.state);
+        let next_token = machine_token.map(str::to_owned);
+        let changed = st.approved != approved
+            || st.machine_token != next_token
+            || st.mesh_ip != parsed_ip
+            || (approved && st.revoked);
+        st.approved = approved;
+        if approved {
+            st.revoked = false;
+        }
+        st.machine_token = next_token;
+        st.mesh_ip = parsed_ip;
+        if changed {
+            st.wake_seq = st.wake_seq.wrapping_add(1);
+            self.shared.wake.notify_all();
         }
     }
 
-    /// One sync with the control plane. Tasks keep running when it fails.
-    pub fn sync(&mut self, boot: &FleetBootstrap, machine_token: &str, mesh_ip: Option<&str>) {
-        self.worker
-            .set_mesh_ip(mesh_ip.and_then(|ip| ip.parse().ok()));
-        let edge = self.keep_edge_running();
-        let synced = self
-            .worker
-            .sync_once(|req| post_stacks_sync(boot, &self.machine_id, machine_token, req));
-        let error = edge.and(synced).err();
-        if error != self.last_error {
+    /// The machine was revoked: pause syncs, end every task, wipe every secret, stop routing.
+    pub fn revoke(&self) {
+        {
+            let mut st = lock(&self.shared.state);
+            st.revoked = true;
+            st.approved = false;
+            st.machine_token = None;
+            st.wake_seq = st.wake_seq.wrapping_add(1);
+            self.shared.wake.notify_all();
+        }
+        self.worker.revoke(REVOKE_WAIT);
+    }
+}
+
+impl Drop for StacksAgent {
+    fn drop(&mut self) {
+        let mut st = lock(&self.shared.state);
+        st.stopped = true;
+        st.wake_seq = st.wake_seq.wrapping_add(1);
+        self.shared.wake.notify_all();
+    }
+}
+
+fn run_sync_loop(
+    worker: StacksWorker,
+    shared: Arc<SyncLoopShared>,
+    boot: FleetBootstrap,
+    machine_id: String,
+    edge_bind: Option<SocketAddr>,
+) {
+    let mut edge: Option<Arc<EdgeProxy>> = None;
+    let mut last_error: Option<String> = None;
+
+    loop {
+        let (token, mesh_ip, last_wake_seq) = {
+            let mut st = lock(&shared.state);
+            loop {
+                if st.stopped {
+                    return;
+                }
+                if st.approved && !st.revoked && st.machine_token.is_some() {
+                    break (st.machine_token.clone().unwrap(), st.mesh_ip, st.wake_seq);
+                }
+                st = shared.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+
+        worker.set_mesh_ip(mesh_ip);
+        let edge_res = keep_edge_running(&worker, edge_bind, &mut edge);
+        let synced = worker.sync_once(|req| post_stacks_sync(&boot, &machine_id, &token, req));
+        let error = edge_res.and(synced).err();
+        if error != last_error {
             match &error {
                 Some(e) => eprintln!("stacks: {e}"),
                 None => eprintln!("stacks: worker sync is working again"),
             }
-            self.last_error = error;
+            last_error = error;
+        }
+
+        let st = lock(&shared.state);
+        if !st.stopped && st.wake_seq == last_wake_seq {
+            let _ = shared
+                .wake
+                .wait_timeout(st, SYNC_INTERVAL)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
+}
 
-    /// Starts the edge proxy when it is enabled, and again if its listener is gone. The node
-    /// takes part in route cutovers only while it is serving.
-    fn keep_edge_running(&mut self) -> Result<(), String> {
-        let Some(bind) = self.edge_bind else {
-            return Ok(());
-        };
-        if self.edge.as_ref().is_some_and(|e| e.is_serving()) {
-            return Ok(());
-        }
-        self.edge = None;
-        self.worker.set_edge(None);
-        let edge = EdgeProxy::start(bind)
-            .map(Arc::new)
-            .map_err(|e| format!("kiri-edge cannot listen on {bind}: {e}"))?;
-        eprintln!(
-            "stacks: kiri-edge listening on http://{}",
-            edge.local_addr()
-        );
-        self.worker.set_edge(Some(Arc::clone(&edge)));
-        self.edge = Some(edge);
-        Ok(())
+/// Starts the edge proxy when it is enabled, and again if its listener is gone. The node
+/// takes part in route cutovers only while it is serving.
+fn keep_edge_running(
+    worker: &StacksWorker,
+    edge_bind: Option<SocketAddr>,
+    edge_slot: &mut Option<Arc<EdgeProxy>>,
+) -> Result<(), String> {
+    let Some(bind) = edge_bind else {
+        return Ok(());
+    };
+    if edge_slot.as_ref().is_some_and(|e| e.is_serving()) {
+        return Ok(());
     }
-
-    /// The machine was revoked: end every task, wipe every secret, stop routing.
-    pub fn revoke(&self) {
-        self.worker.revoke(REVOKE_WAIT);
-    }
+    *edge_slot = None;
+    worker.set_edge(None);
+    let edge = EdgeProxy::start(bind)
+        .map(Arc::new)
+        .map_err(|e| format!("kiri-edge cannot listen on {bind}: {e}"))?;
+    eprintln!(
+        "stacks: kiri-edge listening on http://{}",
+        edge.local_addr()
+    );
+    worker.set_edge(Some(Arc::clone(&edge)));
+    *edge_slot = Some(edge);
+    Ok(())
 }
 
 /// What one running task holds until it is gone.
@@ -251,8 +359,16 @@ impl ContainerRuntime {
                 devices.push((host, inside));
             }
         }
+        let normalize_mount_target = |t: &str| {
+            let trimmed = t.trim_end_matches('/');
+            if trimmed.is_empty() {
+                "/".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
         let mut targets = BTreeSet::new();
-        mounts.retain(|m| targets.insert(m.target.clone()));
+        mounts.retain(|m| targets.insert(normalize_mount_target(&m.target)));
         let mut tmpfs = a.spec.tmpfs.clone();
         if !targets.contains("/dev/shm")
             && !tmpfs.iter().any(|t| t.trim_end_matches('/') == "/dev/shm")
@@ -300,16 +416,6 @@ fn hosts_file(name: &str, extra: &[String]) -> String {
         out.push_str(&format!("{ip} {host}\n"));
     }
     out
-}
-
-/// Ports other parts of the system rely on: routed ones and probed ones. `expose` is only
-/// documentation, and images often list ports they do not open.
-fn required_ports(spec: &ServiceSpec) -> BTreeSet<u16> {
-    let probed = spec.healthcheck.as_ref().and_then(|h| match &h.probe {
-        HealthProbe::Http { port, .. } | HealthProbe::Tcp { port } => Some(*port),
-        HealthProbe::Exec { .. } => None,
-    });
-    spec.domains.iter().map(|d| d.port).chain(probed).collect()
 }
 
 fn workload(spec: &ServiceSpec) -> ContainerWorkload {
@@ -376,7 +482,7 @@ impl TaskRuntime for ContainerRuntime {
 
     fn start(&self, launch: &TaskLaunch<'_>) -> Result<StartedTask, String> {
         let a = launch.assignment;
-        let ports = required_ports(&a.spec);
+        let ports = a.spec.required_host_ports();
         let claims = ports
             .iter()
             .map(|p| format!("port {p}"))
@@ -523,7 +629,7 @@ mod tests {
         assert_eq!((w.cpu_percent, w.memory_mib), (Some(151), Some(64)));
         assert!(!w.privileged);
         assert_eq!(
-            required_ports(&a.spec).into_iter().collect::<Vec<_>>(),
+            a.spec.required_host_ports().into_iter().collect::<Vec<_>>(),
             [8080, 8081]
         );
         let name = container_name(&a);

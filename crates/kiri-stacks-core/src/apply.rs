@@ -707,9 +707,9 @@ impl InMemoryStateMachine {
                         forward_rollout_progress = true;
                     }
                     if let Some(ip) = &observation.mesh_ip
-                        && !ip.trim().is_empty()
+                        && let Some(valid_ip) = kiri_stacks_proto::parse_routable_mesh_ip(ip)
                     {
-                        task.mesh_ip = Some(ip.trim().to_owned());
+                        task.mesh_ip = Some(valid_ip.to_string());
                     }
                 }
 

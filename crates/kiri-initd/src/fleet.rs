@@ -700,14 +700,19 @@ pub(crate) fn post_stacks_sync(
         &[("Authorization", &bearer), ("X-Kiri-Machine-Id", machine_id)],
         request,
     )?;
-    if !(200..300).contains(&status) {
-        let message: String = String::from_utf8_lossy(&body).trim().chars().take(300).collect();
-        return Err(format!("HTTP {status}: {message}"));
-    }
-    let parsed = parse_stacks_answer(&body);
+    let result = if !(200..300).contains(&status) {
+        let message: String = String::from_utf8_lossy(&body)
+            .trim()
+            .chars()
+            .take(300)
+            .collect();
+        Err(format!("HTTP {status}: {message}"))
+    } else {
+        parse_stacks_answer(&body)
+    };
     body.fill(0);
     std::hint::black_box(&mut body);
-    parsed
+    result
 }
 
 fn parse_stacks_answer(body: &[u8]) -> Result<kiri_initd::stacks_worker::WorkerSyncResponse, String> {
@@ -716,7 +721,9 @@ fn parse_stacks_answer(body: &[u8]) -> Result<kiri_initd::stacks_worker::WorkerS
         .map_err(|e| format!("unreadable sync answer at line {} column {}", e.line(), e.column()))
 }
 
-/// Sends one POST over CA-pinned TLS and returns the status and body.
+/// Sends one POST over CA-pinned TLS and returns the status and exact-sized body.
+/// Reads into fixed-size heap chunks that are zeroized before drop so secrets never linger in
+/// reallocated `Vec` buffers or `drain` tails.
 fn pinned_exchange<Req: Serialize>(
     controller_url: &str,
     ca_fingerprint: &str,
@@ -755,20 +762,80 @@ fn pinned_exchange<Req: Serialize>(
         .and_then(|_| stream.flush())
         .map_err(|e| format!("TLS write {path}: {e}"))?;
 
-    let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let head_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| format!("malformed HTTP response from {path}"))?;
-    let status = String::from_utf8_lossy(&raw[..head_end])
+    struct SecretChunks(Vec<(Box<[u8; 8192]>, usize)>);
+    impl Drop for SecretChunks {
+        fn drop(&mut self) {
+            for (chunk, _) in &mut self.0 {
+                chunk.fill(0);
+                std::hint::black_box(&mut **chunk);
+            }
+        }
+    }
+
+    let mut chunks = SecretChunks(Vec::new());
+    let mut total_len = 0usize;
+    loop {
+        let mut buf = Box::new([0u8; 8192]);
+        match stream.read(&mut *buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_len = total_len.saturating_add(n);
+                chunks.0.push((buf, n));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    // Locate `\r\n\r\n` without reallocating a growing buffer.
+    let mut header_end: Option<usize> = None;
+    let mut prev3 = [0u8; 3];
+    let mut prev_len = 0usize;
+    let mut offset = 0usize;
+    'find_head: for (chunk, n) in &chunks.0 {
+        for &b in &chunk[..*n] {
+            if prev_len == 3 && prev3 == *b"\r\n\r" && b == b'\n' {
+                header_end = Some(offset - 3);
+                break 'find_head;
+            }
+            if prev_len < 3 {
+                prev3[prev_len] = b;
+                prev_len += 1;
+            } else {
+                prev3[0] = prev3[1];
+                prev3[1] = prev3[2];
+                prev3[2] = b;
+            }
+            offset += 1;
+        }
+    }
+    let head_end = header_end.ok_or_else(|| format!("malformed HTTP response from {path}"))?;
+
+    let mut head_bytes = Vec::with_capacity(head_end);
+    let body_start = head_end + 4;
+    let mut resp_body = Vec::with_capacity(total_len.saturating_sub(body_start));
+    let mut pos = 0usize;
+    for (chunk, n) in &chunks.0 {
+        let slice = &chunk[..*n];
+        let end = pos + *n;
+        if pos < head_end {
+            let take = head_end.min(end) - pos;
+            head_bytes.extend_from_slice(&slice[..take]);
+        }
+        if end > body_start {
+            let start = body_start.saturating_sub(pos);
+            resp_body.extend_from_slice(&slice[start..]);
+        }
+        pos = end;
+    }
+
+    let status = String::from_utf8_lossy(&head_bytes)
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
         .ok_or_else(|| format!("missing HTTP status from {path}"))?;
-    raw.drain(..head_end + 4);
-    Ok((status, raw))
+    Ok((status, resp_body))
 }
 
 /// Converts wire [`MeshPeer`] entries into Linux kernel [`WgPeerConfig`] structs.
@@ -953,7 +1020,7 @@ pub fn spawn_agent(
             read_boot_id(),
         );
         let mut last_cockpit_push: Option<Instant> = None;
-        let mut stacks = StacksAgent::new(&boot, &identity.machine_id, Arc::clone(&engine), &store_root);
+        let stacks = StacksAgent::new(&boot, &identity.machine_id, Arc::clone(&engine), &store_root);
 
         // A bundle flashed before the last reboot that came back rolled back is not retried
         // automatically, or a broken release would flash and reboot the node forever.
@@ -1249,13 +1316,13 @@ pub fn spawn_agent(
                         }
                     }
 
-                    // Kiri Stacks: report this node's tasks and routes, then act on the answer.
-                    // Before the config and upgrade steps below, since those can take minutes.
-                    if resp.approved
-                        && let Some(token) = machine_token.as_deref()
-                    {
-                        stacks.sync(&boot, token, last_mesh_ip.as_deref());
-                    }
+                    // Kiri Stacks: feed approval, token, and WireGuard IP to the dedicated
+                    // background sync thread so slow config/upgrade steps never starve leases.
+                    stacks.update_credentials(
+                        resp.approved,
+                        machine_token.as_deref(),
+                        last_mesh_ip.as_deref(),
+                    );
 
                     // Apply new Kiri Config strictly when desired_config_rev > applied_fleet_rev (anti-rollback).
                     if resp.approved

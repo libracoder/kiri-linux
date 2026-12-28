@@ -1466,9 +1466,9 @@ impl FleetStore {
                 ));
             }
             // Re-verify machine approval inside the CAS critical section (syncing fresh Fleet
-            // state on Postgres) and read strictly operator-assigned labels only (never
-            // machine-reported join labels or telemetry).
-            let (approved_active, fleet_labels, fleet_arch) = {
+            // state on Postgres) and read strictly operator-assigned labels and the authoritative
+            // Fleet mesh IP (never trust worker-asserted labels or arbitrary IPs).
+            let (approved_active, fleet_labels, fleet_arch, fleet_mesh_ip) = {
                 let fleet_data = self.lock_state();
                 match fleet_data.machines.get(machine_id) {
                     Some(stored) => {
@@ -1480,9 +1480,10 @@ impl FleetStore {
                             ok,
                             stored.operator_labels.clone(),
                             stored.machine.arch.clone(),
+                            stored.machine.mesh_ip.trim().to_owned(),
                         )
                     }
-                    None => (false, BTreeMap::new(), String::new()),
+                    None => (false, BTreeMap::new(), String::new(), String::new()),
                 }
             };
             if !approved_active {
@@ -1536,7 +1537,23 @@ impl FleetStore {
                 changed = true;
             }
 
-            for observation in req.observations.clone() {
+            let authoritative_mesh_ip = kiri_stacks_proto::parse_routable_mesh_ip(&fleet_mesh_ip);
+            for mut observation in req.observations.clone() {
+                // Validate worker-reported mesh_ip against canonical routable IP rules and the
+                // machine's enrolled Fleet mesh IP so a compromised worker cannot inject IMDS,
+                // loopback, another node's IP, or malformed strings into edge route tables.
+                if let Some(reported) = observation.mesh_ip.take() {
+                    if let Some(parsed) = kiri_stacks_proto::parse_routable_mesh_ip(&reported)
+                        && authoritative_mesh_ip.is_none_or(|expected| expected == parsed)
+                    {
+                        observation.mesh_ip = Some(parsed.to_string());
+                    } else {
+                        eprintln!(
+                            "stacks: ignored unverified observation mesh_ip {:?} from machine {}",
+                            reported, machine_id
+                        );
+                    }
+                }
                 let prev_snap = stacks.snapshot.clone();
                 let effs = apply_core_command(
                     stacks,

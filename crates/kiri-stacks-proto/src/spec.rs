@@ -156,6 +156,21 @@ impl ServiceSpec {
         names.into_iter().collect()
     }
 
+    /// Returns the exclusive host TCP ports this service requires on its assigned node
+    /// (routed domain target ports plus any HTTP/TCP healthcheck port).
+    pub fn required_host_ports(&self) -> BTreeSet<u16> {
+        let mut ports: BTreeSet<u16> = self.domains.iter().map(|d| d.port).collect();
+        if let Some(hc) = &self.healthcheck {
+            match &hc.probe {
+                HealthProbe::Http { port, .. } | HealthProbe::Tcp { port } => {
+                    ports.insert(*port);
+                }
+                HealthProbe::Exec { .. } => {}
+            }
+        }
+        ports
+    }
+
     /// Validates service fields against Phase 1 safety invariants.
     pub fn validate(
         &self,
@@ -519,7 +534,8 @@ pub struct DomainSpec {
     pub host: String,
     /// Container target port.
     pub port: u16,
-    /// TLS mode (`auto` issues/renews via ACME; `off` serves plain HTTP).
+    /// TLS mode (`auto` requests automatic ACME TLS once edge TLS termination lands; Phase 1
+    /// `kiri-edge` serves plain HTTP; `off` opts out of TLS permanently).
     #[serde(default)]
     pub tls: TlsMode,
     /// Whether to send PROXY protocol v2 headers to the backend.
@@ -531,7 +547,7 @@ pub struct DomainSpec {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TlsMode {
-    /// Automatic ACME certificate issuance and renewal.
+    /// Automatic ACME certificate issuance and renewal (planned; Phase 1 edge serves plain HTTP).
     #[default]
     Auto,
     /// Plain HTTP without TLS termination.

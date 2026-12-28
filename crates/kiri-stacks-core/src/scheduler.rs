@@ -129,11 +129,12 @@ impl InMemoryStateMachine {
         exclude_stack: Option<&str>,
         exclude_service: Option<&str>,
         retained_stack_services: Option<&BTreeSet<String>>,
-    ) -> (u32, u64, BTreeSet<String>, BTreeSet<String>) {
+    ) -> (u32, u64, BTreeSet<String>, BTreeSet<String>, BTreeSet<u16>) {
         let mut cpu = 0u32;
         let mut mem = 0u64;
         let mut gpus_phys = BTreeSet::new();
         let mut gpus_cdi = BTreeSet::new();
+        let mut ports = BTreeSet::new();
         for task in self.state.tasks.values() {
             if task.machine_id != machine_id {
                 continue;
@@ -151,6 +152,9 @@ impl InMemoryStateMachine {
             if task.holds_reservation() {
                 cpu = cpu.saturating_add(task.cpu_millicores);
                 mem = mem.saturating_add(task.memory_mib);
+                for &p in &task.reserved_ports {
+                    ports.insert(p);
+                }
             }
             if task.holds_gpu_lock() {
                 for g in &task.gpu_physical_ids {
@@ -161,13 +165,13 @@ impl InMemoryStateMachine {
                 }
             }
         }
-        (cpu, mem, gpus_phys, gpus_cdi)
+        (cpu, mem, gpus_phys, gpus_cdi, ports)
     }
 
     pub(crate) fn used_resources(
         &self,
         machine_id: &str,
-    ) -> (u32, u64, BTreeSet<String>, BTreeSet<String>) {
+    ) -> (u32, u64, BTreeSet<String>, BTreeSet<String>, BTreeSet<u16>) {
         self.used_resources_excluding(machine_id, None, None, None)
     }
 
@@ -234,9 +238,10 @@ impl InMemoryStateMachine {
         None
     }
 
-    /// Verifies that at least one currently eligible node can host `spec` once `(stack_name, svc_name)`'s
+    /// Verifies that enough currently eligible nodes can host `spec` once `(stack_name, svc_name)`'s
     /// own old tasks and any services removed/renamed in the incoming deploy are stopped
-    /// (accounting for CPU, RAM, and GPUs held by all other stacks and kept sibling services).
+    /// (accounting for CPU, RAM, GPUs, and exclusive host ports held by all other stacks and kept
+    /// sibling services).
     pub(crate) fn can_structurally_place(
         &self,
         now_ms: u64,
@@ -247,6 +252,13 @@ impl InMemoryStateMachine {
     ) -> bool {
         let req_cpu = spec.resources.cpu_millicores.unwrap_or(0);
         let req_mem = spec.resources.memory_mib.unwrap_or(0);
+        let req_ports = spec.required_host_ports();
+        let needed_distinct_nodes = if req_ports.is_empty() {
+            1usize
+        } else {
+            (spec.replicas as usize).max(1)
+        };
+        let mut eligible_count = 0usize;
         for node in self.state.nodes.values() {
             if !node.approved
                 || !node.healthy
@@ -273,12 +285,16 @@ impl InMemoryStateMachine {
             {
                 continue;
             }
-            let (used_cpu, used_mem, reserved_phys, reserved_cdi) = self.used_resources_excluding(
-                &node.machine_id,
-                Some(stack_name),
-                Some(svc_name),
-                Some(retained_stack_services),
-            );
+            let (used_cpu, used_mem, reserved_phys, reserved_cdi, reserved_ports) = self
+                .used_resources_excluding(
+                    &node.machine_id,
+                    Some(stack_name),
+                    Some(svc_name),
+                    Some(retained_stack_services),
+                );
+            if !req_ports.is_disjoint(&reserved_ports) {
+                continue;
+            }
             if used_cpu.saturating_add(req_cpu) > node.cpu_millicores_total
                 || used_mem.saturating_add(req_mem) > node.memory_mib_total
             {
@@ -289,9 +305,66 @@ impl InMemoryStateMachine {
             {
                 continue;
             }
-            return true;
+            eligible_count += 1;
+            if eligible_count >= needed_distinct_nodes {
+                return true;
+            }
         }
         false
+    }
+
+    /// Returns true when a `StartFirst` service requires exclusive host ports and no currently
+    /// eligible node can host another replica without first stopping a port-conflicting task.
+    pub(crate) fn needs_port_stop_first(&self, spec: &ServiceSpec) -> bool {
+        if spec.update.order == kiri_stacks_proto::UpdateOrder::StopFirst {
+            return false;
+        }
+        let req_ports = spec.required_host_ports();
+        if req_ports.is_empty() {
+            return false;
+        }
+        let req_cpu = spec.resources.cpu_millicores.unwrap_or(0);
+        let req_mem = spec.resources.memory_mib.unwrap_or(0);
+        let any_free_node = self.state.nodes.values().any(|node| {
+            if !node.approved || !node.healthy || node.cordoned {
+                return false;
+            }
+            if let Some(pin) = &spec.placement.node
+                && node.machine_id != *pin
+            {
+                return false;
+            }
+            if let Some(arch) = &spec.arch
+                && node.arch != *arch
+            {
+                return false;
+            }
+            if !spec
+                .placement
+                .labels
+                .iter()
+                .all(|(k, v)| node.labels.get(k) == Some(v))
+            {
+                return false;
+            }
+            let (used_cpu, used_mem, reserved_phys, reserved_cdi, reserved_ports) =
+                self.used_resources(&node.machine_id);
+            if !req_ports.is_disjoint(&reserved_ports) {
+                return false;
+            }
+            if used_cpu.saturating_add(req_cpu) > node.cpu_millicores_total
+                || used_mem.saturating_add(req_mem) > node.memory_mib_total
+            {
+                return false;
+            }
+            if let Some(gpu_req) = &spec.gpu
+                && Self::select_gpus(node, gpu_req, &reserved_phys, &reserved_cdi).is_none()
+            {
+                return false;
+            }
+            true
+        });
+        !any_free_node
     }
 
     pub(crate) fn choose_node(
@@ -305,6 +378,7 @@ impl InMemoryStateMachine {
     ) -> Result<(String, Vec<String>, Vec<String>), ApplyError> {
         let req_cpu = spec.resources.cpu_millicores.unwrap_or(0);
         let req_mem = spec.resources.memory_mib.unwrap_or(0);
+        let req_ports = spec.required_host_ports();
 
         struct ScoredCandidate {
             spread_score: usize,
@@ -315,6 +389,7 @@ impl InMemoryStateMachine {
         }
 
         let mut scored: Vec<ScoredCandidate> = Vec::new();
+        let mut saw_port_conflict = false;
 
         for node in self.state.nodes.values() {
             if !node.approved
@@ -343,8 +418,12 @@ impl InMemoryStateMachine {
                 continue;
             }
 
-            let (used_cpu, used_mem, reserved_phys, reserved_cdi) =
+            let (used_cpu, used_mem, reserved_phys, reserved_cdi, reserved_ports) =
                 self.used_resources(&node.machine_id);
+            if !req_ports.is_disjoint(&reserved_ports) {
+                saw_port_conflict = true;
+                continue;
+            }
             if used_cpu.saturating_add(req_cpu) > node.cpu_millicores_total {
                 continue;
             }
@@ -390,7 +469,12 @@ impl InMemoryStateMachine {
         if let Some(best) = scored.into_iter().next() {
             Ok((best.machine_id, best.phys_gpus, best.cdi_gpus))
         } else {
-            let reason = if spec.gpu.is_some() {
+            let reason = if saw_port_conflict {
+                format!(
+                    "required host port(s) {:?} are already in use on all eligible workers",
+                    req_ports.into_iter().collect::<Vec<_>>()
+                )
+            } else if spec.gpu.is_some() {
                 "no eligible healthy worker with required hook-free GPU capacity".to_owned()
             } else if let Some(pin) = &spec.placement.node {
                 format!("pinned node {pin:?} is unavailable or lacks capacity")
@@ -496,6 +580,7 @@ impl InMemoryStateMachine {
             memory_mib: spec.resources.memory_mib.unwrap_or(0),
             gpu_physical_ids,
             gpu_cdi_ids,
+            reserved_ports: spec.required_host_ports().into_iter().collect(),
             writable_volumes,
             pinned_secrets: secrets,
             stateful,

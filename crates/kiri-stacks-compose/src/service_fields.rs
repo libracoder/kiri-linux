@@ -1240,9 +1240,8 @@ pub(crate) fn parse_links(
                 ipath,
                 "links_custom_alias_ignored",
                 format!(
-                    "link alias {:?} for service {:?} is not mapped; connect using Fleet mesh DNS name {:?}",
+                    "link alias {:?} for service {:?} is not mapped; Phase 1 services share the node network (use explicit node addresses or `extra_hosts` until private mesh DNS lands)",
                     alias.trim(),
-                    svc.trim(),
                     svc.trim()
                 ),
                 None,
@@ -1252,7 +1251,7 @@ pub(crate) fn parse_links(
             diags.push(Diagnostic::info(
                 path,
                 "links_mesh_dns_automatic",
-                "`links` is handled automatically by Fleet mesh DNS; every service is reachable by its service name",
+                "`links` is accepted as an ordering hint; Phase 1 services share the node network (use explicit node addresses or `extra_hosts` until private mesh DNS lands)",
                 None,
             ));
         }

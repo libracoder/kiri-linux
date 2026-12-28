@@ -56,7 +56,7 @@ fn r2_replacement_published_to_routes_when_healthy() {
 
 #[test]
 fn r3_scale_up_published_to_routes() {
-    let mut sm = newsm(&["a"]);
+    let mut sm = newsm(&["a", "b", "c"]);
     dep(
         &mut sm,
         1000,
@@ -142,6 +142,9 @@ fn r7_lost_draining_task_not_respawned() {
     let mut b = node("b");
     b.lease_expires_at_ms = 900_000;
     sm.apply(1300, Command::UpsertNode(b)).unwrap();
+    let mut c = node("c");
+    c.lease_expires_at_ms = 900_000;
+    sm.apply(60_000, Command::UpsertNode(c)).unwrap();
     let e = sm.apply(61_000, Command::Tick).unwrap();
     assert!(dispatched(&e).is_empty());
 }
@@ -167,7 +170,7 @@ fn r8_unexpected_clean_exit_replaced_and_route_updated() {
 
 #[test]
 fn o1_rollback_after_publish_republishes_rev1_routes() {
-    let mut sm = newsm(&["a"]);
+    let mut sm = newsm(&["a", "b"]);
     dep(
         &mut sm,
         1000,
@@ -400,6 +403,9 @@ fn o9_node_loss_between_publish_and_ack_never_stops_routed_task() {
     assert_eq!(n.machine_id, "a");
     ok(&mut sm, 1300, &n.task_id);
 
+    let mut c = node("c");
+    c.lease_expires_at_ms = 900_000;
+    sm.apply(60_000, Command::UpsertNode(c)).unwrap();
     let e = sm.apply(61_000, Command::Tick).unwrap();
     let mut last = routes(&e).unwrap();
     ack(&mut sm, 61_001);
@@ -781,7 +787,7 @@ fn monitoring_window_failure_triggers_auto_rollback_and_readiness_deadline_fires
 
 #[test]
 fn snapshot_restore_mid_rollout_produces_identical_convergence() {
-    let mut sm1 = newsm(&["a", "b"]);
+    let mut sm1 = newsm(&["a", "b", "c", "d"]);
     dep(
         &mut sm1,
         1000,
@@ -1056,7 +1062,7 @@ fn v2_stopfirst_with_domain_and_unplaceable_precheck() {
 #[test]
 fn v2_scale_down_drains_routes_and_unacked_middle_tables_protected() {
     // 1. Scale-down publishes reduced routes first and waits for ack before StopTask.
-    let mut sm = big_sm(&["a"]);
+    let mut sm = big_sm(&["a", "b"]);
     dep(
         &mut sm,
         1000,
@@ -1075,7 +1081,7 @@ fn v2_scale_down_drains_routes_and_unacked_middle_tables_protected() {
     assert_eq!(stops(&e2).len(), 1);
 
     // 2. Task in intermediate unacked generation is not stopped until edge acks past it.
-    let mut sm = big_sm(&["a"]);
+    let mut sm = big_sm(&["a", "b"]);
     dep(
         &mut sm,
         1000,
@@ -1107,7 +1113,7 @@ fn v2_scale_down_drains_routes_and_unacked_middle_tables_protected() {
 #[test]
 fn v2_downsize_rollout_domain_parallelism_and_scale_override_preserved() {
     // 1. 3 -> 2 routed rollout converges cleanly.
-    let mut sm = big_sm(&["a"]);
+    let mut sm = big_sm(&["a", "b", "c", "d"]);
     dep(
         &mut sm,
         1000,
@@ -1151,7 +1157,7 @@ fn v2_downsize_rollout_domain_parallelism_and_scale_override_preserved() {
     assert_eq!(dispatched(&e).len(), 1);
 
     // 3. Manual scale override preserved across failed deploy.
-    let mut sm = big_sm(&["a"]);
+    let mut sm = big_sm(&["a", "b", "c", "d", "e", "f"]);
     dep(
         &mut sm,
         1000,
@@ -1188,7 +1194,7 @@ fn v2_downsize_rollout_domain_parallelism_and_scale_override_preserved() {
 #[test]
 fn v2_rollback_keeps_capacity_paused_heals_and_redaction_bounded() {
     // 1. Monitoring window failure on 1 of 4 replicas keeps healthy backends routed.
-    let mut sm = big_sm(&["a", "b"]);
+    let mut sm = big_sm(&["a", "b", "c", "d", "e"]);
     dep(
         &mut sm,
         1000,

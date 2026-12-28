@@ -185,9 +185,9 @@ fn analyze_migration_inner(
                 diags.push(Diagnostic::info(
                     "networks",
                     "networks_automatic",
-                    "Kiri Stacks automatically attaches all services in a stack to the Fleet mesh with private service DNS",
+                    "Phase 1 services run on the node network and communicate over the Fleet WireGuard mesh",
                     Some(
-                        "Custom top-level `networks:` definitions are not required in Phase 1."
+                        "Custom top-level `networks:` definitions are not required in Phase 1; private per-stack mesh DNS is planned for a later milestone."
                             .to_owned(),
                     ),
                 ));

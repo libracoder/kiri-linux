@@ -180,7 +180,16 @@ export function createStacks({ w, viewer, later, log }: Deps): (method: Method, 
   const routeTable = (name?: string): PublishedRouteTable => ({ generation, acked_generation: acked, routes: routes.filter((r) => !name || r.stack === name) });
   function detail(name: string): StackDetailResponse {
     const r = stackOf(name), out = structuredClone({ stack: r, active_spec: r.revisions[r.active_revision] ?? null, rolling_spec: r.rolling_revision === null ? null : r.revisions[r.rolling_revision] ?? null, tasks: tasks.filter((t) => t.stack === name), events: events.filter((e) => e.stack === name), routes: routeTable(name) });
-    if (viewer) { Object.values(out.stack.revision_secrets).forEach((p) => Object.values(p).forEach((s) => { s.digest = ""; })); out.tasks.forEach((t) => t.pinned_secrets.forEach((s) => { s.digest = ""; })); }
+    if (viewer) {
+      Object.values(out.stack.revision_secrets).forEach((p) => Object.values(p).forEach((s) => { s.digest = ""; }));
+      out.tasks.forEach((t) => t.pinned_secrets.forEach((s) => { s.digest = ""; }));
+      for (const spec of [out.active_spec, out.rolling_spec]) {
+        if (!spec) continue;
+        Object.values(spec.services).forEach((svc) => {
+          Object.keys(svc.env).forEach((k) => { svc.env[k] = "[REDACTED]"; });
+        });
+      }
+    }
     return out;
   }
   const done = (stack: StackRecord | null = null): StackActionResponse => ({ ok: true, stack, effects_count: 1 });

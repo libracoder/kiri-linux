@@ -158,7 +158,7 @@ fn spreads_replicas_across_three_workers_and_recovers_on_node_loss() {
     .unwrap();
     assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
 
-    for id in ["km-a", "km-b"] {
+    for id in ["km-a", "km-b", "km-d"] {
         let mut n = worker(id, &[], Vec::new());
         n.lease_expires_at_ms = 120_000;
         sm.apply(50_000, Command::UpsertNode(n)).unwrap();
@@ -183,6 +183,8 @@ fn spreads_replicas_across_three_workers_and_recovers_on_node_loss() {
 fn start_first_rollout_waits_for_route_ack_before_draining_old_tasks() {
     let mut sm = InMemoryStateMachine::new(1);
     sm.apply(1_000, Command::UpsertNode(worker("km-a", &[], Vec::new())))
+        .unwrap();
+    sm.apply(1_000, Command::UpsertNode(worker("km-b", &[], Vec::new())))
         .unwrap();
 
     sm.apply(
@@ -254,7 +256,7 @@ fn start_first_rollout_waits_for_route_ack_before_draining_old_tasks() {
         .apply(
             4_000,
             Command::ReportObservation {
-                machine_id: "km-a".to_owned(),
+                machine_id: v2_task.machine_id.clone(),
                 observation: TaskObservation {
                     task_id: v2_task.task_id.clone(),
                     attempt_id: v2_task.attempt_id.clone(),
@@ -303,6 +305,8 @@ fn start_first_rollout_waits_for_route_ack_before_draining_old_tasks() {
 fn unhealthy_replacement_triggers_auto_rollback_with_logs_and_exit_code() {
     let mut sm = InMemoryStateMachine::new(1);
     sm.apply(1_000, Command::UpsertNode(worker("km-a", &[], Vec::new())))
+        .unwrap();
+    sm.apply(1_000, Command::UpsertNode(worker("km-b", &[], Vec::new())))
         .unwrap();
 
     sm.apply(
@@ -364,7 +368,7 @@ fn unhealthy_replacement_triggers_auto_rollback_with_logs_and_exit_code() {
         .apply(
             4_000,
             Command::ReportObservation {
-                machine_id: "km-a".to_owned(),
+                machine_id: v2_task.machine_id.clone(),
                 observation: TaskObservation {
                     task_id: v2_task.task_id,
                     attempt_id: v2_task.attempt_id,
@@ -915,4 +919,180 @@ fn delete_secret_blocks_while_in_use_and_succeeds_after_task_stops() {
     assert_eq!(same.state().epoch, snap.epoch);
     let bumped = InMemoryStateMachine::try_from_snapshot(snap.clone()).unwrap();
     assert_eq!(bumped.state().epoch, snap.epoch + 1);
+}
+
+#[test]
+fn host_port_conflict_rejected_and_single_node_same_port_rollout_drains_first() {
+    let mut sm = InMemoryStateMachine::new(1);
+    sm.apply(1_000, Command::UpsertNode(worker("km-a", &[], Vec::new())))
+        .unwrap();
+
+    // Two replicas sharing host port 8080 cannot fit on 1 worker.
+    let err = sm
+        .apply(
+            1_000,
+            Command::DeployStack {
+                idempotency_key: "two-on-one".to_owned(),
+                expected_revision: None,
+                spec: stack_with("shop", "api", api_service("ghcr.io/shop/api:1.0", 2)),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, ApplyError::InsufficientCapacity { .. }),
+        "{err:?}"
+    );
+
+    // Single replica deploys onto km-a:8080 and reaches Steady.
+    sm.apply(
+        1_100,
+        Command::DeployStack {
+            idempotency_key: "v1".to_owned(),
+            expected_revision: None,
+            spec: stack_with("shop", "api", api_service("ghcr.io/shop/api:1.0", 1)),
+        },
+    )
+    .unwrap();
+    let v1 = sm.state().tasks.values().next().unwrap().clone();
+    assert_eq!(v1.reserved_ports, vec![8080]);
+    sm.apply(
+        1_200,
+        Command::ReportObservation {
+            machine_id: "km-a".to_owned(),
+            observation: TaskObservation {
+                task_id: v1.task_id.clone(),
+                attempt_id: v1.attempt_id.clone(),
+                generation: v1.generation,
+                container_id: Some("c1".to_owned()),
+                mesh_ip: Some("10.44.0.11".to_owned()),
+                state: TaskState::Running,
+                health: HealthState::Healthy,
+                exit_code: None,
+                oom_killed: false,
+                error: None,
+                last_logs: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    let gen1 = sm.state().route_generation;
+    sm.apply(
+        1_300,
+        Command::AckRouteGeneration {
+            route_generation: gen1,
+        },
+    )
+    .unwrap();
+    assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
+
+    // Another stack trying to claim port 8080 on the same single worker must be rejected upfront.
+    let mut other_svc = api_service("ghcr.io/other/api:1.0", 1);
+    other_svc.domains[0].host = "other.example.com".to_owned();
+    let clash = sm
+        .apply(
+            1_400,
+            Command::DeployStack {
+                idempotency_key: "other-clash".to_owned(),
+                expected_revision: None,
+                spec: stack_with("other", "api", other_svc),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(clash, ApplyError::InsufficientCapacity { .. }),
+        "{clash:?}"
+    );
+
+    // Rolling update of `shop` on the EXACT SAME port 8080 (default StartFirst) on 1 worker:
+    // must withdraw route first, wait for ack, stop v1, and only then dispatch v2.
+    sm.apply(
+        2_000,
+        Command::DeployStack {
+            idempotency_key: "v2-same-port".to_owned(),
+            expected_revision: Some(1),
+            spec: stack_with("shop", "api", api_service("ghcr.io/shop/api:2.0", 1)),
+        },
+    )
+    .unwrap();
+    assert!(
+        !sm.state().tasks.values().any(|t| t.revision == 2),
+        "must not schedule v2 onto km-a while v1 still holds port 8080"
+    );
+    let drain_gen = sm.state().route_generation;
+    assert!(drain_gen > gen1);
+    let stop_effs = sm
+        .apply(
+            2_100,
+            Command::AckRouteGeneration {
+                route_generation: drain_gen,
+            },
+        )
+        .unwrap();
+    assert!(stop_effs.iter().any(|e| matches!(
+        e,
+        Effect::StopTask { task_id, .. } if task_id == &v1.task_id
+    )));
+    // Once v1 reports Stopped, port 8080 is free and v2 dispatches immediately.
+    let spawn_effs = sm
+        .apply(
+            2_200,
+            Command::ReportObservation {
+                machine_id: "km-a".to_owned(),
+                observation: TaskObservation {
+                    task_id: v1.task_id.clone(),
+                    attempt_id: v1.attempt_id.clone(),
+                    generation: v1.generation,
+                    container_id: Some("c1".to_owned()),
+                    mesh_ip: None,
+                    state: TaskState::Stopped,
+                    health: HealthState::Unknown,
+                    exit_code: Some(0),
+                    oom_killed: false,
+                    error: None,
+                    last_logs: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+    assert!(spawn_effs.iter().any(|e| matches!(
+        e,
+        Effect::DispatchAssignment { assignment, .. } if assignment.revision == 2
+    )));
+    let v2 = sm
+        .state()
+        .tasks
+        .values()
+        .find(|t| t.revision == 2)
+        .unwrap()
+        .clone();
+    sm.apply(
+        2_300,
+        Command::ReportObservation {
+            machine_id: "km-a".to_owned(),
+            observation: TaskObservation {
+                task_id: v2.task_id.clone(),
+                attempt_id: v2.attempt_id.clone(),
+                generation: v2.generation,
+                container_id: Some("c2".to_owned()),
+                mesh_ip: Some("10.44.0.11".to_owned()),
+                state: TaskState::Running,
+                health: HealthState::Healthy,
+                exit_code: None,
+                oom_killed: false,
+                error: None,
+                last_logs: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    let gen_v2 = sm.state().route_generation;
+    sm.apply(
+        2_400,
+        Command::AckRouteGeneration {
+            route_generation: gen_v2,
+        },
+    )
+    .unwrap();
+    assert_eq!(sm.state().stacks["shop"].active_revision, 2);
+    assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
 }

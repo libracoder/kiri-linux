@@ -101,6 +101,18 @@ pub enum WorkerDirective {
     },
 }
 
+/// Zeroizes any carried secret values on every drop path (including early returns on stale
+/// epochs or revocation).
+impl Drop for WorkerDirective {
+    fn drop(&mut self) {
+        if let Self::DispatchTask { secrets_b64, .. } = self {
+            for value in std::mem::take(secrets_b64).into_values() {
+                zeroize(&mut value.into_bytes());
+            }
+        }
+    }
+}
+
 /// Names the secrets a dispatch carries, never their values.
 impl fmt::Debug for WorkerDirective {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -393,10 +405,21 @@ fn clean_logs(lines: Vec<String>, secrets: Option<&SecretDir>) -> Vec<String> {
                     line = line.replace(needle, "[redacted]");
                 }
             }
-            line.truncate(line.floor_char_boundary(MAX_LOG_LINE_BYTES));
+            truncate_utf8(&mut line, MAX_LOG_LINE_BYTES);
             line
         })
         .collect()
+}
+
+fn truncate_utf8(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
 }
 
 // -------------------------------------------------------------------------
@@ -637,7 +660,14 @@ impl StacksWorker {
         st.highest_manager_epoch = response.epoch;
 
         for seen in &request.observations {
-            if let Some(entry) = st.tasks.values_mut().find(|e| e.observation == *seen) {
+            let key = TaskKey {
+                task_id: seen.task_id.clone(),
+                attempt_id: seen.attempt_id.clone(),
+                generation: seen.generation,
+            };
+            if let Some(entry) = st.tasks.get_mut(&key)
+                && entry.observation == *seen
+            {
                 entry.delivered = entry.phase == Phase::Done;
             }
         }
@@ -647,8 +677,8 @@ impl StacksWorker {
             .directives
             .into_iter()
             .partition(|d| matches!(d, WorkerDirective::StopTask { .. }));
-        for directive in stops.into_iter().chain(dispatches) {
-            match directive {
+        for mut directive in stops.into_iter().chain(dispatches) {
+            match &mut directive {
                 WorkerDirective::StopTask {
                     task_id,
                     attempt_id,
@@ -656,34 +686,36 @@ impl StacksWorker {
                     drain_timeout_secs,
                 } => st.stop_task(
                     &TaskKey {
-                        task_id,
-                        attempt_id,
-                        generation,
+                        task_id: std::mem::take(task_id),
+                        attempt_id: std::mem::take(attempt_id),
+                        generation: *generation,
                     },
-                    Duration::from_secs(drain_timeout_secs.into()),
+                    Duration::from_secs((*drain_timeout_secs).into()),
                 ),
                 WorkerDirective::DispatchTask {
                     assignment,
                     secrets_b64,
-                } => self.dispatch(&mut st, *assignment, secrets_b64),
+                } => self.dispatch(&mut st, (**assignment).clone(), std::mem::take(secrets_b64)),
             }
         }
         st.forget_old_tasks();
-        self.shared.write_journal(&mut st);
-        let edge = st.edge.clone();
-        if let Some(table) = &response.route_table
-            && edge.is_none()
-        {
-            st.last_seen_route_generation = table.generation;
-        }
+        let _ = self.shared.write_journal(&mut st);
+        // Apply routes while holding `st` so a concurrent `revoke()` cannot have its
+        // `clear_routes()` overwritten by a pre-revocation route table.
+        let route_result = if let Some(table) = &response.route_table {
+            if let Some(edge) = &st.edge {
+                edge.apply_route_table(table)
+                    .map_err(|e| format!("route table {} refused: {e}", table.generation))
+            } else {
+                st.last_seen_route_generation = table.generation;
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
         drop(st);
         self.shared.changed.notify_all();
-
-        if let (Some(table), Some(edge)) = (&response.route_table, edge) {
-            edge.apply_route_table(table)
-                .map_err(|e| format!("route table {} refused: {e}", table.generation))?;
-        }
-        Ok(())
+        route_result
     }
 
     fn dispatch(
@@ -763,7 +795,14 @@ impl StacksWorker {
 
         st.tasks.insert(key.clone(), entry);
         // Recorded before anything runs, so a crash right after cannot hide the task.
-        self.shared.write_journal(st);
+        // Refuse to launch an untracked container if journal persistence fails.
+        if let Err(e) = self.shared.write_journal(st) {
+            st.finish(&key, |o| {
+                o.state = TaskState::Failed;
+                o.error = Some(e);
+            });
+            return;
+        }
         let shared = Arc::clone(&self.shared);
         let driver_key = key.clone();
         let spawned = std::thread::Builder::new()
@@ -811,7 +850,7 @@ impl StacksWorker {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        self.shared.write_journal(&mut st);
+        let _ = self.shared.write_journal(&mut st);
         // Held under the lock so no driver can write a new directory in between.
         self.shared.secrets.wipe_all();
     }
@@ -923,9 +962,9 @@ impl Shared {
     }
 
     /// Records every task whose end the control plane has not seen yet.
-    fn write_journal(&self, st: &mut State) {
+    fn write_journal(&self, st: &mut State) -> Result<(), String> {
         let Some(path) = &self.cfg.journal else {
-            return;
+            return Ok(());
         };
         let open: BTreeSet<TaskKey> = st
             .tasks
@@ -934,7 +973,7 @@ impl Shared {
             .map(|(k, _)| k.clone())
             .collect();
         if open == st.journaled {
-            return;
+            return Ok(());
         }
         let tmp = path.with_extension("tmp");
         let written = serde_json::to_vec(&open)
@@ -949,8 +988,15 @@ impl Shared {
                 fs::rename(&tmp, path)
             });
         match written {
-            Ok(()) => st.journaled = open,
-            Err(e) => eprintln!("stacks: could not write the task journal: {e}"),
+            Ok(()) => {
+                st.journaled = open;
+                Ok(())
+            }
+            Err(e) => {
+                let msg = format!("could not write the task journal: {e}");
+                eprintln!("stacks: {msg}");
+                Err(msg)
+            }
         }
     }
 
@@ -1991,7 +2037,7 @@ mod tests {
         let secrets = vec![("s".to_owned(), SecretBytes(b"value".to_vec()))];
         if !is_memory_backed(&b.dir) {
             let err = store.write(&key, &secrets).unwrap_err();
-            assert!(err.contains("not on tmpfs"), "{err}");
+            assert!(err.contains("not on tmpfs"), "expected tmpfs rejection");
             assert_eq!(fs::read_dir(&store.root).unwrap().count(), 0);
         }
         let long = TaskKey {
@@ -2000,5 +2046,51 @@ mod tests {
             generation: 1,
         };
         assert_eq!(long.dir_name().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn journal_write_failure_refuses_to_launch_untracked_container() {
+        let dir =
+            std::env::temp_dir().join(format!("kiri-stacks-journal-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Point the journal path at an existing directory so atomic rename/file creation fails.
+        let bad_journal = dir.join("not-a-file");
+        fs::create_dir_all(&bad_journal).unwrap();
+        let runtime = Arc::new(FakeRuntime::default());
+        let worker = StacksWorker::new(
+            WorkerConfig {
+                machine_id: "m1".into(),
+                secrets_root: dir.join("secrets"),
+                require_tmpfs: false,
+                journal: Some(bad_journal),
+                lease_ttl: Duration::from_secs(30),
+                poll_interval: Duration::from_millis(5),
+            },
+            runtime.clone(),
+        );
+        worker.set_mesh_ip(Some(Ipv4Addr::new(100, 88, 0, 2).into()));
+        worker
+            .sync_once(|_| {
+                Ok(WorkerSyncResponse {
+                    epoch: 1,
+                    directives: vec![dispatch(assignment("t-journal", 1, 1))],
+                    route_table: None,
+                    server_time_ms: 0,
+                })
+            })
+            .unwrap();
+        let obs = worker.build_request().observations;
+        assert_eq!(obs.len(), 1, "{obs:?}");
+        assert_eq!(obs[0].state, TaskState::Failed);
+        assert!(
+            obs[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("journal")),
+            "{obs:?}"
+        );
+        assert_eq!(runtime.with(|s| s.calls.len()), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

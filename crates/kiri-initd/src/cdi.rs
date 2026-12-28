@@ -168,7 +168,8 @@ fn usable_gpu(
         "intel.com/gpu" => GpuVendor::Intel,
         _ => return None,
     };
-    if id.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+    if !kiri_stacks_proto::is_specific_gpu_cdi_id(id) || id.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    {
         return None;
     }
     let mut own = Edits::default();
@@ -305,6 +306,38 @@ mod tests {
             [("NVIDIA_VISIBLE_DEVICES".into(), "void".into())]
         );
         assert!(load(&[&dir], &[], bdf_of).is_empty(), "no such hardware");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_gpu_rejects_aggregate_all_and_empty_device_names() {
+        let dir = std::env::temp_dir().join(format!("kiri-cdi-single-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // On a 1-GPU host, `all` resolves to the same single PCI BDF as `card0` and sorts before
+        // `card0` in BTreeMap. It must still be rejected so `card0` is advertised.
+        fs::write(
+            dir.join("amd.json"),
+            r#"{"cdiVersion":"0.6.0","kind":"amd.com/gpu",
+              "devices":[
+                {"name":"","containerEdits":{"deviceNodes":[{"path":"/dev/dri/card0","hostPath":"/dev/null"}]}},
+                {"name":"all","containerEdits":{"deviceNodes":[{"path":"/dev/dri/card0","hostPath":"/dev/null"}]}},
+                {"name":"ALL","containerEdits":{"deviceNodes":[{"path":"/dev/dri/card0","hostPath":"/dev/null"}]}},
+                {"name":"card0","containerEdits":{"deviceNodes":[{"path":"/dev/dri/card0","hostPath":"/dev/null"}]}}
+              ]}"#,
+        )
+        .unwrap();
+        let hardware = [pci("0000:03:00.0", "amdgpu")];
+        let bdf_of = |node: &str| match node {
+            "/dev/null" => Some("0000:03:00.0".to_owned()),
+            _ => None,
+        };
+        let gpus = load(&[&dir], &hardware, bdf_of);
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert_eq!(gpus[0].device.cdi_id, "amd.com/gpu=card0");
+        assert!(kiri_stacks_proto::is_specific_gpu_cdi_id(
+            &gpus[0].device.cdi_id
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 

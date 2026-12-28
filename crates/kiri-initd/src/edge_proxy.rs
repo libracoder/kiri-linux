@@ -68,6 +68,9 @@ pub struct EdgeLimits {
     pub connect_timeout: Duration,
     /// Longest silence tolerated on an established connection.
     pub io_timeout: Duration,
+    /// Allow routing to loopback backends (`127.0.0.0/8`, `::1`). Disabled in production so a
+    /// compromised worker or route cannot SSRF host-local services on an edge node.
+    pub allow_loopback_backends: bool,
 }
 
 impl Default for EdgeLimits {
@@ -82,6 +85,7 @@ impl Default for EdgeLimits {
             body_timeout: Duration::from_secs(300),
             connect_timeout: Duration::from_secs(3),
             io_timeout: Duration::from_secs(60),
+            allow_loopback_backends: false,
         }
     }
 }
@@ -171,17 +175,33 @@ impl EdgeProxy {
     /// The generation may go down: after a control plane restore the older table is the
     /// authoritative one. Fencing against stale managers happens before this call.
     pub fn apply_route_table(&self, table: &PublishedRouteTable) -> Result<(), String> {
+        let allow_loopback = self.inner.limits.allow_loopback_backends;
         let routes = table
             .routes
             .iter()
-            .map(edge_route_from_published)
+            .map(|r| edge_route_from_published(r, allow_loopback))
             .collect::<Result<Vec<_>, _>>()?;
         self.apply_routes(table.generation, routes)
     }
 
     /// [`Self::apply_route_table`] for routes that carry a path prefix.
     pub fn apply_routes(&self, generation: u64, routes: Vec<EdgeRoute>) -> Result<(), String> {
-        let hosts = index_routes(routes)?;
+        let allow_loopback = self.inner.limits.allow_loopback_backends;
+        let sanitized = routes
+            .into_iter()
+            .map(|mut r| {
+                r.backends.retain(|addr| {
+                    addr.port() != 0
+                        && kiri_stacks_proto::parse_backend_ip(
+                            &addr.ip().to_string(),
+                            allow_loopback,
+                        )
+                        .is_some()
+                });
+                r
+            })
+            .collect();
+        let hosts = index_routes(sanitized)?;
         let next = RouteTableState {
             applied_generation: Some(generation),
             hosts,
@@ -267,23 +287,29 @@ impl Drop for EdgeProxy {
     }
 }
 
-fn edge_route_from_published(route: &PublishedRoute) -> Result<EdgeRoute, String> {
+fn edge_route_from_published(
+    route: &PublishedRoute,
+    allow_loopback: bool,
+) -> Result<EdgeRoute, String> {
     let label = format!("route {}/{}", route.stack, route.service);
     validate_host(&route.domain.host).map_err(|e| format!("{label}: {e}"))?;
-    let backends = route
-        .backends
-        .iter()
-        .map(|b| {
-            let ip: IpAddr = b
-                .address
-                .parse()
-                .map_err(|_| format!("{label}: backend address is not an IP address"))?;
-            if ip.is_unspecified() || ip.is_multicast() || b.port == 0 {
-                return Err(format!("{label}: backend {ip}:{} is not usable", b.port));
-            }
-            Ok(SocketAddr::new(ip, b.port))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    // Drop invalid or disallowed individual backends rather than rejecting the whole table, so
+    // one bad worker cannot freeze routing for unrelated healthy stacks.
+    let mut backends = Vec::with_capacity(route.backends.len());
+    for b in &route.backends {
+        if b.port == 0 {
+            eprintln!("kiri-edge: {label}: dropped backend with port 0");
+            continue;
+        }
+        let Some(ip) = kiri_stacks_proto::parse_backend_ip(&b.address, allow_loopback) else {
+            eprintln!(
+                "kiri-edge: {label}: dropped unusable or disallowed backend address {:?}",
+                b.address
+            );
+            continue;
+        };
+        backends.push(SocketAddr::new(ip, b.port));
+    }
     Ok(EdgeRoute {
         host: route.domain.host.clone(),
         path_prefix: "/".into(),
@@ -544,39 +570,80 @@ fn proxy_request(
         .write_all(&head)
         .map_err(|_| Failure::Status(502))?;
 
-    if req.framing != Framing::None {
-        if req.expect_continue {
-            (&mut &*client.stream)
-                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-                .map_err(|_| Failure::Abort)?;
-        }
+    if req.framing == Framing::None {
+        let mut backend = Conn::new(&upstream, limits.io_timeout);
+        let resp = read_response_head(&mut backend, limits, *head_only)?;
+        let dechunk = resp.framing == Framing::Chunked && req.http10;
+        let mut head = Vec::with_capacity(1024);
+        resp.write_downstream(&mut head, dechunk);
+        let mut out = client.stream;
+        out.write_all(&head).map_err(|_| Failure::Abort)?;
+        let rechunk = resp.framing == Framing::Chunked && !dechunk;
+        return copy_body(&mut backend, &mut out, resp.framing, rechunk, None)
+            .map_err(|_| Failure::Abort);
+    }
+
+    if req.expect_continue {
+        (&mut &*client.stream)
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .map_err(|_| Failure::Abort)?;
+    }
+
+    // Stream request body and upstream response concurrently so streaming/echo backends do not
+    // deadlock TCP buffers when responses begin before a large upload finishes.
+    let upstream_reader = upstream.try_clone().map_err(|_| Failure::Status(502))?;
+    let client_writer = client.stream.try_clone().map_err(|_| Failure::Abort)?;
+    let _ = client_writer.set_write_timeout(Some(limits.io_timeout));
+    let response_written = AtomicBool::new(false);
+    let req_http10 = req.http10;
+    let is_head_only = *head_only;
+    let chunked = req.framing == Framing::Chunked;
+    let req_framing = req.framing;
+
+    let (write_res, read_res) = std::thread::scope(|s| {
+        let reader = s.spawn(|| -> Result<(), Failure> {
+            let mut backend = Conn::new(&upstream_reader, limits.io_timeout);
+            let resp = read_response_head(&mut backend, limits, is_head_only)?;
+            let dechunk = resp.framing == Framing::Chunked && req_http10;
+            let mut head = Vec::with_capacity(1024);
+            resp.write_downstream(&mut head, dechunk);
+            response_written.store(true, Ordering::SeqCst);
+            let mut out = &client_writer;
+            out.write_all(&head).map_err(|_| Failure::Abort)?;
+            let rechunk = resp.framing == Framing::Chunked && !dechunk;
+            copy_body(&mut backend, &mut out, resp.framing, rechunk, None)
+                .map_err(|_| Failure::Abort)
+        });
+
         client.deadline = Some(Instant::now() + limits.body_timeout);
-        let chunked = req.framing == Framing::Chunked;
-        match copy_body(
+        let w = copy_body(
             client,
             &mut &upstream,
-            req.framing,
+            req_framing,
             chunked,
             Some(limits.max_body_bytes),
-        ) {
-            // A backend may answer and stop reading before the body ends; its answer still counts.
+        );
+        match w {
             Ok(()) | Err(CopyError::Write) => {}
+            Err(_) => {
+                // Unblock the reader immediately when the client upload fails or violates limits.
+                let _ = upstream.shutdown(Shutdown::Both);
+            }
+        }
+        let r = reader.join().unwrap_or(Err(Failure::Abort));
+        (w, r)
+    });
+
+    if !response_written.load(Ordering::SeqCst) {
+        match write_res {
             Err(CopyError::TooLarge) => return Err(Failure::Status(413)),
             Err(CopyError::Malformed) => return Err(Failure::Status(400)),
             Err(CopyError::TimedOut) => return Err(Failure::Status(408)),
             Err(CopyError::Read) => return Err(Failure::Abort),
+            Ok(()) | Err(CopyError::Write) => {}
         }
     }
-
-    let mut backend = Conn::new(&upstream, limits.io_timeout);
-    let resp = read_response_head(&mut backend, limits, *head_only)?;
-    let dechunk = resp.framing == Framing::Chunked && req.http10;
-    let mut head = Vec::with_capacity(1024);
-    resp.write_downstream(&mut head, dechunk);
-    let mut out = client.stream;
-    out.write_all(&head).map_err(|_| Failure::Abort)?;
-    let rechunk = resp.framing == Framing::Chunked && !dechunk;
-    copy_body(&mut backend, &mut out, resp.framing, rechunk, None).map_err(|_| Failure::Abort)
+    read_res
 }
 
 fn read_response_head(
@@ -679,6 +746,25 @@ impl Header {
         self.name.eq_ignore_ascii_case(name)
     }
 
+    /// Case-insensitive comparison that also folds ASCII `_` to `-`, preventing header-smuggling
+    /// via CGI/WSGI/Go underscore equivalents like `X_Forwarded_For`.
+    fn is_normalized(&self, expected: &str) -> bool {
+        self.name.len() == expected.len()
+            && self.name.bytes().zip(expected.bytes()).all(|(a, b)| {
+                let a = if a == b'_' {
+                    b'-'
+                } else {
+                    a.to_ascii_lowercase()
+                };
+                let b = if b == b'_' {
+                    b'-'
+                } else {
+                    b.to_ascii_lowercase()
+                };
+                a == b
+            })
+    }
+
     fn text(&self) -> Option<&str> {
         std::str::from_utf8(&self.value).ok()
     }
@@ -692,7 +778,8 @@ fn is_token(raw: &[u8]) -> bool {
 }
 
 /// Splits a head (without its final empty line) into the start line and headers. Bare CR or LF,
-/// NUL, folded lines and spaces before the colon are refused, since servers disagree on them.
+/// NUL, ASCII control characters, folded lines and spaces before the colon are refused, since
+/// servers disagree on them.
 fn split_head(raw: &[u8], max_headers: usize) -> Option<(&[u8], Vec<Header>)> {
     let mut lines = Vec::new();
     let mut rest = raw;
@@ -708,11 +795,17 @@ fn split_head(raw: &[u8], max_headers: usize) -> Option<(&[u8], Vec<Header>)> {
         return None;
     }
     let (start, fields) = lines.split_first()?;
+    if start.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
     let headers = fields
         .iter()
         .map(|line| {
             let colon = line.iter().position(|b| *b == b':')?;
             let (name, value) = (&line[..colon], &line[colon + 1..]);
+            if value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+                return None;
+            }
             Some(Header {
                 name: is_token(name).then(|| String::from_utf8_lossy(name).into_owned())?,
                 value: value.trim_ascii().to_vec(),
@@ -760,13 +853,13 @@ fn is_connection_header(header: &Header, headers: &[Header]) -> bool {
         "upgrade",
         "content-length",
     ];
-    FIXED.iter().any(|name| header.is(name))
+    FIXED.iter().any(|name| header.is_normalized(name))
         || headers
             .iter()
             .filter(|h| h.is("connection"))
             .filter_map(Header::text)
             .flat_map(|v| v.split(','))
-            .any(|name| header.is(name.trim()))
+            .any(|name| header.is_normalized(name.trim()))
 }
 
 fn push_header(out: &mut Vec<u8>, name: &str, value: &[u8]) {
@@ -885,7 +978,9 @@ impl RequestHead {
         out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", self.method, self.target).as_bytes());
         push_header(out, "Host", self.raw_host.as_bytes());
         for h in &self.headers {
-            if !is_connection_header(h, &self.headers) && !REPLACED.iter().any(|name| h.is(name)) {
+            if !is_connection_header(h, &self.headers)
+                && !REPLACED.iter().any(|name| h.is_normalized(name))
+            {
                 push_header(out, &h.name, &h.value);
             }
         }
@@ -1305,7 +1400,14 @@ mod tests {
     }
 
     fn proxy() -> EdgeProxy {
-        EdgeProxy::start(LOCAL).unwrap()
+        EdgeProxy::start_with_limits(
+            LOCAL,
+            EdgeLimits {
+                allow_loopback_backends: true,
+                ..EdgeLimits::default()
+            },
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1401,9 +1503,6 @@ mod tests {
         let p = proxy();
         p.apply_route_table(&published(1, "app.example.com", &[a.addr]))
             .unwrap();
-        let mut bad = published(2, "app.example.com", &[a.addr]);
-        bad.routes[0].backends[0].address = "metadata.internal".into();
-        assert!(p.apply_route_table(&bad).is_err());
         let mut twice = published(2, "app.example.com", &[a.addr]);
         twice.routes.push(twice.routes[0].clone());
         assert!(p.apply_route_table(&twice).is_err());
@@ -1413,6 +1512,153 @@ mod tests {
         );
         assert_eq!(p.acked_generation(), Some(1));
         assert_eq!(get(&p, "app.example.com", "/"), (200, "a".to_owned()));
+    }
+
+    #[test]
+    fn default_limits_block_ssrf_and_isolate_bad_backends_from_healthy_routes() {
+        let a = backend("healthy");
+        let prod = EdgeProxy::start(LOCAL).unwrap();
+        let ssrf_addrs = [
+            "127.0.0.1",
+            "::1",
+            "169.254.169.254",
+            "fe80::1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0.0.0.0",
+            "::ffff:224.0.0.1",
+            "metadata.internal",
+        ];
+        let table = PublishedRouteTable {
+            generation: 1,
+            acked_generation: 0,
+            routes: vec![PublishedRoute {
+                stack: "bad".into(),
+                service: "web".into(),
+                domain: DomainSpec {
+                    host: "ssrf.example.com".into(),
+                    port: a.addr.port(),
+                    tls: TlsMode::Off,
+                    proxy_protocol: false,
+                },
+                backends: ssrf_addrs
+                    .iter()
+                    .map(|addr| RouteBackend {
+                        task_id: "t".into(),
+                        machine_id: "m".into(),
+                        address: (*addr).into(),
+                        port: a.addr.port(),
+                    })
+                    .collect(),
+            }],
+        };
+        // Table still applies cleanly (no fleet-wide freeze), and every unsafe backend is dropped.
+        prod.apply_route_table(&table).unwrap();
+        assert_eq!(prod.acked_generation(), Some(1));
+        assert_eq!(get(&prod, "ssrf.example.com", "/").0, 503);
+
+        // With loopback enabled for testing, a bad backend in one stack never blocks another stack.
+        let p = proxy();
+        let mut mixed = published(2, "healthy.example.com", &[a.addr]);
+        mixed.routes.push(PublishedRoute {
+            stack: "broken".into(),
+            service: "web".into(),
+            domain: DomainSpec {
+                host: "broken.example.com".into(),
+                port: 80,
+                tls: TlsMode::Off,
+                proxy_protocol: false,
+            },
+            backends: vec![RouteBackend {
+                task_id: "t-bad".into(),
+                machine_id: "m-bad".into(),
+                address: "evil.invalid".into(),
+                port: 80,
+            }],
+        });
+        p.apply_route_table(&mixed).unwrap();
+        assert_eq!(p.acked_generation(), Some(2));
+        assert_eq!(
+            get(&p, "healthy.example.com", "/"),
+            (200, "healthy".to_owned())
+        );
+        assert_eq!(get(&p, "broken.example.com", "/").0, 503);
+    }
+
+    #[test]
+    fn full_duplex_large_echo_does_not_deadlock() {
+        // Streaming echo backend that starts writing its 200 response as soon as headers arrive.
+        let listener = TcpListener::bind(LOCAL).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut buf = [0u8; 4096];
+            let body_start = loop {
+                let Ok(n) = s.read(&mut buf) else { return };
+                if n == 0 {
+                    return;
+                }
+                head.extend_from_slice(&buf[..n]);
+                if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_str = String::from_utf8_lossy(&head[..body_start]);
+            let len: usize = header_str
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap();
+            let _ = s.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+            let mut echoed = head.len() - body_start;
+            let _ = s.write_all(&head[body_start..]);
+            while echoed < len {
+                let Ok(n) = s.read(&mut buf) else { break };
+                if n == 0 {
+                    break;
+                }
+                echoed += n;
+                if s.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let p = proxy();
+        p.apply_route_table(&published(1, "echo.example.com", &[addr]))
+            .unwrap();
+        let payload = vec![b'x'; 8 * 1024 * 1024];
+        let mut client = TcpStream::connect(p.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut reader = client.try_clone().unwrap();
+        let total = payload.len();
+        let writer = std::thread::spawn(move || {
+            let req = format!(
+                "POST /echo HTTP/1.1\r\nHost: echo.example.com\r\nContent-Length: {total}\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            client.write_all(&payload).unwrap();
+        });
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        writer.join().unwrap();
+        let sep = out
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("response headers");
+        let resp_head = String::from_utf8_lossy(&out[..sep]);
+        assert!(resp_head.starts_with("HTTP/1.1 200 OK"), "{resp_head}");
+        assert_eq!(out.len() - (sep + 4), total);
     }
 
     #[test]
@@ -1435,6 +1681,7 @@ mod tests {
                 max_head_bytes: 2048,
                 max_headers: 10,
                 max_body_bytes: 1000,
+                allow_loopback_backends: true,
                 ..EdgeLimits::default()
             },
         )
@@ -1455,6 +1702,8 @@ mod tests {
             (400, format!("GET / HTTP/1.1\r\n{h}Bad : 1\r\n\r\n")),
             (400, format!("GET / HTTP/1.1\r\n{h}A: 1\r\n folded\r\n\r\n")),
             (400, format!("GET / HTTP/1.1\r\n{h}A: 1\nB: 2\r\n\r\n")),
+            (400, format!("GET / HTTP/1.1\r\n{h}A: 1\x0b2\r\n\r\n")),
+            (400, format!("GET / HTTP/1.1\r\n{h}A: 1\x7f2\r\n\r\n")),
             (
                 400,
                 format!("POST / HTTP/1.1\r\n{h}Content-Length: 3\r\nContent-Length: 3\r\n\r\nabc"),
@@ -1507,7 +1756,7 @@ mod tests {
             .unwrap();
         let resp = raw_exchange(
             &p,
-            b"POST /submit?q=1 HTTP/1.1\r\nHost: a.example.com:80\r\nX-Forwarded-For: 6.6.6.6\r\nConnection: close, X-Hop\r\nX-Hop: 1\r\nProxy: evil\r\nX-Keep: yes\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nTrailer: x\r\n\r\n",
+            b"POST /submit?q=1 HTTP/1.1\r\nHost: a.example.com:80\r\nX-Forwarded-For: 6.6.6.6\r\nX_Forwarded_For: 7.7.7.7\r\nX_Real_IP: 8.8.8.8\r\nConnection: close, X-Hop\r\nX-Hop: 1\r\nProxy: evil\r\nX-Keep: yes\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nTrailer: x\r\n\r\n",
         );
         assert_eq!((status(&resp), body(&resp)), (200, "ok"));
         assert!(resp.contains("Connection: close\r\n"));
@@ -1516,7 +1765,9 @@ mod tests {
         assert!(seen.contains("X-Keep: yes\r\n"));
         assert!(seen.contains("X-Forwarded-For: 127.0.0.1\r\n"));
         assert!(seen.ends_with("\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"));
-        for gone in ["6.6.6.6", "X-Hop", "evil", "ext=1", "Trailer"] {
+        for gone in [
+            "6.6.6.6", "7.7.7.7", "8.8.8.8", "X-Hop", "evil", "ext=1", "Trailer",
+        ] {
             assert!(!seen.contains(gone), "{gone} reached the backend: {seen}");
         }
     }
@@ -1563,6 +1814,7 @@ mod tests {
                 max_connections: 2,
                 head_timeout: Duration::from_millis(400),
                 io_timeout: Duration::from_millis(300),
+                allow_loopback_backends: true,
                 ..EdgeLimits::default()
             },
         )

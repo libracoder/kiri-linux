@@ -457,7 +457,7 @@ services:
                     attempt_id: attempt_id.clone(),
                     generation,
                     container_id: Some("ctr-v1".to_owned()),
-                    mesh_ip: Some("100.88.0.10".to_owned()),
+                    mesh_ip: Some(store.get_machine(&assigned_node).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -589,7 +589,7 @@ services:
                     attempt_id: r2_aid,
                     generation: r2_gen,
                     container_id: Some("ctr-v2".to_owned()),
-                    mesh_ip: Some("100.88.0.12".to_owned()),
+                    mesh_ip: Some(store.get_machine(&r2_node).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -1108,7 +1108,7 @@ services:
                     attempt_id: aid.clone(),
                     generation: gen_num,
                     container_id: Some("c1".to_owned()),
-                    mesh_ip: Some("100.88.0.21".to_owned()),
+                    mesh_ip: Some(store.get_machine(&assigned_mid).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -1685,7 +1685,7 @@ services:
                     attempt_id: task.attempt_id.clone(),
                     generation: task.generation,
                     container_id: Some("c-v3".to_owned()),
-                    mesh_ip: Some("100.88.0.31".to_owned()),
+                    mesh_ip: Some(store.get_machine(&task.machine_id).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -2026,7 +2026,7 @@ services:
                     attempt_id: t.attempt_id.clone(),
                     generation: t.generation,
                     container_id: Some("c-v4-1".to_owned()),
-                    mesh_ip: Some("100.88.0.41".to_owned()),
+                    mesh_ip: Some(store.get_machine(&assigned_node).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -2112,7 +2112,7 @@ services:
                     attempt_id: t_mid.attempt_id.clone(),
                     generation: t_mid.generation,
                     container_id: Some("c-v4-mid".to_owned()),
-                    mesh_ip: Some("100.88.0.45".to_owned()),
+                    mesh_ip: Some(store.get_machine(&t_mid.machine_id).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -2141,6 +2141,28 @@ services:
         mid_gen,
         "delayed ack-only sync from demoted w2 must never re-enter quorum and block w1"
     );
+    // Worker finishes stopping rev 1 task so its host port is free for rev 3.
+    store
+        .stacks_worker_sync(
+            &assigned_node,
+            WorkerSyncRequest {
+                observations: vec![TaskObservation {
+                    task_id: t.task_id.clone(),
+                    attempt_id: t.attempt_id.clone(),
+                    generation: t.generation,
+                    container_id: Some("c-v4-1".to_owned()),
+                    mesh_ip: None,
+                    state: TaskState::Stopped,
+                    health: HealthState::Unknown,
+                    exit_code: Some(0),
+                    oom_killed: false,
+                    error: None,
+                    last_logs: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
     // Demoting the ONLY remaining edge (w1) must keep subsequent route cutovers waiting safely,
     // and a subsequent ack-only sync (heartbeat: None) from demoted w1 must NOT advance cutover.
@@ -2188,7 +2210,7 @@ services:
                     attempt_id: t2.attempt_id.clone(),
                     generation: t2.generation,
                     container_id: Some("c-v4-2".to_owned()),
-                    mesh_ip: Some("100.88.0.42".to_owned()),
+                    mesh_ip: Some(store.get_machine(&n2).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -2461,6 +2483,7 @@ fn worker_and_edge_serve_deploy_rolling_update_rollback_and_revocation_end_to_en
         )
         .expect("create join token");
     let (machine_id, machine_token) = enroll_machine(&store, &tok.token, "node-1", true);
+    let fleet_mesh_ip = store.get_machine(&machine_id).unwrap().mesh_ip;
 
     let secrets_root = dir.join("run-secrets");
     let worker = StacksWorker::new(
@@ -2474,8 +2497,17 @@ fn worker_and_edge_serve_deploy_rolling_update_rollback_and_revocation_end_to_en
         },
         Arc::new(HttpTaskRuntime::default()),
     );
-    let edge = Arc::new(EdgeProxy::start((Ipv4Addr::LOCALHOST, 0).into()).unwrap());
-    worker.set_mesh_ip(Some(Ipv4Addr::LOCALHOST.into()));
+    let edge = Arc::new(
+        EdgeProxy::start_with_limits(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            kiri_initd::edge_proxy::EdgeLimits {
+                allow_loopback_backends: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    worker.set_mesh_ip(Some(fleet_mesh_ip.parse().unwrap()));
     worker.set_edge(Some(Arc::clone(&edge)));
 
     let sync = || {
@@ -2493,7 +2525,19 @@ fn worker_and_edge_serve_deploy_rolling_update_rollback_and_revocation_end_to_en
             if st != 200 {
                 return Err(format!("HTTP {st}: {body}"));
             }
-            Ok(serde_json::from_str(&body).unwrap())
+            let mut resp: kiri_initd::stacks_worker::WorkerSyncResponse =
+                serde_json::from_str(&body).unwrap();
+            // Verify kiri-fleetd publishes only the machine's authoritative Fleet mesh IP,
+            // then remap to loopback solely for the local macOS in-process EdgeProxy socket.
+            if let Some(table) = resp.route_table.as_mut() {
+                for r in &mut table.routes {
+                    for b in &mut r.backends {
+                        assert_eq!(b.address, fleet_mesh_ip);
+                        b.address = Ipv4Addr::LOCALHOST.to_string();
+                    }
+                }
+            }
+            Ok(resp)
         })
     };
     let admin = |method: &str, path: &str, body: Value| {
@@ -2617,6 +2661,81 @@ services:
         [v1.1.as_str(), v2.1.as_str(), v1.1.as_str()],
         "each cutover happens once and in one direction"
     );
+
+    // Single-node rolling update on the EXACT SAME port (default start-first) must drain the
+    // old task first so it never collides with "Address already in use".
+    admin("POST", "/api/v1/stacks", compose("v3-same-port", port_v1));
+    let gen_v4 = converge(4);
+    assert!(gen_v4 > gen_v2);
+    assert_eq!(
+        edge_get(edge.local_addr(), HOST),
+        (200, "v3-same-port second-password".to_owned())
+    );
+
+    // Spoofed/malformed observation mesh_ip values from a compromised worker must never enter
+    // PublishedRouteTable.
+    let detail_v4: StackDetailResponse = {
+        let (_, body) = call_http(
+            &store,
+            "GET",
+            "/api/v1/stacks/shop",
+            &[("Authorization", &auth_admin)],
+            None,
+        );
+        serde_json::from_str(&body).unwrap()
+    };
+    let active_task = detail_v4
+        .tasks
+        .iter()
+        .find(|t| t.revision == 4 && t.state == TaskState::Running)
+        .expect("active v4 task");
+    for bad_ip in [
+        "169.254.169.254",
+        "127.0.0.1",
+        "::ffff:127.0.0.1",
+        "0.0.0.0",
+        "evil.invalid",
+        "100.88.0.250",
+    ] {
+        let (st, _) = call_http(
+            &store,
+            "POST",
+            "/v1/stacks/worker/sync",
+            &[
+                ("Authorization", &format!("Bearer {machine_token}")),
+                ("X-Kiri-Machine-Id", &machine_id),
+            ],
+            Some(
+                &serde_json::to_value(WorkerSyncRequest {
+                    observations: vec![TaskObservation {
+                        task_id: active_task.task_id.clone(),
+                        attempt_id: active_task.attempt_id.clone(),
+                        generation: active_task.generation,
+                        container_id: Some("ctr-spoof".to_owned()),
+                        mesh_ip: Some(bad_ip.to_owned()),
+                        state: TaskState::Running,
+                        health: HealthState::Healthy,
+                        exit_code: None,
+                        oom_killed: false,
+                        error: None,
+                        last_logs: Vec::new(),
+                    }],
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+        );
+        assert_eq!(st, 200);
+        let routes = store.stacks_routes();
+        for r in &routes.routes {
+            for b in &r.backends {
+                assert_eq!(
+                    b.address, fleet_mesh_ip,
+                    "spoofed mesh_ip {bad_ip:?} leaked into route table: {routes:?}"
+                );
+            }
+        }
+    }
 
     // A revoked machine gets no answer any more, and drops everything it had.
     store.revoke_machine(&machine_id, "admin").unwrap();
