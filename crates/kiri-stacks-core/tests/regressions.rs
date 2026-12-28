@@ -4415,3 +4415,223 @@ fn v9_stopfirst_scaleup_and_multi_replica_rename_keep_target_tasks_counted_and_i
         assert!(!sm.state().tasks[&healthy_id].stop_requested);
     }
 }
+
+#[test]
+fn v10_stopfirst_midwave_no_overdrain_downsize_scaleup_and_sibling_scale_to_zero() {
+    let drive = |sm: &mut InMemoryStateMachine, t: &mut u64| {
+        *t += 1000;
+        let ids: Vec<TaskRecord> = sm
+            .state()
+            .tasks
+            .values()
+            .filter(|x| x.is_active())
+            .cloned()
+            .collect();
+        for x in ids {
+            if x.stop_requested {
+                obs(sm, *t, &x.task_id, TaskState::Stopped, HealthState::Unknown).unwrap();
+            } else {
+                ok(sm, *t, &x.task_id);
+            }
+        }
+        ack(sm, *t);
+        sm.apply(*t, Command::Tick).unwrap();
+    };
+
+    // 1. Claude v9 repro: multi-replica StopFirst updating in place must NOT drain a removed
+    //    routed sibling mid-wave when `new_active + own_old_active >= desired`.
+    for (kind, reps, par) in [(0u8, 2u32, 1u32), (1u8, 2u32, 1u32), (0u8, 3u32, 2u32)] {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.lease_expires_at_ms = 20_000_000;
+        if kind == 0 {
+            n.gpus = (0..=reps).map(gpu).collect();
+        }
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        let mk = |img: &str, count: u32, dom: Option<&str>| {
+            let mut s = svc(img, count, dom);
+            s.update.order = UpdateOrder::StopFirst;
+            s.update.parallelism = par;
+            s.resources.memory_mib = Some(64);
+            s.resources.cpu_millicores = Some(if kind == 0 { 100 } else { 3900 / (reps + 1) });
+            if kind == 0 {
+                s.gpu = Some(GpuRequirement {
+                    vendor: GpuVendor::Nvidia,
+                    model: None,
+                    min_vram_mib: None,
+                    count: 1,
+                });
+            }
+            s
+        };
+        dep(
+            &mut sm,
+            1000,
+            "1",
+            stack(
+                "s",
+                vec![
+                    ("train", mk("t:1", reps, None)),
+                    ("old", mk("o:1", 1, Some("mid.example.com"))),
+                ],
+            ),
+        )
+        .unwrap();
+        all_ok(&mut sm, 1100, "s", "train");
+        all_ok(&mut sm, 1100, "s", "old");
+        let mut web = svc("w:1", 1, Some("mid.example.com"));
+        web.resources.cpu_millicores = Some(10);
+        web.resources.memory_mib = Some(1);
+        dep(
+            &mut sm,
+            1200,
+            "2",
+            stack("s", vec![("train", mk("t:2", reps, None)), ("web", web)]),
+        )
+        .unwrap();
+        for i in 0..40u64 {
+            let t = 1300 + i * 2000;
+            for name in ["train", "old"] {
+                for x in live(&sm, "s", name) {
+                    if x.stop_requested {
+                        obs(
+                            &mut sm,
+                            t,
+                            &x.task_id,
+                            TaskState::Stopped,
+                            HealthState::Unknown,
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            ack(&mut sm, t + 1);
+            sm.apply(t + 2, Command::Tick).unwrap();
+            if sm.state().stacks["s"].status == RolloutStatus::RollingOut {
+                let backends = sm
+                    .state()
+                    .published_routes
+                    .iter()
+                    .find(|r| r.domain.host == "mid.example.com")
+                    .map_or(0, |r| r.backends.len());
+                assert!(
+                    backends >= 1,
+                    "kind={kind} reps={reps} par={par}: dropped mid.example.com to 0 mid-rollout"
+                );
+            }
+            for name in ["train", "web"] {
+                all_ok(&mut sm, t + 3, "s", name);
+            }
+            if sm.state().stacks["s"].status != RolloutStatus::RollingOut {
+                break;
+            }
+        }
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+    }
+
+    // 2. Codex + 2-Antigravity v9 repro: StopFirst scale-up with per-replica CPU/GPU downsizing
+    //    (1x4000m -> 2x2000m and 1x2GPU -> 2x1GPU with parallelism=1) must converge cleanly.
+    for is_gpu in [false, true] {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.cpu_millicores_total = 4000;
+        n.lease_expires_at_ms = 20_000_000;
+        if is_gpu {
+            n.gpus = vec![gpu(0), gpu(1)];
+        }
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        let mk = |img: &str, reps: u32, cpu_m: u32, gpus: u32| {
+            let mut s = svc(img, reps, Some("down.example.com"));
+            s.update.order = UpdateOrder::StopFirst;
+            s.update.parallelism = 1;
+            if is_gpu {
+                s.gpu = Some(GpuRequirement {
+                    vendor: GpuVendor::Nvidia,
+                    model: None,
+                    min_vram_mib: None,
+                    count: gpus,
+                });
+            } else {
+                s.resources.cpu_millicores = Some(cpu_m);
+            }
+            s
+        };
+        let mut t = 1000u64;
+        dep(
+            &mut sm,
+            t,
+            "1",
+            stack("s", vec![("w", mk("w:1", 1, 4000, 2))]),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            drive(&mut sm, &mut t);
+        }
+        dep(
+            &mut sm,
+            t,
+            "2",
+            stack("s", vec![("w", mk("w:2", 2, 2000, 1))]),
+        )
+        .unwrap();
+        for _ in 0..15 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+        assert_eq!(live(&sm, "s", "w").len(), 2);
+    }
+
+    // 3. 2-Antigravity v9 Finding 2: scaling a retained GPU sibling `b-old` to replicas=0
+    //    alongside a same-image StopFirst GPU scale-up of `a-train` (1 -> 2) succeeds & converges.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.lease_expires_at_ms = 20_000_000;
+        n.gpus = vec![gpu(0), gpu(1)];
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+        let mk = |img: &str, reps: u32| {
+            let mut s = svc(img, reps, None);
+            s.update.order = UpdateOrder::StopFirst;
+            s.gpu = Some(GpuRequirement {
+                vendor: GpuVendor::Nvidia,
+                model: None,
+                min_vram_mib: None,
+                count: 1,
+            });
+            s
+        };
+        let mut t = 1000u64;
+        dep(
+            &mut sm,
+            t,
+            "1",
+            stack(
+                "s",
+                vec![("a-train", mk("tr:1", 1)), ("b-old", mk("old:1", 1))],
+            ),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            drive(&mut sm, &mut t);
+        }
+        dep(
+            &mut sm,
+            t,
+            "2",
+            stack(
+                "s",
+                vec![("a-train", mk("tr:1", 2)), ("b-old", mk("old:1", 0))],
+            ),
+        )
+        .unwrap();
+        for _ in 0..15 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+        assert_eq!(live(&sm, "s", "a-train").len(), 2);
+        assert!(live(&sm, "s", "b-old").is_empty());
+    }
+}
