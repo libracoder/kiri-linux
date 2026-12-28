@@ -253,7 +253,7 @@ impl BoundedLoader {
                     && !is_std_yaml_tag(t, "str")
                 {
                     return Err(ComposeError::Yaml(format!(
-                        "unsupported YAML tag `{}{}` on scalar at line {} (only standard `!!str` is supported)",
+                        "unsupported YAML tag `{}{}` on scalar at line {} (only standard `!!str` is supported; run `docker compose config` to resolve Compose tags such as `!reset` or `!override`)",
                         t.handle,
                         t.suffix,
                         marker.line()

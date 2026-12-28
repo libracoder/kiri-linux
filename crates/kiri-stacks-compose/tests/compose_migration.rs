@@ -1590,6 +1590,21 @@ services:
     assert_eq!(r4.spec.name, "foo");
     assert_eq!(r4.spec.services["api"].image, "reg.io/foo/api:1");
 
+    // Normalized stack names (`MyApp`, `qa_team`) bind `COMPOSE_PROJECT_NAME` to the same
+    // normalized DNS-safe `spec.name` so image refs and stack names stay consistent.
+    for (raw, expected) in [("MyApp", "myapp"), ("qa_team", "qa-team")] {
+        let yaml = format!(
+            "name: {raw}\nservices:\n  api:\n    image: reg.io/${{COMPOSE_PROJECT_NAME}}/api:1\n    environment:\n      PROJ: \"${{COMPOSE_PROJECT_NAME}}\"\n"
+        );
+        let res = translate_compose(&yaml, &TranslateOptions::default()).unwrap();
+        assert_eq!(res.spec.name, expected);
+        assert_eq!(res.spec.services["api"].env["PROJ"], expected);
+        assert_eq!(
+            res.spec.services["api"].image,
+            format!("reg.io/{expected}/api:1")
+        );
+    }
+
     // 4. `healthcheck` with `test: [NONE]` and `disable: false` behaves identically in both key orders.
     for hc_yaml in [
         "name: hc1\nservices:\n  web:\n    image: nginx:1.27\n    healthcheck:\n      test: [\"NONE\"]\n      disable: false\n",

@@ -144,12 +144,12 @@ fn analyze_migration_inner(
         normalized
     };
 
-    // Match Docker Compose behavior: always bind `COMPOSE_PROJECT_NAME` to the resolved project
-    // name so `${COMPOSE_PROJECT_NAME}` never disagrees with the stack name.
+    // Match Docker Compose behavior: always bind `COMPOSE_PROJECT_NAME` to the normalized
+    // stack name so `spec.name` and `${COMPOSE_PROJECT_NAME}` never disagree.
     let effective_env_owned;
     let effective_env = if !missing_name {
         let mut cloned = opts.env.clone();
-        cloned.insert("COMPOSE_PROJECT_NAME".to_owned(), raw_name);
+        cloned.insert("COMPOSE_PROJECT_NAME".to_owned(), stack_name.clone());
         effective_env_owned = cloned;
         &effective_env_owned
     } else {
