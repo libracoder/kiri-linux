@@ -1,8 +1,15 @@
 //! Kiri Stacks control-plane integration inside `kiri-fleetd`.
 //!
 //! Persists the deterministic [`ClusterSnapshot`] reconciler, AES-256-GCM encrypted versioned
-//! secrets, bounded per-worker directive outboxes, and redacted deployment events atomically
-//! inside `FleetStore` (supporting both embedded SQLite WAL and optional PostgreSQL HA backends).
+//! secrets, per-edge route acknowledgements, and redacted deployment events atomically inside
+//! `FleetStore` (using compare-and-swap on `fleet_snapshot.rev` so both embedded SQLite WAL and
+//! multi-replica PostgreSQL HA deployments are linearizable with zero lost writes).
+//!
+//! Worker directive delivery is strictly level-triggered from `snapshot.tasks`: there is no
+//! lossy imperative outbox queue. Any active `Assigned` task is delivered with the current
+//! manager `epoch` and hydrated pinned secrets until the worker reports `Starting`/`Running`;
+//! any `stop_requested` or unfenced `Lost` task emits `StopTask` with its exact `generation`
+//! until the worker confirms termination or the node is fenced.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -16,12 +23,13 @@ use kiri_stacks_compose::{
     analyze_migration, translate_compose,
 };
 use kiri_stacks_core::{
-    ApplyError, ClusterSnapshot, Command, Effect, InMemoryStateMachine, RolloutStatus, StackPlan,
-    StackRecord, StackStateMachine, TaskRecord, compute_plan,
+    ApplyError, ClusterSnapshot, Command, DEFAULT_STATEFUL_LEASE_SECS, Effect,
+    InMemoryStateMachine, RolloutStatus, ServicePlanAction, StackPlan, StackRecord,
+    StackStateMachine, TaskRecord, compute_plan,
 };
 use kiri_stacks_proto::{
-    Assignment, DeploymentEvent, GpuDevice, NodeInfo, PublishedRoute, ServiceSpec, StackSpec,
-    TaskObservation, TaskState, validate_secret_name,
+    Assignment, DeploymentEvent, GpuDevice, NodeInfo, PROTOCOL_VERSION, PublishedRoute,
+    ServiceSpec, StackSpec, TaskObservation, TaskState, validate_secret_name,
 };
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::digest::{SHA256, digest};
@@ -36,9 +44,6 @@ pub const MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
 
 /// Maximum redacted deployment events retained in snapshots.
 const MAX_STACK_EVENTS: usize = 256;
-
-/// Maximum queued directives per worker node outbox.
-const MAX_OUTBOX_PER_NODE: usize = 512;
 
 /// Default worker lease duration applied on heartbeat if caller omits `lease_ttl_ms`.
 const DEFAULT_WORKER_LEASE_TTL_MS: u64 = 30_000;
@@ -78,7 +83,9 @@ pub(crate) struct EncryptedSecretRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretMetadata {
     pub name: String,
-    pub digest: String,
+    /// Content digest (populated for Operator/Admin callers; omitted for Viewers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
     pub version: u64,
     pub byte_len: usize,
     pub updated_at_ms: u64,
@@ -90,18 +97,6 @@ pub struct PublishedRouteTable {
     pub generation: u64,
     pub acked_generation: u64,
     pub routes: Vec<PublishedRoute>,
-}
-
-/// Persisted directive queued for a worker node (secret plaintext is NEVER stored here).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
-pub enum QueuedWorkerDirective {
-    DispatchTask(Box<Assignment>),
-    StopTask {
-        task_id: String,
-        attempt_id: String,
-        drain_timeout_secs: u32,
-    },
 }
 
 /// Directive delivered to an authenticated worker node during `/v1/stacks/worker/sync`.
@@ -118,6 +113,8 @@ pub enum WorkerDirective {
     StopTask {
         task_id: String,
         attempt_id: String,
+        /// Assignment generation for strict `TaskObservation` confirmation.
+        generation: u64,
         drain_timeout_secs: u32,
     },
 }
@@ -132,8 +129,10 @@ pub(crate) struct StacksRuntimeState {
     /// decrypt the exact secret version pinned when that revision was deployed.
     #[serde(default)]
     pub(crate) encrypted_secrets: BTreeMap<String, BTreeMap<u64, EncryptedSecretRecord>>,
+    /// Per-edge-node highest acknowledged route generation (`machine_id -> generation`).
+    /// Global `acked_route_generation` only advances to the minimum across all live edge nodes.
     #[serde(default)]
-    pub(crate) node_outboxes: BTreeMap<String, Vec<QueuedWorkerDirective>>,
+    pub(crate) edge_acked_generations: BTreeMap<String, u64>,
     #[serde(default)]
     pub(crate) recent_events: Vec<DeploymentEvent>,
 }
@@ -143,7 +142,7 @@ impl Default for StacksRuntimeState {
         Self {
             snapshot: default_cluster_snapshot(),
             encrypted_secrets: BTreeMap::new(),
-            node_outboxes: BTreeMap::new(),
+            edge_acked_generations: BTreeMap::new(),
             recent_events: Vec::new(),
         }
     }
@@ -165,6 +164,15 @@ impl StacksRuntimeState {
         } else {
             false
         }
+    }
+
+    /// Immediately marks a revoked Fleet machine unapproved and removes it from live edge acks.
+    pub(crate) fn revoke_machine(&mut self, machine_id: &str) {
+        if let Some(node) = self.snapshot.nodes.get_mut(machine_id) {
+            node.approved = false;
+            node.healthy = false;
+        }
+        self.edge_acked_generations.remove(machine_id);
     }
 }
 
@@ -314,7 +322,8 @@ pub struct WorkerHeartbeat {
     /// CPU architecture (e.g. `amd64`, `arm64`). Falls back to Fleet machine arch if empty.
     #[serde(default)]
     pub arch: String,
-    /// Worker-reported labels (overridden by operator-assigned Fleet machine labels).
+    /// Ignored for placement scheduling: operator-assigned Fleet machine labels are authoritative
+    /// so a compromised worker cannot self-assert placement labels to attract restricted secrets.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
     /// Total allocatable CPU in millicores.
@@ -327,6 +336,9 @@ pub struct WorkerHeartbeat {
     /// Requested lease TTL in ms (clamped server-side to `5_000..=120_000`).
     #[serde(default)]
     pub lease_ttl_ms: Option<u64>,
+    /// True if this node runs `kiri-edge` and participates in route cutover acknowledgements.
+    #[serde(default)]
+    pub edge_proxy: bool,
 }
 
 /// Request body for machine-authenticated `POST /v1/stacks/worker/sync`.
@@ -351,7 +363,8 @@ pub struct WorkerSyncRequest {
 pub struct WorkerSyncResponse {
     pub epoch: u64,
     pub directives: Vec<WorkerDirective>,
-    /// Populated when the control plane's `route_generation` exceeds `last_seen_route_generation`.
+    /// Populated whenever the control plane's `route_generation` differs from
+    /// `last_seen_route_generation` (or when an out-of-range ack requires full resync).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route_table: Option<PublishedRouteTable>,
     pub server_time_ms: u64,
@@ -462,74 +475,168 @@ fn apply_core_command(
     let mut sm = InMemoryStateMachine::from_snapshot_same_epoch(stacks.snapshot.clone())?;
     let effects = sm.apply(now_ms, cmd)?;
     stacks.snapshot = sm.snapshot();
-    enqueue_effects(stacks, &effects);
+    record_events(stacks, &effects);
     gc_unreferenced_secret_versions(stacks);
     Ok(effects)
 }
 
-fn enqueue_effects(stacks: &mut StacksRuntimeState, effects: &[Effect]) {
+fn record_events(stacks: &mut StacksRuntimeState, effects: &[Effect]) {
     for eff in effects {
-        match eff {
-            Effect::DispatchAssignment {
-                machine_id,
-                assignment,
-            } => {
-                let box_list = stacks.node_outboxes.entry(machine_id.clone()).or_default();
-                box_list.retain(|existing| {
-                    !matches!(
-                        existing,
-                        QueuedWorkerDirective::DispatchTask(a)
-                            if a.task_id == assignment.task_id
-                                && a.attempt_id == assignment.attempt_id
-                    )
-                });
-                box_list.push(QueuedWorkerDirective::DispatchTask(assignment.clone()));
-                if box_list.len() > MAX_OUTBOX_PER_NODE {
-                    let excess = box_list.len() - MAX_OUTBOX_PER_NODE;
-                    box_list.drain(0..excess);
-                }
-            }
-            Effect::StopTask {
-                machine_id,
-                task_id,
-                attempt_id,
-                drain_timeout_secs,
-            } => {
-                let box_list = stacks.node_outboxes.entry(machine_id.clone()).or_default();
-                // Cancel any undispatched start or duplicate stop for this exact attempt.
-                box_list.retain(|existing| match existing {
-                    QueuedWorkerDirective::DispatchTask(a) => {
-                        !(a.task_id == *task_id && a.attempt_id == *attempt_id)
-                    }
-                    QueuedWorkerDirective::StopTask {
-                        task_id: tid,
-                        attempt_id: aid,
-                        ..
-                    } => !(tid == task_id && aid == attempt_id),
-                });
-                box_list.push(QueuedWorkerDirective::StopTask {
-                    task_id: task_id.clone(),
-                    attempt_id: attempt_id.clone(),
-                    drain_timeout_secs: *drain_timeout_secs,
-                });
-                if box_list.len() > MAX_OUTBOX_PER_NODE {
-                    let excess = box_list.len() - MAX_OUTBOX_PER_NODE;
-                    box_list.drain(0..excess);
-                }
-            }
-            Effect::PublishRouteGeneration { .. } => {
-                // `snapshot.route_generation` and `snapshot.published_routes` carry the
-                // authoritative latest route table; workers pull it when their generation lags.
-            }
-            Effect::EmitEvent(ev) => {
-                stacks.recent_events.push(ev.clone());
-                if stacks.recent_events.len() > MAX_STACK_EVENTS {
-                    let excess = stacks.recent_events.len() - MAX_STACK_EVENTS;
-                    stacks.recent_events.drain(0..excess);
-                }
+        if let Effect::EmitEvent(ev) = eff {
+            stacks.recent_events.push(ev.clone());
+            if stacks.recent_events.len() > MAX_STACK_EVENTS {
+                let excess = stacks.recent_events.len() - MAX_STACK_EVENTS;
+                stacks.recent_events.drain(0..excess);
             }
         }
     }
+}
+
+/// Prunes non-live nodes from `edge_acked_generations` and advances global
+/// `acked_route_generation` to the minimum ack across all live participating edge nodes.
+fn reconcile_edge_acks(stacks: &mut StacksRuntimeState, now_ms: u64) -> Result<bool, ApplyError> {
+    stacks.edge_acked_generations.retain(|mid, _| {
+        stacks
+            .snapshot
+            .nodes
+            .get(mid)
+            .is_some_and(|n| n.approved && n.healthy && n.lease_expires_at_ms > now_ms)
+    });
+    let Some(min_ack) = stacks.edge_acked_generations.values().copied().min() else {
+        return Ok(false);
+    };
+    let clamped = min_ack.min(stacks.snapshot.route_generation);
+    if clamped > stacks.snapshot.acked_route_generation {
+        apply_core_command(
+            stacks,
+            now_ms,
+            Command::AckRouteGeneration {
+                route_generation: clamped,
+            },
+        )?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Synthesizes level-triggered directives for `machine_id` directly from authoritative
+/// `snapshot.tasks` plus any immediate zombie stop effects from `ReportObservation`.
+fn build_worker_directives(
+    ca_key_pem: &str,
+    stacks: &StacksRuntimeState,
+    machine_id: &str,
+    zombie_stops: &[(String, String, u64, u32)],
+) -> Vec<WorkerDirective> {
+    let snap = &stacks.snapshot;
+    let mut directives = Vec::new();
+    let mut emitted_stop_keys: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for task in snap.tasks.values() {
+        if task.machine_id != machine_id {
+            continue;
+        }
+        // 1. Active task requested to stop, OR unfenced Lost task on a returning node -> StopTask.
+        if (task.is_active() && task.stop_requested)
+            || (task.state == TaskState::Lost && !task.fenced)
+        {
+            let drain_timeout_secs = if task.state == TaskState::Lost {
+                5
+            } else {
+                snap.stacks
+                    .get(&task.stack)
+                    .and_then(|rec| rec.revisions.get(&task.revision))
+                    .and_then(|sp| sp.services.get(&task.service))
+                    .map_or(30, |svc| svc.update.drain_timeout_secs)
+            };
+            emitted_stop_keys.insert((task.task_id.clone(), task.attempt_id.clone()));
+            directives.push(WorkerDirective::StopTask {
+                task_id: task.task_id.clone(),
+                attempt_id: task.attempt_id.clone(),
+                generation: task.generation,
+                drain_timeout_secs,
+            });
+            continue;
+        }
+
+        // 2. Active `Assigned` task (not yet reported Starting/Running, not draining) -> DispatchTask.
+        //    Level-triggered: automatically redelivered if a previous sync response was dropped,
+        //    always carries current `snap.epoch`, and never dispatches fenced/terminal tasks.
+        if task.state == TaskState::Assigned && !task.stop_requested && !task.stop_pending_drain {
+            let Some(svc_spec) = snap
+                .stacks
+                .get(&task.stack)
+                .and_then(|rec| rec.revisions.get(&task.revision))
+                .and_then(|sp| sp.services.get(&task.service))
+            else {
+                continue;
+            };
+
+            let mut secrets_b64 = BTreeMap::new();
+            let mut secret_error = false;
+            for sref in &task.pinned_secrets {
+                let Some(enc) = stacks
+                    .encrypted_secrets
+                    .get(&sref.name)
+                    .and_then(|vers| vers.get(&sref.version))
+                else {
+                    secret_error = true;
+                    break;
+                };
+                if enc.digest != sref.digest {
+                    secret_error = true;
+                    break;
+                }
+                match decrypt_secret(ca_key_pem, &sref.name, enc) {
+                    Ok(bytes) => {
+                        secrets_b64.insert(sref.name.clone(), B64.encode(bytes));
+                    }
+                    Err(_) => {
+                        secret_error = true;
+                        break;
+                    }
+                }
+            }
+            if secret_error {
+                // Never brick the worker's heartbeat or other tasks if one task's secret is corrupt.
+                continue;
+            }
+
+            let assignment = Assignment {
+                protocol_version: PROTOCOL_VERSION,
+                task_id: task.task_id.clone(),
+                attempt_id: task.attempt_id.clone(),
+                stack: task.stack.clone(),
+                service: task.service.clone(),
+                revision: task.revision,
+                generation: task.generation,
+                epoch: snap.epoch,
+                spec: svc_spec.clone(),
+                devices: task.gpu_cdi_ids.clone(),
+                secrets: task.pinned_secrets.clone(),
+                lease_secs: task.stateful.then_some(DEFAULT_STATEFUL_LEASE_SECS),
+            };
+            directives.push(WorkerDirective::DispatchTask {
+                assignment: Box::new(assignment),
+                secrets_b64,
+            });
+        }
+    }
+
+    // 3. Immediate zombie stops emitted when a worker reports a live container on an
+    //    already-terminal task.
+    for (task_id, attempt_id, generation, drain_timeout_secs) in zombie_stops {
+        if emitted_stop_keys.insert((task_id.clone(), attempt_id.clone())) {
+            directives.push(WorkerDirective::StopTask {
+                task_id: task_id.clone(),
+                attempt_id: attempt_id.clone(),
+                generation: *generation,
+                drain_timeout_secs: *drain_timeout_secs,
+            });
+        }
+    }
+
+    directives
 }
 
 /// Retains every secret version that is either latest or still pinned by a retained stack
@@ -637,10 +744,11 @@ fn summarize_stack(snap: &ClusterSnapshot, rec: &StackRecord) -> StackSummary {
         }
         None => (0, 0, Vec::new()),
     };
+    // Only count tasks confirmed `Running` and not stopping (never count `Assigned`/`Starting`/`Draining`).
     let running_tasks = snap
         .tasks
         .values()
-        .filter(|t| t.stack == rec.name && t.is_active())
+        .filter(|t| t.stack == rec.name && t.state == TaskState::Running && !t.stop_requested)
         .count();
     StackSummary {
         name: rec.name.clone(),
@@ -668,13 +776,7 @@ pub fn spawn_stacks_tick_loop(store: Arc<FleetStore>) {
 }
 
 impl FleetStore {
-    fn resolve_idempotency_key(
-        &self,
-        provided: Option<String>,
-        op: &str,
-        target: &str,
-        now_ms: u64,
-    ) -> String {
+    fn resolve_idempotency_key(&self, provided: Option<String>, op: &str, now_ms: u64) -> String {
         if let Some(k) = provided
             && !k.trim().is_empty()
         {
@@ -683,7 +785,7 @@ impl FleetStore {
         let mut r = [0u8; 8];
         let _ = self.rng.fill(&mut r);
         let rand_u64 = u64::from_le_bytes(r);
-        format!("{op}-{target}-{now_ms}-{rand_u64:016x}")
+        format!("{op}-{now_ms}-{rand_u64:016x}")
     }
 
     /// Lists all deployed Kiri Stacks with service, task, and domain summaries.
@@ -772,7 +874,8 @@ impl FleetStore {
         }
     }
 
-    /// Dry-run rollout plan comparing a Compose file or [`StackSpec`] against live stack state.
+    /// Dry-run rollout plan comparing a Compose file or [`StackSpec`] against live cluster state
+    /// (validating secrets, domain ownership, retired revisions, rotated secrets, and capacity).
     pub fn stacks_plan(&self, input: ComposeInput) -> StackPlanResponse {
         let report = translate_input_for_migration(input);
         if !report.is_deployable() {
@@ -786,31 +889,120 @@ impl FleetStore {
         }
         let spec = report.spec.expect("deployable report has spec");
         let data = self.lock_state();
-        let current = data.stacks.snapshot.stacks.get(&spec.name);
-        match compute_plan(current, &spec) {
-            Ok(plan) => StackPlanResponse {
-                deployable: true,
-                spec: Some(spec),
-                plan: Some(plan),
-                diagnostics: report.diagnostics,
-                secret_candidates: report.secret_candidates,
-            },
+        let snap = &data.stacks.snapshot;
+        let current = snap.stacks.get(&spec.name);
+        let mut diagnostics = report.diagnostics;
+
+        let mut plan = match compute_plan(current, &spec) {
+            Ok(p) => p,
             Err(err) => {
-                let mut diagnostics = report.diagnostics;
                 diagnostics.push(Diagnostic::error(
                     "<validation>",
                     "phase1_invariant_violation",
                     err.to_string(),
                     "Fix the reported Phase 1 StackSpec invariant violation.",
                 ));
-                StackPlanResponse {
+                return StackPlanResponse {
                     deployable: false,
                     spec: None,
                     plan: None,
                     diagnostics,
                     secret_candidates: report.secret_candidates,
+                };
+            }
+        };
+
+        // Honor monotonic revision numbers across stack remove + recreate.
+        if current.is_none()
+            && let Some(&retired) = snap.retired_stack_revisions.get(&spec.name)
+        {
+            plan.next_revision = retired + 1;
+        }
+
+        // Upgrade `Noop` services to `Update` when any referenced secret has been rotated
+        // since the active revision was pinned.
+        if let Some(rec) = current
+            && let Some(active_pins) = rec.revision_secrets.get(&rec.active_revision)
+        {
+            for (svc_name, svc_spec) in &spec.services {
+                if plan.services.get(svc_name) == Some(&ServicePlanAction::Noop) {
+                    let secret_rotated = svc_spec.secrets.iter().any(|sname| {
+                        let pinned = active_pins.get(sname);
+                        let live = snap.secrets.get(sname);
+                        match (pinned, live) {
+                            (Some(p), Some(l)) => p.version != l.version || p.digest != l.digest,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        }
+                    });
+                    if secret_rotated {
+                        plan.services
+                            .insert(svc_name.clone(), ServicePlanAction::Update);
+                    }
                 }
             }
+        }
+
+        // Dry-run against a cloned state machine to validate missing secrets, domain conflicts,
+        // and placement capacity accurately before the user runs `deploy`.
+        let now_ms = now_epoch_ms();
+        let mut sim_err: Option<ApplyError> = None;
+        match InMemoryStateMachine::from_snapshot_same_epoch(snap.clone()) {
+            Ok(mut sim) => {
+                if let Err(err) = sim.apply(
+                    now_ms,
+                    Command::DeployStack {
+                        idempotency_key: format!("plan-dryrun-{now_ms}"),
+                        expected_revision: None,
+                        spec: spec.clone(),
+                    },
+                ) {
+                    sim_err = Some(err);
+                }
+            }
+            Err(err) => sim_err = Some(err),
+        }
+
+        if let Some(err) = sim_err {
+            let (path, code, hint) = match &err {
+                ApplyError::SecretNotFound(s) => (
+                    format!("secrets.{s}"),
+                    "missing_secret",
+                    format!("Create the secret first with `kirictl stack secret set {s} --from-stdin`."),
+                ),
+                ApplyError::DomainConflict { host, .. } => (
+                    format!("domains.{host}"),
+                    "domain_conflict",
+                    "Choose a unique domain host or remove the conflicting stack first.".to_owned(),
+                ),
+                ApplyError::InsufficientCapacity { service, .. } => (
+                    format!("services.{service}"),
+                    "insufficient_capacity",
+                    "Approve healthy worker nodes with sufficient CPU, memory, GPUs, and matching labels."
+                        .to_owned(),
+                ),
+                _ => (
+                    "<cluster>".to_owned(),
+                    "deploy_precheck_failed",
+                    "Resolve the cluster pre-check error before deploying.".to_owned(),
+                ),
+            };
+            diagnostics.push(Diagnostic::error(path, code, err.to_string(), hint));
+            return StackPlanResponse {
+                deployable: false,
+                spec: Some(spec),
+                plan: Some(plan),
+                diagnostics,
+                secret_candidates: report.secret_candidates,
+            };
+        }
+
+        StackPlanResponse {
+            deployable: true,
+            spec: Some(spec),
+            plan: Some(plan),
+            diagnostics,
+            secret_candidates: report.secret_candidates,
         }
     }
 
@@ -857,62 +1049,64 @@ impl FleetStore {
 
         let now_ms = now_epoch_ms();
         let stack_name = spec.name.clone();
-        let idempotency_key =
-            self.resolve_idempotency_key(req.idempotency_key, "deploy", &stack_name, now_ms);
+        let idempotency_key = self.resolve_idempotency_key(req.idempotency_key, "deploy", now_ms);
+        let expected_revision = req.expected_revision;
 
-        let mut data = self.lock_state();
-        let mut next_stacks = data.stacks.clone();
-        let effects = apply_core_command(
-            &mut next_stacks,
-            now_ms,
-            Command::DeployStack {
-                idempotency_key,
-                expected_revision: req.expected_revision,
-                spec,
-            },
-        )
-        .map_err(map_apply_err)?;
+        let (stack_rec, tasks, effects_count, was_replay) = self.update_state_cas(|data| {
+            let prev_snap = data.stacks.snapshot.clone();
+            let effects = apply_core_command(
+                &mut data.stacks,
+                now_ms,
+                Command::DeployStack {
+                    idempotency_key: idempotency_key.clone(),
+                    expected_revision,
+                    spec: spec.clone(),
+                },
+            )
+            .map_err(map_apply_err)?;
+            let changed = data.stacks.snapshot != prev_snap || !effects.is_empty();
+            let was_replay = !changed;
 
-        let mut next_data = data.clone();
-        next_data.stacks = next_stacks;
-        self.persist_locked(&next_data)
-            .map_err(|e| (500, format!("failed to persist stack deploy: {e}")))?;
+            let Some(stack_rec) = data.stacks.snapshot.stacks.get(&stack_name).cloned() else {
+                return Err((
+                    409,
+                    format!(
+                        "idempotency key was already applied for stack {stack_name:?}, which has since been removed"
+                    ),
+                ));
+            };
+            let tasks: Vec<TaskRecord> = data
+                .stacks
+                .snapshot
+                .tasks
+                .values()
+                .filter(|t| t.stack == stack_name)
+                .cloned()
+                .collect();
+            Ok((changed, (stack_rec, tasks, effects.len(), was_replay)))
+        })?;
 
-        let stack_rec = next_data
-            .stacks
-            .snapshot
-            .stacks
-            .get(&stack_name)
-            .cloned()
-            .ok_or_else(|| (500, "deployed stack missing from state".to_owned()))?;
-        let tasks: Vec<TaskRecord> = next_data
-            .stacks
-            .snapshot
-            .tasks
-            .values()
-            .filter(|t| t.stack == stack_name)
-            .cloned()
-            .collect();
-
-        data.stacks = next_data.stacks;
-        self.append_audit_locked(
-            &mut data,
-            actor,
-            "stack.deploy",
-            &stack_name,
-            format!(
-                "latest_revision={} status={:?}",
-                stack_rec.latest_revision(),
-                stack_rec.status
-            ),
-        );
+        if !was_replay {
+            let mut data = self.lock_state();
+            self.append_audit_locked(
+                &mut data,
+                actor,
+                "stack.deploy",
+                &stack_name,
+                format!(
+                    "latest_revision={} status={:?}",
+                    stack_rec.latest_revision(),
+                    stack_rec.status
+                ),
+            );
+        }
 
         Ok(StackDeployResponse {
             stack: stack_rec,
             tasks,
             diagnostics,
             secret_candidates,
-            effects_count: effects.len(),
+            effects_count,
         })
     }
 
@@ -926,7 +1120,7 @@ impl FleetStore {
         idempotency_key: Option<String>,
     ) -> Result<StackActionResponse, (u16, String)> {
         let now_ms = now_epoch_ms();
-        let idempotency_key = self.resolve_idempotency_key(idempotency_key, "scale", stack, now_ms);
+        let idempotency_key = self.resolve_idempotency_key(idempotency_key, "scale", now_ms);
         self.apply_stack_command(
             now_ms,
             actor,
@@ -952,8 +1146,7 @@ impl FleetStore {
         idempotency_key: Option<String>,
     ) -> Result<StackActionResponse, (u16, String)> {
         let now_ms = now_epoch_ms();
-        let idempotency_key =
-            self.resolve_idempotency_key(idempotency_key, "rollback", stack, now_ms);
+        let idempotency_key = self.resolve_idempotency_key(idempotency_key, "rollback", now_ms);
         self.apply_stack_command(
             now_ms,
             actor,
@@ -977,8 +1170,7 @@ impl FleetStore {
         idempotency_key: Option<String>,
     ) -> Result<StackActionResponse, (u16, String)> {
         let now_ms = now_epoch_ms();
-        let idempotency_key =
-            self.resolve_idempotency_key(idempotency_key, "remove", stack, now_ms);
+        let idempotency_key = self.resolve_idempotency_key(idempotency_key, "remove", now_ms);
         self.apply_stack_command(
             now_ms,
             actor,
@@ -1050,28 +1242,29 @@ impl FleetStore {
         cmd: Command,
         return_stack: Option<&str>,
     ) -> Result<StackActionResponse, (u16, String)> {
-        let mut data = self.lock_state();
-        let mut next_stacks = data.stacks.clone();
-        let effects = apply_core_command(&mut next_stacks, now_ms, cmd).map_err(map_apply_err)?;
+        let (stack, effects_count, changed) = self.update_state_cas(|data| {
+            let prev_snap = data.stacks.snapshot.clone();
+            let effects =
+                apply_core_command(&mut data.stacks, now_ms, cmd.clone()).map_err(map_apply_err)?;
+            let changed = data.stacks.snapshot != prev_snap || !effects.is_empty();
+            let stack = return_stack.and_then(|s| data.stacks.snapshot.stacks.get(s).cloned());
+            Ok((changed, (stack, effects.len(), changed)))
+        })?;
 
-        let mut next_data = data.clone();
-        next_data.stacks = next_stacks;
-        self.persist_locked(&next_data)
-            .map_err(|e| (500, format!("failed to persist stack command: {e}")))?;
-
-        let stack = return_stack.and_then(|s| next_data.stacks.snapshot.stacks.get(s).cloned());
-        data.stacks = next_data.stacks;
-        self.append_audit_locked(&mut data, actor, audit_action, audit_target, audit_detail);
+        if changed {
+            let mut data = self.lock_state();
+            self.append_audit_locked(&mut data, actor, audit_action, audit_target, audit_detail);
+        }
 
         Ok(StackActionResponse {
             ok: true,
             stack,
-            effects_count: effects.len(),
+            effects_count,
         })
     }
 
-    /// Lists secret metadata (never returns secret values or ciphertexts).
-    pub fn stacks_list_secrets(&self) -> Vec<SecretMetadata> {
+    /// Lists secret metadata (never returns secret values or ciphertexts; omits digests for Viewers).
+    pub fn stacks_list_secrets(&self, include_digest: bool) -> Vec<SecretMetadata> {
         let data = self.lock_state();
         data.stacks
             .snapshot
@@ -1085,7 +1278,7 @@ impl FleetStore {
                     .and_then(|vers| vers.get(&meta.version));
                 SecretMetadata {
                     name: name.clone(),
-                    digest: meta.digest.clone(),
+                    digest: include_digest.then(|| meta.digest.clone()),
                     version: meta.version,
                     byte_len: enc.map_or(0, |r| r.byte_len),
                     updated_at_ms: enc.map_or(0, |r| r.updated_at_ms),
@@ -1114,50 +1307,47 @@ impl FleetStore {
 
         let now_ms = now_epoch_ms();
         let digest_str = sha256_secret_digest(plaintext);
-        let mut data = self.lock_state();
-        let next_version = data
-            .stacks
-            .snapshot
-            .secrets
-            .get(name)
-            .map_or(1, |m| m.version.saturating_add(1));
-        let (nonce_b64, ciphertext_b64) =
-            encrypt_secret(&self.ca_key_pem, &self.rng, name, next_version, plaintext)
-                .map_err(|e| (500, e))?;
 
-        let mut next_stacks = data.stacks.clone();
-        // Insert the encrypted version BEFORE running `apply_core_command` so GC keeps it.
-        next_stacks
-            .encrypted_secrets
-            .entry(name.to_owned())
-            .or_default()
-            .insert(
-                next_version,
-                EncryptedSecretRecord {
+        let next_version = self.update_state_cas(|data| {
+            let next_version = data
+                .stacks
+                .snapshot
+                .secrets
+                .get(name)
+                .map_or(1, |m| m.version.saturating_add(1));
+            let (nonce_b64, ciphertext_b64) =
+                encrypt_secret(&self.ca_key_pem, &self.rng, name, next_version, plaintext)
+                    .map_err(|e| (500, e))?;
+
+            // Insert encrypted version BEFORE applying so GC retains it.
+            data.stacks
+                .encrypted_secrets
+                .entry(name.to_owned())
+                .or_default()
+                .insert(
+                    next_version,
+                    EncryptedSecretRecord {
+                        digest: digest_str.clone(),
+                        version: next_version,
+                        byte_len: plaintext.len(),
+                        updated_at_ms: now_ms,
+                        nonce_b64,
+                        ciphertext_b64,
+                    },
+                );
+            apply_core_command(
+                &mut data.stacks,
+                now_ms,
+                Command::PutSecret {
+                    name: name.to_owned(),
                     digest: digest_str.clone(),
-                    version: next_version,
-                    byte_len: plaintext.len(),
-                    updated_at_ms: now_ms,
-                    nonce_b64,
-                    ciphertext_b64,
                 },
-            );
-        apply_core_command(
-            &mut next_stacks,
-            now_ms,
-            Command::PutSecret {
-                name: name.to_owned(),
-                digest: digest_str.clone(),
-            },
-        )
-        .map_err(map_apply_err)?;
+            )
+            .map_err(map_apply_err)?;
+            Ok((true, next_version))
+        })?;
 
-        let mut next_data = data.clone();
-        next_data.stacks = next_stacks;
-        self.persist_locked(&next_data)
-            .map_err(|e| (500, format!("failed to persist secret: {e}")))?;
-
-        data.stacks = next_data.stacks;
+        let mut data = self.lock_state();
         self.append_audit_locked(
             &mut data,
             actor,
@@ -1168,7 +1358,7 @@ impl FleetStore {
 
         Ok(SecretMetadata {
             name: name.to_owned(),
-            digest: digest_str,
+            digest: Some(digest_str),
             version: next_version,
             byte_len: plaintext.len(),
             updated_at_ms: now_ms,
@@ -1178,233 +1368,221 @@ impl FleetStore {
     /// Deletes an unreferenced Kiri Stacks secret (fails with 409 if any stack references it).
     pub fn stacks_delete_secret(&self, actor: &str, name: &str) -> Result<(), (u16, String)> {
         let now_ms = now_epoch_ms();
+        self.update_state_cas(|data| {
+            apply_core_command(
+                &mut data.stacks,
+                now_ms,
+                Command::DeleteSecret {
+                    name: name.to_owned(),
+                },
+            )
+            .map_err(map_apply_err)?;
+            Ok((true, ()))
+        })?;
+
         let mut data = self.lock_state();
-        let mut next_stacks = data.stacks.clone();
-        apply_core_command(
-            &mut next_stacks,
-            now_ms,
-            Command::DeleteSecret {
-                name: name.to_owned(),
-            },
-        )
-        .map_err(map_apply_err)?;
-
-        let mut next_data = data.clone();
-        next_data.stacks = next_stacks;
-        self.persist_locked(&next_data)
-            .map_err(|e| (500, format!("failed to persist secret deletion: {e}")))?;
-
-        data.stacks = next_data.stacks;
         self.append_audit_locked(&mut data, actor, "stack.secret.delete", name, "deleted");
         Ok(())
     }
 
-    /// Processes a machine-authenticated worker sync (heartbeat + task observations + edge ack)
-    /// and returns pending directives with decrypted secrets scoped strictly to that worker's tasks.
+    /// Processes a machine-authenticated worker sync (heartbeat + task observations + per-edge
+    /// route acknowledgement) and returns level-triggered directives synthesized from
+    /// `snapshot.tasks` with pinned secrets scoped strictly to this worker's `Assigned` tasks.
     pub fn stacks_worker_sync(
         &self,
         machine_id: &str,
         req: WorkerSyncRequest,
     ) -> Result<WorkerSyncResponse, (u16, String)> {
         let now_ms = now_epoch_ms();
-        let mut data = self.lock_state();
-        let mut next_stacks = data.stacks.clone();
-        let mut changed = false;
 
-        if let Some(hb) = req.heartbeat {
-            if !hb.machine_id.is_empty() && hb.machine_id != machine_id {
-                return Err((
-                    403,
-                    format!(
-                        "heartbeat machine_id {:?} does not match authenticated machine {:?}",
-                        hb.machine_id, machine_id
-                    ),
-                ));
-            }
-            let fleet_machine = data.machines.get(machine_id).map(|m| &m.machine);
-            let mut merged_labels = hb.labels;
-            let mut arch = hb.arch;
-            if let Some(fm) = fleet_machine {
-                // Operator-assigned Fleet labels always take precedence over worker-reported labels.
-                for (k, v) in &fm.labels {
-                    merged_labels.insert(k.clone(), v.clone());
-                }
-                if arch.trim().is_empty() && !fm.arch.trim().is_empty() {
+        if let Some(hb) = &req.heartbeat
+            && !hb.machine_id.is_empty()
+            && hb.machine_id != machine_id
+        {
+            return Err((
+                403,
+                format!(
+                    "heartbeat machine_id {:?} does not match authenticated machine {:?}",
+                    hb.machine_id, machine_id
+                ),
+            ));
+        }
+
+        self.update_state_cas(|data| {
+            let mut changed = false;
+            let mut zombie_stops: Vec<(String, String, u64, u32)> = Vec::new();
+            let mut force_send_routes = false;
+
+            if let Some(hb) = req.heartbeat.clone() {
+                let fleet_machine = data.machines.get(machine_id).map(|m| &m.machine);
+                // Strictly operator-assigned Fleet labels only (never trust worker-asserted labels).
+                let labels = fleet_machine
+                    .map(|fm| fm.labels.clone())
+                    .unwrap_or_default();
+                let mut arch = hb.arch;
+                if arch.trim().is_empty()
+                    && let Some(fm) = fleet_machine
+                    && !fm.arch.trim().is_empty()
+                {
                     arch = fm.arch.clone();
                 }
-            }
-            let lease_ttl_ms = hb
-                .lease_ttl_ms
-                .unwrap_or(DEFAULT_WORKER_LEASE_TTL_MS)
-                .clamp(MIN_WORKER_LEASE_TTL_MS, MAX_WORKER_LEASE_TTL_MS);
-            let node = NodeInfo {
-                machine_id: machine_id.to_owned(),
-                // Caller already verified machine credentials + approved active Fleet state.
-                approved: true,
-                // Operator cordon status is enforced authoritatively inside `kiri-stacks-core`.
-                cordoned: false,
-                healthy: hb.healthy,
-                lease_expires_at_ms: now_ms.saturating_add(lease_ttl_ms),
-                arch,
-                labels: merged_labels,
-                cpu_millicores_total: hb.cpu_millicores_total,
-                memory_mib_total: hb.memory_mib_total,
-                gpus: hb.gpus,
-            };
-            apply_core_command(&mut next_stacks, now_ms, Command::UpsertNode(node))
-                .map_err(map_apply_err)?;
-            changed = true;
-        }
-
-        for observation in req.observations {
-            let prev_snap = next_stacks.snapshot.clone();
-            let effs = apply_core_command(
-                &mut next_stacks,
-                now_ms,
-                Command::ReportObservation {
+                let lease_ttl_ms = hb
+                    .lease_ttl_ms
+                    .unwrap_or(DEFAULT_WORKER_LEASE_TTL_MS)
+                    .clamp(MIN_WORKER_LEASE_TTL_MS, MAX_WORKER_LEASE_TTL_MS);
+                let node = NodeInfo {
                     machine_id: machine_id.to_owned(),
-                    observation,
-                },
-            )
-            .map_err(map_apply_err)?;
-            if next_stacks.snapshot != prev_snap || !effs.is_empty() {
-                changed = true;
-            }
-        }
-
-        if let Some(route_generation) = req.edge_ack_generation {
-            let prev_snap = next_stacks.snapshot.clone();
-            let effs = apply_core_command(
-                &mut next_stacks,
-                now_ms,
-                Command::AckRouteGeneration { route_generation },
-            )
-            .map_err(map_apply_err)?;
-            if next_stacks.snapshot != prev_snap || !effs.is_empty() {
-                changed = true;
-            }
-        }
-
-        let queued = next_stacks
-            .node_outboxes
-            .remove(machine_id)
-            .unwrap_or_default();
-        if !queued.is_empty() {
-            changed = true;
-        }
-
-        // Hydrate decrypted secrets strictly for tasks assigned to this authenticated worker,
-        // verifying the exact pinned `(name, version, digest)`.
-        let mut directives = Vec::with_capacity(queued.len());
-        for item in queued {
-            match item {
-                QueuedWorkerDirective::DispatchTask(assignment) => {
-                    let mut secrets_b64 = BTreeMap::new();
-                    for sref in &assignment.secrets {
-                        let enc = next_stacks
-                            .encrypted_secrets
-                            .get(&sref.name)
-                            .and_then(|vers| vers.get(&sref.version))
-                            .ok_or_else(|| {
-                                (
-                                    500,
-                                    format!(
-                                        "encrypted payload missing for pinned secret {:?} v{}",
-                                        sref.name, sref.version
-                                    ),
-                                )
-                            })?;
-                        if enc.digest != sref.digest {
-                            return Err((
-                                500,
-                                format!(
-                                    "digest mismatch for pinned secret {:?} v{}",
-                                    sref.name, sref.version
-                                ),
-                            ));
-                        }
-                        let bytes = decrypt_secret(&self.ca_key_pem, &sref.name, enc)
-                            .map_err(|e| (500, e))?;
-                        secrets_b64.insert(sref.name.clone(), B64.encode(bytes));
-                    }
-                    directives.push(WorkerDirective::DispatchTask {
-                        assignment,
-                        secrets_b64,
-                    });
+                    // Caller verified machine credentials + approved active Fleet state.
+                    approved: true,
+                    // Operator cordon status is enforced authoritatively inside `kiri-stacks-core`.
+                    cordoned: false,
+                    healthy: hb.healthy,
+                    lease_expires_at_ms: now_ms.saturating_add(lease_ttl_ms),
+                    arch,
+                    labels,
+                    cpu_millicores_total: hb.cpu_millicores_total,
+                    memory_mib_total: hb.memory_mib_total,
+                    gpus: hb.gpus,
+                };
+                apply_core_command(&mut data.stacks, now_ms, Command::UpsertNode(node))
+                    .map_err(map_apply_err)?;
+                if hb.edge_proxy {
+                    data.stacks
+                        .edge_acked_generations
+                        .entry(machine_id.to_owned())
+                        .or_insert(0);
                 }
-                QueuedWorkerDirective::StopTask {
-                    task_id,
-                    attempt_id,
-                    drain_timeout_secs,
-                } => directives.push(WorkerDirective::StopTask {
-                    task_id,
-                    attempt_id,
-                    drain_timeout_secs,
-                }),
+                changed = true;
             }
-        }
 
-        let route_table = if next_stacks.snapshot.route_generation > req.last_seen_route_generation
-        {
-            Some(PublishedRouteTable {
-                generation: next_stacks.snapshot.route_generation,
-                acked_generation: next_stacks.snapshot.acked_route_generation,
-                routes: next_stacks.snapshot.published_routes.clone(),
-            })
-        } else {
-            None
-        };
+            for observation in req.observations.clone() {
+                let prev_snap = data.stacks.snapshot.clone();
+                let effs = apply_core_command(
+                    &mut data.stacks,
+                    now_ms,
+                    Command::ReportObservation {
+                        machine_id: machine_id.to_owned(),
+                        observation,
+                    },
+                )
+                .map_err(map_apply_err)?;
+                for eff in &effs {
+                    if let Effect::StopTask {
+                        machine_id: mid,
+                        task_id,
+                        attempt_id,
+                        drain_timeout_secs,
+                    } = eff
+                        && mid == machine_id
+                    {
+                        let gen_num = data
+                            .stacks
+                            .snapshot
+                            .tasks
+                            .get(task_id)
+                            .map_or(0, |t| t.generation);
+                        zombie_stops.push((
+                            task_id.clone(),
+                            attempt_id.clone(),
+                            gen_num,
+                            *drain_timeout_secs,
+                        ));
+                    }
+                }
+                if data.stacks.snapshot != prev_snap || !effs.is_empty() {
+                    changed = true;
+                }
+            }
 
-        let epoch = next_stacks.snapshot.epoch;
-        if changed {
-            let mut next_data = data.clone();
-            next_data.stacks = next_stacks;
-            self.persist_locked(&next_data)
-                .map_err(|e| (500, format!("failed to persist worker sync: {e}")))?;
-            data.stacks = next_data.stacks;
-        }
+            if let Some(ack_gen) = req.edge_ack_generation {
+                if ack_gen > data.stacks.snapshot.route_generation {
+                    // Worker is ahead (e.g. after a DB restore): do NOT fail the heartbeat;
+                    // reset its ack to 0 and push the authoritative route table so it converges.
+                    data.stacks
+                        .edge_acked_generations
+                        .insert(machine_id.to_owned(), 0);
+                    force_send_routes = true;
+                    changed = true;
+                } else {
+                    let entry = data
+                        .stacks
+                        .edge_acked_generations
+                        .entry(machine_id.to_owned())
+                        .or_insert(0);
+                    if ack_gen > *entry {
+                        *entry = ack_gen;
+                        changed = true;
+                    }
+                }
+            }
 
-        Ok(WorkerSyncResponse {
-            epoch,
-            directives,
-            route_table,
-            server_time_ms: now_ms,
+            let prev_acks = data.stacks.edge_acked_generations.clone();
+            if reconcile_edge_acks(&mut data.stacks, now_ms).map_err(map_apply_err)?
+                || data.stacks.edge_acked_generations != prev_acks
+            {
+                changed = true;
+            }
+
+            let directives =
+                build_worker_directives(&self.ca_key_pem, &data.stacks, machine_id, &zombie_stops);
+
+            let route_table = if force_send_routes
+                || data.stacks.snapshot.route_generation != req.last_seen_route_generation
+            {
+                Some(PublishedRouteTable {
+                    generation: data.stacks.snapshot.route_generation,
+                    acked_generation: data.stacks.snapshot.acked_route_generation,
+                    routes: data.stacks.snapshot.published_routes.clone(),
+                })
+            } else {
+                None
+            };
+
+            Ok((
+                changed,
+                WorkerSyncResponse {
+                    epoch: data.stacks.snapshot.epoch,
+                    directives,
+                    route_table,
+                    server_time_ms: now_ms,
+                },
+            ))
         })
     }
 
-    /// Advances the Stacks reconciler clock (`Command::Tick`), also revoking any Fleet machine
-    /// that is no longer approved/active, persisting only if state or outboxes changed.
+    /// Advances the Stacks reconciler clock (`Command::Tick`), synchronizing Fleet machine
+    /// approval/revocation and pruning dead edge nodes from route acknowledgements.
     pub fn stacks_tick(&self, now_ms: u64) -> Result<usize, String> {
-        let mut data = self.lock_state();
-        if data.stacks.snapshot.stacks.is_empty() && data.stacks.snapshot.nodes.is_empty() {
-            return Ok(0);
-        }
-        let mut next_stacks = data.stacks.clone();
-        // Propagate Fleet machine revocations into Stacks node approval before running Tick.
-        for (mid, node) in &mut next_stacks.snapshot.nodes {
-            if let Some(stored) = data.machines.get(mid) {
-                let approved_active = matches!(
-                    stored.machine.state,
-                    MachineState::Free | MachineState::Running | MachineState::Upgrading
-                );
+        self.update_state_cas(|data| {
+            if data.stacks.snapshot.stacks.is_empty() && data.stacks.snapshot.nodes.is_empty() {
+                return Ok((false, 0));
+            }
+            let prev_snap = data.stacks.snapshot.clone();
+            let prev_acks = data.stacks.edge_acked_generations.clone();
+
+            // Propagate Fleet machine approval/revocation into Stacks nodes before Tick.
+            for (mid, node) in &mut data.stacks.snapshot.nodes {
+                let approved_active = data.machines.get(mid).is_some_and(|stored| {
+                    !matches!(
+                        stored.machine.state,
+                        MachineState::Pending | MachineState::Revoked
+                    )
+                });
                 if !approved_active {
                     node.approved = false;
                 }
             }
-        }
 
-        let effects = apply_core_command(&mut next_stacks, now_ms, Command::Tick)
-            .map_err(|e| e.to_string())?;
-        let state_changed = next_stacks.snapshot != data.stacks.snapshot || !effects.is_empty();
-        if !state_changed {
-            return Ok(0);
-        }
+            let effects = apply_core_command(&mut data.stacks, now_ms, Command::Tick)
+                .map_err(|e| (500, e.to_string()))?;
+            let _ =
+                reconcile_edge_acks(&mut data.stacks, now_ms).map_err(|e| (500, e.to_string()))?;
 
-        let mut next_data = data.clone();
-        next_data.stacks = next_stacks;
-        self.persist_locked(&next_data)
-            .map_err(|e| format!("failed to persist stacks tick: {e}"))?;
-        data.stacks = next_data.stacks;
-        Ok(effects.len())
+            let changed = data.stacks.snapshot != prev_snap
+                || data.stacks.edge_acked_generations != prev_acks
+                || !effects.is_empty();
+            Ok((changed, effects.len()))
+        })
+        .map_err(|(_, msg)| msg)
     }
 }

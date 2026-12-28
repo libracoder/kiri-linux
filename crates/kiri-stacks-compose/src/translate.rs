@@ -18,7 +18,7 @@ use crate::service_fields::{
     parse_argv, parse_compose_healthcheck, parse_environment, parse_expose, parse_extra_hosts,
     parse_labels, parse_links, parse_ports, parse_profiles, parse_service_secrets,
     parse_service_volumes, parse_tmpfs, require_bool_interp, require_scalar_interp,
-    require_u32_interp,
+    require_u32_interp, scalar_interp_opt,
 };
 use crate::x_kiri::apply_service_x_kiri;
 use crate::yaml_util::{Node, load_compose_yaml};
@@ -228,8 +228,22 @@ fn analyze_migration_inner(
         }
     }
 
+    // Merge explicit `opts.profiles` with `COMPOSE_PROFILES` env var (comma-separated,
+    // matching Docker Compose semantics).
+    let mut active_profiles = opts.profiles.clone();
+    if let Some(raw_profiles) = effective_env.get("COMPOSE_PROFILES") {
+        for p in raw_profiles.split(',') {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                active_profiles.insert(trimmed.to_owned());
+            }
+        }
+    }
+
     // 3. Parse services.
     let mut services = BTreeMap::new();
+    let mut skipped_by_profile = BTreeSet::new();
+    let mut peer_refs: Vec<(String, &'static str, String)> = Vec::new();
     match root.get("services") {
         Some(svcs_node) => {
             if let Some(smap) = svcs_node.as_map() {
@@ -241,29 +255,44 @@ fn analyze_migration_inner(
                         "Add at least one service under `services:`.",
                     ));
                 }
-                let mut skipped_by_profile = 0usize;
                 for (svc_name, svc_node) in smap {
                     match translate_service(
                         svc_name,
                         svc_node,
                         &declared_volumes,
                         &declared_secrets,
-                        &opts.profiles,
+                        &active_profiles,
                         effective_env,
                         &mut budget,
                         &mut diags,
                         &mut secret_candidates,
+                        &mut peer_refs,
                     )? {
                         ServiceOutcome::Included(svc) => {
                             services.insert(svc_name.clone(), *svc);
                         }
                         ServiceOutcome::SkippedByProfile => {
-                            skipped_by_profile += 1;
+                            skipped_by_profile.insert(svc_name.clone());
                         }
                         ServiceOutcome::Failed => {}
                     }
                 }
-                if services.is_empty() && skipped_by_profile > 0 {
+                for (ref_path, field_name, target_svc) in &peer_refs {
+                    if skipped_by_profile.contains(target_svc) {
+                        diags.push(Diagnostic::warning(
+                            ref_path.clone(),
+                            "skipped_profile_dependency",
+                            format!(
+                                "`{field_name}` references service {target_svc:?}, which was skipped by active `profiles`"
+                            ),
+                            Some(
+                                "Enable that service's profile with `--profile` or remove the reference."
+                                    .to_owned(),
+                            ),
+                        ));
+                    }
+                }
+                if services.is_empty() && !skipped_by_profile.is_empty() {
                     diags.push(Diagnostic::error(
                         "services",
                         "no_services_matched_profiles",
@@ -695,6 +724,7 @@ fn translate_service(
     budget: &mut InterpBudget,
     diags: &mut DiagSink,
     secret_candidates: &mut Vec<SecretCandidate>,
+    peer_refs: &mut Vec<(String, &'static str, String)>,
 ) -> Result<ServiceOutcome, ComposeError> {
     let base = format!("services.{svc_name}");
     let Some(map) = node.as_map() else {
@@ -708,11 +738,15 @@ fn translate_service(
     };
 
     // Check `profiles:` first (matching Docker Compose: inactive profile services are skipped
-    // without failing validation on their remaining keys).
+    // without failing validation on their remaining keys; `*` matches every profile).
     if let Some(prof_node) = node.get("profiles") {
         let profiles_path = format!("{base}.profiles");
         let svc_profiles = parse_profiles(&profiles_path, prof_node, env, budget, diags)?;
-        if !svc_profiles.is_empty() && !svc_profiles.iter().any(|p| active_profiles.contains(p)) {
+        let wildcard_active = active_profiles.contains("*");
+        if !svc_profiles.is_empty()
+            && !wildcard_active
+            && !svc_profiles.iter().any(|p| active_profiles.contains(p))
+        {
             diags.push(Diagnostic::info(
                 profiles_path,
                 "service_skipped_by_profile",
@@ -800,7 +834,13 @@ fn translate_service(
             )?,
             "tmpfs" => parse_tmpfs(&path, val, &mut tmpfs, env, budget, diags)?,
             "extra_hosts" => parse_extra_hosts(&path, val, &mut extra_hosts, env, budget, diags)?,
-            "links" => parse_links(&path, val, env, budget, diags)?,
+            "links" => {
+                let mut targets = Vec::new();
+                parse_links(&path, val, &mut targets, env, budget, diags)?;
+                for (tpath, target) in targets {
+                    peer_refs.push((tpath, "links", target));
+                }
+            }
             "profiles" => {}
             "secrets" => parse_service_secrets(
                 &path,
@@ -920,6 +960,32 @@ fn translate_service(
                 ));
             }
             "depends_on" => {
+                if let Some(seq) = val.as_seq() {
+                    for (idx, item) in seq.iter().enumerate() {
+                        if let Some(s) =
+                            scalar_interp_opt(item, env, &format!("{path}[{idx}]"), budget, diags)?
+                        {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                peer_refs.push((
+                                    format!("{path}[{idx}]"),
+                                    "depends_on",
+                                    trimmed.to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                } else if let Some(dmap) = val.as_map() {
+                    for (dep_name, _) in dmap {
+                        if !dep_name.trim().is_empty() {
+                            peer_refs.push((
+                                format!("{path}.{dep_name}"),
+                                "depends_on",
+                                dep_name.trim().to_owned(),
+                            ));
+                        }
+                    }
+                }
                 diags.push(Diagnostic::info(
                     path,
                     "depends_on_info",

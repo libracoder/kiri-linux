@@ -19,9 +19,11 @@ use kiri_fleetd::stacks::{
     WorkerSyncResponse,
 };
 use kiri_fleetd::state::{FleetStore, FleetStoreConfig};
-use kiri_node_proto::Slot;
-use kiri_node_proto::fleet::{CreateTokenRequest, CreateUserRequest, MachineJoinRequest};
-use kiri_stacks_core::RolloutStatus;
+use kiri_node_proto::fleet::{
+    CreateTokenRequest, CreateUserRequest, MachineJoinRequest, MachineSyncRequest,
+};
+use kiri_node_proto::{BootState, HostTelemetry, NodeStatus, Slot};
+use kiri_stacks_core::{RolloutStatus, ServicePlanAction};
 use kiri_stacks_proto::{HealthState, TaskObservation, TaskState};
 use serde_json::{Value, json};
 
@@ -206,6 +208,7 @@ fn full_stacks_lifecycle_encrypted_secrets_versioned_rollback_and_restart_persis
                     memory_mib_total: 8192,
                     gpus: Vec::new(),
                     lease_ttl_ms: Some(60_000),
+                    edge_proxy: false,
                 }),
                 ..Default::default()
             })
@@ -235,6 +238,7 @@ fn full_stacks_lifecycle_encrypted_secrets_versioned_rollback_and_restart_persis
                         memory_mib_total: 8192,
                         gpus: Vec::new(),
                         lease_ttl_ms: Some(60_000),
+                        edge_proxy: false,
                     }),
                     ..Default::default()
                 })
@@ -762,7 +766,7 @@ services:
     );
     assert_eq!(st, 200);
 
-    // Report all tasks stopped via StopTask directives on both workers.
+    // Report all tasks stopped using exact `generation` delivered in StopTask directives.
     for (mid, mtok) in [(&w1_id, &w1_tok), (&w2_id, &w2_tok)] {
         let (st, body) = call_http(
             &restarted,
@@ -783,17 +787,12 @@ services:
                 WorkerDirective::StopTask {
                     task_id,
                     attempt_id,
+                    generation,
                     ..
-                } => Some((task_id, attempt_id)),
-                WorkerDirective::DispatchTask { .. } => None,
-            })
-            .map(|(task_id, attempt_id)| {
-                // Find the generation from persisted snapshot via stack-routes/tasks or direct report;
-                // use a helper look-up: here we report with matching generation via sync.
-                TaskObservation {
+                } => Some(TaskObservation {
                     task_id,
                     attempt_id,
-                    generation: 1,
+                    generation,
                     container_id: None,
                     mesh_ip: None,
                     state: TaskState::Stopped,
@@ -802,40 +801,32 @@ services:
                     oom_killed: false,
                     error: None,
                     last_logs: Vec::new(),
-                }
+                }),
+                WorkerDirective::DispatchTask { .. } => None,
             })
             .collect();
-        let _ = obs;
+        if !obs.is_empty() {
+            let (st, ack_stop_body) = call_http(
+                &restarted,
+                "POST",
+                "/v1/stacks/worker/sync",
+                &[
+                    ("Authorization", &format!("Bearer {mtok}")),
+                    ("X-Kiri-Machine-Id", mid),
+                ],
+                Some(
+                    &serde_json::to_value(WorkerSyncRequest {
+                        observations: obs,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ),
+            );
+            assert_eq!(st, 200, "stop report failed: {ack_stop_body}");
+        }
     }
 
-    // Also verify Fleet machine revocation propagates to Stacks fencing on stacks_tick.
-    restarted
-        .revoke_machine(&w1_id, "admin")
-        .expect("revoke w1");
-    let _ = restarted.stacks_tick(u64::MAX / 2);
-    let nodes = restarted.stacks_nodes();
-    let w1_node = nodes.iter().find(|n| n.machine_id == w1_id).unwrap();
-    assert!(
-        !w1_node.approved,
-        "revoked Fleet machine must be unapproved in Stacks"
-    );
-    assert!(
-        !w1_node.healthy,
-        "revoked Fleet machine must be fenced in Stacks"
-    );
-
-    // Confirm fenced on both nodes so any Lost tasks holding secret pins release them, then delete secret.
-    for mid in [&w1_id, &w2_id] {
-        let (st, _) = call_http(
-            &restarted,
-            "POST",
-            &format!("/api/v1/stack-nodes/{mid}/fence"),
-            &[("Authorization", &auth_admin)],
-            None,
-        );
-        assert_eq!(st, 200);
-    }
-
+    // Secret deletion MUST now succeed cleanly via normal stop confirmation (no fencing needed!).
     let (st, del_body) = call_http(
         &restarted,
         "DELETE",
@@ -843,8 +834,494 @@ services:
         &[("Authorization", &auth_admin)],
         None,
     );
-    assert_eq!(st, 200, "secret delete after fence failed: {del_body}");
-    assert!(restarted.stacks_list_secrets().is_empty());
+    assert_eq!(
+        st, 200,
+        "secret delete after normal stop confirmation failed: {del_body}"
+    );
+    assert!(restarted.stacks_list_secrets(true).is_empty());
+
+    // Verify Fleet machine revocation immediately marks Stacks node unapproved without waiting for tick.
+    restarted
+        .revoke_machine(&w1_id, "admin")
+        .expect("revoke w1");
+    let nodes = restarted.stacks_nodes();
+    let w1_node = nodes.iter().find(|n| n.machine_id == w1_id).unwrap();
+    assert!(
+        !w1_node.approved,
+        "revoked Fleet machine must immediately be unapproved in Stacks"
+    );
+    assert!(
+        !w1_node.healthy,
+        "revoked Fleet machine must immediately be unhealthy in Stacks"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_level_triggered_redelivery_edge_quorum_fencing_labels_and_plan_fidelity() {
+    let dir = temp_data_dir("v2-hardening");
+    let cfg = FleetStoreConfig {
+        data_dir: dir.clone(),
+        fleet_name: "v2-fleet".to_owned(),
+        controller_url: "https://127.0.0.1:8443".to_owned(),
+        extra_sans: vec!["127.0.0.1".to_owned()],
+        admin_token_override: Some("kfa_v2_admin_001".to_owned()),
+        releases_dir: None,
+        database_url: None,
+        oidc: None,
+    };
+    let startup = FleetStore::open(cfg.clone()).expect("open FleetStore");
+    let store = startup.store;
+    let auth_admin = format!("Bearer {}", startup.admin_token);
+
+    let tok = store
+        .create_token(
+            CreateTokenRequest {
+                label: "workers".to_owned(),
+                labels: BTreeMap::new(),
+                ttl_secs: 3600,
+                max_uses: 10,
+                auto_approve: false,
+            },
+            "admin",
+        )
+        .unwrap();
+
+    let (w1_id, w1_tok) = enroll_machine(&store, &tok.token, "edge-1", true);
+    let (w2_id, w2_tok) = enroll_machine(&store, &tok.token, "edge-2", true);
+
+    // 1. Register both nodes as edge proxies; w1 tries to spoof `tier=pci` label in heartbeat.
+    for (mid, mtok, spoof) in [(&w1_id, &w1_tok, true), (&w2_id, &w2_tok, false)] {
+        let mut fake_labels = BTreeMap::new();
+        if spoof {
+            fake_labels.insert("tier".to_owned(), "pci".to_owned());
+        }
+        let (st, _) = call_http(
+            &store,
+            "POST",
+            "/v1/stacks/worker/sync",
+            &[
+                ("Authorization", &format!("Bearer {mtok}")),
+                ("X-Kiri-Machine-Id", mid),
+            ],
+            Some(
+                &serde_json::to_value(WorkerSyncRequest {
+                    heartbeat: Some(WorkerHeartbeat {
+                        machine_id: mid.clone(),
+                        healthy: true,
+                        arch: "amd64".to_owned(),
+                        labels: fake_labels,
+                        cpu_millicores_total: 4000,
+                        memory_mib_total: 8192,
+                        gpus: Vec::new(),
+                        lease_ttl_ms: Some(60_000),
+                        edge_proxy: true,
+                    }),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+        );
+        assert_eq!(st, 200);
+    }
+
+    // Worker-asserted `tier=pci` MUST NOT satisfy placement constraints!
+    let pci_compose = r#"
+name: pci-app
+services:
+  vault:
+    image: ghcr.io/acme/vault:1.0
+    deploy:
+      placement:
+        constraints:
+          - node.labels.tier == pci
+"#;
+    let (st, plan_body) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks/plan",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "compose_yaml": pci_compose })),
+    );
+    assert_eq!(st, 200);
+    let plan: StackPlanResponse = serde_json::from_str(&plan_body).unwrap();
+    assert!(
+        !plan.deployable,
+        "worker-spoofed label must NOT satisfy placement constraints"
+    );
+
+    // 2. Plan MUST reject missing external secret (`deployable: false`).
+    let secret_compose = r#"
+name: sec-app
+secrets:
+  api_key:
+    external: true
+services:
+  web:
+    image: ghcr.io/acme/web:1.0
+    secrets:
+      - api_key
+    x-kiri:
+      domains:
+        - host: sec.example.com
+          port: 8080
+"#;
+    let (st, plan_body) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks/plan",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "compose_yaml": secret_compose })),
+    );
+    assert_eq!(st, 200);
+    let plan: StackPlanResponse = serde_json::from_str(&plan_body).unwrap();
+    assert!(!plan.deployable);
+    assert!(plan.diagnostics.iter().any(|d| d.code == "missing_secret"));
+
+    // Create secret, deploy sec-app, verify `running_tasks == 0` while still Assigned.
+    let (st, _) = call_http(
+        &store,
+        "PUT",
+        "/api/v1/secrets/api_key",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "value": "key-v1" })),
+    );
+    assert_eq!(st, 200);
+    let (st, deploy_body) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks",
+        &[
+            ("Authorization", &auth_admin),
+            ("Idempotency-Key", "deploy-sec-1"),
+        ],
+        Some(&json!({ "compose_yaml": secret_compose })),
+    );
+    assert_eq!(st, 200, "{deploy_body}");
+    let listed = store.stacks_list();
+    assert_eq!(
+        listed.stacks[0].running_tasks, 0,
+        "Assigned task must not be counted as running"
+    );
+
+    // 3. Level-triggered redelivery: first sync response discarded -> second sync STILL delivers DispatchTask!
+    let deploy_resp: StackDeployResponse = serde_json::from_str(&deploy_body).unwrap();
+    let assigned_mid = deploy_resp.tasks[0].machine_id.clone();
+    let assigned_tok = if assigned_mid == w1_id {
+        &w1_tok
+    } else {
+        &w2_tok
+    };
+    let other_mid = if assigned_mid == w1_id {
+        &w2_id
+    } else {
+        &w1_id
+    };
+    let other_tok = if assigned_mid == w1_id {
+        &w2_tok
+    } else {
+        &w1_tok
+    };
+
+    let (st, body_a) = call_http(
+        &store,
+        "POST",
+        "/v1/stacks/worker/sync",
+        &[
+            ("Authorization", &format!("Bearer {assigned_tok}")),
+            ("X-Kiri-Machine-Id", &assigned_mid),
+        ],
+        Some(&json!({})),
+    );
+    assert_eq!(st, 200);
+    let sync_a: WorkerSyncResponse = serde_json::from_str(&body_a).unwrap();
+    assert_eq!(sync_a.directives.len(), 1);
+
+    // Simulate dropped HTTP response (no observation sent) -> retry STILL delivers DispatchTask!
+    let (st, body_b) = call_http(
+        &store,
+        "POST",
+        "/v1/stacks/worker/sync",
+        &[
+            ("Authorization", &format!("Bearer {assigned_tok}")),
+            ("X-Kiri-Machine-Id", &assigned_mid),
+        ],
+        Some(&json!({})),
+    );
+    assert_eq!(st, 200);
+    let sync_b: WorkerSyncResponse = serde_json::from_str(&body_b).unwrap();
+    assert_eq!(sync_b.directives.len(), 1);
+
+    // 4. Restart before worker consumes assignment -> assignment.epoch matches new bumped epoch!
+    drop(store);
+    let store = FleetStore::open(cfg).expect("reopen FleetStore").store;
+    let (st, body_c) = call_http(
+        &store,
+        "POST",
+        "/v1/stacks/worker/sync",
+        &[
+            ("Authorization", &format!("Bearer {assigned_tok}")),
+            ("X-Kiri-Machine-Id", &assigned_mid),
+        ],
+        Some(&json!({})),
+    );
+    assert_eq!(st, 200);
+    let sync_c: WorkerSyncResponse = serde_json::from_str(&body_c).unwrap();
+    let (tid, aid, gen_num) = match &sync_c.directives[0] {
+        WorkerDirective::DispatchTask { assignment, .. } => {
+            assert_eq!(
+                assignment.epoch, sync_c.epoch,
+                "post-restart assignment must carry current bumped epoch"
+            );
+            (
+                assignment.task_id.clone(),
+                assignment.attempt_id.clone(),
+                assignment.generation,
+            )
+        }
+        other => panic!("expected DispatchTask, got {other:?}"),
+    };
+
+    // Bring task Running+Healthy -> route generation 1 published.
+    let (st, _) = call_http(
+        &store,
+        "POST",
+        "/v1/stacks/worker/sync",
+        &[
+            ("Authorization", &format!("Bearer {assigned_tok}")),
+            ("X-Kiri-Machine-Id", &assigned_mid),
+        ],
+        Some(
+            &serde_json::to_value(WorkerSyncRequest {
+                observations: vec![TaskObservation {
+                    task_id: tid.clone(),
+                    attempt_id: aid.clone(),
+                    generation: gen_num,
+                    container_id: Some("c1".to_owned()),
+                    mesh_ip: Some("100.88.0.21".to_owned()),
+                    state: TaskState::Running,
+                    health: HealthState::Healthy,
+                    exit_code: None,
+                    oom_killed: false,
+                    error: None,
+                    last_logs: Vec::new(),
+                }],
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(store.stacks_list().stacks[0].running_tasks, 1);
+
+    // 5. Per-edge route quorum: ONLY w1 acking gen 1 MUST NOT advance global acked_generation
+    //    while edge w2 is still at 0!
+    let (st, _) = call_http(
+        &store,
+        "POST",
+        "/v1/stacks/worker/sync",
+        &[
+            ("Authorization", &format!("Bearer {assigned_tok}")),
+            ("X-Kiri-Machine-Id", &assigned_mid),
+        ],
+        Some(
+            &serde_json::to_value(WorkerSyncRequest {
+                edge_ack_generation: Some(1),
+                last_seen_route_generation: 1,
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        store.stacks_routes().acked_generation,
+        0,
+        "single edge ack must not advance global ack while second edge lags"
+    );
+
+    // Out-of-range ack (e.g. after DB restore) MUST NOT fail heartbeat (returns 200 + route_table).
+    let (st, restore_body) = call_http(
+        &store,
+        "POST",
+        "/v1/stacks/worker/sync",
+        &[
+            ("Authorization", &format!("Bearer {other_tok}")),
+            ("X-Kiri-Machine-Id", other_mid),
+        ],
+        Some(
+            &serde_json::to_value(WorkerSyncRequest {
+                edge_ack_generation: Some(99),
+                last_seen_route_generation: 99,
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    );
+    assert_eq!(st, 200, "out-of-range ack must not fail sync");
+    let restore_resp: WorkerSyncResponse = serde_json::from_str(&restore_body).unwrap();
+    assert!(
+        restore_resp.route_table.is_some(),
+        "ahead worker must receive authoritative route_table"
+    );
+
+    // Once second edge acks gen 1, global ack advances to 1 and stack becomes Steady.
+    let (st, _) = call_http(
+        &store,
+        "POST",
+        "/v1/stacks/worker/sync",
+        &[
+            ("Authorization", &format!("Bearer {other_tok}")),
+            ("X-Kiri-Machine-Id", other_mid),
+        ],
+        Some(
+            &serde_json::to_value(WorkerSyncRequest {
+                edge_ack_generation: Some(1),
+                last_seen_route_generation: 1,
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(store.stacks_routes().acked_generation, 1);
+
+    // 6. Secret rotation causes `plan` on unchanged YAML to predict `Update` (not `Noop`).
+    let (st, _) = call_http(
+        &store,
+        "PUT",
+        "/api/v1/secrets/api_key",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "value": "key-v2" })),
+    );
+    assert_eq!(st, 200);
+    let (st, rot_plan_body) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks/plan",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "compose_yaml": secret_compose })),
+    );
+    assert_eq!(st, 200);
+    let rot_plan: StackPlanResponse = serde_json::from_str(&rot_plan_body).unwrap();
+    assert!(rot_plan.deployable);
+    assert_eq!(
+        rot_plan.plan.unwrap().services["web"],
+        ServicePlanAction::Update,
+        "rotated secret must show Update in plan"
+    );
+
+    // 7. DELETE with percent-encoded query key deduplicates with matching Idempotency-Key header!
+    let (st, _) = call_http(
+        &store,
+        "DELETE",
+        "/api/v1/stacks/sec-app?idempotency_key=rm%3Asec%2F1",
+        &[("Authorization", &auth_admin)],
+        None,
+    );
+    assert_eq!(st, 200);
+    let (st, _) = call_http(
+        &store,
+        "DELETE",
+        "/api/v1/stacks/sec-app",
+        &[
+            ("Authorization", &auth_admin),
+            ("Idempotency-Key", "rm:sec/1"),
+        ],
+        None,
+    );
+    assert_eq!(
+        st, 200,
+        "header retry matching percent-encoded query key must be idempotent 200"
+    );
+
+    // 8. Replaying deploy idempotency key after stack removal returns 409 (never 500)!
+    let (st, _) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks",
+        &[
+            ("Authorization", &auth_admin),
+            ("Idempotency-Key", "deploy-sec-1"),
+        ],
+        Some(&json!({ "compose_yaml": secret_compose })),
+    );
+    assert_eq!(
+        st, 409,
+        "replaying deploy key after removal must return 409 Conflict"
+    );
+
+    // Plan for recreating retired stack predicts revision 2 (matching core monotonic revisions).
+    let (st, recreate_plan_body) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks/plan",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "compose_yaml": secret_compose })),
+    );
+    assert_eq!(st, 200);
+    let recreate_plan: StackPlanResponse = serde_json::from_str(&recreate_plan_body).unwrap();
+    assert_eq!(recreate_plan.plan.unwrap().next_revision, 2);
+
+    // 9. MachineState::RolledBack approved node MUST still be allowed to sync (HTTP 200)!
+    store
+        .sync_machine(
+            MachineSyncRequest {
+                machine_id: w1_id.clone(),
+                machine_token: w1_tok.clone(),
+                status: NodeStatus {
+                    hostname: "edge-1".to_owned(),
+                    image: "Kiri Linux 0.3.0".to_owned(),
+                    active_slot: Slot::A,
+                    boot_state: BootState::Committed,
+                    config_revision: 1,
+                    ssh_enabled: false,
+                    break_glass_available: false,
+                    telemetry: HostTelemetry {
+                        kernel_version: "6.12.0".to_owned(),
+                        arch: "amd64".to_owned(),
+                        cpu_cores: 4,
+                        mem_total_kib: 8 * 1024 * 1024,
+                        mem_available_kib: 7 * 1024 * 1024,
+                        state_disk_mounted: true,
+                        ..Default::default()
+                    },
+                    workloads: Vec::new(),
+                },
+                lan_ip: Some("10.0.0.10".to_owned()),
+                wg_listen_port: 51820,
+                reported_endpoint: None,
+                applied_fleet_rev: 0,
+                rolled_back_on_boot: true,
+                kubeconfig_pem: None,
+                wg_rx_bytes: 0,
+                wg_tx_bytes: 0,
+                wg_peers: 0,
+                containers: Vec::new(),
+                logs: BTreeMap::new(),
+                etcd_snapshots: Vec::new(),
+                completed_etcd_action_id: None,
+                etcd_action_error: None,
+                observe: None,
+            },
+            Some("10.0.0.10".to_owned()),
+        )
+        .expect("sync machine into RolledBack");
+    let (st, _) = call_http(
+        &store,
+        "POST",
+        "/v1/stacks/worker/sync",
+        &[
+            ("Authorization", &format!("Bearer {w1_tok}")),
+            ("X-Kiri-Machine-Id", &w1_id),
+        ],
+        Some(&json!({})),
+    );
+    assert_eq!(
+        st, 200,
+        "approved machine in MachineState::RolledBack must not be locked out"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -935,6 +1412,37 @@ fn stacks_rbac_viewer_is_read_only_and_operator_can_mutate() {
         Some(&json!({ "value": "hello" })),
     );
     assert_eq!(st, 200);
+
+    // Viewer GET /api/v1/secrets omits secret digest; Operator receives digest.
+    let (st, v_sec_body) = call_http(
+        &store,
+        "GET",
+        "/api/v1/secrets",
+        &[("Authorization", &v_auth)],
+        None,
+    );
+    assert_eq!(st, 200);
+    let v_secs: Vec<SecretMetadata> = serde_json::from_str(&v_sec_body).unwrap();
+    assert_eq!(v_secs.len(), 1);
+    assert!(
+        v_secs[0].digest.is_none(),
+        "viewer must not see secret digest"
+    );
+
+    let (st, o_sec_body) = call_http(
+        &store,
+        "GET",
+        "/api/v1/secrets",
+        &[("Authorization", &o_auth)],
+        None,
+    );
+    assert_eq!(st, 200);
+    let o_secs: Vec<SecretMetadata> = serde_json::from_str(&o_sec_body).unwrap();
+    assert!(
+        o_secs[0].digest.is_some(),
+        "operator must see secret digest"
+    );
+
     let (st, _) = call_http(
         &store,
         "POST",

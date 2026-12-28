@@ -159,7 +159,7 @@ fn parse_compose_args(
                 no_dotenv = true;
                 i += 1;
             }
-            "--profile" | "-p" => {
+            "--profile" => {
                 let v = args.get(i + 1).ok_or("--profile requires a profile name")?;
                 profiles.insert(v.clone());
                 i += 2;
@@ -194,7 +194,7 @@ fn parse_compose_args(
                 file = Some(PathBuf::from(other));
                 i += 1;
             }
-            other => return Err(format!("unknown argument '{other}'")),
+            other => return Err(format!("unknown or unexpected argument '{other}'")),
         }
     }
 
@@ -223,6 +223,68 @@ fn read_bounded_text(path: &Path) -> Result<String, String> {
         ));
     }
     fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))
+}
+
+/// Extracts variable identifiers referenced in Compose YAML (`$VAR`, `${VAR...}`, and Compose
+/// control variables) so the CLI overlays matching shell environment variables (matching Docker
+/// Compose precedence) without transmitting unrelated host environment variables over the network.
+fn extract_referenced_env_keys(compose_yaml: &str) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    keys.insert("COMPOSE_PROJECT_NAME".to_owned());
+    keys.insert("COMPOSE_PROFILES".to_owned());
+    let bytes = compose_yaml.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                i += 2;
+                continue;
+            }
+            let start = if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i + 2
+            } else {
+                i + 1
+            };
+            if start < bytes.len() && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+                let mut end = start + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if let Ok(name) = std::str::from_utf8(&bytes[start..end]) {
+                    keys.insert(name.to_owned());
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    // Also include bare passthrough environment keys (`- FOO` or `FOO:` with null value)
+    // heuristically by scanning uppercase identifier tokens on short lines.
+    for line in compose_yaml.lines() {
+        let trimmed = line.trim();
+        let candidate = trimmed
+            .strip_prefix("- ")
+            .map(str::trim)
+            .or_else(|| trimmed.strip_suffix(':').map(str::trim))
+            .or_else(|| trimmed.strip_suffix(": null").map(str::trim))
+            .or_else(|| trimmed.strip_suffix(": ~").map(str::trim));
+        if let Some(tok) = candidate {
+            let unquoted = tok.trim_matches('"').trim_matches('\'');
+            if !unquoted.is_empty()
+                && unquoted.len() <= 128
+                && (unquoted.as_bytes()[0].is_ascii_alphabetic() || unquoted.as_bytes()[0] == b'_')
+                && unquoted
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                keys.insert(unquoted.to_owned());
+            }
+        }
+    }
+    keys
 }
 
 fn load_compose_and_env(
@@ -256,10 +318,18 @@ fn load_compose_and_env(
         }
     }
 
+    // Match Docker Compose precedence: shell environment variables override `.env` / `--env-file`
+    // for variables referenced by this Compose file (never leaking unrelated process env vars).
+    for key in extract_referenced_env_keys(&compose_yaml) {
+        if let Ok(val) = std::env::var(&key) {
+            env.insert(key, val);
+        }
+    }
+
     Ok((compose_yaml, env))
 }
 
-fn print_diagnostics(diags: &[Diagnostic], secret_candidates: &[SecretCandidate]) {
+fn print_diagnostics(diags: &[Diagnostic], candidates: &[SecretCandidate]) {
     for d in diags {
         let tag = match d.severity {
             DiagnosticSeverity::Error => "ERROR",
@@ -271,17 +341,14 @@ fn print_diagnostics(diags: &[Diagnostic], secret_candidates: &[SecretCandidate]
             println!("          hint: {hint}");
         }
     }
-    if !secret_candidates.is_empty() {
-        println!("\nSecret upload candidates:");
-        for sc in secret_candidates {
-            println!(
-                "  - {} ({}.environment.{})",
-                sc.suggested_secret, sc.service, sc.env_key
-            );
-            println!(
-                "    upload: kirictl stack secret set {} --from-stdin",
-                sc.suggested_secret
-            );
+    if !candidates.is_empty() {
+        println!("\nSuggested external credential names:");
+        for item in candidates {
+            let suggested_name = item.suggested_secret.as_str();
+            let svc_name = item.service.as_str();
+            let key_name = item.env_key.as_str();
+            println!("  - {suggested_name} ({svc_name}.environment.{key_name})");
+            println!("    upload: kirictl stack secret set {suggested_name} --from-stdin");
         }
     }
 }
@@ -298,12 +365,14 @@ fn run_migrate(args: &[String]) -> Result<(), String> {
     let deployable = report.is_deployable();
     let rendered = report.spec.as_ref().map(render_compose_yaml);
 
-    if let Some(out_path) = &cfg.write_path {
-        let Some(yaml) = &rendered else {
-            return Err("cannot write migrated Compose file while blocking errors remain".into());
-        };
+    let mut written_path: Option<PathBuf> = None;
+    if let Some(out_path) = &cfg.write_path
+        && deployable
+        && let Some(yaml) = &rendered
+    {
         fs::write(out_path, yaml)
             .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        written_path = Some(out_path.clone());
     }
 
     if cfg.json_out {
@@ -314,19 +383,19 @@ fn run_migrate(args: &[String]) -> Result<(), String> {
                 "spec": report.spec,
                 "diagnostics": report.diagnostics,
                 "secret_candidates": report.secret_candidates,
-                "written_to": cfg.write_path.as_ref().map(|p| p.display().to_string()),
+                "written_to": written_path.as_ref().map(|p| p.display().to_string()),
             }))
             .unwrap_or_default()
         );
     } else {
         if let Some(spec) = &report.spec {
+            let svc_count = spec.services.len();
+            let ref_count = spec.secrets.len();
             println!(
-                "Stack '{}' is ready to deploy ({} service(s), {} secret(s)).",
-                spec.name,
-                spec.services.len(),
-                spec.secrets.len()
+                "Stack '{}' is ready to deploy ({svc_count} service(s), {ref_count} external ref(s)).",
+                spec.name
             );
-            if let Some(out_path) = &cfg.write_path {
+            if let Some(out_path) = &written_path {
                 println!("Wrote normalized Compose file to {}.", out_path.display());
             }
         } else {
@@ -398,12 +467,12 @@ fn run_plan(args: &[String]) -> Result<(), String> {
         .get("diagnostics")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
-    let secrets: Vec<SecretCandidate> = val
+    let candidates: Vec<SecretCandidate> = val
         .get("secret_candidates")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
-    if !diags.is_empty() || !secrets.is_empty() {
-        print_diagnostics(&diags, &secrets);
+    if !diags.is_empty() || !candidates.is_empty() {
+        print_diagnostics(&diags, &candidates);
     }
     if !deployable {
         return Err("stack plan reported blocking diagnostics".into());
@@ -446,18 +515,18 @@ fn run_deploy(args: &[String]) -> Result<(), String> {
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     println!(
-        "Deployed stack '{name}' (status={status}, active_rev={active}, rolling_rev={rolling}, tasks={tasks})."
+        "Accepted deploy for stack '{name}' (status={status}, active_rev={active}, rolling_rev={rolling}, scheduled_tasks={tasks})."
     );
     let diags: Vec<Diagnostic> = val
         .get("diagnostics")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
-    let secrets: Vec<SecretCandidate> = val
+    let candidates: Vec<SecretCandidate> = val
         .get("secret_candidates")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
-    if !diags.is_empty() || !secrets.is_empty() {
-        print_diagnostics(&diags, &secrets);
+    if !diags.is_empty() || !candidates.is_empty() {
+        print_diagnostics(&diags, &candidates);
     }
     Ok(())
 }
@@ -470,7 +539,13 @@ struct SimpleArgs {
     conn: ConnectionOverrides,
 }
 
-fn parse_simple_args(args: &[String]) -> Result<SimpleArgs, String> {
+fn parse_simple_args(
+    args: &[String],
+    expected_pos: usize,
+    allow_idempotency: bool,
+    allow_to: bool,
+    usage: &str,
+) -> Result<SimpleArgs, String> {
     let mut pos = Vec::new();
     let mut json_out = false;
     let mut idempotency_key = None;
@@ -486,14 +561,14 @@ fn parse_simple_args(args: &[String]) -> Result<SimpleArgs, String> {
                 json_out = true;
                 i += 1;
             }
-            "--idempotency-key" => {
+            "--idempotency-key" if allow_idempotency => {
                 let v = args
                     .get(i + 1)
                     .ok_or("--idempotency-key requires a value")?;
                 idempotency_key = Some(v.clone());
                 i += 2;
             }
-            "--to" | "--target-revision" => {
+            "--to" | "--target-revision" if allow_to => {
                 let v = args.get(i + 1).ok_or("--to requires a revision number")?;
                 let r = v
                     .parse::<u64>()
@@ -505,8 +580,14 @@ fn parse_simple_args(args: &[String]) -> Result<SimpleArgs, String> {
                 pos.push(other.to_owned());
                 i += 1;
             }
-            other => return Err(format!("unknown argument '{other}'")),
+            other => return Err(format!("unknown or unsupported option '{other}' ({usage})")),
         }
+    }
+    if pos.len() != expected_pos {
+        return Err(format!(
+            "expected {expected_pos} argument(s), got {} ({usage})",
+            pos.len()
+        ));
     }
     Ok(SimpleArgs {
         pos,
@@ -518,7 +599,7 @@ fn parse_simple_args(args: &[String]) -> Result<SimpleArgs, String> {
 }
 
 fn run_ls(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(args)?;
+    let parsed = parse_simple_args(args, 0, false, false, "usage: kirictl stack ls [--json]")?;
     let client = parsed.conn.build_client()?;
     let reply = client.call("GET", "stacks", None)?;
     if parsed.json_out {
@@ -575,17 +656,20 @@ fn run_ls(args: &[String]) -> Result<(), String> {
         .collect();
     print!(
         "{}",
-        render_table(&["NAME", "STATUS", "REV", "TASKS", "DOMAINS"], &rows)
+        render_table(&["NAME", "STATUS", "REV", "RUNNING", "DOMAINS"], &rows)
     );
     Ok(())
 }
 
 fn run_ps(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(args)?;
-    let name = parsed
-        .pos
-        .first()
-        .ok_or("usage: kirictl stack ps <stack> [--json]")?;
+    let parsed = parse_simple_args(
+        args,
+        1,
+        false,
+        false,
+        "usage: kirictl stack ps <stack> [--json]",
+    )?;
+    let name = &parsed.pos[0];
     let client = parsed.conn.build_client()?;
     let reply = client.call("GET", &format!("stacks/{}", encode_segment(name)), None)?;
     if parsed.json_out {
@@ -656,10 +740,13 @@ fn run_ps(args: &[String]) -> Result<(), String> {
 }
 
 fn run_scale(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(args)?;
-    if parsed.pos.len() < 2 {
-        return Err("usage: kirictl stack scale <stack> <service>=<replicas> [--json]".into());
-    }
+    let parsed = parse_simple_args(
+        args,
+        2,
+        true,
+        false,
+        "usage: kirictl stack scale <stack> <service>=<replicas> [--idempotency-key <k>] [--json]",
+    )?;
     let stack = &parsed.pos[0];
     let (service, replicas_raw) = parsed.pos[1]
         .split_once('=')
@@ -682,17 +769,20 @@ fn run_scale(args: &[String]) -> Result<(), String> {
     if parsed.json_out {
         println!("{}", reply.body_text());
     } else {
-        println!("Scaled {stack}/{service} to {replicas} replica(s).");
+        println!("Requested scale for {stack}/{service} to {replicas} replica(s).");
     }
     Ok(())
 }
 
 fn run_rollback(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(args)?;
-    let stack = parsed
-        .pos
-        .first()
-        .ok_or("usage: kirictl stack rollback <stack> [--to <rev>] [--json]")?;
+    let parsed = parse_simple_args(
+        args,
+        1,
+        true,
+        true,
+        "usage: kirictl stack rollback <stack> [--to <rev>] [--idempotency-key <k>] [--json]",
+    )?;
+    let stack = &parsed.pos[0];
     let client = parsed.conn.build_client()?;
     let payload = serde_json::to_vec(&json!({
         "target_revision": parsed.target_revision,
@@ -707,17 +797,20 @@ fn run_rollback(args: &[String]) -> Result<(), String> {
     if parsed.json_out {
         println!("{}", reply.body_text());
     } else {
-        println!("Rollback initiated for stack '{stack}'.");
+        println!("Requested rollback for stack '{stack}'.");
     }
     Ok(())
 }
 
 fn run_rm(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(args)?;
-    let stack = parsed
-        .pos
-        .first()
-        .ok_or("usage: kirictl stack rm <stack> [--json]")?;
+    let parsed = parse_simple_args(
+        args,
+        1,
+        true,
+        false,
+        "usage: kirictl stack rm <stack> [--idempotency-key <k>] [--json]",
+    )?;
+    let stack = &parsed.pos[0];
     let client = parsed.conn.build_client()?;
     let path = match parsed.idempotency_key {
         Some(k) if !k.trim().is_empty() => format!(
@@ -731,13 +824,13 @@ fn run_rm(args: &[String]) -> Result<(), String> {
     if parsed.json_out {
         println!("{}", reply.body_text());
     } else {
-        println!("Removed stack '{stack}'.");
+        println!("Initiated removal of stack '{stack}' (draining tasks and routes).");
     }
     Ok(())
 }
 
 fn run_nodes(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(args)?;
+    let parsed = parse_simple_args(args, 0, false, false, "usage: kirictl stack nodes [--json]")?;
     let client = parsed.conn.build_client()?;
     let reply = client.call("GET", "stack-nodes", None)?;
     if parsed.json_out {
@@ -801,11 +894,9 @@ fn run_nodes(args: &[String]) -> Result<(), String> {
 }
 
 fn run_node_action(action: &str, args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(args)?;
-    let machine_id = parsed
-        .pos
-        .first()
-        .ok_or_else(|| format!("usage: kirictl stack {action} <machine-id> [--json]"))?;
+    let usage = format!("usage: kirictl stack {action} <machine-id> [--json]");
+    let parsed = parse_simple_args(args, 1, false, false, &usage)?;
+    let machine_id = &parsed.pos[0];
     let client = parsed.conn.build_client()?;
     let reply = client.call(
         "POST",
@@ -821,7 +912,13 @@ fn run_node_action(action: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn run_routes(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(args)?;
+    let parsed = parse_simple_args(
+        args,
+        0,
+        false,
+        false,
+        "usage: kirictl stack routes [--json]",
+    )?;
     let client = parsed.conn.build_client()?;
     let reply = client.call("GET", "stack-routes", None)?;
     if parsed.json_out {
@@ -893,7 +990,13 @@ fn run_secret(args: &[String]) -> Result<(), String> {
     }
     match args[0].as_str() {
         "ls" | "list" => {
-            let parsed = parse_simple_args(&args[1..])?;
+            let parsed = parse_simple_args(
+                &args[1..],
+                0,
+                false,
+                false,
+                "usage: kirictl stack secret ls [--json]",
+            )?;
             let client = parsed.conn.build_client()?;
             let reply = client.call("GET", "secrets", None)?;
             if parsed.json_out {
@@ -920,7 +1023,7 @@ fn run_secret(args: &[String]) -> Result<(), String> {
                         ),
                         s.get("digest")
                             .and_then(Value::as_str)
-                            .unwrap_or("-")
+                            .unwrap_or("(redacted)")
                             .chars()
                             .take(23)
                             .collect(),
@@ -963,7 +1066,7 @@ fn run_secret(args: &[String]) -> Result<(), String> {
                         name = Some(other.to_owned());
                         i += 1;
                     }
-                    other => return Err(format!("unknown argument '{other}'")),
+                    other => return Err(format!("unknown or unexpected argument '{other}'")),
                 }
             }
             let name = name.ok_or(
@@ -1022,16 +1125,20 @@ fn run_secret(args: &[String]) -> Result<(), String> {
             } else {
                 let meta: Value = reply.json()?;
                 let ver = meta.get("version").and_then(Value::as_u64).unwrap_or(1);
-                println!("Set secret '{name}' (v{ver}, {} bytes).", bytes.len());
+                let byte_count = bytes.len();
+                println!("Stored encrypted entry '{name}' (v{ver}, {byte_count} bytes).");
             }
             Ok(())
         }
         "rm" | "delete" => {
-            let parsed = parse_simple_args(&args[1..])?;
-            let name = parsed
-                .pos
-                .first()
-                .ok_or("usage: kirictl stack secret rm <name> [--json]")?;
+            let parsed = parse_simple_args(
+                &args[1..],
+                1,
+                false,
+                false,
+                "usage: kirictl stack secret rm <name> [--json]",
+            )?;
+            let name = &parsed.pos[0];
             let client = parsed.conn.build_client()?;
             let reply =
                 client.call("DELETE", &format!("secrets/{}", encode_segment(name)), None)?;
@@ -1153,6 +1260,21 @@ services:
         let rendered_debug = fs::read_to_string(&out_debug).unwrap();
         assert!(rendered_debug.contains("debug-tools"));
 
+        // Passing --profile '*' matches all profiles.
+        let out_star = dir.join("normalized-star.yml");
+        run(&[
+            "migrate".into(),
+            "-f".into(),
+            compose_path.display().to_string(),
+            "--profile".into(),
+            "*".into(),
+            "--write".into(),
+            out_star.display().to_string(),
+        ])
+        .expect("migrate succeeds with wildcard profile");
+        let rendered_star = fs::read_to_string(&out_star).unwrap();
+        assert!(rendered_star.contains("debug-tools"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1188,5 +1310,36 @@ services:
         assert!(!out_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_cli_rejects_surplus_arguments_and_unsupported_flags() {
+        assert!(run(&["rm".into(), "first".into(), "second".into()]).is_err());
+        assert!(run(&["rm".into(), "first".into(), "--to".into(), "5".into()]).is_err());
+        assert!(run(&["rollback".into(), "shop".into(), "3".into()]).is_err());
+        assert!(run(&["ls".into(), "extra".into()]).is_err());
+        assert!(run(&["migrate".into(), "-p".into(), "debug".into()]).is_err());
+    }
+
+    #[test]
+    fn extract_referenced_env_keys_picks_only_referenced_variables() {
+        let yaml = r#"
+name: demo
+services:
+  api:
+    image: ghcr.io/acme/api:${APP_TAG:-latest}
+    environment:
+      - PASSTHROUGH_VAR
+      - HOST=$PUBLIC_HOST
+      - LITERAL=$$NOT_A_VAR
+"#;
+        let keys = extract_referenced_env_keys(yaml);
+        assert!(keys.contains("APP_TAG"));
+        assert!(keys.contains("PUBLIC_HOST"));
+        assert!(keys.contains("PASSTHROUGH_VAR"));
+        assert!(keys.contains("COMPOSE_PROJECT_NAME"));
+        assert!(keys.contains("COMPOSE_PROFILES"));
+        assert!(!keys.contains("NOT_A_VAR"));
+        assert!(!keys.contains("AWS_SECRET_ACCESS_KEY"));
     }
 }

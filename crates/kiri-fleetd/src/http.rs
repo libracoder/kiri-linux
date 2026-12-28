@@ -1872,7 +1872,7 @@ fn dispatch_admin(
     }
 }
 
-fn parse_query_params(query: &str) -> HashMap<String, String> {
+pub(crate) fn parse_query_params(query: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for pair in query.split('&') {
         if pair.is_empty() {

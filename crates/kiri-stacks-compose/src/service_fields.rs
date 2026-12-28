@@ -935,6 +935,20 @@ pub(crate) fn parse_service_volumes(
                             "`type: tmpfs` mounts must not specify `source`",
                             "Remove `source` from the tmpfs mount.",
                         ));
+                    } else if read_only {
+                        diags.push(Diagnostic::error(
+                            ipath,
+                            "unsupported_tmpfs_option",
+                            "`read_only: true` on `type: tmpfs` mounts is not supported in Phase 1",
+                            "Remove `read_only: true` from the tmpfs mount.",
+                        ));
+                    } else if tgt.contains(':') {
+                        diags.push(Diagnostic::error(
+                            ipath,
+                            "invalid_tmpfs",
+                            format!("tmpfs target {tgt:?} must not contain `:`"),
+                            "Use a simple normalized absolute path such as `/cache`.",
+                        ));
                     } else if !tmpfs_out.contains(&tgt) {
                         tmpfs_out.push(tgt);
                     }
@@ -1178,6 +1192,7 @@ fn push_extra_host(path: &str, host: &str, ip: &str, out: &mut Vec<String>, diag
 pub(crate) fn parse_links(
     path: &str,
     val: &Node,
+    out_targets: &mut Vec<(String, String)>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
     diags: &mut DiagSink,
@@ -1211,6 +1226,12 @@ pub(crate) fn parse_links(
             continue;
         };
         let trimmed = raw.trim();
+        let target_svc = trimmed
+            .split_once(':')
+            .map_or(trimmed, |(svc, _)| svc.trim());
+        if !target_svc.is_empty() {
+            out_targets.push((ipath.clone(), target_svc.to_owned()));
+        }
         if let Some((svc, alias)) = trimmed.split_once(':')
             && !alias.trim().is_empty()
             && alias.trim() != svc.trim()

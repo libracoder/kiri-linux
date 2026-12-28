@@ -1726,4 +1726,59 @@ services:
 "#;
     let err = translate_compose(bad_limits, &TranslateOptions::default()).unwrap_err();
     assert!(matches!(err, ComposeError::Unsupported { .. }));
+
+    // Wildcard `--profile '*'` and `COMPOSE_PROFILES` env var include profiled services.
+    let mut star_opts = TranslateOptions::default();
+    star_opts.profiles.insert("*".to_owned());
+    let with_star = translate_compose(yaml, &star_opts).unwrap();
+    assert!(with_star.spec.services.contains_key("debugger"));
+
+    let mut env_prof_opts = TranslateOptions::default();
+    env_prof_opts
+        .env
+        .insert("COMPOSE_PROFILES".to_owned(), "other, debug".to_owned());
+    let with_env_prof = translate_compose(yaml, &env_prof_opts).unwrap();
+    assert!(with_env_prof.spec.services.contains_key("debugger"));
+
+    // Long-form tmpfs `read_only: true` and `:` in target are rejected explicitly (no silent drop).
+    let bad_tmpfs = r#"
+name: bad-tmpfs
+services:
+  api:
+    image: nginx:1.27
+    volumes:
+      - type: tmpfs
+        target: /run/ro
+        read_only: true
+      - type: tmpfs
+        target: /tmp/a:b
+"#;
+    let rep = analyze_migration(bad_tmpfs, &TranslateOptions::default());
+    assert!(!rep.is_deployable());
+    let codes: Vec<&str> = rep.errors().iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"unsupported_tmpfs_option"), "{codes:?}");
+    assert!(codes.contains(&"invalid_tmpfs"), "{codes:?}");
+
+    // `depends_on` / `links` pointing at a service skipped by profile emits warning.
+    let dep_on_skipped = r#"
+name: dep-skip
+services:
+  api:
+    image: nginx:1.27
+    depends_on:
+      - metrics
+    links:
+      - metrics
+  metrics:
+    image: prom/prometheus:latest
+    profiles:
+      - ops
+"#;
+    let dep_res = translate_compose(dep_on_skipped, &TranslateOptions::default()).unwrap();
+    let skipped_warns: Vec<_> = dep_res
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "skipped_profile_dependency")
+        .collect();
+    assert_eq!(skipped_warns.len(), 2, "{:?}", dep_res.diagnostics);
 }

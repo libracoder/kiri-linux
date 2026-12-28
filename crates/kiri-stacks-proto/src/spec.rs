@@ -272,11 +272,12 @@ impl ServiceSpec {
             if !path.starts_with('/')
                 || path == "/"
                 || path.contains("//")
+                || path.contains(':')
                 || path.bytes().any(|b| b < 0x20 || b == 0x7f)
                 || path.split('/').any(|seg| seg == ".." || seg == ".")
             {
                 return Err(err(format!(
-                    "tmpfs mount target {path:?} must be a normalized non-root absolute path without '//', '..', or control characters"
+                    "tmpfs mount target {path:?} must be a normalized non-root absolute path without '//', '..', ':', or control characters"
                 )));
             }
             let normalized = path.trim_end_matches('/');

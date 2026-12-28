@@ -386,7 +386,6 @@ dependencies = [
  "kiri-node-config",
  "kiri-node-proto",
  "kiri-stacks-compose",
- "kiri-stacks-core",
  "kiri-stacks-proto",
  "rustls",
  "serde",

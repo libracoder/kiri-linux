@@ -4,12 +4,24 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 
-use crate::http::{HttpRequest, HttpResponse};
+use crate::http::{HttpRequest, HttpResponse, parse_query_params};
 use crate::stacks::{
     ComposeInput, PutSecretRequest, StackDeployRequest, StackRollbackRequest, StackScaleRequest,
     WorkerSyncRequest,
 };
-use crate::state::{FleetStore, Principal};
+use crate::state::{FleetStore, Principal, TeamRole};
+
+fn resolve_body_or_header_key(body_key: Option<String>, req: &HttpRequest) -> Option<String> {
+    if let Some(k) = body_key
+        && !k.trim().is_empty()
+    {
+        return Some(k.trim().to_owned());
+    }
+    req.headers
+        .get("idempotency-key")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
 
 /// Handles authenticated `/api/v1/*` routes belonging to Kiri Stacks.
 /// Returns `Some(HttpResponse)` if the route was handled, or `None` to fall through.
@@ -32,12 +44,7 @@ pub(crate) fn dispatch_stacks_admin(
                     ));
                 }
             };
-            if body.idempotency_key.is_none()
-                && let Some(hdr) = req.headers.get("idempotency-key")
-                && !hdr.trim().is_empty()
-            {
-                body.idempotency_key = Some(hdr.trim().to_owned());
-            }
+            body.idempotency_key = resolve_body_or_header_key(body.idempotency_key, req);
             Some(match store.stacks_deploy(actor, body) {
                 Ok(resp) => HttpResponse::json(200, &resp),
                 Err((s, m)) => HttpResponse::error(s, m),
@@ -72,7 +79,7 @@ pub(crate) fn dispatch_stacks_admin(
             None => HttpResponse::error(404, format!("stack {name:?} not found")),
         }),
         ("POST", ["stacks", name, "scale"]) => {
-            let mut body: StackScaleRequest = match serde_json::from_slice(&req.body) {
+            let body: StackScaleRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
                     return Some(HttpResponse::error(
@@ -81,27 +88,17 @@ pub(crate) fn dispatch_stacks_admin(
                     ));
                 }
             };
-            if body.idempotency_key.is_none()
-                && let Some(hdr) = req.headers.get("idempotency-key")
-                && !hdr.trim().is_empty()
-            {
-                body.idempotency_key = Some(hdr.trim().to_owned());
-            }
+            let idempotency_key = resolve_body_or_header_key(body.idempotency_key, req);
             Some(
-                match store.stacks_scale(
-                    actor,
-                    name,
-                    &body.service,
-                    body.replicas,
-                    body.idempotency_key,
-                ) {
+                match store.stacks_scale(actor, name, &body.service, body.replicas, idempotency_key)
+                {
                     Ok(resp) => HttpResponse::json(200, &resp),
                     Err((s, m)) => HttpResponse::error(s, m),
                 },
             )
         }
         ("POST", ["stacks", name, "rollback"]) => {
-            let mut body: StackRollbackRequest = if req.body.is_empty() {
+            let body: StackRollbackRequest = if req.body.is_empty() {
                 StackRollbackRequest::default()
             } else {
                 match serde_json::from_slice(&req.body) {
@@ -114,33 +111,21 @@ pub(crate) fn dispatch_stacks_admin(
                     }
                 }
             };
-            if body.idempotency_key.is_none()
-                && let Some(hdr) = req.headers.get("idempotency-key")
-                && !hdr.trim().is_empty()
-            {
-                body.idempotency_key = Some(hdr.trim().to_owned());
-            }
+            let idempotency_key = resolve_body_or_header_key(body.idempotency_key, req);
             Some(
-                match store.stacks_rollback(actor, name, body.target_revision, body.idempotency_key)
-                {
+                match store.stacks_rollback(actor, name, body.target_revision, idempotency_key) {
                     Ok(resp) => HttpResponse::json(200, &resp),
                     Err((s, m)) => HttpResponse::error(s, m),
                 },
             )
         }
         ("DELETE", ["stacks", name]) => {
-            let idempotency_key = req
-                .headers
-                .get("idempotency-key")
+            let qparams = parse_query_params(&req.query);
+            let query_key = qparams
+                .get("idempotency_key")
                 .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    req.query.split('&').find_map(|pair| {
-                        let (k, v) = pair.split_once('=')?;
-                        (k == "idempotency_key" && !v.trim().is_empty())
-                            .then(|| v.trim().to_owned())
-                    })
-                });
+                .filter(|s| !s.is_empty());
+            let idempotency_key = resolve_body_or_header_key(query_key, req);
             Some(match store.stacks_remove(actor, name, idempotency_key) {
                 Ok(resp) => HttpResponse::json(200, &resp),
                 Err((s, m)) => HttpResponse::error(s, m),
@@ -166,7 +151,13 @@ pub(crate) fn dispatch_stacks_admin(
             })
         }
         ("GET", ["stack-routes"]) => Some(HttpResponse::json(200, &store.stacks_routes())),
-        ("GET", ["secrets"]) => Some(HttpResponse::json(200, &store.stacks_list_secrets())),
+        ("GET", ["secrets"]) => {
+            let include_digest = principal.role >= TeamRole::Operator;
+            Some(HttpResponse::json(
+                200,
+                &store.stacks_list_secrets(include_digest),
+            ))
+        }
         ("PUT", ["secrets", name]) => {
             let body: PutSecretRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,

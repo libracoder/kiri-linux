@@ -504,7 +504,6 @@ impl FleetStore {
         if name_changed {
             state_data.fleet_name = cfg.fleet_name;
         }
-        let epoch_bumped = state_data.stacks.bump_epoch_on_restart();
 
         // If an ACME-issued certificate exists on disk, prefer it for the HTTPS server config.
         let acme_cert_path = pki_dir.join("acme-server.crt");
@@ -542,11 +541,14 @@ impl FleetStore {
             state: Mutex::new(state_data),
         });
 
-        // Commit initial (or migrated legacy JSON / renamed / epoch-bumped) state immediately.
-        if needs_initial_persist || name_changed || epoch_bumped {
+        // Commit initial (or migrated legacy JSON / renamed) state immediately.
+        if needs_initial_persist || name_changed {
             let guard = store.state.lock().unwrap_or_else(PoisonError::into_inner);
             store.persist_locked(&guard)?;
         }
+        // Bump manager epoch atomically via CAS so a restarting PostgreSQL replica never
+        // overwrites concurrent writes committed by another active replica.
+        let _ = store.update_state_cas(|d| Ok((d.stacks.bump_epoch_on_restart(), ())));
 
         Ok(FleetStartupInfo {
             controller_url: store.controller_url.clone(),
@@ -737,9 +739,9 @@ impl FleetStore {
     pub fn is_machine_approved_active(&self, machine_id: &str) -> bool {
         let data = self.lock_state();
         data.machines.get(machine_id).is_some_and(|stored| {
-            matches!(
+            !matches!(
                 stored.machine.state,
-                MachineState::Free | MachineState::Running | MachineState::Upgrading
+                MachineState::Pending | MachineState::Revoked
             )
         })
     }
@@ -962,6 +964,124 @@ impl FleetStore {
             *data = fresh;
             self.local_rev.store(loaded_rev, Ordering::Release);
         }
+    }
+
+    fn force_sync_from_db_locked(&self, data: &mut FleetStateData) {
+        if let Ok(Some((loaded_rev, raw))) = self.db.load_snapshot_with_rev()
+            && let Ok(fresh) = serde_json::from_str::<FleetStateData>(&raw)
+        {
+            *data = fresh;
+            self.local_rev.store(loaded_rev, Ordering::Release);
+        }
+    }
+
+    /// Executes a transactional read-modify-write against `FleetStateData` using compare-and-swap
+    /// on `fleet_snapshot.rev` (retrying on concurrent PostgreSQL replica writes so no updates
+    /// are lost in multi-replica HA deployments).
+    pub(crate) fn update_state_cas<T>(
+        &self,
+        mut f: impl FnMut(&mut FleetStateData) -> Result<(bool, T), (u16, String)>,
+    ) -> Result<T, (u16, String)> {
+        const MAX_CAS_RETRIES: usize = 16;
+        for attempt in 0..MAX_CAS_RETRIES {
+            let mut data = self.lock_state();
+            let expected_rev = self.local_rev.load(Ordering::Acquire);
+            let mut next = data.clone();
+            let (changed, val) = f(&mut next)?;
+            if !changed {
+                return Ok(val);
+            }
+            match self.persist_locked_cas(&next, expected_rev) {
+                Ok(()) => {
+                    *data = next;
+                    return Ok(val);
+                }
+                Err(FleetStoreError::Db(msg))
+                    if msg.contains(crate::db::PG_CAS_CONFLICT) && attempt + 1 < MAX_CAS_RETRIES =>
+                {
+                    self.force_sync_from_db_locked(&mut data);
+                    drop(data);
+                    std::thread::yield_now();
+                }
+                Err(err) => {
+                    return Err((500, format!("failed to persist state: {err}")));
+                }
+            }
+        }
+        Err((
+            409,
+            "concurrent state update conflict; retry request".to_owned(),
+        ))
+    }
+
+    fn persist_locked_cas(
+        &self,
+        data: &FleetStateData,
+        expected_rev: u64,
+    ) -> Result<(), FleetStoreError> {
+        let snapshot_json = serde_json::to_string(data)?;
+        let machines: Vec<MachineIndexRow> = data
+            .machines
+            .values()
+            .map(|s| MachineIndexRow {
+                id: s.machine.id.clone(),
+                hostname: s.machine.hostname.clone(),
+                state: format!("{:?}", s.machine.state).to_ascii_lowercase(),
+                cluster: s.machine.cluster.clone(),
+                role: s.machine.role.map(|r| r.as_str().to_string()),
+                mesh_ip: s.machine.mesh_ip.clone(),
+                last_seen_epoch_secs: s.machine.last_seen_epoch_secs,
+            })
+            .collect();
+        let clusters: Vec<ClusterIndexRow> = data
+            .clusters
+            .values()
+            .map(|s| ClusterIndexRow {
+                name: s.cluster.name.clone(),
+                desired_image: s.cluster.desired_image.clone(),
+                k3s_enabled: s.cluster.k3s_enabled,
+                control_plane_count: s.cluster.control_plane.len(),
+                worker_count: s.cluster.workers.len(),
+            })
+            .collect();
+        let tokens: Vec<TokenIndexRow> = data
+            .tokens
+            .values()
+            .map(|t| TokenIndexRow {
+                id: t.id.clone(),
+                prefix: t.prefix.clone(),
+                revoked: t.revoked,
+                expires_epoch_secs: t.expires_epoch_secs,
+            })
+            .collect();
+        let users: Vec<UserIndexRow> = data
+            .users
+            .iter()
+            .map(|u| UserIndexRow {
+                id: u.id.clone(),
+                name: u.name.clone(),
+                role: u.role.clone(),
+                revoked: u.revoked,
+            })
+            .collect();
+
+        let new_rev = self
+            .db
+            .save_state_cas(
+                expected_rev,
+                &StateWriteBatch {
+                    fleet_name: &data.fleet_name,
+                    next_mesh_host: data.next_mesh_host,
+                    snapshot_json: &snapshot_json,
+                    machines: &machines,
+                    clusters: &clusters,
+                    tokens: &tokens,
+                    users: &users,
+                },
+            )
+            .map_err(FleetStoreError::Db)?;
+        self.local_rev.store(new_rev, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn persist_locked(&self, data: &FleetStateData) -> Result<(), FleetStoreError> {
@@ -2315,6 +2435,9 @@ impl FleetStore {
                 ro.nodes.retain(|n| n.machine_id != id);
             }
         }
+
+        // Immediately block new Kiri Stacks scheduling onto this revoked machine.
+        data.stacks.revoke_machine(id);
 
         let machine = data.machines.get(id).expect("machine exists").machine.clone();
         self.append_audit_locked(

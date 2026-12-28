@@ -26,6 +26,10 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: &str = "3";
+/// Error marker returned by [`FleetDb::save_state_cas`] when another PostgreSQL replica
+/// committed a newer `fleet_snapshot.rev` before this transaction acquired the lock.
+pub(crate) const PG_CAS_CONFLICT: &str = "pg_cas_conflict";
+
 const PG_FLEET_LOCK_KEY: &str = "75474931";
 const MAX_FLOWS_PER_SYNC: usize = 256;
 const MAX_OBSERVE_METRICS_ROWS: usize = 20_000;
@@ -876,7 +880,26 @@ impl FleetDb {
             DbBackend::Sqlite { conn, .. } => save_state_sqlite(conn, now, batch, related),
             DbBackend::Postgres { client, .. } => {
                 related(None)?;
-                save_state_postgres(client, now, batch)
+                save_state_postgres(client, now, None, batch)
+            }
+        }
+    }
+
+    /// Saves `batch` atomically, verifying on PostgreSQL that `fleet_snapshot.rev == expected_rev`
+    /// inside `pg_advisory_xact_lock` (returning [`PG_CAS_CONFLICT`] if another replica committed).
+    pub(crate) fn save_state_cas(
+        &self,
+        expected_rev: u64,
+        batch: &StateWriteBatch<'_>,
+    ) -> Result<u64, String> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => save_state_sqlite(conn, now, batch, |_| Ok(())),
+            DbBackend::Postgres { client, .. } => {
+                save_state_postgres(client, now, Some(expected_rev), batch)
             }
         }
     }
@@ -2546,6 +2569,7 @@ fn save_state_sqlite(
 fn save_state_postgres(
     client_mutex: &Mutex<PgClient>,
     now: i64,
+    expected_rev: Option<u64>,
     batch: &StateWriteBatch<'_>,
 ) -> Result<u64, String> {
     let mut client = client_mutex.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2556,6 +2580,23 @@ fn save_state_postgres(
             "SELECT pg_advisory_xact_lock($1::bigint)",
             &[Some(PG_FLEET_LOCK_KEY)],
         )?;
+        if let Some(exp) = expected_rev {
+            let cur_rows = tx.query(
+                "SELECT COALESCE((SELECT rev FROM fleet_snapshot WHERE id = 1), 0)::text",
+                &[],
+            )?;
+            let cur_rev = cur_rows
+                .into_iter()
+                .next()
+                .and_then(|r| r.into_iter().next())
+                .flatten()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0)
+                .max(0) as u64;
+            if cur_rev != exp {
+                return Err(PG_CAS_CONFLICT.to_owned());
+            }
+        }
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('fleet_name', $1)
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
