@@ -364,6 +364,43 @@ impl InMemoryStateMachine {
                 );
             }
 
+            Command::DeleteSecret { name } => {
+                validate_secret_name(&name)?;
+                if !self.state.secrets.contains_key(&name) {
+                    return Err(ApplyError::SecretNotFound(name));
+                }
+                for (stack_name, rec) in &self.state.stacks {
+                    let used_in_spec = rec.revisions.values().any(|spec| {
+                        spec.secrets.contains(&name)
+                            || spec
+                                .services
+                                .values()
+                                .any(|svc| svc.secrets.iter().any(|s| s == &name))
+                    });
+                    let used_in_pins = rec
+                        .revision_secrets
+                        .values()
+                        .any(|pins| pins.contains_key(&name));
+                    if used_in_spec || used_in_pins {
+                        return Err(ApplyError::SecretInUse {
+                            secret: name,
+                            stack: stack_name.clone(),
+                        });
+                    }
+                }
+                for task in self.state.tasks.values() {
+                    if (task.is_active() || (task.state == TaskState::Lost && !task.fenced))
+                        && task.pinned_secrets.iter().any(|s| s.name == name)
+                    {
+                        return Err(ApplyError::SecretInUse {
+                            secret: name,
+                            stack: task.stack.clone(),
+                        });
+                    }
+                }
+                self.state.secrets.remove(&name);
+            }
+
             Command::DeployStack {
                 idempotency_key,
                 expected_revision,

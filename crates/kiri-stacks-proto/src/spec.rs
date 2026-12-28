@@ -94,6 +94,12 @@ pub struct ServiceSpec {
     /// Persistent volume mounts.
     #[serde(default)]
     pub volumes: Vec<VolumeMount>,
+    /// Ephemeral in-memory tmpfs mount paths inside the container.
+    #[serde(default)]
+    pub tmpfs: Vec<String>,
+    /// Extra `/etc/hosts` mappings (`hostname:ip`).
+    #[serde(default)]
+    pub extra_hosts: Vec<String>,
     /// Arbitrary service metadata labels.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
@@ -262,6 +268,57 @@ impl ServiceSpec {
             }
         }
 
+        for path in &self.tmpfs {
+            if !path.starts_with('/')
+                || path == "/"
+                || path.contains("//")
+                || path.contains(':')
+                || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+                || path.split('/').any(|seg| seg == ".." || seg == ".")
+            {
+                return Err(err(format!(
+                    "tmpfs mount target {path:?} must be a normalized non-root absolute path without '//', '..', ':', or control characters"
+                )));
+            }
+            let normalized = path.trim_end_matches('/');
+            if normalized == "/run"
+                || normalized == "/run/secrets"
+                || normalized.starts_with("/run/secrets/")
+            {
+                return Err(err(format!(
+                    "tmpfs mount target {path:?} conflicts with reserved /run/secrets mount path"
+                )));
+            }
+            if !mount_targets.insert(normalized.to_owned()) {
+                return Err(err(format!(
+                    "tmpfs mount target {path:?} duplicates another volume or tmpfs target"
+                )));
+            }
+        }
+
+        for entry in &self.extra_hosts {
+            let Some((host, ip_str)) = entry.split_once(':') else {
+                return Err(err(format!(
+                    "extra_hosts entry {entry:?} must be formatted as `hostname:ip`"
+                )));
+            };
+            if host.is_empty()
+                || host.len() > 253
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
+                return Err(err(format!(
+                    "extra_hosts hostname {host:?} contains invalid characters"
+                )));
+            }
+            if ip_str.parse::<std::net::IpAddr>().is_err() {
+                return Err(err(format!(
+                    "extra_hosts IP {ip_str:?} in {entry:?} must be a valid IPv4 or IPv6 address"
+                )));
+            }
+        }
+
         for domain in &self.domains {
             validate_host(&domain.host)?;
             if domain.port == 0 {
@@ -382,6 +439,33 @@ impl ServiceSpec {
             }
             if self.replicas > 1 {
                 return Err(err("scheduled jobs cannot declare replicas > 1".to_owned()));
+            }
+        }
+
+        if let Some(cpu_lim) = self.resources.cpu_limit_millicores {
+            if cpu_lim == 0 {
+                return Err(err(
+                    "resources.cpu_limit_millicores must be positive".to_owned()
+                ));
+            }
+            if let Some(cpu_res) = self.resources.cpu_millicores
+                && cpu_lim < cpu_res
+            {
+                return Err(err(format!(
+                    "resources.cpu_limit_millicores ({cpu_lim}) must be >= cpu_millicores ({cpu_res})"
+                )));
+            }
+        }
+        if let Some(mem_lim) = self.resources.memory_limit_mib {
+            if mem_lim == 0 {
+                return Err(err("resources.memory_limit_mib must be positive".to_owned()));
+            }
+            if let Some(mem_res) = self.resources.memory_mib
+                && mem_lim < mem_res
+            {
+                return Err(err(format!(
+                    "resources.memory_limit_mib ({mem_lim}) must be >= memory_mib ({mem_res})"
+                )));
             }
         }
 
@@ -665,14 +749,20 @@ pub enum FailureAction {
     Pause,
 }
 
-/// Compute resource reservation per replica.
+/// Compute resource reservations and optional cgroup hard limits per replica.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceSpec {
-    /// Reserved CPU in millicores (1000 = 1 vCPU).
+    /// Reserved CPU in millicores (1000 = 1 vCPU) used for scheduling capacity.
     #[serde(default)]
     pub cpu_millicores: Option<u32>,
-    /// Reserved RAM in MiB.
+    /// Reserved RAM in MiB used for scheduling capacity.
     #[serde(default)]
     pub memory_mib: Option<u64>,
+    /// Optional cgroup hard CPU limit in millicores (must be >= reservation when both are set).
+    #[serde(default)]
+    pub cpu_limit_millicores: Option<u32>,
+    /// Optional cgroup hard memory limit in MiB (must be >= reservation when both are set).
+    #[serde(default)]
+    pub memory_limit_mib: Option<u64>,
 }

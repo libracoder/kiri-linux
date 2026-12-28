@@ -11,6 +11,8 @@ fn minimal_service() -> ServiceSpec {
         expose: vec![8080],
         secrets: Vec::new(),
         volumes: Vec::new(),
+        tmpfs: Vec::new(),
+        extra_hosts: Vec::new(),
         labels: BTreeMap::new(),
         replicas: 2,
         domains: vec![DomainSpec {
@@ -37,6 +39,8 @@ fn minimal_service() -> ServiceSpec {
         resources: ResourceSpec {
             cpu_millicores: Some(500),
             memory_mib: Some(512),
+            cpu_limit_millicores: None,
+            memory_limit_mib: None,
         },
         arch: Some("amd64".to_owned()),
     }

@@ -101,6 +101,14 @@ pub enum ApplyError {
     /// Referenced secret has not been created yet.
     #[error("secret {0:?} is not defined in this cluster")]
     SecretNotFound(String),
+    /// Secret cannot be deleted while referenced by an existing stack revision or active task.
+    #[error("secret {secret:?} is still referenced by stack {stack:?}")]
+    SecretInUse {
+        /// Secret name.
+        secret: String,
+        /// Referencing stack name.
+        stack: String,
+    },
     /// Requested scale count violates declared bounds.
     #[error(
         "cannot scale {stack}/{service} to {requested}: allowed bounds are {min}..={max} (or 0 to suspend)"
@@ -167,6 +175,11 @@ pub enum Command {
         name: String,
         /// Content digest (`sha256:<64 lowercase hex>`).
         digest: String,
+    },
+    /// Delete an unreferenced secret from cluster metadata.
+    DeleteSecret {
+        /// Secret name.
+        name: String,
     },
     /// Deploy or update a declarative stack.
     DeployStack {

@@ -685,6 +685,7 @@ pub(crate) fn parse_service_volumes(
     val: &Node,
     declared_volumes: &BTreeSet<String>,
     out: &mut Vec<VolumeMount>,
+    tmpfs_out: &mut Vec<String>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
     diags: &mut DiagSink,
@@ -862,6 +863,30 @@ pub(crate) fn parse_service_volumes(
                         ));
                     }
                 }
+                "tmpfs" => {
+                    if matches!(vv, Node::Null) {
+                        continue;
+                    }
+                    let Some(tmap) = vv.as_map() else {
+                        diags.push(Diagnostic::error(
+                            vpath,
+                            "invalid_volume_mount",
+                            "`volumes[].tmpfs` must be a mapping",
+                            "Remove `tmpfs:` sub-options or set `{}`.",
+                        ));
+                        continue;
+                    };
+                    for (tk, _) in tmap {
+                        diags.push(Diagnostic::warning(
+                            format!("{vpath}.{tk}"),
+                            "tmpfs_option_ignored",
+                            format!(
+                                "tmpfs sub-option `{tk}` is ignored; Kiri mounts tmpfs with worker defaults"
+                            ),
+                            None,
+                        ));
+                    }
+                }
                 "consistency" => {
                     if require_scalar_interp(
                         vv,
@@ -901,12 +926,41 @@ pub(crate) fn parse_service_volumes(
                 "host bind mounts (`type: bind`) are not supported in multi-node stacks",
                 "Use `type: volume` with a declared named volume or bake assets into the image.",
             )),
-            "tmpfs" => diags.push(Diagnostic::error(
-                ipath,
-                "tmpfs_unsupported",
-                "`type: tmpfs` mounts are not supported in Phase 1 Kiri Stacks",
-                "Use `/tmp` inside the container or remove the `tmpfs` mount.",
-            )),
+            "tmpfs" => match target {
+                Some(tgt) => {
+                    if source.is_some() {
+                        diags.push(Diagnostic::error(
+                            ipath,
+                            "invalid_volume_mount",
+                            "`type: tmpfs` mounts must not specify `source`",
+                            "Remove `source` from the tmpfs mount.",
+                        ));
+                    } else if read_only {
+                        diags.push(Diagnostic::error(
+                            ipath,
+                            "unsupported_tmpfs_option",
+                            "`read_only: true` on `type: tmpfs` mounts is not supported in Phase 1",
+                            "Remove `read_only: true` from the tmpfs mount.",
+                        ));
+                    } else if tgt.contains(':') {
+                        diags.push(Diagnostic::error(
+                            ipath,
+                            "invalid_tmpfs",
+                            format!("tmpfs target {tgt:?} must not contain `:`"),
+                            "Use a simple normalized absolute path such as `/cache`.",
+                        ));
+                    } else if !tmpfs_out.contains(&tgt) {
+                        tmpfs_out.push(tgt);
+                    }
+                }
+                None if !saw_target_key => diags.push(Diagnostic::error(
+                    ipath,
+                    "invalid_volume_mount",
+                    "`type: tmpfs` mount requires `target`",
+                    "Set `target` to an absolute container path such as `/cache`.",
+                )),
+                None => {}
+            },
             "volume" => match (source, target) {
                 (Some(src), Some(tgt)) => {
                     if !declared_volumes.contains(&src) {
@@ -958,6 +1012,300 @@ fn parse_volume_mode(mode: &str) -> Result<bool, String> {
         }
     }
     Ok(ro)
+}
+
+pub(crate) fn parse_tmpfs(
+    path: &str,
+    val: &Node,
+    out: &mut Vec<String>,
+    env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
+    diags: &mut DiagSink,
+) -> Result<(), ComposeError> {
+    if matches!(val, Node::Null) {
+        return Ok(());
+    }
+    if let Some(s) = scalar_interp_opt(val, env, path, budget, diags)? {
+        push_tmpfs_entry(path, &s, out, diags);
+        return Ok(());
+    }
+    let Some(seq) = val.as_seq() else {
+        diags.push(Diagnostic::error(
+            path,
+            "invalid_tmpfs",
+            "`tmpfs` must be a path string or list of path strings",
+            "Example: `tmpfs: [\"/run/cache\", \"/tmp/work\"]`.",
+        ));
+        return Ok(());
+    };
+    for (idx, item) in seq.iter().enumerate() {
+        let ipath = format!("{path}[{idx}]");
+        if let Some(s) = require_scalar_interp(
+            item,
+            env,
+            &ipath,
+            "invalid_tmpfs",
+            "`tmpfs` entries must be path strings",
+            "Example: `\"/run/cache\"`.",
+            budget,
+            diags,
+        )? {
+            push_tmpfs_entry(&ipath, &s, out, diags);
+        }
+    }
+    Ok(())
+}
+
+fn push_tmpfs_entry(path: &str, raw: &str, out: &mut Vec<String>, diags: &mut DiagSink) {
+    let (target, opts) = match raw.split_once(':') {
+        Some((t, o)) => (t.trim(), Some(o.trim())),
+        None => (raw.trim(), None),
+    };
+    if target.is_empty() {
+        diags.push(Diagnostic::error(
+            path,
+            "invalid_tmpfs",
+            "`tmpfs` target path must not be empty",
+            "Example: `tmpfs: [\"/run/cache\"]`.",
+        ));
+        return;
+    }
+    if let Some(o) = opts
+        && !o.is_empty()
+    {
+        diags.push(Diagnostic::warning(
+            path,
+            "tmpfs_option_ignored",
+            format!(
+                "tmpfs mount options {o:?} are ignored; Kiri mounts tmpfs with worker defaults"
+            ),
+            None,
+        ));
+    }
+    if !out.iter().any(|existing| existing == target) {
+        out.push(target.to_owned());
+    }
+}
+
+pub(crate) fn parse_extra_hosts(
+    path: &str,
+    val: &Node,
+    out: &mut Vec<String>,
+    env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
+    diags: &mut DiagSink,
+) -> Result<(), ComposeError> {
+    if matches!(val, Node::Null) {
+        return Ok(());
+    }
+    if let Some(map) = val.as_map() {
+        for (host, ip_node) in map {
+            let hpath = format!("{path}.{host}");
+            if let Some(ip) = require_scalar_interp(
+                ip_node,
+                env,
+                &hpath,
+                "invalid_extra_host",
+                "`extra_hosts` value must be an IP address string",
+                "Example: `extra_hosts: { api.internal: \"10.0.0.5\" }`.",
+                budget,
+                diags,
+            )? {
+                push_extra_host(&hpath, host.trim(), ip.trim(), out, diags);
+            }
+        }
+        return Ok(());
+    }
+    let Some(seq) = val.as_seq() else {
+        diags.push(Diagnostic::error(
+            path,
+            "invalid_extra_host",
+            "`extra_hosts` must be a list of `host:ip` strings or a `host: ip` mapping",
+            "Example: `extra_hosts: [\"api.internal:10.0.0.5\"]`.",
+        ));
+        return Ok(());
+    };
+    for (idx, item) in seq.iter().enumerate() {
+        let ipath = format!("{path}[{idx}]");
+        let Some(raw) = require_scalar_interp(
+            item,
+            env,
+            &ipath,
+            "invalid_extra_host",
+            "`extra_hosts` entry must be a `host:ip` or `host=ip` string",
+            "Example: `\"api.internal:10.0.0.5\"`.",
+            budget,
+            diags,
+        )?
+        else {
+            continue;
+        };
+        let split = raw.split_once('=').or_else(|| raw.split_once(':'));
+        let Some((host, ip)) = split else {
+            diags.push(Diagnostic::error(
+                ipath,
+                "invalid_extra_host",
+                format!("extra_hosts entry {raw:?} must be formatted as `host:ip` or `host=ip`"),
+                "Example: `\"api.internal:10.0.0.5\"`.",
+            ));
+            continue;
+        };
+        push_extra_host(&ipath, host.trim(), ip.trim(), out, diags);
+    }
+    Ok(())
+}
+
+fn push_extra_host(path: &str, host: &str, ip: &str, out: &mut Vec<String>, diags: &mut DiagSink) {
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        diags.push(Diagnostic::error(
+            path,
+            "invalid_extra_host",
+            format!("invalid hostname {host:?} in `extra_hosts`"),
+            "Use a valid DNS hostname such as `api.internal`.",
+        ));
+        return;
+    }
+    let ip_clean = ip
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(ip);
+    if ip_clean.parse::<std::net::IpAddr>().is_err() {
+        diags.push(Diagnostic::error(
+            path,
+            "invalid_extra_host",
+            format!("invalid IP address {ip:?} in `extra_hosts` (host-gateway is not portable across multi-node clusters)"),
+            "Specify a static IPv4 or IPv6 address such as `10.0.0.5`.",
+        ));
+        return;
+    }
+    let normalized = format!("{host}:{ip_clean}");
+    if !out.contains(&normalized) {
+        out.push(normalized);
+    }
+}
+
+pub(crate) fn parse_links(
+    path: &str,
+    val: &Node,
+    out_targets: &mut Vec<(String, String)>,
+    env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
+    diags: &mut DiagSink,
+) -> Result<(), ComposeError> {
+    if matches!(val, Node::Null) {
+        return Ok(());
+    }
+    let Some(seq) = val.as_seq() else {
+        diags.push(Diagnostic::error(
+            path,
+            "invalid_links",
+            "`links` must be a list of service names",
+            "Remove `links`; Fleet mesh DNS resolves every service by name automatically.",
+        ));
+        return Ok(());
+    };
+    let mut emitted_info = false;
+    for (idx, item) in seq.iter().enumerate() {
+        let ipath = format!("{path}[{idx}]");
+        let Some(raw) = require_scalar_interp(
+            item,
+            env,
+            &ipath,
+            "invalid_links",
+            "`links` entries must be strings",
+            "Example: `- db`.",
+            budget,
+            diags,
+        )?
+        else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        let target_svc = trimmed
+            .split_once(':')
+            .map_or(trimmed, |(svc, _)| svc.trim());
+        if !target_svc.is_empty() {
+            out_targets.push((ipath.clone(), target_svc.to_owned()));
+        }
+        if let Some((svc, alias)) = trimmed.split_once(':')
+            && !alias.trim().is_empty()
+            && alias.trim() != svc.trim()
+        {
+            diags.push(Diagnostic::warning(
+                ipath,
+                "links_custom_alias_ignored",
+                format!(
+                    "link alias {:?} for service {:?} is not mapped; connect using Fleet mesh DNS name {:?}",
+                    alias.trim(),
+                    svc.trim(),
+                    svc.trim()
+                ),
+                None,
+            ));
+        } else if !emitted_info {
+            emitted_info = true;
+            diags.push(Diagnostic::info(
+                path,
+                "links_mesh_dns_automatic",
+                "`links` is handled automatically by Fleet mesh DNS; every service is reachable by its service name",
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_profiles(
+    path: &str,
+    val: &Node,
+    env: &BTreeMap<String, String>,
+    budget: &mut InterpBudget,
+    diags: &mut DiagSink,
+) -> Result<Vec<String>, ComposeError> {
+    if matches!(val, Node::Null) {
+        return Ok(Vec::new());
+    }
+    let Some(seq) = val.as_seq() else {
+        diags.push(Diagnostic::error(
+            path,
+            "invalid_profiles",
+            "`profiles` must be a list of profile name strings",
+            "Example: `profiles: [\"debug\", \"gpu\"]`.",
+        ));
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(seq.len());
+    for (idx, item) in seq.iter().enumerate() {
+        let ipath = format!("{path}[{idx}]");
+        if let Some(s) = require_scalar_interp(
+            item,
+            env,
+            &ipath,
+            "invalid_profiles",
+            "`profiles` entries must be non-empty strings",
+            "Example: `\"debug\"`.",
+            budget,
+            diags,
+        )? {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                diags.push(Diagnostic::error(
+                    ipath,
+                    "invalid_profiles",
+                    "`profiles` entry must not be empty",
+                    "Provide a non-empty profile name such as `debug`.",
+                ));
+            } else {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]

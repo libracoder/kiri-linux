@@ -128,6 +128,20 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
         }
     }
 
+    if !svc.tmpfs.is_empty() {
+        let _ = writeln!(out, "    tmpfs:");
+        for t in &svc.tmpfs {
+            let _ = writeln!(out, "      - {}", yaml_str(t));
+        }
+    }
+
+    if !svc.extra_hosts.is_empty() {
+        let _ = writeln!(out, "    extra_hosts:");
+        for eh in &svc.extra_hosts {
+            let _ = writeln!(out, "      - {}", yaml_str(eh));
+        }
+    }
+
     if !svc.labels.is_empty() {
         let _ = writeln!(out, "    labels:");
         for (k, v) in &svc.labels {
@@ -174,9 +188,12 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
         .as_ref()
         .is_some_and(|g| g.model.is_some() || g.min_vram_mib.is_some());
     let has_compose_gpu = svc.gpu.is_some() && !use_x_kiri_gpu;
-    let has_resources = svc.resources.cpu_millicores.is_some()
+    let has_reservations = svc.resources.cpu_millicores.is_some()
         || svc.resources.memory_mib.is_some()
         || has_compose_gpu;
+    let has_limits =
+        svc.resources.cpu_limit_millicores.is_some() || svc.resources.memory_limit_mib.is_some();
+    let has_resources = has_reservations || has_limits;
     let use_x_kiri_placement = needs_x_kiri_placement(svc);
     let use_x_kiri_spread = needs_x_kiri_spread(svc);
     let has_deploy_constraints =
@@ -195,18 +212,29 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
         }
         if has_resources {
             let _ = writeln!(out, "      resources:");
-            let _ = writeln!(out, "        reservations:");
-            if let Some(cpu) = svc.resources.cpu_millicores {
-                let _ = writeln!(out, "          cpus: \"{}\"", format_cpus_decimal(cpu));
+            if has_reservations {
+                let _ = writeln!(out, "        reservations:");
+                if let Some(cpu) = svc.resources.cpu_millicores {
+                    let _ = writeln!(out, "          cpus: \"{}\"", format_cpus_decimal(cpu));
+                }
+                if let Some(mem) = svc.resources.memory_mib {
+                    let _ = writeln!(out, "          memory: \"{mem}M\"");
+                }
+                if has_compose_gpu && let Some(gpu) = &svc.gpu {
+                    let _ = writeln!(out, "          devices:");
+                    let _ = writeln!(out, "            - driver: {}", gpu_vendor_str(gpu.vendor));
+                    let _ = writeln!(out, "              count: {}", gpu.count);
+                    let _ = writeln!(out, "              capabilities: [\"gpu\"]");
+                }
             }
-            if let Some(mem) = svc.resources.memory_mib {
-                let _ = writeln!(out, "          memory: \"{mem}M\"");
-            }
-            if has_compose_gpu && let Some(gpu) = &svc.gpu {
-                let _ = writeln!(out, "          devices:");
-                let _ = writeln!(out, "            - driver: {}", gpu_vendor_str(gpu.vendor));
-                let _ = writeln!(out, "              count: {}", gpu.count);
-                let _ = writeln!(out, "              capabilities: [\"gpu\"]");
+            if has_limits {
+                let _ = writeln!(out, "        limits:");
+                if let Some(cpu) = svc.resources.cpu_limit_millicores {
+                    let _ = writeln!(out, "          cpus: \"{}\"", format_cpus_decimal(cpu));
+                }
+                if let Some(mem) = svc.resources.memory_limit_mib {
+                    let _ = writeln!(out, "          memory: \"{mem}M\"");
+                }
             }
         }
         if has_deploy_placement {
