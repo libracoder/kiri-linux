@@ -3299,4 +3299,140 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
         }
         assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
     }
+
+    // 5. Mixed-resource multi-StopFirst targets (GPU+CPU and CPU+RAM) in BOTH service-name orders:
+    //    global post-loop pruning must drop redundant smaller drains and preserve a.x.com.
+    for (small_name, big_name) in [("a-small", "z-big"), ("z-small", "a-big")] {
+        // 5a. GPU + CPU (4000m + 1 free GPU)
+        {
+            let mut sm = InMemoryStateMachine::new(1);
+            let mut n = node("a");
+            n.cpu_millicores_total = 4000;
+            n.lease_expires_at_ms = 20_000_000;
+            n.gpus = vec![gpu(0)];
+            sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+            let mut old_a = svc("oa:1", 1, Some("mix-a.x.com"));
+            old_a.resources.cpu_millicores = Some(500);
+            let mut old_b = svc("ob:1", 1, Some("mix-b.x.com"));
+            old_b.resources.cpu_millicores = Some(3500);
+
+            let mut small = svc("s1:2", 1, None);
+            small.update.order = UpdateOrder::StopFirst;
+            small.resources.cpu_millicores = Some(500);
+            small.gpu = Some(GpuRequirement {
+                vendor: GpuVendor::Nvidia,
+                model: None,
+                min_vram_mib: None,
+                count: 1,
+            });
+            let mut big = svc("s2:2", 1, None);
+            big.update.order = UpdateOrder::StopFirst;
+            big.resources.cpu_millicores = Some(3000);
+            let mut web = svc("web:2", 1, Some("mix-a.x.com"));
+            web.domains.push(DomainSpec {
+                host: "mix-b.x.com".to_owned(),
+                port: 8080,
+                tls: TlsMode::Auto,
+                proxy_protocol: false,
+            });
+
+            let mut t = 1000u64;
+            dep(
+                &mut sm,
+                t,
+                "1",
+                stack("s", vec![("old-a", old_a), ("old-b", old_b)]),
+            )
+            .unwrap();
+            for _ in 0..5 {
+                drive(&mut sm, &mut t);
+            }
+            let effs = dep(
+                &mut sm,
+                t,
+                "2",
+                stack(
+                    "s",
+                    vec![(small_name, small), (big_name, big), ("web", web)],
+                ),
+            )
+            .unwrap();
+            assert!(
+                min_published_for(&effs, "mix-a.x.com") >= 1,
+                "GPU+CPU ({small_name}, {big_name}) over-drained mix-a.x.com"
+            );
+            for _ in 0..25 {
+                drive(&mut sm, &mut t);
+            }
+            assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        }
+
+        // 5b. CPU + RAM (4000m / 4000 MiB, both Codex's 500m/0M + 400m/3000M and Claude's
+        //     200m/500M + 10m/3000M shapes)
+        for (old_a_cpu, old_b_cpu, s_cpu, s_mem, b_cpu, b_mem) in [
+            (500u32, 3500u32, 500u32, 0u64, 400u32, 3000u64),
+            (0u32, 0u32, 200u32, 500u64, 10u32, 3000u64),
+        ] {
+            let mut sm = InMemoryStateMachine::new(1);
+            let mut n = node("a");
+            n.cpu_millicores_total = 4000;
+            n.memory_mib_total = 4000;
+            n.lease_expires_at_ms = 20_000_000;
+            sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+            let mut old_a = svc("oa:1", 1, Some("mixr-a.x.com"));
+            old_a.resources.cpu_millicores = Some(old_a_cpu);
+            old_a.resources.memory_mib = Some(500);
+            let mut old_b = svc("ob:1", 1, Some("mixr-b.x.com"));
+            old_b.resources.cpu_millicores = Some(old_b_cpu);
+            old_b.resources.memory_mib = Some(3500);
+
+            let mut small = svc("s1:2", 1, None);
+            small.update.order = UpdateOrder::StopFirst;
+            small.resources.cpu_millicores = Some(s_cpu);
+            small.resources.memory_mib = Some(s_mem);
+            let mut big = svc("s2:2", 1, None);
+            big.update.order = UpdateOrder::StopFirst;
+            big.resources.cpu_millicores = Some(b_cpu);
+            big.resources.memory_mib = Some(b_mem);
+            let mut web = svc("web:2", 1, Some("mixr-a.x.com"));
+            web.domains.push(DomainSpec {
+                host: "mixr-b.x.com".to_owned(),
+                port: 8080,
+                tls: TlsMode::Auto,
+                proxy_protocol: false,
+            });
+
+            let mut t = 1000u64;
+            dep(
+                &mut sm,
+                t,
+                "1",
+                stack("s", vec![("old-a", old_a), ("old-b", old_b)]),
+            )
+            .unwrap();
+            for _ in 0..5 {
+                drive(&mut sm, &mut t);
+            }
+            let effs = dep(
+                &mut sm,
+                t,
+                "2",
+                stack(
+                    "s",
+                    vec![(small_name, small), (big_name, big), ("web", web)],
+                ),
+            )
+            .unwrap();
+            assert!(
+                min_published_for(&effs, "mixr-a.x.com") >= 1,
+                "CPU+RAM ({small_name}, {big_name}, old_a_cpu={old_a_cpu}) over-drained mixr-a.x.com"
+            );
+            for _ in 0..25 {
+                drive(&mut sm, &mut t);
+            }
+            assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        }
+    }
 }
