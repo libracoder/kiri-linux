@@ -1313,4 +1313,111 @@ fn start_first_parallelism_and_partial_free_nodes_keep_capacity_and_converge() {
         assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
         assert_eq!(drive_step(&mut sm, &mut ts, "api.example.com"), 2);
     }
+
+    // Case 4 (Codex v3): 4 nodes, 3 replicas, StartFirst parallelism=2 (1 spare node) must cap
+    // draining to the ready surplus (1) so routed backends never drop from 3 to 2 mid-rollout.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        for id in ["km-a", "km-b", "km-c", "km-d"] {
+            let mut n = worker(id, &[], Vec::new());
+            n.lease_expires_at_ms = 5_000_000;
+            sm.apply(1_000, Command::UpsertNode(n)).unwrap();
+        }
+        let mut s1 = api_service("ghcr.io/shop/api:1.0", 3);
+        s1.update.parallelism = 2;
+        let mut s2 = api_service("ghcr.io/shop/api:2.0", 3);
+        s2.update.parallelism = 2;
+        let mut ts = 1_000u64;
+        sm.apply(
+            ts,
+            Command::DeployStack {
+                idempotency_key: "c4-v1".into(),
+                expected_revision: None,
+                spec: stack_with("shop", "api", s1),
+            },
+        )
+        .unwrap();
+        assert_eq!(drive_step(&mut sm, &mut ts, "api.example.com"), 3);
+        assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
+
+        sm.apply(
+            ts + 100,
+            Command::DeployStack {
+                idempotency_key: "c4-v2".into(),
+                expected_revision: Some(1),
+                spec: stack_with("shop", "api", s2),
+            },
+        )
+        .unwrap();
+        for _ in 0..15 {
+            let count = drive_step(&mut sm, &mut ts, "api.example.com");
+            assert!(
+                count >= 3,
+                "4-node 3-replica parallelism=2 dropped routed backends below 3 (got {count})"
+            );
+            if sm.state().stacks["shop"].status == RolloutStatus::Steady {
+                break;
+            }
+        }
+        assert_eq!(sm.state().stacks["shop"].active_revision, 2);
+        assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
+    }
+
+    // Case 5 (2-Antigravity v3 #2): 2 nodes, rev 1 runs `z-legacy` (1 replica, port 8080); rev 2
+    // scales `z-legacy` to 0 (image unchanged) and adds `a-new` (2 replicas, port 8080). Because
+    // `a-new` sorts before `z-legacy`, StartFirst must wait for `z-legacy` to free port 8080.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        for id in ["km-a", "km-b"] {
+            let mut n = worker(id, &[], Vec::new());
+            n.lease_expires_at_ms = 5_000_000;
+            sm.apply(1_000, Command::UpsertNode(n)).unwrap();
+        }
+        let mut legacy_1 = api_service("ghcr.io/shop/legacy:1.0", 1);
+        legacy_1.domains[0].host = "legacy.example.com".to_owned();
+        let mut legacy_0 = legacy_1.clone();
+        legacy_0.replicas = 0;
+        let mut new_2 = api_service("ghcr.io/shop/new:1.0", 2);
+        new_2.domains[0].host = "new.example.com".to_owned();
+
+        let mut ts = 1_000u64;
+        sm.apply(
+            ts,
+            Command::DeployStack {
+                idempotency_key: "c5-v1".into(),
+                expected_revision: None,
+                spec: stack_with("shop", "z-legacy", legacy_1),
+            },
+        )
+        .unwrap();
+        assert_eq!(drive_step(&mut sm, &mut ts, "legacy.example.com"), 1);
+        assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
+
+        let mut services = BTreeMap::new();
+        services.insert("a-new".to_owned(), new_2);
+        services.insert("z-legacy".to_owned(), legacy_0);
+        sm.apply(
+            ts + 100,
+            Command::DeployStack {
+                idempotency_key: "c5-v2".into(),
+                expected_revision: Some(1),
+                spec: StackSpec {
+                    name: "shop".to_owned(),
+                    services,
+                    volumes: BTreeSet::new(),
+                    secrets: BTreeSet::new(),
+                },
+            },
+        )
+        .unwrap();
+        for _ in 0..12 {
+            let _ = drive_step(&mut sm, &mut ts, "new.example.com");
+            if sm.state().stacks["shop"].status == RolloutStatus::Steady {
+                break;
+            }
+        }
+        assert_eq!(sm.state().stacks["shop"].active_revision, 2);
+        assert_eq!(sm.state().stacks["shop"].status, RolloutStatus::Steady);
+        assert_eq!(drive_step(&mut sm, &mut ts, "new.example.com"), 2);
+    }
 }

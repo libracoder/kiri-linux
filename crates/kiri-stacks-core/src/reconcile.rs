@@ -660,10 +660,12 @@ impl InMemoryStateMachine {
                         t.stack == stack_name
                             && t.is_active()
                             && !t.scheduled_run
-                            && !self.task_matches_service_revision(
-                                stack_name, &t.service, target_rev, t,
-                            )
                             && t.reserved_ports.iter().any(|p| req_ports.contains(p))
+                            && (t.stop_requested
+                                || !self.task_matches_service_revision(
+                                    stack_name, &t.service, target_rev, t,
+                                )
+                                || stack.effective_replicas(target_rev, &t.service) == 0)
                     })
             };
             let current_new = compatible_undrained.len();

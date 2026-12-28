@@ -2435,9 +2435,14 @@ impl TaskRuntime for HttpTaskRuntime {
     }
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
+fn free_port_pair() -> (u16, u16) {
+    // Keep both listeners bound simultaneously so the OS can never hand out the same port twice.
+    let l1 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let l2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    (
+        l1.local_addr().unwrap().port(),
+        l2.local_addr().unwrap().port(),
+    )
 }
 
 /// One request through the proxy: status code and body.
@@ -2601,7 +2606,7 @@ services:
 "#
         ) })
     };
-    let (port_v1, port_v2) = (free_port(), free_port());
+    let (port_v1, port_v2) = free_port_pair();
 
     // Deploy: dispatch, running, routes, acknowledgement, steady.
     admin(

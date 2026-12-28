@@ -119,13 +119,18 @@ impl StacksAgent {
         mesh_ip: Option<&str>,
     ) {
         let parsed_ip = mesh_ip.and_then(|ip| ip.parse().ok());
-        let mut st = lock(&self.shared.state);
         let next_token = machine_token.map(str::to_owned);
+        let needs_clear = approved && lock(&self.shared.state).revoked;
+        if needs_clear {
+            // Clear worker revocation BEFORE waking the sync thread so the immediate sync after
+            // re-approval does not race and sleep for a full SYNC_INTERVAL.
+            self.worker.clear_revoked();
+        }
+        let mut st = lock(&self.shared.state);
         let changed = st.approved != approved
             || st.machine_token != next_token
             || st.mesh_ip != parsed_ip
             || (approved && st.revoked);
-        let was_revoked = st.revoked;
         st.approved = approved;
         if approved {
             st.revoked = false;
@@ -135,10 +140,6 @@ impl StacksAgent {
         if changed {
             st.wake_seq = st.wake_seq.wrapping_add(1);
             self.shared.wake.notify_all();
-        }
-        drop(st);
-        if approved && was_revoked {
-            self.worker.clear_revoked();
         }
     }
 

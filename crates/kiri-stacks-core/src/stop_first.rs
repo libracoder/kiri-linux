@@ -95,7 +95,8 @@ impl InMemoryStateMachine {
             } else if svc_spec.update.order != UpdateOrder::StopFirst {
                 // StartFirst port-conflict fallback: never drain an old task while any
                 // replacement is already in flight or when target replica count is already
-                // placed, so spare-node surge rollouts keep full ready capacity throughout.
+                // placed, and cap draining to the ready surplus (min 1 when saturated) so
+                // spare-node surge rollouts keep full ready capacity throughout.
                 if new_unready_count > 0
                     || old_draining_count > 0
                     || vacant_slots > 0
@@ -103,7 +104,12 @@ impl InMemoryStateMachine {
                 {
                     0
                 } else {
+                    let surplus = old_undrained_count
+                        .saturating_add(new_active_count)
+                        .saturating_sub(desired);
+                    let cap = surplus.max(1);
                     parallelism
+                        .min(cap)
                         .min(desired.saturating_sub(new_active_count))
                         .min(old_undrained_count)
                 }
