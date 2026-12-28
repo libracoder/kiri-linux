@@ -163,7 +163,7 @@ pub(crate) struct StoredMachine {
     pub(crate) node_cert_pem: Option<String>,
     #[serde(default)]
     pub(crate) node_cert_rotated_at: Option<u64>,
-    /// Strictly operator-assigned labels (from join tokens or admin actions). Never mutated by
+    /// Strictly operator-assigned labels (from operator-created join tokens). Never mutated by
     /// machine self-reported join labels or telemetry ingest, and used as the sole authoritative
     /// label source for Kiri Stacks placement constraints and secret routing.
     #[serde(default)]

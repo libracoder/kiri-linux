@@ -1563,24 +1563,19 @@ impl FleetStore {
                 }
             }
 
-            if !explicit_non_edge && let Some(ack_gen) = req.edge_ack_generation {
+            if !explicit_non_edge
+                && let Some(ack_gen) = req.edge_ack_generation
+                && let Some(entry) = stacks.edge_acked_generations.get_mut(machine_id)
+            {
                 if ack_gen > stacks.snapshot.route_generation {
-                    // Worker is ahead (e.g. after a DB restore): do NOT fail the heartbeat;
+                    // Active edge is ahead (e.g. after a DB restore): do NOT fail the sync;
                     // reset its ack to 0 and push the authoritative route table so it converges.
-                    stacks
-                        .edge_acked_generations
-                        .insert(machine_id.to_owned(), 0);
+                    *entry = 0;
                     force_send_routes = true;
                     changed = true;
-                } else {
-                    let entry = stacks
-                        .edge_acked_generations
-                        .entry(machine_id.to_owned())
-                        .or_insert(0);
-                    if ack_gen > *entry {
-                        *entry = ack_gen;
-                        changed = true;
-                    }
+                } else if ack_gen > *entry {
+                    *entry = ack_gen;
+                    changed = true;
                 }
             }
 

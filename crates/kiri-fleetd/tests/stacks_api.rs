@@ -238,7 +238,7 @@ fn full_stacks_lifecycle_encrypted_secrets_versioned_rollback_and_restart_persis
                         memory_mib_total: 8192,
                         gpus: Vec::new(),
                         lease_ttl_ms: Some(60_000),
-                        edge_proxy: false,
+                        edge_proxy: mid == &w1_id,
                     }),
                     ..Default::default()
                 })
@@ -471,14 +471,14 @@ services:
     assert_eq!(rt.routes.len(), 1);
     assert_eq!(rt.routes[0].domain.host, "shop.example.com");
 
-    // Acknowledge route generation 1 -> stack converges to Steady revision 1.
+    // Acknowledge route generation 1 from the active edge proxy (w1) -> stack converges to Steady revision 1.
     let (st, _) = call_http(
         &store,
         "POST",
         "/v1/stacks/worker/sync",
         &[
-            ("Authorization", &format!("Bearer {assigned_tok}")),
-            ("X-Kiri-Machine-Id", &assigned_node),
+            ("Authorization", &format!("Bearer {w1_tok}")),
+            ("X-Kiri-Machine-Id", &w1_id),
         ],
         Some(
             &serde_json::to_value(WorkerSyncRequest {
@@ -602,8 +602,8 @@ services:
         "POST",
         "/v1/stacks/worker/sync",
         &[
-            ("Authorization", &format!("Bearer {r2_tok}")),
-            ("X-Kiri-Machine-Id", &r2_node),
+            ("Authorization", &format!("Bearer {w1_tok}")),
+            ("X-Kiri-Machine-Id", &w1_id),
         ],
         Some(
             &serde_json::to_value(WorkerSyncRequest {
@@ -2024,7 +2024,73 @@ services:
         "demoted edge sending stale ack must not block remaining edge cutover"
     );
 
-    // Demoting the ONLY remaining edge (w1) must keep subsequent route cutovers waiting safely.
+    // Delayed ack-only sync (heartbeat: None) from demoted w2 must NOT re-enter the edge quorum
+    // or stall w1's next route cutover.
+    store
+        .stacks_worker_sync(
+            &w2_id,
+            WorkerSyncRequest {
+                edge_ack_generation: Some(route_gen),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let routed_v2_mid = routed_compose.replace("nginx:1.27", "nginx:1.27.4");
+    let (st, dep_mid_body) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "compose_yaml": routed_v2_mid })),
+    );
+    assert_eq!(st, 200, "{dep_mid_body}");
+    let dep_mid: StackDeployResponse = serde_json::from_str(&dep_mid_body).unwrap();
+    let t_mid = dep_mid
+        .tasks
+        .iter()
+        .find(|t| t.revision == 2)
+        .expect("rev 2 task");
+    store
+        .stacks_worker_sync(
+            &t_mid.machine_id,
+            WorkerSyncRequest {
+                observations: vec![TaskObservation {
+                    task_id: t_mid.task_id.clone(),
+                    attempt_id: t_mid.attempt_id.clone(),
+                    generation: t_mid.generation,
+                    container_id: Some("c-v4-mid".to_owned()),
+                    mesh_ip: Some("100.88.0.45".to_owned()),
+                    state: TaskState::Running,
+                    health: HealthState::Healthy,
+                    exit_code: None,
+                    oom_killed: false,
+                    error: None,
+                    last_logs: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mid_gen = store.stacks_routes().generation;
+    assert!(mid_gen > route_gen);
+    // Only active edge w1 acks `mid_gen`; demoted w2's earlier delayed ack must not hold back cutover.
+    store
+        .stacks_worker_sync(
+            &w1_id,
+            WorkerSyncRequest {
+                edge_ack_generation: Some(mid_gen),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.stacks_routes().acked_generation,
+        mid_gen,
+        "delayed ack-only sync from demoted w2 must never re-enter quorum and block w1"
+    );
+
+    // Demoting the ONLY remaining edge (w1) must keep subsequent route cutovers waiting safely,
+    // and a subsequent ack-only sync (heartbeat: None) from demoted w1 must NOT advance cutover.
     store
         .stacks_worker_sync(
             &w1_id,
@@ -2044,21 +2110,21 @@ services:
             },
         )
         .unwrap();
-    let routed_v2 = routed_compose.replace("nginx:1.27", "nginx:1.28");
+    let routed_v3 = routed_compose.replace("nginx:1.27", "nginx:1.28");
     let (st, dep2_body) = call_http(
         &store,
         "POST",
         "/api/v1/stacks",
         &[("Authorization", &auth_admin)],
-        Some(&json!({ "compose_yaml": routed_v2 })),
+        Some(&json!({ "compose_yaml": routed_v3 })),
     );
     assert_eq!(st, 200, "{dep2_body}");
     let dep2: StackDeployResponse = serde_json::from_str(&dep2_body).unwrap();
     let t2 = dep2
         .tasks
         .iter()
-        .find(|t| t.revision == 2)
-        .expect("rev 2 task");
+        .find(|t| t.revision == 3)
+        .expect("rev 3 task");
     let n2 = t2.machine_id.clone();
     store
         .stacks_worker_sync(
@@ -2082,10 +2148,25 @@ services:
         )
         .unwrap();
     let routes_zero_edges = store.stacks_routes();
-    assert!(routes_zero_edges.generation > route_gen);
+    assert!(routes_zero_edges.generation > mid_gen);
     assert_eq!(
-        routes_zero_edges.acked_generation, route_gen,
+        routes_zero_edges.acked_generation, mid_gen,
         "with zero active edge proxies, route cutover must wait safely"
+    );
+    // An ack-only sync from demoted w1 must be ignored when no active edges exist.
+    store
+        .stacks_worker_sync(
+            &w1_id,
+            WorkerSyncRequest {
+                edge_ack_generation: Some(routes_zero_edges.generation),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.stacks_routes().acked_generation,
+        mid_gen,
+        "ack-only sync from a demoted edge must not advance cutover with zero active edges"
     );
 
     // 3. Revocation before first Stacks sync records a tombstone, and re-enrolling clears it.
