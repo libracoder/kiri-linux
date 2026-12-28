@@ -30,5 +30,8 @@ toml.workspace = true
 ureq.workspace = true
 webpki-roots = "1"
 
+[dev-dependencies]
+kiri-initd = { path = "../kiri-initd" }
+
 [lints]
 workspace = true

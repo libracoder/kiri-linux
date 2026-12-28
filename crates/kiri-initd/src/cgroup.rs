@@ -154,10 +154,44 @@ mod imp {
     pub fn cleanup_container_cgroup(name: &str) {
         let _ = fs::remove_dir(container_dir(name));
     }
+
+    /// True while any process is left in the container cgroup.
+    pub fn has_processes(name: &str) -> bool {
+        event_count(&container_dir(name).join("cgroup.events"), "populated") > 0
+    }
+
+    /// True if the kernel OOM killer ended a process of this container.
+    pub fn was_oom_killed(name: &str) -> bool {
+        event_count(&container_dir(name).join("memory.events"), "oom_kill") > 0
+    }
+
+    fn event_count(path: &Path, key: &str) -> u64 {
+        fs::read_to_string(path).map_or(0, |raw| super::parse_event_count(&raw, key))
+    }
+
+    /// Sends SIGKILL to every process of the container, one by one on kernels before 5.14.
+    pub fn kill_all(name: &str) {
+        let dir = container_dir(name);
+        if write_control(&dir.join("cgroup.kill"), "1") == Ok(true) {
+            return;
+        }
+        let procs = fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
+        for pid in procs.lines().filter_map(|l| l.trim().parse::<i32>().ok()).filter(|p| *p > 1) {
+            // SAFETY: kill(2) takes integers; the PID was just listed in our own cgroup.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+/// Reads one `key value` line of a cgroup events file.
+fn parse_event_count(raw: &str, key: &str) -> u64 {
+    raw.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::{cleanup_container_cgroup, enable_subtree_controllers, setup_container_cgroup};
+pub use imp::{cleanup_container_cgroup, enable_subtree_controllers, has_processes, kill_all, setup_container_cgroup, was_oom_killed};
 
 #[cfg(not(target_os = "linux"))]
 pub fn enable_subtree_controllers(_dir: &Path) {}
@@ -205,6 +239,14 @@ mod tests {
         assert_eq!(sanitize_name("a/b c"), "a_b_c");
         assert_eq!(sanitize_name(".."), "__");
         assert_eq!(sanitize_name(""), "container");
+    }
+
+    #[test]
+    fn event_counts_match_whole_keys() {
+        let raw = "low 0\noom 7\noom_kill 2\noom_group_kill 5\n";
+        assert_eq!(parse_event_count(raw, "oom_kill"), 2);
+        assert_eq!(parse_event_count(raw, "oom"), 7);
+        assert_eq!(parse_event_count(raw, "populated"), 0);
     }
 
     #[test]

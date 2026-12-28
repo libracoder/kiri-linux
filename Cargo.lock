@@ -319,6 +319,7 @@ version = "0.3.0-alpha.3"
 dependencies = [
  "base64",
  "flate2",
+ "kiri-initd",
  "kiri-node-config",
  "kiri-node-proto",
  "kiri-stacks-compose",
@@ -357,9 +358,11 @@ dependencies = [
 name = "kiri-initd"
 version = "0.3.0-alpha.3"
 dependencies = [
+ "base64",
  "flate2",
  "kiri-node-config",
  "kiri-node-proto",
+ "kiri-stacks-proto",
  "libc",
  "ring",
  "rustls",
