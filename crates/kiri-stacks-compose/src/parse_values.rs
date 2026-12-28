@@ -326,9 +326,12 @@ pub(crate) fn parse_short_port(raw: &str) -> Result<ParsedPort, String> {
 
     // Handle bracketed IPv6 host prefix `[...]:`.
     let (has_ipv6_host, remainder) = if let Some(rest) = body.strip_prefix('[') {
-        let Some((_, after_bracket)) = rest.split_once("]:") else {
+        let Some((ipv6_host, after_bracket)) = rest.split_once("]:") else {
             return Err(format!("invalid IPv6 port syntax {raw:?}"));
         };
+        if ipv6_host.trim().is_empty() {
+            return Err(format!("empty IPv6 host in {raw:?}"));
+        }
         (true, after_bracket)
     } else {
         (false, body)

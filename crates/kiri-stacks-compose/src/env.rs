@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::diagnostic::{ComposeError, Diagnostic};
+use crate::diagnostic::{ComposeError, DiagSink, Diagnostic};
 
 /// Maximum `.env` file size accepted (256 KiB).
 pub const MAX_DOTENV_BYTES: usize = 256 * 1024;
@@ -234,7 +234,7 @@ pub fn parse_dotenv(content: &str) -> Result<BTreeMap<String, String>, ComposeEr
         };
 
         let final_val = if should_expand && val.contains('$') {
-            let mut unused_diags = Vec::new();
+            let mut unused_diags = DiagSink::default();
             interpolate_str(
                 &val,
                 &out,
@@ -250,6 +250,12 @@ pub fn parse_dotenv(content: &str) -> Result<BTreeMap<String, String>, ComposeEr
                 other => other,
             })?
         } else {
+            if val.len() > MAX_INTERPOLATED_BYTES {
+                return Err(ComposeError::LimitExceeded(format!(
+                    ".env value for {key:?} at line {entry_line} exceeds maximum size of {MAX_INTERPOLATED_BYTES} bytes"
+                )));
+            }
+            budget.charge(val.len(), &format!(".env:{entry_line}:{key}"))?;
             val
         };
         out.insert(key.to_owned(), final_val);
@@ -310,9 +316,10 @@ pub(crate) fn interpolate_str(
     env: &BTreeMap<String, String>,
     path: &str,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<String, ComposeError> {
-    let out = interpolate_depth(input, env, path, 0, diags)?;
+    let mut seen_unset = BTreeSet::new();
+    let out = interpolate_depth(input, env, path, 0, &mut seen_unset, diags)?;
     if out.len() > MAX_INTERPOLATED_BYTES {
         return Err(ComposeError::LimitExceeded(format!(
             "scalar value at {path} exceeds maximum size of {MAX_INTERPOLATED_BYTES} bytes"
@@ -327,7 +334,8 @@ fn interpolate_depth(
     env: &BTreeMap<String, String>,
     path: &str,
     depth: usize,
-    diags: &mut Vec<Diagnostic>,
+    seen_unset: &mut BTreeSet<String>,
+    diags: &mut DiagSink,
 ) -> Result<String, ComposeError> {
     if depth > MAX_INTERP_DEPTH {
         return Err(ComposeError::LimitExceeded(format!(
@@ -368,7 +376,7 @@ fn interpolate_depth(
         // Handle `${...}`.
         if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
             let (inner, next_idx) = find_braced_expr(input, i + 2, path)?;
-            let expanded = eval_braced_expr(inner, env, path, depth, diags)?;
+            let expanded = eval_braced_expr(inner, env, path, depth, seen_unset, diags)?;
             push_bounded(&mut out, &expanded, path)?;
             i = next_idx;
             continue;
@@ -384,7 +392,7 @@ fn interpolate_depth(
             let name = &input[name_start..end];
             if let Some(val) = env.get(name) {
                 push_bounded(&mut out, val, path)?;
-            } else {
+            } else if seen_unset.insert(name.to_owned()) {
                 diags.push(Diagnostic::warning(
                     path,
                     "unset_variable",
@@ -452,7 +460,8 @@ fn eval_braced_expr(
     env: &BTreeMap<String, String>,
     path: &str,
     depth: usize,
-    diags: &mut Vec<Diagnostic>,
+    seen_unset: &mut BTreeSet<String>,
+    diags: &mut DiagSink,
 ) -> Result<String, ComposeError> {
     let bytes = inner.as_bytes();
     let mut name_end = 0usize;
@@ -473,14 +482,16 @@ fn eval_braced_expr(
         if let Some(v) = env.get(var) {
             return Ok(v.clone());
         }
-        diags.push(Diagnostic::warning(
-            path,
-            "unset_variable",
-            format!("variable `{var}` is not set; defaulting to empty string"),
-            Some(format!(
-                "Set `{var}` in `.env` or use `${{{var}:-default}}`."
-            )),
-        ));
+        if seen_unset.insert(var.to_owned()) {
+            diags.push(Diagnostic::warning(
+                path,
+                "unset_variable",
+                format!("variable `{var}` is not set; defaulting to empty string"),
+                Some(format!(
+                    "Set `{var}` in `.env` or use `${{{var}:-default}}`."
+                )),
+            ));
+        }
         return Ok(String::new());
     }
 
@@ -511,26 +522,26 @@ fn eval_braced_expr(
             if is_non_empty {
                 Ok(val.cloned().unwrap_or_default())
             } else {
-                interpolate_depth(arg, env, path, depth + 1, diags)
+                interpolate_depth(arg, env, path, depth + 1, seen_unset, diags)
             }
         }
         "-" => {
             if is_set {
                 Ok(val.cloned().unwrap_or_default())
             } else {
-                interpolate_depth(arg, env, path, depth + 1, diags)
+                interpolate_depth(arg, env, path, depth + 1, seen_unset, diags)
             }
         }
         ":+" => {
             if is_non_empty {
-                interpolate_depth(arg, env, path, depth + 1, diags)
+                interpolate_depth(arg, env, path, depth + 1, seen_unset, diags)
             } else {
                 Ok(String::new())
             }
         }
         "+" => {
             if is_set {
-                interpolate_depth(arg, env, path, depth + 1, diags)
+                interpolate_depth(arg, env, path, depth + 1, seen_unset, diags)
             } else {
                 Ok(String::new())
             }
@@ -542,7 +553,7 @@ fn eval_braced_expr(
                 let msg = if arg.is_empty() {
                     "required variable is unset or empty".to_owned()
                 } else {
-                    interpolate_depth(arg, env, path, depth + 1, diags)?
+                    interpolate_depth(arg, env, path, depth + 1, seen_unset, diags)?
                 };
                 Err(ComposeError::MissingVariable {
                     path: path.to_owned(),
@@ -558,7 +569,7 @@ fn eval_braced_expr(
                 let msg = if arg.is_empty() {
                     "required variable is unset".to_owned()
                 } else {
-                    interpolate_depth(arg, env, path, depth + 1, diags)?
+                    interpolate_depth(arg, env, path, depth + 1, seen_unset, diags)?
                 };
                 Err(ComposeError::MissingVariable {
                     path: path.to_owned(),

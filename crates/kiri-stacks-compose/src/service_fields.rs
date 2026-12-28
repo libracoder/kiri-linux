@@ -2,13 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kiri_stacks_proto::{HealthProbe, HealthcheckSpec, VolumeMount};
 
-use crate::diagnostic::{ComposeError, Diagnostic, SecretCandidate};
-use crate::env::{InterpBudget, interpolate_str};
+use crate::diagnostic::{ComposeError, DiagSink, Diagnostic, SecretCandidate};
+use crate::env::{InterpBudget, MAX_INTERPOLATED_BYTES, interpolate_str};
 use crate::parse_values::{
     is_likely_secret_env, parse_duration_secs, parse_expose_port, parse_short_port,
     split_shell_words, suggest_secret_name, validate_single_port,
 };
-use crate::yaml_util::Node;
+use crate::yaml_util::{MAX_YAML_KEY_BYTES, Node};
 
 /// Interpolates a YAML scalar node, returning `Ok(None)` when the node is not a scalar.
 pub(crate) fn scalar_interp_opt(
@@ -16,7 +16,7 @@ pub(crate) fn scalar_interp_opt(
     env: &BTreeMap<String, String>,
     path: &str,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<Option<String>, ComposeError> {
     let Some(raw) = node.as_scalar_string() else {
         return Ok(None);
@@ -34,7 +34,7 @@ pub(crate) fn require_scalar_interp(
     expected_msg: &str,
     hint: &str,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<Option<String>, ComposeError> {
     match scalar_interp_opt(node, env, path, budget, diags)? {
         Some(s) => Ok(Some(s)),
@@ -56,7 +56,7 @@ pub(crate) fn require_u32_interp(
     expected_msg: &str,
     hint: &str,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<Option<u32>, ComposeError> {
     let Some(s) = scalar_interp_opt(node, env, path, budget, diags)? else {
         diags.push(Diagnostic::error(path, code, expected_msg, hint));
@@ -87,7 +87,7 @@ pub(crate) fn require_u64_interp(
     expected_msg: &str,
     hint: &str,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<Option<u64>, ComposeError> {
     let Some(s) = scalar_interp_opt(node, env, path, budget, diags)? else {
         diags.push(Diagnostic::error(path, code, expected_msg, hint));
@@ -117,7 +117,7 @@ pub(crate) fn require_u16_nonzero_interp(
     expected_msg: &str,
     hint: &str,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<Option<u16>, ComposeError> {
     let Some(s) = scalar_interp_opt(node, env, path, budget, diags)? else {
         diags.push(Diagnostic::error(path, code, expected_msg, hint));
@@ -147,7 +147,7 @@ pub(crate) fn require_bool_interp(
     expected_msg: &str,
     hint: &str,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<Option<bool>, ComposeError> {
     let Some(s) = scalar_interp_opt(node, env, path, budget, diags)? else {
         diags.push(Diagnostic::error(path, code, expected_msg, hint));
@@ -169,7 +169,7 @@ pub(crate) fn parse_argv(
     out: &mut Vec<String>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     if matches!(val, Node::Null) {
         return Ok(());
@@ -239,7 +239,7 @@ pub(crate) fn parse_environment(
     out: &mut BTreeMap<String, String>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
     secret_candidates: &mut Vec<SecretCandidate>,
 ) -> Result<(), ComposeError> {
     if matches!(val, Node::Null) {
@@ -249,8 +249,11 @@ pub(crate) fn parse_environment(
         for (k, v) in map {
             let kpath = format!("{path}.{k}");
             let resolved = if matches!(v, Node::Null) {
-                match env.get(k).cloned() {
-                    Some(val_str) => Some(val_str),
+                match env.get(k) {
+                    Some(val_str) => {
+                        charge_passthrough_env(val_str, &kpath, budget)?;
+                        Some(val_str.clone())
+                    }
                     None => {
                         diags.push(Diagnostic::warning(
                             kpath.clone(),
@@ -312,6 +315,11 @@ pub(crate) fn parse_environment(
                     ));
                     continue;
                 }
+                if key.len() > MAX_YAML_KEY_BYTES {
+                    return Err(ComposeError::LimitExceeded(format!(
+                        "environment key at {ipath} exceeds maximum length ({MAX_YAML_KEY_BYTES} bytes)"
+                    )));
+                }
                 record_env(
                     svc_name,
                     key,
@@ -324,6 +332,7 @@ pub(crate) fn parse_environment(
             } else {
                 let k = raw.trim();
                 if let Some(v) = env.get(k) {
+                    charge_passthrough_env(v, &ipath, budget)?;
                     record_env(
                         svc_name,
                         k,
@@ -356,13 +365,26 @@ pub(crate) fn parse_environment(
     Ok(())
 }
 
+fn charge_passthrough_env(
+    val: &str,
+    path: &str,
+    budget: &mut InterpBudget,
+) -> Result<(), ComposeError> {
+    if val.len() > MAX_INTERPOLATED_BYTES {
+        return Err(ComposeError::LimitExceeded(format!(
+            "passthrough environment value at {path} exceeds maximum size of {MAX_INTERPOLATED_BYTES} bytes"
+        )));
+    }
+    budget.charge(val.len(), path)
+}
+
 fn record_env(
     svc_name: &str,
     key: &str,
     value: String,
     out: &mut BTreeMap<String, String>,
     path: &str,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
     secret_candidates: &mut Vec<SecretCandidate>,
 ) {
     if is_likely_secret_env(key, &value) {
@@ -390,7 +412,7 @@ pub(crate) fn parse_expose(
     out: &mut BTreeSet<u16>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let Some(seq) = val.as_seq() else {
         diags.push(Diagnostic::error(
@@ -443,7 +465,7 @@ pub(crate) fn parse_ports(
     out: &mut BTreeSet<u16>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let Some(seq) = val.as_seq() else {
         diags.push(Diagnostic::error(
@@ -460,20 +482,28 @@ pub(crate) fn parse_ports(
             match parse_short_port(&s) {
                 Ok(parsed) => {
                     out.insert(parsed.container_port);
-                    if parsed.has_host_publish {
-                        diags.push(Diagnostic::warning(
-                            ipath.clone(),
-                            "host_port_converted_to_expose",
-                            format!(
-                                "host port publishing in {s:?} was converted to internal mesh `expose: [{}]`",
-                                parsed.container_port
-                            ),
-                            Some(format!(
-                                "To expose this service publicly with auto-TLS, add `x-kiri: {{ domains: [\"app.example.com:{}\"] }}`.",
-                                parsed.container_port
-                            )),
-                        ));
-                    }
+                    // In Docker Compose, every `ports:` entry publishes to a host port (explicit
+                    // or ephemeral), whereas Kiri Stacks maps `ports:` to mesh-only `expose:`.
+                    let publish_msg = if parsed.has_host_publish {
+                        format!(
+                            "host port publishing in {s:?} was converted to internal mesh `expose: [{}]`",
+                            parsed.container_port
+                        )
+                    } else {
+                        format!(
+                            "ephemeral host port publishing in `ports: [{s:?}]` was converted to internal mesh `expose: [{}]`",
+                            parsed.container_port
+                        )
+                    };
+                    diags.push(Diagnostic::warning(
+                        ipath.clone(),
+                        "host_port_converted_to_expose",
+                        publish_msg,
+                        Some(format!(
+                            "To expose this service publicly with auto-TLS, add `x-kiri: {{ domains: [\"app.example.com:{}\"] }}`.",
+                            parsed.container_port
+                        )),
+                    ));
                     if parsed.is_udp {
                         diags.push(Diagnostic::warning(
                             ipath,
@@ -575,7 +605,7 @@ pub(crate) fn parse_ports(
                     }
                 }
                 "host_ip" | "mode" | "app_protocol" | "name" => {
-                    let _ = require_scalar_interp(
+                    if require_scalar_interp(
                         pv,
                         env,
                         &ppath,
@@ -584,7 +614,18 @@ pub(crate) fn parse_ports(
                         "Use a scalar value or remove this key.",
                         budget,
                         diags,
-                    )?;
+                    )?
+                    .is_some()
+                    {
+                        diags.push(Diagnostic::warning(
+                            ppath,
+                            "port_option_ignored",
+                            format!(
+                                "port mapping option `{pk}` is ignored because Kiri Stacks routes services over Fleet mesh `expose` and `x-kiri.domains`"
+                            ),
+                            None,
+                        ));
+                    }
                 }
                 other => diags.push(Diagnostic::error(
                     ppath,
@@ -598,16 +639,21 @@ pub(crate) fn parse_ports(
             if !protocol_invalid {
                 out.insert(t);
             }
-            if published {
-                diags.push(Diagnostic::warning(
-                    ipath.clone(),
-                    "host_port_converted_to_expose",
-                    format!("published host port was converted to internal mesh `expose: [{t}]`"),
-                    Some(format!(
-                        "Add `x-kiri: {{ domains: [\"app.example.com:{t}\"] }}` for public HTTPS ingress."
-                    )),
-                ));
-            }
+            let msg = if published {
+                format!("published host port was converted to internal mesh `expose: [{t}]`")
+            } else {
+                format!(
+                    "long-syntax `ports` entry without `published` (ephemeral host port) was converted to internal mesh `expose: [{t}]`"
+                )
+            };
+            diags.push(Diagnostic::warning(
+                ipath.clone(),
+                "host_port_converted_to_expose",
+                msg,
+                Some(format!(
+                    "Add `x-kiri: {{ domains: [\"app.example.com:{t}\"] }}` for public HTTPS ingress."
+                )),
+            ));
             if is_udp {
                 diags.push(Diagnostic::warning(
                     ipath,
@@ -636,7 +682,7 @@ pub(crate) fn parse_service_volumes(
     out: &mut Vec<VolumeMount>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let Some(seq) = val.as_seq() else {
         diags.push(Diagnostic::error(
@@ -917,7 +963,7 @@ pub(crate) fn parse_service_secrets(
     out: &mut Vec<String>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let Some(seq) = val.as_seq() else {
         diags.push(Diagnostic::error(
@@ -1047,7 +1093,7 @@ pub(crate) fn parse_labels(
     out: &mut BTreeMap<String, String>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     if matches!(val, Node::Null) {
         return Ok(());
@@ -1072,11 +1118,16 @@ pub(crate) fn parse_labels(
         for (idx, item) in seq.iter().enumerate() {
             let ipath = format!("{path}[{idx}]");
             if let Some(raw) = scalar_interp_opt(item, env, &ipath, budget, diags)? {
-                if let Some((k, v)) = raw.split_once('=') {
-                    out.insert(k.trim().to_owned(), v.to_owned());
-                } else {
-                    out.insert(raw.trim().to_owned(), String::new());
+                let (k, v) = match raw.split_once('=') {
+                    Some((k, v)) => (k.trim(), v.to_owned()),
+                    None => (raw.trim(), String::new()),
+                };
+                if k.len() > MAX_YAML_KEY_BYTES {
+                    return Err(ComposeError::LimitExceeded(format!(
+                        "label key at {ipath} exceeds maximum length ({MAX_YAML_KEY_BYTES} bytes)"
+                    )));
                 }
+                out.insert(k.to_owned(), v);
             } else {
                 diags.push(Diagnostic::error(
                     ipath,
@@ -1102,7 +1153,7 @@ pub(crate) fn parse_compose_healthcheck(
     val: &Node,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<Option<HealthcheckSpec>, ComposeError> {
     if matches!(val, Node::Null) {
         return Ok(None);
@@ -1175,7 +1226,19 @@ pub(crate) fn parse_compose_healthcheck(
                         }
                     }
                     match items.first().map(String::as_str) {
-                        Some("NONE") => disabled = true,
+                        Some("NONE") => {
+                            if items.len() != 1 {
+                                saw_test_error = true;
+                                diags.push(Diagnostic::error(
+                                    kpath,
+                                    "invalid_healthcheck",
+                                    "`NONE` healthcheck must not have extra arguments",
+                                    "Use `test: [\"NONE\"]` or `disable: true`.",
+                                ));
+                            } else {
+                                disabled = true;
+                            }
+                        }
                         Some("CMD") => {
                             if items.len() < 2 {
                                 saw_test_error = true;
@@ -1350,6 +1413,15 @@ pub(crate) fn parse_compose_healthcheck(
     }
 
     if disabled {
+        diags.push(Diagnostic::warning(
+            path,
+            "healthcheck_disabled_note",
+            "explicitly disabled healthcheck (`disable: true` / `test: [NONE]`) is omitted from Phase 1 `StackSpec` and does not suppress image-defined Dockerfile `HEALTHCHECK`s",
+            Some(
+                "Verify the container image has no conflicting built-in `HEALTHCHECK`, or configure an explicit readiness probe."
+                    .to_owned(),
+            ),
+        ));
         return Ok(None);
     }
     let Some(probe) = probe else {

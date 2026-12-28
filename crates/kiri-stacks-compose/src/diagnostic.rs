@@ -4,6 +4,95 @@ use kiri_stacks_proto::{StackSpec, ValidationError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Maximum blocking `Error` diagnostics retained for one Compose document.
+pub(crate) const MAX_ERROR_DIAGNOSTICS: usize = 256;
+/// Maximum non-blocking (`Warning` / `Info`) diagnostics retained for one Compose document.
+pub(crate) const MAX_NON_ERROR_DIAGNOSTICS: usize = 256;
+/// Maximum cumulative bytes retained for `Error` diagnostics (256 KiB).
+pub(crate) const MAX_ERROR_DIAG_BYTES: usize = 256 * 1024;
+/// Maximum cumulative bytes retained for non-blocking diagnostics (256 KiB).
+pub(crate) const MAX_NON_ERROR_DIAG_BYTES: usize = 256 * 1024;
+/// Maximum retained byte length for one diagnostic YAML path.
+const MAX_DIAG_PATH_BYTES: usize = 256;
+/// Maximum retained byte length for one diagnostic message or hint.
+const MAX_DIAG_TEXT_BYTES: usize = 512;
+
+/// Bounded diagnostic collector that prevents adversarial inputs from amplifying memory through
+/// diagnostic vectors while reserving independent capacity for blocking errors.
+#[derive(Debug, Default)]
+pub(crate) struct DiagSink {
+    diags: Vec<Diagnostic>,
+    error_count: usize,
+    non_error_count: usize,
+    error_bytes: usize,
+    non_error_bytes: usize,
+    truncated: bool,
+}
+
+impl DiagSink {
+    pub(crate) fn push(&mut self, mut diag: Diagnostic) {
+        truncate_utf8(&mut diag.path, MAX_DIAG_PATH_BYTES);
+        truncate_utf8(&mut diag.message, MAX_DIAG_TEXT_BYTES);
+        if let Some(hint) = &mut diag.hint {
+            truncate_utf8(hint, MAX_DIAG_TEXT_BYTES);
+        }
+        let diag_bytes = diag.path.len()
+            + diag.code.len()
+            + diag.message.len()
+            + diag.hint.as_ref().map_or(0, String::len);
+
+        if diag.severity == DiagnosticSeverity::Error {
+            if self.error_count >= MAX_ERROR_DIAGNOSTICS
+                || self.error_bytes.saturating_add(diag_bytes) > MAX_ERROR_DIAG_BYTES
+            {
+                self.truncated = true;
+                return;
+            }
+            self.error_count += 1;
+            self.error_bytes = self.error_bytes.saturating_add(diag_bytes);
+        } else {
+            if self.non_error_count >= MAX_NON_ERROR_DIAGNOSTICS
+                || self.non_error_bytes.saturating_add(diag_bytes) > MAX_NON_ERROR_DIAG_BYTES
+            {
+                self.truncated = true;
+                return;
+            }
+            self.non_error_count += 1;
+            self.non_error_bytes = self.non_error_bytes.saturating_add(diag_bytes);
+        }
+        self.diags.push(diag);
+    }
+
+    pub(crate) fn has_errors(&self) -> bool {
+        self.error_count > 0
+    }
+
+    pub(crate) fn into_vec(mut self) -> Vec<Diagnostic> {
+        if self.truncated {
+            self.diags.push(Diagnostic::warning(
+                "<root>",
+                "diagnostics_truncated",
+                "additional diagnostics were omitted because the diagnostic budget was reached",
+                Some("Fix the reported issues first and re-run migration analysis.".to_owned()),
+            ));
+        }
+        self.diags
+    }
+}
+
+fn truncate_utf8(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let keep = max_bytes.saturating_sub(3);
+    let mut end = keep.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s.push_str("...");
+}
+
 /// Severity of a Compose translation or migration diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

@@ -26,4 +26,6 @@ pub use env::{
 };
 pub use render::render_compose_yaml;
 pub use translate::{analyze_migration, translate_compose};
-pub use yaml_util::{MAX_COMPOSE_BYTES, MAX_EXPANDED_BYTES, MAX_YAML_DEPTH, MAX_YAML_NODES};
+pub use yaml_util::{
+    MAX_COMPOSE_BYTES, MAX_EXPANDED_BYTES, MAX_YAML_DEPTH, MAX_YAML_KEY_BYTES, MAX_YAML_NODES,
+};

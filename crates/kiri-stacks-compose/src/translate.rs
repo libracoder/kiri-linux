@@ -5,12 +5,12 @@ use kiri_stacks_proto::{
     UpdateOrder, UpdatePolicy, validate_name, validate_secret_name,
 };
 
-use crate::deploy::parse_deploy;
+use crate::deploy::{UpdateSetFlags, parse_deploy};
 use crate::diagnostic::{
-    ComposeError, Diagnostic, DiagnosticSeverity, MigrationReport, SecretCandidate,
+    ComposeError, DiagSink, Diagnostic, DiagnosticSeverity, MigrationReport, SecretCandidate,
     TranslateOptions, TranslateResult,
 };
-use crate::env::InterpBudget;
+use crate::env::{InterpBudget, is_valid_env_name};
 use crate::parse_values::{
     normalize_stack_name, parse_duration_secs, parse_platform_arch, shell_quote,
 };
@@ -85,28 +85,71 @@ fn analyze_migration_inner(
         .ok_or_else(|| ComposeError::Yaml("compose YAML root must be a mapping".to_owned()))?;
 
     let mut budget = InterpBudget::default();
-    let mut diags = Vec::new();
+    let mut diags = DiagSink::default();
     let mut secret_candidates = Vec::new();
 
-    // 1. Audit all top-level keys explicitly (zero silent drops).
+    // 1. Resolve top-level `name:` first so `COMPOSE_PROJECT_NAME` is available during
+    //    interpolation of `secrets:` and `services:` regardless of YAML key order.
     let mut file_stack_name: Option<String> = None;
+    if let Some(name_node) = root.get("name") {
+        file_stack_name = require_scalar_interp(
+            name_node,
+            &opts.env,
+            "name",
+            "invalid_stack_name",
+            "top-level `name` must be a string",
+            "Use a DNS-safe lowercase stack name such as `name: billing`.",
+            &mut budget,
+            &mut diags,
+        )?;
+    }
+
+    let raw_name = opts
+        .stack_name
+        .clone()
+        .or(file_stack_name)
+        .unwrap_or_default();
+    let mut missing_name = false;
+    let stack_name = if raw_name.is_empty() {
+        missing_name = true;
+        diags.push(Diagnostic::error(
+            "name",
+            "missing_stack_name",
+            "stack name is required (set top-level `name:` or pass `--name`)",
+            "Add `name: my-app` at the top of compose.yml or pass `kiri stack deploy --name my-app`.",
+        ));
+        "unnamed".to_owned()
+    } else {
+        let normalized = normalize_stack_name(&raw_name);
+        if normalized != raw_name {
+            diags.push(Diagnostic::warning(
+                "name",
+                "stack_name_normalized",
+                format!("normalized stack name {raw_name:?} to DNS-safe {normalized:?}"),
+                None,
+            ));
+        }
+        normalized
+    };
+
+    // Match Docker Compose behavior: provide `COMPOSE_PROJECT_NAME` when not already set in env.
+    let effective_env_owned;
+    let effective_env = if !missing_name && !opts.env.contains_key("COMPOSE_PROJECT_NAME") {
+        let mut cloned = opts.env.clone();
+        cloned.insert("COMPOSE_PROJECT_NAME".to_owned(), raw_name);
+        effective_env_owned = cloned;
+        &effective_env_owned
+    } else {
+        &opts.env
+    };
+
+    // 2. Audit all top-level keys explicitly (zero silent drops).
     let mut declared_volumes = BTreeSet::new();
     let mut declared_secrets = BTreeSet::new();
 
     for (key, val) in root_map {
         match key.as_str() {
-            "name" => {
-                file_stack_name = require_scalar_interp(
-                    val,
-                    &opts.env,
-                    "name",
-                    "invalid_stack_name",
-                    "top-level `name` must be a string",
-                    "Use a DNS-safe lowercase stack name such as `name: billing`.",
-                    &mut budget,
-                    &mut diags,
-                )?;
-            }
+            "name" => {}
             "version" => {
                 diags.push(Diagnostic::info(
                     "version",
@@ -120,7 +163,7 @@ fn analyze_migration_inner(
             "secrets" => parse_top_secrets(
                 val,
                 &mut declared_secrets,
-                &opts.env,
+                effective_env,
                 &mut budget,
                 &mut diags,
             )?,
@@ -171,35 +214,6 @@ fn analyze_migration_inner(
         }
     }
 
-    // 2. Resolve stack name.
-    let raw_name = opts
-        .stack_name
-        .clone()
-        .or(file_stack_name)
-        .unwrap_or_default();
-    let mut missing_name = false;
-    let stack_name = if raw_name.is_empty() {
-        missing_name = true;
-        diags.push(Diagnostic::error(
-            "name",
-            "missing_stack_name",
-            "stack name is required (set top-level `name:` or pass `--name`)",
-            "Add `name: my-app` at the top of compose.yml or pass `kiri stack deploy --name my-app`.",
-        ));
-        "unnamed".to_owned()
-    } else {
-        let normalized = normalize_stack_name(&raw_name);
-        if normalized != raw_name {
-            diags.push(Diagnostic::warning(
-                "name",
-                "stack_name_normalized",
-                format!("normalized stack name {raw_name:?} to DNS-safe {normalized:?}"),
-                None,
-            ));
-        }
-        normalized
-    };
-
     // 3. Parse services.
     let mut services = BTreeMap::new();
     match root.get("services") {
@@ -219,7 +233,7 @@ fn analyze_migration_inner(
                         svc_node,
                         &declared_volumes,
                         &declared_secrets,
-                        &opts.env,
+                        effective_env,
                         &mut budget,
                         &mut diags,
                         &mut secret_candidates,
@@ -258,13 +272,10 @@ fn analyze_migration_inner(
     //    even when earlier Compose errors like `build:` are present.
     collect_phase1_validation_diagnostics(&spec, missing_name, &mut diags);
 
-    let has_errors = diags
-        .iter()
-        .any(|d| d.severity == DiagnosticSeverity::Error);
-    if has_errors {
+    if diags.has_errors() {
         return Ok(MigrationReport {
             spec: None,
-            diagnostics: diags,
+            diagnostics: diags.into_vec(),
             secret_candidates,
         });
     }
@@ -280,14 +291,14 @@ fn analyze_migration_inner(
         ));
         return Ok(MigrationReport {
             spec: None,
-            diagnostics: diags,
+            diagnostics: diags.into_vec(),
             secret_candidates,
         });
     }
 
     Ok(MigrationReport {
         spec: Some(spec),
-        diagnostics: diags,
+        diagnostics: diags.into_vec(),
         secret_candidates,
     })
 }
@@ -295,7 +306,7 @@ fn analyze_migration_inner(
 fn collect_phase1_validation_diagnostics(
     spec: &StackSpec,
     missing_name: bool,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) {
     if !missing_name && let Err(verr) = validate_name("stack", &spec.name) {
         diags.push(Diagnostic::error(
@@ -338,13 +349,49 @@ fn collect_phase1_validation_diagnostics(
                 validation_hint(&verr),
             ));
         }
+        let mut reported_msg = String::new();
         if let Err(verr) = svc.validate(svc_name, &spec.volumes, &spec.secrets) {
+            reported_msg = verr.to_string();
             diags.push(Diagnostic::error(
                 svc_path.clone(),
                 "phase1_invariant_violation",
-                verr.to_string(),
+                reported_msg.clone(),
                 validation_hint(&verr),
             ));
+        }
+        // Surface all key Phase 1 stateful-volume invariants even when an earlier field on the
+        // same service (e.g. `scale` bounds) caused `svc.validate()` to return early.
+        if svc.has_writable_volume() {
+            if svc.placement.node.is_none() && !reported_msg.contains("placement.node") {
+                diags.push(Diagnostic::error(
+                    format!("{svc_path}.volumes"),
+                    "phase1_invariant_violation",
+                    format!(
+                        "service {svc_name:?} mounts a writable persistent volume and must pin `placement.node`"
+                    ),
+                    "Pin the stateful service to one node via `deploy.placement.constraints: [\"node.hostname == worker-1\"]` or `x-kiri: { node: worker-1 }`.",
+                ));
+            }
+            if svc.replicas > 1 && !reported_msg.contains("more than 1 replica") {
+                diags.push(Diagnostic::error(
+                    format!("{svc_path}.deploy.replicas"),
+                    "phase1_invariant_violation",
+                    format!(
+                        "service {svc_name:?} mounts a writable persistent volume and cannot run more than 1 replica"
+                    ),
+                    "Phase 1 enforces single-writer persistent volumes: set `deploy.replicas: 1` for stateful services.",
+                ));
+            }
+            if svc.update.order != UpdateOrder::StopFirst && !reported_msg.contains("stop-first") {
+                diags.push(Diagnostic::error(
+                    format!("{svc_path}.deploy.update_config.order"),
+                    "phase1_invariant_violation",
+                    format!(
+                        "service {svc_name:?} mounts a writable persistent volume and requires `update.order: stop-first`"
+                    ),
+                    "Set `deploy.update_config.order: stop-first` for services mounting writable persistent volumes.",
+                ));
+            }
         }
         for domain in &svc.domains {
             if !claimed_hosts.insert(domain.host.clone()) {
@@ -390,7 +437,7 @@ fn validation_hint(err: &kiri_stacks_proto::ValidationError) -> String {
     }
 }
 
-fn parse_top_volumes(node: &Node, out: &mut BTreeSet<String>, diags: &mut Vec<Diagnostic>) {
+fn parse_top_volumes(node: &Node, out: &mut BTreeSet<String>, diags: &mut DiagSink) {
     if matches!(node, Node::Null) {
         return;
     }
@@ -453,7 +500,7 @@ fn parse_top_secrets(
     out: &mut BTreeSet<String>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     if matches!(node, Node::Null) {
         return Ok(());
@@ -534,17 +581,28 @@ fn parse_top_secrets(
                         budget,
                         diags,
                     )? {
-                        let quoted_name = shell_quote(sname);
-                        diags.push(Diagnostic::warning(
-                            spath,
-                            "secret_env_upload_required",
-                            format!(
-                                "secret sourced from host env `{var_hint}` must be stored in Kiri Stacks"
-                            ),
-                            Some(format!(
-                                "Store it once via `printf '%s' \"${var_hint}\" | kiri secret set {quoted_name}`."
-                            )),
-                        ));
+                        if !is_valid_env_name(&var_hint) {
+                            diags.push(Diagnostic::error(
+                                spath,
+                                "invalid_secrets",
+                                format!(
+                                    "`secrets.{sname}.environment` value {var_hint:?} is not a valid POSIX environment variable name"
+                                ),
+                                "Use a valid environment variable identifier such as `DB_PASSWORD`.",
+                            ));
+                        } else {
+                            let quoted_name = shell_quote(sname);
+                            diags.push(Diagnostic::warning(
+                                spath,
+                                "secret_env_upload_required",
+                                format!(
+                                    "secret sourced from host env `{var_hint}` must be stored in Kiri Stacks"
+                                ),
+                                Some(format!(
+                                    "Store it once via `printf '%s' \"${{{var_hint}}}\" | kiri secret set {quoted_name}`."
+                                )),
+                            ));
+                        }
                     }
                 }
                 "name" => {
@@ -598,7 +656,7 @@ fn translate_service(
     declared_secrets: &BTreeSet<String>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
     secret_candidates: &mut Vec<SecretCandidate>,
 ) -> Result<Option<ServiceSpec>, ComposeError> {
     let base = format!("services.{svc_name}");
@@ -629,7 +687,7 @@ fn translate_service(
     let mut update = UpdatePolicy::default();
     let mut resources = ResourceSpec::default();
     let mut arch: Option<String> = None;
-    let mut explicit_update_order = false;
+    let mut update_flags = UpdateSetFlags::default();
     let mut x_kiri_node: Option<&Node> = None;
 
     for (key, val) in map {
@@ -702,7 +760,7 @@ fn translate_service(
                 &mut gpu,
                 &mut placement,
                 &mut update,
-                &mut explicit_update_order,
+                &mut update_flags,
                 &mut arch,
                 env,
                 budget,
@@ -777,7 +835,10 @@ fn translate_service(
                     diags,
                 )? {
                     match parse_duration_secs(&s, true) {
-                        Ok(d) => update.drain_timeout_secs = d,
+                        Ok(d) => {
+                            update.drain_timeout_secs = d;
+                            update_flags.drain_timeout_secs = true;
+                        }
                         Err(msg) => diags.push(Diagnostic::error(
                             path,
                             "invalid_duration",
@@ -969,7 +1030,7 @@ fn translate_service(
             svc_name,
             xk,
             &mut spec,
-            &mut explicit_update_order,
+            &mut update_flags,
             env,
             budget,
             diags,
@@ -979,7 +1040,7 @@ fn translate_service(
     // Automatically default writable-volume services to `stop-first` when the user did not
     // explicitly choose an update order, while still enforcing single-writer pin & replicas <= 1.
     if spec.has_writable_volume()
-        && !explicit_update_order
+        && !update_flags.order
         && spec.update.order != UpdateOrder::StopFirst
     {
         spec.update.order = UpdateOrder::StopFirst;

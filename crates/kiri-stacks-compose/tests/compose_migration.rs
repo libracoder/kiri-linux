@@ -1115,11 +1115,11 @@ services:
     let rendered = render_compose_yaml(&res.spec);
     assert!(
         rendered.contains("cpus: \"0.75\""),
-        "expected decimal cpus in rendered YAML:\n{rendered}"
+        "expected decimal cpus in rendered YAML"
     );
     assert!(
         rendered.contains("memory: \"512M\""),
-        "expected M-suffixed memory in rendered YAML:\n{rendered}"
+        "expected M-suffixed memory in rendered YAML"
     );
     assert!(!rendered.contains("750m"));
     assert!(!rendered.contains("512Mi"));
@@ -1127,4 +1127,358 @@ services:
     let rt = translate_compose(&rendered, &TranslateOptions::default())
         .expect("rendered YAML with special placement tokens must round-trip cleanly");
     assert_eq!(rt.spec, res.spec);
+}
+
+#[test]
+fn v3_memory_and_key_bounds_prevent_passthrough_and_diag_amplification() {
+    // 1. Environment passthrough (both map-form null and list-form key) enforces 64 KiB cap.
+    let big_env = BTreeMap::from([("FOO".to_owned(), "x".repeat(65_537))]);
+    for yaml in [
+        "name: p1\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      FOO:\n",
+        "name: p2\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      - FOO\n",
+    ] {
+        let err = translate_compose(
+            yaml,
+            &TranslateOptions {
+                stack_name: None,
+                env: big_env.clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ComposeError::LimitExceeded(_)),
+            "expected LimitExceeded for >64 KiB passthrough env, got {err:?}"
+        );
+    }
+
+    // 2. Passthrough across many services charges the 4 MiB cumulative budget.
+    let med_env = BTreeMap::from([("BIG".to_owned(), "x".repeat(60 * 1024))]);
+    let mut many_svcs = String::from("name: p3\nservices:\n");
+    for i in 0..80 {
+        many_svcs.push_str(&format!(
+            "  s{i}:\n    image: nginx:1.27\n    environment:\n      BIG:\n"
+        ));
+    }
+    let err = translate_compose(
+        &many_svcs,
+        &TranslateOptions {
+            stack_name: None,
+            env: med_env,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ComposeError::LimitExceeded(_)),
+        "expected LimitExceeded on cumulative passthrough budget, got {err:?}"
+    );
+
+    // 3. Non-expanded / single-quoted .env value > 64 KiB rejected.
+    let big_dotenv = format!("BIG='{}'\n", "A".repeat(65_537));
+    assert!(matches!(
+        parse_dotenv(&big_dotenv).unwrap_err(),
+        ComposeError::LimitExceeded(_)
+    ));
+
+    // 4. Overlong YAML mapping key (> 1024 bytes) in explicit YAML key or list-form env is
+    //    rejected cleanly with LimitExceeded; a 900-char quoted key with quotes round-trips cleanly.
+    let long_key = "k".repeat(1100);
+    let long_explicit_key_yaml = format!(
+        "name: lk\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      ? {long_key}\n      : ok\n"
+    );
+    assert!(matches!(
+        translate_compose(&long_explicit_key_yaml, &TranslateOptions::default()).unwrap_err(),
+        ComposeError::LimitExceeded(_)
+    ));
+    let long_list_env_yaml = format!(
+        "name: lk2\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      - \"{long_key}=ok\"\n"
+    );
+    assert!(matches!(
+        translate_compose(&long_list_env_yaml, &TranslateOptions::default()).unwrap_err(),
+        ComposeError::LimitExceeded(_)
+    ));
+    let quoted_600 = "\"".repeat(600);
+    let mut quoted_key_spec = translate_compose(
+        "name: qk\nservices:\n  web:\n    image: nginx:1.27\n",
+        &TranslateOptions::default(),
+    )
+    .unwrap()
+    .spec;
+    quoted_key_spec
+        .services
+        .get_mut("web")
+        .unwrap()
+        .env
+        .insert(quoted_600, "v".to_owned());
+    let rendered_qk = render_compose_yaml(&quoted_key_spec);
+    let rt_qk = translate_compose(&rendered_qk, &TranslateOptions::default())
+        .expect("escaped key >1000 raw bytes must round-trip via explicit `?` YAML key");
+    assert_eq!(rt_qk.spec, quoted_key_spec);
+
+    // 5. Repeated unset variable in one scalar emits only a single `unset_variable` warning,
+    //    and many unknown keys cap diagnostics with `diagnostics_truncated`.
+    let repeated_unset = format!(
+        "name: rep\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      X: \"{}\"\n",
+        "$A".repeat(5_000)
+    );
+    let res = translate_compose(&repeated_unset, &TranslateOptions::default()).unwrap();
+    let unset_count = res
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "unset_variable")
+        .count();
+    assert_eq!(unset_count, 1);
+
+    let mut many_unknown = String::from("name: cap\nservices:\n  web:\n    image: nginx:1.27\n");
+    for i in 0..400 {
+        many_unknown.push_str(&format!("    bad_key_{i}: 1\n"));
+    }
+    let report = analyze_migration(&many_unknown, &TranslateOptions::default());
+    assert!(!report.is_deployable());
+    assert!(report.diagnostics.len() <= 300);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "diagnostics_truncated")
+    );
+
+    // 6. Deep flow nesting returns LimitExceeded without overflowing a 512 KiB stack,
+    //    while valid files with escaped single quotes or `[` in plain scalars succeed.
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let flow_bomb = format!("a: x \"\nb: {}", "[".repeat(200_000));
+            let err = translate_compose(&flow_bomb, &TranslateOptions::default()).unwrap_err();
+            assert!(
+                matches!(err, ComposeError::LimitExceeded(_)),
+                "expected LimitExceeded on deep flow sequence, got {err:?}"
+            );
+        })
+        .unwrap();
+    handle.join().unwrap();
+
+    let mut plain_brackets = String::from(
+        "name: ok\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      QUOTED: 'it''s [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[['\n",
+    );
+    for i in 0..40 {
+        plain_brackets.push_str(&format!("      P{i}: prefix [unclosed\n"));
+    }
+    let res = translate_compose(&plain_brackets, &TranslateOptions::default())
+        .expect("valid single-quote escapes and plain `[` scalars must succeed");
+    assert!(res.spec.services["web"].env["QUOTED"].starts_with("it's [[["));
+    assert_eq!(res.spec.services["web"].env["P39"], "prefix [unclosed");
+}
+
+#[test]
+fn v3_strict_conflicts_tags_ports_healthcheck_project_name_and_unicode() {
+    // 1. Unsafe `secrets.<name>.environment` rejected; valid env var produces braced hint.
+    let bad_secret_env = r#"
+name: sec-env
+services:
+  web:
+    image: nginx:1.27
+    secrets: [s1, s2]
+secrets:
+  s1:
+    environment: 'A"; touch /tmp/pwned; echo "'
+  s2:
+    environment: VALID_SECRET_VAR
+"#;
+    let report = analyze_migration(bad_secret_env, &TranslateOptions::default());
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|d| d.code == "invalid_secrets" && d.path == "secrets.s1.environment")
+    );
+    assert!(
+        !report.diagnostics.iter().any(|d| d
+            .hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("touch /tmp/pwned"))
+    );
+    assert!(report.diagnostics.iter().any(|d| {
+        d.code == "secret_env_upload_required"
+            && d.hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("\"${VALID_SECRET_VAR}\"")
+    }));
+
+    // 2. `x-kiri.update` conflicts with `deploy.update_config`/`stop_grace_period`,
+    //    duplicate spellings, `spread: { by: node, key: ... }`, and simultaneous GPU conflicts.
+    let conflicts = r#"
+name: c3
+services:
+  web:
+    image: nginx:1.27
+    stop_grace_period: 60s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 2
+              capabilities: [gpu]
+      update_config:
+        order: stop-first
+        parallelism: 4
+        monitor: 30s
+        failure_action: pause
+    x-kiri:
+      gpu:
+        vendor: amd
+        count: 1
+      spread:
+        by: node
+        key: zone
+      healthcheck:
+        tcp: 8080
+        timeout: 1s
+        timeout_secs: 5
+      update:
+        order: start-first
+        parallelism: 1
+        monitor: 10s
+        monitor_secs: 20
+        drain_timeout: 5s
+        failure_action: rollback
+"#;
+    let report = analyze_migration(conflicts, &TranslateOptions::default());
+    let codes: Vec<&str> = report.errors().iter().map(|d| d.code.as_str()).collect();
+    for expected in [
+        "conflicting_gpu_vendor",
+        "conflicting_gpu_count",
+        "invalid_spread",
+        "conflicting_duplicate_key",
+        "conflicting_update_config",
+    ] {
+        assert!(
+            codes.contains(&expected),
+            "expected {expected:?} in {codes:?}"
+        );
+    }
+
+    // 3. YAML collection tags (`!reset`) and `!!binary` rejected.
+    let tagged_seq =
+        "name: t\nservices:\n  web:\n    image: nginx:1.27\n    command: !reset [\"a\"]\n";
+    assert!(matches!(
+        translate_compose(tagged_seq, &TranslateOptions::default()).unwrap_err(),
+        ComposeError::Yaml(_)
+    ));
+    let binary_tag = "name: b\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      X: !!binary R0lGODlh\n";
+    assert!(matches!(
+        translate_compose(binary_tag, &TranslateOptions::default()).unwrap_err(),
+        ComposeError::Yaml(_)
+    ));
+
+    // 4. Disabled healthcheck emits warning; `["NONE", "extra"]` rejected; short `"8080"` and
+    //    long-form port options emit warnings; empty IPv6 `"[]:8080:80"` rejected.
+    let port_hc_yaml = r#"
+name: phc
+services:
+  a:
+    image: nginx:1.27
+    healthcheck:
+      disable: true
+    ports:
+      - "8080"
+      - target: 8081
+        name: http
+        app_protocol: http
+        mode: host
+  b:
+    image: nginx:1.27
+    healthcheck:
+      test: ["NONE"]
+"#;
+    let res = translate_compose(port_hc_yaml, &TranslateOptions::default()).unwrap();
+    assert_eq!(
+        res.diagnostics
+            .iter()
+            .filter(|d| d.code == "healthcheck_disabled_note")
+            .count(),
+        2
+    );
+    assert_eq!(
+        res.diagnostics
+            .iter()
+            .filter(|d| d.code == "host_port_converted_to_expose")
+            .count(),
+        2
+    );
+    assert_eq!(
+        res.diagnostics
+            .iter()
+            .filter(|d| d.code == "port_option_ignored")
+            .count(),
+        3
+    );
+
+    let bad_port_hc = r#"
+name: bph
+services:
+  a:
+    image: nginx:1.27
+    healthcheck:
+      test: ["NONE", "extra"]
+    ports:
+      - "[]:8080:80"
+"#;
+    let report = analyze_migration(bad_port_hc, &TranslateOptions::default());
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|d| d.code == "invalid_healthcheck")
+    );
+    assert!(report.errors().iter().any(|d| d.code == "invalid_port"));
+
+    // 5. `COMPOSE_PROJECT_NAME` resolves to `name:` even when `name:` appears after `services:`.
+    let project_name_yaml = r#"
+services:
+  web:
+    image: nginx:1.27
+    environment:
+      PROJ: "${COMPOSE_PROJECT_NAME:?required}"
+name: demo
+"#;
+    let res = translate_compose(project_name_yaml, &TranslateOptions::default()).unwrap();
+    assert_eq!(res.spec.services["web"].env["PROJ"], "demo");
+
+    // 6. Unicode NEL (`U+0085`) escaped in rendered YAML and NBSP spread key round-trips cleanly.
+    let unicode_yaml = "name: uni\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      NEL: \"a\\u0085b\"\n    x-kiri:\n      spread:\n        by: label\n        key: \"zone\\u00a0\"\n";
+    let res = translate_compose(unicode_yaml, &TranslateOptions::default()).unwrap();
+    assert_eq!(res.spec.services["web"].env["NEL"], "a\u{0085}b");
+    let rendered = render_compose_yaml(&res.spec);
+    assert!(rendered.contains("\\u0085"));
+    let rt = translate_compose(&rendered, &TranslateOptions::default()).unwrap();
+    assert_eq!(rt.spec, res.spec);
+
+    // 7. Complete per-service Phase 1 invariant report surfaces scale + all stateful-volume errors.
+    let multi_inv = r#"
+name: inv
+services:
+  db:
+    image: postgres:16
+    volumes:
+      - pg:/var/lib/postgresql/data
+    deploy:
+      replicas: 3
+      update_config:
+        order: start-first
+    x-kiri:
+      scale:
+        min: 5
+        max: 2
+volumes:
+  pg: {}
+"#;
+    let report = analyze_migration(multi_inv, &TranslateOptions::default());
+    let msgs: Vec<&str> = report.errors().iter().map(|d| d.message.as_str()).collect();
+    assert!(msgs.iter().any(|m| m.contains("scale")));
+    assert!(msgs.iter().any(|m| m.contains("placement.node")));
+    assert!(msgs.iter().any(|m| m.contains("more than 1 replica")));
+    assert!(msgs.iter().any(|m| m.contains("stop-first")));
 }

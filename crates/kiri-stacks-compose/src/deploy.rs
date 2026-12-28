@@ -4,7 +4,7 @@ use kiri_stacks_proto::{
     FailureAction, GpuRequirement, PlacementSpec, ResourceSpec, UpdateOrder, UpdatePolicy,
 };
 
-use crate::diagnostic::{ComposeError, Diagnostic};
+use crate::diagnostic::{ComposeError, DiagSink, Diagnostic};
 use crate::env::InterpBudget;
 use crate::parse_values::{
     ParsedConstraint, parse_cpu_millicores, parse_duration_secs, parse_gpu_vendor,
@@ -12,6 +12,18 @@ use crate::parse_values::{
 };
 use crate::service_fields::{require_scalar_interp, require_u32_interp};
 use crate::yaml_util::Node;
+
+/// Tracks which `UpdatePolicy` fields were explicitly set in standard Compose keys
+/// (`deploy.update_config` or `stop_grace_period`) so conflicting `x-kiri.update` values are
+/// reported instead of silently overwriting.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct UpdateSetFlags {
+    pub(crate) order: bool,
+    pub(crate) parallelism: bool,
+    pub(crate) monitor_secs: bool,
+    pub(crate) drain_timeout_secs: bool,
+    pub(crate) failure_action: bool,
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_deploy(
@@ -22,11 +34,11 @@ pub(crate) fn parse_deploy(
     gpu: &mut Option<GpuRequirement>,
     placement: &mut PlacementSpec,
     update: &mut UpdatePolicy,
-    explicit_update_order: &mut bool,
+    update_flags: &mut UpdateSetFlags,
     arch: &mut Option<String>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     if matches!(val, Node::Null) {
         return Ok(());
@@ -89,7 +101,7 @@ pub(crate) fn parse_deploy(
             "resources" => parse_deploy_resources(&kpath, v, resources, gpu, env, budget, diags)?,
             "placement" => parse_deploy_placement(&kpath, v, placement, arch, env, budget, diags)?,
             "update_config" => {
-                parse_update_config(&kpath, v, update, explicit_update_order, env, budget, diags)?
+                parse_update_config(&kpath, v, update, update_flags, env, budget, diags)?
             }
             "rollback_config" | "restart_policy" => {
                 diags.push(Diagnostic::info(
@@ -135,7 +147,7 @@ fn parse_deploy_resources(
     gpu: &mut Option<GpuRequirement>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let Some(map) = val.as_map() else {
         diags.push(Diagnostic::error(
@@ -249,7 +261,7 @@ fn parse_device_reservations(
     gpu: &mut Option<GpuRequirement>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let Some(seq) = val.as_seq() else {
         diags.push(Diagnostic::error(
@@ -455,7 +467,7 @@ fn parse_deploy_placement(
     arch: &mut Option<String>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let Some(map) = val.as_map() else {
         diags.push(Diagnostic::error(
@@ -643,10 +655,10 @@ fn parse_update_config(
     path: &str,
     val: &Node,
     update: &mut UpdatePolicy,
-    explicit_update_order: &mut bool,
+    update_flags: &mut UpdateSetFlags,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let Some(map) = val.as_map() else {
         diags.push(Diagnostic::error(
@@ -680,6 +692,7 @@ fn parse_update_config(
                         ));
                     } else {
                         update.parallelism = n;
+                        update_flags.parallelism = true;
                     }
                 }
             }
@@ -697,11 +710,11 @@ fn parse_update_config(
                     match s.trim().to_ascii_lowercase().as_str() {
                         "start-first" => {
                             update.order = UpdateOrder::StartFirst;
-                            *explicit_update_order = true;
+                            update_flags.order = true;
                         }
                         "stop-first" => {
                             update.order = UpdateOrder::StopFirst;
-                            *explicit_update_order = true;
+                            update_flags.order = true;
                         }
                         other => diags.push(Diagnostic::error(
                             kpath,
@@ -724,7 +737,10 @@ fn parse_update_config(
                     diags,
                 )? {
                     match parse_duration_secs(&s, true) {
-                        Ok(d) => update.monitor_secs = d,
+                        Ok(d) => {
+                            update.monitor_secs = d;
+                            update_flags.monitor_secs = true;
+                        }
                         Err(msg) => diags.push(Diagnostic::error(
                             kpath,
                             "invalid_duration",
@@ -746,8 +762,14 @@ fn parse_update_config(
                     diags,
                 )? {
                     match s.trim().to_ascii_lowercase().as_str() {
-                        "rollback" => update.failure_action = FailureAction::Rollback,
-                        "pause" => update.failure_action = FailureAction::Pause,
+                        "rollback" => {
+                            update.failure_action = FailureAction::Rollback;
+                            update_flags.failure_action = true;
+                        }
+                        "pause" => {
+                            update.failure_action = FailureAction::Pause;
+                            update_flags.failure_action = true;
+                        }
                         "continue" => diags.push(Diagnostic::error(
                             kpath,
                             "unsupported_failure_action",

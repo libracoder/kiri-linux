@@ -5,7 +5,8 @@ use kiri_stacks_proto::{
     ScaleBounds, ScheduleSpec, ServiceSpec, SpreadStrategy, TlsMode, UpdateOrder,
 };
 
-use crate::diagnostic::{ComposeError, Diagnostic};
+use crate::deploy::UpdateSetFlags;
+use crate::diagnostic::{ComposeError, DiagSink, Diagnostic};
 use crate::env::InterpBudget;
 use crate::parse_values::{parse_duration_secs, parse_gpu_vendor, split_shell_words};
 use crate::service_fields::{
@@ -19,10 +20,10 @@ pub(crate) fn apply_service_x_kiri(
     svc_name: &str,
     node: &Node,
     svc: &mut ServiceSpec,
-    explicit_update_order: &mut bool,
+    update_flags: &mut UpdateSetFlags,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let base = format!("services.{svc_name}.x-kiri");
     let Some(map) = node.as_map() else {
@@ -127,7 +128,7 @@ pub(crate) fn apply_service_x_kiri(
                 &path,
                 val,
                 &mut svc.update,
-                explicit_update_order,
+                update_flags,
                 env,
                 budget,
                 diags,
@@ -151,7 +152,7 @@ fn parse_domains(
     out: &mut Vec<DomainSpec>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let Some(seq) = val.as_seq() else {
         diags.push(Diagnostic::error(
@@ -317,7 +318,7 @@ fn parse_x_kiri_gpu(
     out: &mut Option<GpuRequirement>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let Some(map) = val.as_map() else {
         diags.push(Diagnostic::error(
@@ -444,9 +445,11 @@ fn parse_x_kiri_gpu(
     // Merge cleanly with any existing `deploy.resources.reservations.devices` GPU reservation,
     // rejecting conflicts rather than silently changing vendor or quantity.
     if let Some(existing) = out.as_ref() {
+        let mut had_conflict = false;
         if let Some(v) = vendor
             && v != existing.vendor
         {
+            had_conflict = true;
             diags.push(Diagnostic::error(
                 format!("{path}.vendor"),
                 "conflicting_gpu_vendor",
@@ -456,11 +459,11 @@ fn parse_x_kiri_gpu(
                 ),
                 "Use the same GPU vendor in `deploy` and `x-kiri.gpu`.",
             ));
-            return Ok(());
         }
         if let Some(c) = count
             && c != existing.count
         {
+            had_conflict = true;
             diags.push(Diagnostic::error(
                 format!("{path}.count"),
                 "conflicting_gpu_count",
@@ -470,6 +473,8 @@ fn parse_x_kiri_gpu(
                 ),
                 "Keep GPU count consistent between `deploy` and `x-kiri.gpu`, or omit `count` in `x-kiri.gpu` to inherit it.",
             ));
+        }
+        if had_conflict {
             return Ok(());
         }
         let merged_vendor = vendor.unwrap_or(existing.vendor);
@@ -507,7 +512,7 @@ fn parse_schedule(
     out: &mut Option<ScheduleSpec>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     if let Some(cron) = scalar_interp_opt(val, env, path, budget, diags)? {
         *out = Some(ScheduleSpec {
@@ -597,7 +602,7 @@ fn parse_scale(
     out: &mut Option<ScaleBounds>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let Some(map) = val.as_map() else {
         diags.push(Diagnostic::error(
@@ -668,7 +673,7 @@ fn parse_spread(
     out: &mut Option<SpreadStrategy>,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let parsed = if let Some(s) = scalar_interp_opt(val, env, path, budget, diags)? {
         if s.trim().eq_ignore_ascii_case("node") {
@@ -724,8 +729,24 @@ fn parse_spread(
                 )),
             }
         }
-        match by.as_deref() {
-            Some("node") => Some(SpreadStrategy::Node),
+        match by
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("node") => {
+                if saw_key_key {
+                    diags.push(Diagnostic::error(
+                        format!("{path}.key"),
+                        "invalid_spread",
+                        "spread `by: node` does not accept `key`",
+                        "Remove `key` or switch to `by: label`.",
+                    ));
+                    None
+                } else {
+                    Some(SpreadStrategy::Node)
+                }
+            }
             Some("label") => {
                 if let Some(k) = key {
                     Some(SpreadStrategy::Label { key: k })
@@ -794,7 +815,7 @@ fn parse_x_kiri_healthcheck(
     val: &Node,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<Option<HealthcheckSpec>, ComposeError> {
     let Some(map) = val.as_map() else {
         diags.push(Diagnostic::error(
@@ -812,6 +833,9 @@ fn parse_x_kiri_healthcheck(
     let mut timeout_secs = 2u32;
     let mut retries = 3u32;
     let mut start_period_secs = 0u32;
+    let mut saw_interval = false;
+    let mut saw_timeout = false;
+    let mut saw_start_period = false;
 
     for (k, v) in map {
         let kpath = format!("{path}.{k}");
@@ -1007,6 +1031,16 @@ fn parse_x_kiri_healthcheck(
                 }
             }
             "interval" | "interval_secs" => {
+                if saw_interval {
+                    diags.push(Diagnostic::error(
+                        kpath,
+                        "conflicting_duplicate_key",
+                        "cannot specify both `interval` and `interval_secs` on `x-kiri.healthcheck`",
+                        "Keep only one spelling (prefer `interval`).",
+                    ));
+                    continue;
+                }
+                saw_interval = true;
                 if let Some(s) = require_scalar_interp(
                     v,
                     env,
@@ -1029,6 +1063,16 @@ fn parse_x_kiri_healthcheck(
                 }
             }
             "timeout" | "timeout_secs" => {
+                if saw_timeout {
+                    diags.push(Diagnostic::error(
+                        kpath,
+                        "conflicting_duplicate_key",
+                        "cannot specify both `timeout` and `timeout_secs` on `x-kiri.healthcheck`",
+                        "Keep only one spelling (prefer `timeout`).",
+                    ));
+                    continue;
+                }
+                saw_timeout = true;
                 if let Some(s) = require_scalar_interp(
                     v,
                     env,
@@ -1074,6 +1118,16 @@ fn parse_x_kiri_healthcheck(
                 }
             }
             "start_period" | "start_period_secs" => {
+                if saw_start_period {
+                    diags.push(Diagnostic::error(
+                        kpath,
+                        "conflicting_duplicate_key",
+                        "cannot specify both `start_period` and `start_period_secs` on `x-kiri.healthcheck`",
+                        "Keep only one spelling (prefer `start_period`).",
+                    ));
+                    continue;
+                }
+                saw_start_period = true;
                 if let Some(s) = require_scalar_interp(
                     v,
                     env,
@@ -1128,10 +1182,10 @@ fn parse_x_kiri_update(
     path: &str,
     val: &Node,
     out: &mut kiri_stacks_proto::UpdatePolicy,
-    explicit_update_order: &mut bool,
+    update_flags: &mut UpdateSetFlags,
     env: &BTreeMap<String, String>,
     budget: &mut InterpBudget,
-    diags: &mut Vec<Diagnostic>,
+    diags: &mut DiagSink,
 ) -> Result<(), ComposeError> {
     let Some(map) = val.as_map() else {
         diags.push(Diagnostic::error(
@@ -1142,6 +1196,8 @@ fn parse_x_kiri_update(
         ));
         return Ok(());
     };
+    let mut saw_monitor = false;
+    let mut saw_drain = false;
     for (k, v) in map {
         let kpath = format!("{path}.{k}");
         match k.as_str() {
@@ -1156,21 +1212,31 @@ fn parse_x_kiri_update(
                     budget,
                     diags,
                 )? {
-                    match s.trim().to_ascii_lowercase().as_str() {
-                        "start-first" => {
-                            out.order = UpdateOrder::StartFirst;
-                            *explicit_update_order = true;
+                    let parsed = match s.trim().to_ascii_lowercase().as_str() {
+                        "start-first" => Some(UpdateOrder::StartFirst),
+                        "stop-first" => Some(UpdateOrder::StopFirst),
+                        other => {
+                            diags.push(Diagnostic::error(
+                                kpath.clone(),
+                                "invalid_update",
+                                format!("unsupported update order {other:?}"),
+                                "Use `start-first` or `stop-first`.",
+                            ));
+                            None
                         }
-                        "stop-first" => {
-                            out.order = UpdateOrder::StopFirst;
-                            *explicit_update_order = true;
+                    };
+                    if let Some(ord) = parsed {
+                        if update_flags.order && out.order != ord {
+                            diags.push(Diagnostic::error(
+                                kpath,
+                                "conflicting_update_config",
+                                "`x-kiri.update.order` conflicts with `deploy.update_config.order`",
+                                "Set `order` consistently or configure it in only one place.",
+                            ));
+                        } else {
+                            out.order = ord;
+                            update_flags.order = true;
                         }
-                        other => diags.push(Diagnostic::error(
-                            kpath,
-                            "invalid_update",
-                            format!("unsupported update order {other:?}"),
-                            "Use `start-first` or `stop-first`.",
-                        )),
                     }
                 }
             }
@@ -1192,12 +1258,33 @@ fn parse_x_kiri_update(
                             "parallelism must be greater than zero",
                             "Example: `parallelism: 1`.",
                         ));
+                    } else if update_flags.parallelism && out.parallelism != n {
+                        diags.push(Diagnostic::error(
+                            kpath,
+                            "conflicting_update_config",
+                            format!(
+                                "`x-kiri.update.parallelism` ({n}) conflicts with `deploy.update_config.parallelism` ({})",
+                                out.parallelism
+                            ),
+                            "Set `parallelism` consistently or configure it in only one place.",
+                        ));
                     } else {
                         out.parallelism = n;
+                        update_flags.parallelism = true;
                     }
                 }
             }
             "monitor" | "monitor_secs" => {
+                if saw_monitor {
+                    diags.push(Diagnostic::error(
+                        kpath,
+                        "conflicting_duplicate_key",
+                        "cannot specify both `monitor` and `monitor_secs` on `x-kiri.update`",
+                        "Keep only one spelling.",
+                    ));
+                    continue;
+                }
+                saw_monitor = true;
                 if let Some(s) = require_scalar_interp(
                     v,
                     env,
@@ -1209,7 +1296,22 @@ fn parse_x_kiri_update(
                     diags,
                 )? {
                     match parse_duration_secs(&s, true) {
-                        Ok(d) => out.monitor_secs = d,
+                        Ok(d) => {
+                            if update_flags.monitor_secs && out.monitor_secs != d {
+                                diags.push(Diagnostic::error(
+                                    kpath,
+                                    "conflicting_update_config",
+                                    format!(
+                                        "`x-kiri.update.{k}` ({d}s) conflicts with `deploy.update_config.monitor` ({}s)",
+                                        out.monitor_secs
+                                    ),
+                                    "Set `monitor` consistently or configure it in only one place.",
+                                ));
+                            } else {
+                                out.monitor_secs = d;
+                                update_flags.monitor_secs = true;
+                            }
+                        }
                         Err(msg) => diags.push(Diagnostic::error(
                             kpath,
                             "invalid_duration",
@@ -1220,6 +1322,16 @@ fn parse_x_kiri_update(
                 }
             }
             "drain_timeout" | "drain_timeout_secs" => {
+                if saw_drain {
+                    diags.push(Diagnostic::error(
+                        kpath,
+                        "conflicting_duplicate_key",
+                        "cannot specify both `drain_timeout` and `drain_timeout_secs` on `x-kiri.update`",
+                        "Keep only one spelling.",
+                    ));
+                    continue;
+                }
+                saw_drain = true;
                 if let Some(s) = require_scalar_interp(
                     v,
                     env,
@@ -1231,7 +1343,22 @@ fn parse_x_kiri_update(
                     diags,
                 )? {
                     match parse_duration_secs(&s, true) {
-                        Ok(d) => out.drain_timeout_secs = d,
+                        Ok(d) => {
+                            if update_flags.drain_timeout_secs && out.drain_timeout_secs != d {
+                                diags.push(Diagnostic::error(
+                                    kpath,
+                                    "conflicting_update_config",
+                                    format!(
+                                        "`x-kiri.update.{k}` ({d}s) conflicts with `stop_grace_period` ({}s)",
+                                        out.drain_timeout_secs
+                                    ),
+                                    "Keep `stop_grace_period` and `x-kiri.update.drain_timeout` consistent.",
+                                ));
+                            } else {
+                                out.drain_timeout_secs = d;
+                                update_flags.drain_timeout_secs = true;
+                            }
+                        }
                         Err(msg) => diags.push(Diagnostic::error(
                             kpath,
                             "invalid_duration",
@@ -1252,15 +1379,31 @@ fn parse_x_kiri_update(
                     budget,
                     diags,
                 )? {
-                    match s.trim().to_ascii_lowercase().as_str() {
-                        "rollback" => out.failure_action = FailureAction::Rollback,
-                        "pause" => out.failure_action = FailureAction::Pause,
-                        other => diags.push(Diagnostic::error(
-                            kpath,
-                            "invalid_update",
-                            format!("unsupported failure_action {other:?}"),
-                            "Use `rollback` or `pause`.",
-                        )),
+                    let parsed = match s.trim().to_ascii_lowercase().as_str() {
+                        "rollback" => Some(FailureAction::Rollback),
+                        "pause" => Some(FailureAction::Pause),
+                        other => {
+                            diags.push(Diagnostic::error(
+                                kpath.clone(),
+                                "invalid_update",
+                                format!("unsupported failure_action {other:?}"),
+                                "Use `rollback` or `pause`.",
+                            ));
+                            None
+                        }
+                    };
+                    if let Some(act) = parsed {
+                        if update_flags.failure_action && out.failure_action != act {
+                            diags.push(Diagnostic::error(
+                                kpath,
+                                "conflicting_update_config",
+                                "`x-kiri.update.failure_action` conflicts with `deploy.update_config.failure_action`",
+                                "Set `failure_action` consistently or configure it in only one place.",
+                            ));
+                        } else {
+                            out.failure_action = act;
+                            update_flags.failure_action = true;
+                        }
                     }
                 }
             }

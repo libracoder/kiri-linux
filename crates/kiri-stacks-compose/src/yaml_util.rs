@@ -17,6 +17,9 @@ pub const MAX_YAML_NODES: usize = 16_384;
 /// Maximum cumulative expanded string bytes across all scalars, aliases, and merges (4 MiB).
 pub const MAX_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum byte length of a single YAML mapping key (matches YAML 1.2 implicit key limit).
+pub const MAX_YAML_KEY_BYTES: usize = 1024;
+
 /// Normalized YAML node with deterministic map order and bounded alias/merge expansion.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Node {
@@ -209,6 +212,12 @@ impl BoundedLoader {
                             marker.line()
                         )));
                     };
+                    if key.len() > MAX_YAML_KEY_BYTES {
+                        return Err(ComposeError::LimitExceeded(format!(
+                            "mapping key at line {} exceeds maximum length ({MAX_YAML_KEY_BYTES} bytes)",
+                            marker.line()
+                        )));
+                    }
                     *pending_key = Some((key, is_plain_merge_key));
                     Ok(())
                 }
@@ -240,6 +249,15 @@ impl BoundedLoader {
                 self.insert_node(cloned, 0, false, marker)
             }
             Event::Scalar(val, style, anchor, tag) => {
+                if let Some(t) = tag.as_ref()
+                    && !matches!(t.suffix.as_str(), "str" | "int" | "float" | "bool" | "null")
+                {
+                    return Err(ComposeError::Yaml(format!(
+                        "unsupported YAML tag `{}` on scalar at line {}",
+                        t.suffix,
+                        marker.line()
+                    )));
+                }
                 let is_plain_merge = style == TScalarStyle::Plain
                     && val == "<<"
                     && !tag.as_ref().is_some_and(|t| t.suffix == "str");
@@ -247,7 +265,16 @@ impl BoundedLoader {
                 let node = parse_scalar(val, style, tag.as_ref());
                 self.insert_node(node, anchor, is_plain_merge, marker)
             }
-            Event::SequenceStart(anchor, _) => {
+            Event::SequenceStart(anchor, tag) => {
+                if let Some(t) = tag.as_ref()
+                    && t.suffix != "seq"
+                {
+                    return Err(ComposeError::Yaml(format!(
+                        "unsupported YAML tag `{}` on sequence at line {} (run `docker compose config` to resolve Compose tags such as `!reset` or `!override`)",
+                        t.suffix,
+                        marker.line()
+                    )));
+                }
                 if self.stack.len() >= MAX_YAML_DEPTH {
                     return Err(ComposeError::LimitExceeded(format!(
                         "compose YAML nesting depth exceeds limit ({MAX_YAML_DEPTH}) at line {}",
@@ -267,7 +294,16 @@ impl BoundedLoader {
                 }
                 Ok(())
             }
-            Event::MappingStart(anchor, _) => {
+            Event::MappingStart(anchor, tag) => {
+                if let Some(t) = tag.as_ref()
+                    && t.suffix != "map"
+                {
+                    return Err(ComposeError::Yaml(format!(
+                        "unsupported YAML tag `{}` on mapping at line {} (run `docker compose config` to resolve Compose tags such as `!reset` or `!override`)",
+                        t.suffix,
+                        marker.line()
+                    )));
+                }
                 if self.stack.len() >= MAX_YAML_DEPTH {
                     return Err(ComposeError::LimitExceeded(format!(
                         "compose YAML nesting depth exceeds limit ({MAX_YAML_DEPTH}) at line {}",
@@ -405,13 +441,11 @@ fn parse_scalar(val: String, style: TScalarStyle, tag: Option<&Tag>) -> Node {
 }
 
 /// Fast iterative pre-scan guarding against deeply nested block sequences (`- - - ...`),
-/// anchor/tag-interleaved block sequences (`&a - &b - ...`), excessive indentation, and deep
-/// flow containers that can overflow the call stack inside `yaml-rust2`'s recursive scanner.
+/// anchor/tag-interleaved block indicators (`&a - &b - ...`), and excessive block indentation
+/// before invoking `yaml-rust2`. Flow containers (`[`/`{`) are bounded directly by the iterative
+/// `BoundedLoader` and `yaml-rust2`'s built-in scanner recursion limit so plain or quoted scalars
+/// containing `[`, `{`, or apostrophes never trigger false positives.
 fn precheck_block_nesting(raw: &str) -> Result<(), ComposeError> {
-    let mut flow_depth = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
     let mut block_indent_stack: Vec<usize> = Vec::new();
     let mut block_scalar_indent: Option<usize> = None;
 
@@ -433,125 +467,81 @@ fn precheck_block_nesting(raw: &str) -> Result<(), ComposeError> {
             block_scalar_indent = None;
         }
 
-        let mut line_indent = 0usize;
-        if !in_single && !in_double && flow_depth == 0 {
-            let trimmed_start = line.trim_start_matches(' ');
-            if !trimmed_start.is_empty() && !trimmed_start.starts_with('#') {
-                let indent = line.len() - trimmed_start.len();
-                line_indent = indent;
-                while block_indent_stack.last().is_some_and(|&top| top > indent) {
-                    block_indent_stack.pop();
-                }
-                if block_indent_stack.last() != Some(&indent) {
-                    block_indent_stack.push(indent);
-                }
+        let trimmed_start = line.trim_start_matches(' ');
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed_start.len();
+        while block_indent_stack.last().is_some_and(|&top| top > indent) {
+            block_indent_stack.pop();
+        }
+        if block_indent_stack.last() != Some(&indent) {
+            block_indent_stack.push(indent);
+        }
 
-                // Count inline block indicators (`- `, `? `) on the same line, skipping any
-                // interleaved YAML anchors (`&a`) or tags (`!!seq`, `!custom`).
-                let mut inline_nested = 0usize;
-                let mut rest = trimmed_start;
-                loop {
-                    rest = rest.trim_start_matches([' ', '\t']);
-                    if rest.starts_with('&') || rest.starts_with('!') {
-                        if let Some(ws) = rest.find([' ', '\t']) {
-                            rest = &rest[ws..];
-                            continue;
-                        }
-                        break;
-                    }
-                    if let Some(after) = rest
-                        .strip_prefix("- ")
-                        .or_else(|| rest.strip_prefix("-\t"))
-                        .or_else(|| rest.strip_prefix("? "))
-                        .or_else(|| rest.strip_prefix("?\t"))
-                    {
-                        inline_nested += 1;
-                        if block_indent_stack.len().saturating_add(inline_nested) > MAX_YAML_DEPTH {
-                            return Err(ComposeError::LimitExceeded(format!(
-                                "compose YAML nesting depth exceeds limit ({MAX_YAML_DEPTH}) at line {line_no}"
-                            )));
-                        }
-                        rest = after;
-                        continue;
-                    }
-                    if rest == "-" || rest == "?" {
-                        inline_nested += 1;
-                        if block_indent_stack.len().saturating_add(inline_nested) > MAX_YAML_DEPTH {
-                            return Err(ComposeError::LimitExceeded(format!(
-                                "compose YAML nesting depth exceeds limit ({MAX_YAML_DEPTH}) at line {line_no}"
-                            )));
-                        }
-                    }
-                    break;
+        // Count inline block indicators (`- `, `? `) on the same line, skipping any interleaved
+        // YAML anchors (`&a`) or tags (`!!seq`, `!custom`).
+        let mut inline_nested = 0usize;
+        let mut rest = trimmed_start;
+        loop {
+            rest = rest.trim_start_matches([' ', '\t']);
+            if rest.starts_with('&') || rest.starts_with('!') {
+                if let Some(ws) = rest.find([' ', '\t']) {
+                    rest = &rest[ws..];
+                    continue;
                 }
-                if block_indent_stack.len() > MAX_YAML_DEPTH {
+                break;
+            }
+            if let Some(after) = rest
+                .strip_prefix("- ")
+                .or_else(|| rest.strip_prefix("-\t"))
+                .or_else(|| rest.strip_prefix("? "))
+                .or_else(|| rest.strip_prefix("?\t"))
+            {
+                inline_nested += 1;
+                if block_indent_stack.len().saturating_add(inline_nested) > MAX_YAML_DEPTH {
+                    return Err(ComposeError::LimitExceeded(format!(
+                        "compose YAML nesting depth exceeds limit ({MAX_YAML_DEPTH}) at line {line_no}"
+                    )));
+                }
+                rest = after;
+                continue;
+            }
+            if rest == "-" || rest == "?" {
+                inline_nested += 1;
+                if block_indent_stack.len().saturating_add(inline_nested) > MAX_YAML_DEPTH {
                     return Err(ComposeError::LimitExceeded(format!(
                         "compose YAML nesting depth exceeds limit ({MAX_YAML_DEPTH}) at line {line_no}"
                     )));
                 }
             }
+            break;
+        }
+        if block_indent_stack.len() > MAX_YAML_DEPTH {
+            return Err(ComposeError::LimitExceeded(format!(
+                "compose YAML nesting depth exceeds limit ({MAX_YAML_DEPTH}) at line {line_no}"
+            )));
         }
 
-        let mut prev_char: Option<char> = None;
-        let mut comment_start: Option<usize> = None;
-        for (byte_idx, ch) in line.char_indices() {
-            if in_single {
-                if ch == '\'' {
-                    in_single = false;
-                }
-                prev_char = Some(ch);
-                continue;
-            }
-            if in_double {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_double = false;
-                }
-                prev_char = Some(ch);
-                continue;
-            }
-            let at_boundary = prev_char.is_none_or(|p| {
-                p.is_whitespace() || matches!(p, ':' | '-' | '[' | '{' | ',' | '?')
-            });
-            match ch {
-                '#' if prev_char.is_none_or(char::is_whitespace) => {
-                    comment_start = Some(byte_idx);
-                    break;
-                }
-                '\'' if at_boundary => in_single = true,
-                '"' if at_boundary => in_double = true,
-                '[' | '{' => {
-                    flow_depth += 1;
-                    if block_indent_stack.len().saturating_add(flow_depth) > MAX_YAML_DEPTH {
-                        return Err(ComposeError::LimitExceeded(format!(
-                            "compose YAML flow nesting depth exceeds limit ({MAX_YAML_DEPTH}) at line {line_no}"
-                        )));
-                    }
-                }
-                ']' | '}' => {
-                    flow_depth = flow_depth.saturating_sub(1);
-                }
-                _ => {}
-            }
-            prev_char = Some(ch);
-        }
-
-        // Detect block scalar header (`|`, `>`, `|-`, `|+`, `>2-`, etc.) at end of line.
-        if !in_single && !in_double && flow_depth == 0 {
-            let code = match comment_start {
-                Some(idx) => &line[..idx],
-                None => line,
-            }
-            .trim_end_matches([' ', '\t']);
-            if ends_with_block_scalar_header(code) {
-                block_scalar_indent = Some(line_indent);
-            }
+        // Strip trailing `# ...` comment (only when preceded by whitespace) to detect block scalar
+        // headers (`|`, `>`, `|-`, `|+`, `>2-`, etc.).
+        let code = strip_trailing_yaml_comment(line).trim_end_matches([' ', '\t']);
+        if ends_with_block_scalar_header(code) {
+            block_scalar_indent = Some(indent);
         }
     }
     Ok(())
+}
+
+fn strip_trailing_yaml_comment(line: &str) -> &str {
+    let mut prev_ws = true;
+    for (idx, ch) in line.char_indices() {
+        if ch == '#' && prev_ws {
+            return &line[..idx];
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    line
 }
 
 fn ends_with_block_scalar_header(trimmed_end: &str) -> bool {
@@ -608,9 +598,16 @@ pub(crate) fn load_compose_yaml(raw: &str) -> Result<Node, ComposeError> {
     let mut parser = Parser::new_from_str(raw);
     let mut loader = BoundedLoader::new();
     loop {
-        let (ev, marker) = parser
-            .next_token()
-            .map_err(|e| ComposeError::Yaml(e.to_string()))?;
+        let (ev, marker) = parser.next_token().map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("recursion limit exceeded") {
+                ComposeError::LimitExceeded(format!(
+                    "compose YAML nesting depth exceeds limit ({MAX_YAML_DEPTH}): {msg}"
+                ))
+            } else {
+                ComposeError::Yaml(msg)
+            }
+        })?;
         let done = matches!(ev, Event::StreamEnd);
         loader.handle_event(ev, marker)?;
         if done {

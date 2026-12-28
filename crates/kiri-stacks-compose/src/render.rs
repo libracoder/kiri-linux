@@ -31,8 +31,8 @@ pub fn render_compose_yaml(spec: &StackSpec) -> String {
 
     if !spec.secrets.is_empty() {
         let _ = writeln!(out, "secrets:");
-        for secret in &spec.secrets {
-            let _ = writeln!(out, "  {}:", yaml_key(secret));
+        for name in &spec.secrets {
+            let _ = writeln!(out, "  {}:", yaml_key(name));
             let _ = writeln!(out, "    external: true");
         }
     }
@@ -64,6 +64,15 @@ fn needs_x_kiri_placement(svc: &ServiceSpec) -> bool {
         .any(|(k, v)| unsafe_token(k) || unsafe_token(v))
 }
 
+fn needs_x_kiri_spread(svc: &ServiceSpec) -> bool {
+    match &svc.placement.spread {
+        Some(SpreadStrategy::Label { key }) => {
+            key.trim() != key || key.chars().any(char::is_whitespace)
+        }
+        _ => false,
+    }
+}
+
 fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
     let _ = writeln!(out, "  {}:", yaml_key(name));
     let _ = writeln!(out, "    image: {}", yaml_str(&svc.image));
@@ -89,7 +98,7 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
     if !svc.env.is_empty() {
         let _ = writeln!(out, "    environment:");
         for (k, v) in &svc.env {
-            let _ = writeln!(out, "      {}: {}", yaml_key(k), yaml_str(v));
+            write_yaml_kv(out, "      ", k, &yaml_str(v));
         }
     }
 
@@ -102,8 +111,8 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
 
     if !svc.secrets.is_empty() {
         let _ = writeln!(out, "    secrets:");
-        for secret in &svc.secrets {
-            let _ = writeln!(out, "      - {}", yaml_str(secret));
+        for name in &svc.secrets {
+            let _ = writeln!(out, "      - {}", yaml_str(name));
         }
     }
 
@@ -122,7 +131,7 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
     if !svc.labels.is_empty() {
         let _ = writeln!(out, "    labels:");
         for (k, v) in &svc.labels {
-            let _ = writeln!(out, "      {}: {}", yaml_key(k), yaml_str(v));
+            write_yaml_kv(out, "      ", k, &yaml_str(v));
         }
     }
 
@@ -169,9 +178,11 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
         || svc.resources.memory_mib.is_some()
         || has_compose_gpu;
     let use_x_kiri_placement = needs_x_kiri_placement(svc);
+    let use_x_kiri_spread = needs_x_kiri_spread(svc);
     let has_deploy_constraints =
         !use_x_kiri_placement && (svc.placement.node.is_some() || !svc.placement.labels.is_empty());
-    let has_deploy_placement = has_deploy_constraints || svc.placement.spread.is_some();
+    let has_deploy_spread = !use_x_kiri_spread && svc.placement.spread.is_some();
+    let has_deploy_placement = has_deploy_constraints || has_deploy_spread;
     let has_update_cfg = svc.update.order != default_update.order
         || svc.update.parallelism != default_update.parallelism
         || svc.update.monitor_secs != default_update.monitor_secs
@@ -217,7 +228,7 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
                     );
                 }
             }
-            if let Some(spread) = &svc.placement.spread {
+            if has_deploy_spread && let Some(spread) = &svc.placement.spread {
                 let _ = writeln!(out, "        preferences:");
                 let spread_str = match spread {
                     SpreadStrategy::Node => "node.id".to_owned(),
@@ -249,6 +260,7 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
         || svc.schedule.is_some()
         || use_x_kiri_gpu
         || use_x_kiri_placement
+        || use_x_kiri_spread
         || x_kiri_hc;
     if has_x_kiri {
         let _ = writeln!(out, "    x-kiri:");
@@ -259,9 +271,14 @@ fn render_service(out: &mut String, name: &str, svc: &ServiceSpec) {
             if !svc.placement.labels.is_empty() {
                 let _ = writeln!(out, "      labels:");
                 for (k, v) in &svc.placement.labels {
-                    let _ = writeln!(out, "        {}: {}", yaml_key(k), yaml_str(v));
+                    write_yaml_kv(out, "        ", k, &yaml_str(v));
                 }
             }
+        }
+        if use_x_kiri_spread && let Some(SpreadStrategy::Label { key }) = &svc.placement.spread {
+            let _ = writeln!(out, "      spread:");
+            let _ = writeln!(out, "        by: \"label\"");
+            let _ = writeln!(out, "        key: {}", yaml_str(key));
         }
         if !svc.domains.is_empty() {
             let _ = writeln!(out, "      domains:");
@@ -337,6 +354,18 @@ fn gpu_vendor_str(v: GpuVendor) -> &'static str {
     }
 }
 
+fn write_yaml_kv(out: &mut String, indent: &str, key: &str, value_rendered: &str) {
+    let rendered_key = yaml_key(key);
+    // YAML 1.2 limits implicit mapping keys to 1024 characters; use explicit `?` syntax if
+    // quoting/escaping pushes the rendered key near that limit.
+    if rendered_key.len() <= 1000 {
+        let _ = writeln!(out, "{indent}{rendered_key}: {value_rendered}");
+    } else {
+        let _ = writeln!(out, "{indent}? {rendered_key}");
+        let _ = writeln!(out, "{indent}: {value_rendered}");
+    }
+}
+
 fn yaml_key(raw: &str) -> String {
     let bytes = raw.as_bytes();
     if !bytes.is_empty()
@@ -372,7 +401,7 @@ fn yaml_raw_quoted(raw: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+            c if (c as u32) < 0x20 || matches!(c as u32, 0x7f..=0x9f | 0x2028 | 0x2029) => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             other => out.push(other),
