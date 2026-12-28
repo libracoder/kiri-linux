@@ -21,7 +21,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use kiri_node_proto::fleet::{AuditEvent, MachineState};
 use kiri_stacks_compose::{
     ComposeError, Diagnostic, MigrationReport, SecretCandidate, TranslateOptions,
-    analyze_migration, translate_compose,
+    analyze_migration, render_compose_yaml, translate_compose,
 };
 use kiri_stacks_core::{
     ApplyError, ClusterSnapshot, Command, DEFAULT_STATEFUL_LEASE_SECS, Effect,
@@ -255,6 +255,8 @@ pub struct StackPlanResponse {
 pub struct StackMigrateResponse {
     pub deployable: bool,
     pub spec: Option<StackSpec>,
+    /// Normalized Compose YAML rendered from `spec` (absent when translation was blocked).
+    pub rendered_yaml: Option<String>,
     pub diagnostics: Vec<Diagnostic>,
     pub secret_candidates: Vec<SecretCandidate>,
 }
@@ -829,7 +831,8 @@ impl FleetStore {
 
     /// Returns detailed state for a single stack, or `None` if not found.
     /// When `include_secret_digests` is `false` (Viewer role), redacts all `SecretRef.digest`
-    /// fields in `stack.revision_secrets` and `tasks[].pinned_secrets`.
+    /// fields in `stack.revision_secrets` and `tasks[].pinned_secrets`, and masks all service
+    /// `env` values in `stack.revisions`, `active_spec`, and `rolling_spec`.
     pub fn stack_detail(
         &self,
         name: &str,
@@ -838,8 +841,6 @@ impl FleetStore {
         let stacks_guard = self.lock_stacks();
         let snap = &stacks_guard.snapshot;
         let mut rec = snap.stacks.get(name)?.clone();
-        let active_spec = active_spec_for_stack(&rec).cloned();
-        let rolling_spec = rolling_spec_for_stack(&rec).cloned();
         let mut tasks: Vec<TaskRecord> = snap
             .tasks
             .values()
@@ -847,6 +848,13 @@ impl FleetStore {
             .cloned()
             .collect();
         if !include_secret_digests {
+            for spec in rec.revisions.values_mut() {
+                for svc in spec.services.values_mut() {
+                    for val in svc.env.values_mut() {
+                        *val = "[REDACTED]".to_owned();
+                    }
+                }
+            }
             for pins in rec.revision_secrets.values_mut() {
                 for sref in pins.values_mut() {
                     sref.digest.clear();
@@ -858,6 +866,8 @@ impl FleetStore {
                 }
             }
         }
+        let active_spec = active_spec_for_stack(&rec).cloned();
+        let rolling_spec = rolling_spec_for_stack(&rec).cloned();
         let events: Vec<DeploymentEvent> = stacks_guard
             .recent_events
             .iter()
@@ -906,6 +916,7 @@ impl FleetStore {
         let report = translate_input_for_migration(input);
         StackMigrateResponse {
             deployable: report.is_deployable(),
+            rendered_yaml: report.spec.as_ref().map(render_compose_yaml),
             spec: report.spec,
             diagnostics: report.diagnostics,
             secret_candidates: report.secret_candidates,

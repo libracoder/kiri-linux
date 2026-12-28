@@ -1,20 +1,20 @@
 import { useSyncExternalStore } from "react";
 
 /* The address bar is the one record of where you are: page, tab, open panel and filters. Refresh, Back and Forward all follow from that.
-   #nodes, #nodes/cards, #pairing/<tab>, #kubernetes/<name>, #observe/gpus?node=<id>, and ?node=, ?vm= or ?ctr= (with &tab=) for an open panel. */
+   #nodes, #nodes/cards, #pairing/<tab>, #kubernetes/<name>, #observe/gpus?node=<id>, and ?node=, ?vm=, ?ctr= or ?stack= (with &tab=) for an open panel. */
 
 export type Page =
-  | "home" | "machines" | "ctrs" | "vms" | "storage" | "backups" | "netcfg" | "clusters" | "cluster" | "create" | "media" | "observe" | "access" | "settings";
-export type DrawerKind = "node" | "vm" | "ctr";
+  | "home" | "machines" | "ctrs" | "stacks" | "vms" | "storage" | "backups" | "netcfg" | "clusters" | "cluster" | "create" | "media" | "observe" | "access" | "settings";
+export type DrawerKind = "node" | "vm" | "ctr" | "stack";
 export interface Drawer { kind: DrawerKind; id: string; tab: string }
 export interface Route { page: Page; tab: string; name: string; drawer: Drawer | null; q: Record<string, string> }
 
 export const SLUG: Record<Page, string> = {
-  home: "overview", machines: "nodes", ctrs: "containers", vms: "vms", storage: "storage", backups: "backups", netcfg: "network",
+  home: "overview", machines: "nodes", ctrs: "containers", stacks: "stacks", vms: "vms", storage: "storage", backups: "backups", netcfg: "network",
   clusters: "kubernetes", cluster: "kubernetes", create: "create-cluster", media: "pairing", observe: "observe", access: "access", settings: "settings",
 };
 export const PAGE_NAME: Record<Page, string> = {
-  home: "Overview", machines: "Nodes", ctrs: "Containers", vms: "Virtual machines", storage: "Storage", backups: "Backups", netcfg: "Network",
+  home: "Overview", machines: "Nodes", ctrs: "Containers", stacks: "Stacks", vms: "Virtual machines", storage: "Storage", backups: "Backups", netcfg: "Network",
   clusters: "Kubernetes", cluster: "Kubernetes", create: "Kubernetes", media: "Pairing", observe: "Observability", access: "Access and audit", settings: "Settings",
 };
 /* Page ids and earlier addresses are accepted beside the slugs, so old links keep working. */
@@ -28,6 +28,7 @@ export const TABS: Partial<Record<Page, readonly string[]>> = {
   home: ["look", "capacity", "usage", "activity"],
   machines: ["table", "cards"],
   ctrs: ["list", "new"],
+  stacks: ["list", "deploy", "secrets", "routes"],
   vms: ["list", "templates", "new"],
   storage: ["pools", "disks", "content"],
   backups: ["list", "etcd"],
@@ -38,7 +39,7 @@ export const TABS: Partial<Record<Page, readonly string[]>> = {
   access: ["team", "api", "certs", "audit"],
   settings: ["appearance", "live", "account", "notify", "controller"],
 };
-const DRAWERS: DrawerKind[] = ["node", "vm", "ctr"];
+const DRAWERS: DrawerKind[] = ["node", "vm", "ctr", "stack"];
 const NODE_TAB: Record<string, string> = { pods: "workloads", services: "workloads", vms: "workloads", net: "network", drives: "network", hw: "network" };
 
 const decode = (s: string): string => { try { return decodeURIComponent(s); } catch { return s; } };

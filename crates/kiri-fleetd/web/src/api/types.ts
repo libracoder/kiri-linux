@@ -435,3 +435,129 @@ export interface StreamEntry {
   detail: string;
 }
 export interface StreamAnswer { entries: StreamEntry[]; total_matched: number }
+
+/* ---- Kiri Stacks: field names are those of crates/kiri-fleetd/src/stacks.rs, kiri-stacks-core and kiri-stacks-proto ---- */
+export type StackStatus = "steady" | "rolling-out" | "paused" | "rolled-back" | "failed";
+export type TaskState = "assigned" | "starting" | "running" | "draining" | "stopped" | "failed" | "lost";
+export type TaskHealth = "unknown" | "healthy" | "unhealthy";
+export type GpuVendor = "nvidia" | "amd" | "intel";
+export interface StackSummary {
+  name: string;
+  active_revision: number;
+  latest_revision: number;
+  rolling_revision: number | null;
+  status: StackStatus;
+  services_count: number;
+  running_tasks: number;
+  desired_replicas: number;
+  domains: string[];
+}
+export interface StacksListResponse { stacks: StackSummary[]; route_generation: number; acked_route_generation: number; nodes_count: number; epoch: number }
+
+export interface DomainSpec { host: string; port: number; tls: "auto" | "off"; proxy_protocol: boolean }
+export interface VolumeMount { volume: string; target: string; read_only: boolean }
+export type HealthProbe = { kind: "http"; path: string; port: number } | { kind: "tcp"; port: number } | { kind: "exec"; command: string[] };
+export interface HealthcheckSpec { probe: HealthProbe; interval_secs: number; timeout_secs: number; retries: number; start_period_secs: number }
+export interface GpuRequirement { vendor: GpuVendor; model: string | null; min_vram_mib: number | null; count: number }
+export interface ServiceSpec {
+  image: string;
+  entrypoint: string[];
+  command: string[];
+  env: Record<string, string>;
+  expose: number[];
+  secrets: string[];
+  volumes: VolumeMount[];
+  tmpfs: string[];
+  extra_hosts: string[];
+  labels: Record<string, string>;
+  replicas: number;
+  domains: DomainSpec[];
+  healthcheck: HealthcheckSpec | null;
+  gpu: GpuRequirement | null;
+  placement: { node: string | null; labels: Record<string, string>; spread: { by: "node" } | { by: "label"; key: string } | null };
+  scale: { min: number; max: number } | null;
+  schedule: { cron: string; concurrency: "forbid" | "replace" } | null;
+  update: { order: "start-first" | "stop-first"; parallelism: number; monitor_secs: number; drain_timeout_secs: number; failure_action: "rollback" | "pause" };
+  resources: { cpu_millicores: number | null; memory_mib: number | null; cpu_limit_millicores: number | null; memory_limit_mib: number | null };
+  arch: string | null;
+}
+export interface StackSpec { name: string; services: Record<string, ServiceSpec>; volumes: string[]; secrets: string[] }
+/** The digest is an empty string for a viewer. */
+export interface SecretRef { name: string; version: number; digest: string }
+export interface StackRecord {
+  name: string;
+  active_revision: number;
+  previous_revision: number | null;
+  rolling_revision: number | null;
+  status: StackStatus;
+  pending_route_generation: number | null;
+  monitoring_until_ms: number | null;
+  rollout_started_at_ms: number | null;
+  revisions: Record<string, StackSpec>;
+  revision_secrets: Record<string, Record<string, SecretRef>>;
+  service_replica_overrides: Record<string, number>;
+  previous_replica_overrides: Record<string, number>;
+  rolling_replica_overrides: Record<string, number>;
+}
+export interface TaskRecord {
+  task_id: string;
+  attempt_id: string;
+  stack: string;
+  service: string;
+  revision: number;
+  machine_id: string;
+  generation: number;
+  cpu_millicores: number;
+  memory_mib: number;
+  gpu_physical_ids: string[];
+  gpu_cdi_ids: string[];
+  writable_volumes: string[];
+  pinned_secrets: SecretRef[];
+  stateful: boolean;
+  scheduled_run: boolean;
+  created_at_ms: number;
+  last_progress_at_ms: number;
+  state: TaskState;
+  health: TaskHealth;
+  mesh_ip: string | null;
+  stop_requested: boolean;
+  stop_pending_drain: boolean;
+  fenced: boolean;
+}
+export type StackEventKind =
+  | "deploy-started" | "routes-published" | "deploy-completed" | "deploy-failed" | "auto-rollback" | "rollout-paused" | "manual-rollback" | "service-scaled" | "task-replaced"
+  | "scheduled-run-started" | "node-fenced" | "stack-removed";
+export interface DeploymentEvent { timestamp_ms: number; stack: string; service: string | null; revision: number; kind: StackEventKind; message: string; exit_code: number | null; last_logs: string[] }
+export interface RouteBackend { task_id: string; machine_id: string; address: string; port: number }
+export interface PublishedRoute { stack: string; service: string; domain: DomainSpec; backends: RouteBackend[] }
+export interface PublishedRouteTable { generation: number; acked_generation: number; routes: PublishedRoute[] }
+export interface StackDetailResponse { stack: StackRecord; active_spec: StackSpec | null; rolling_spec: StackSpec | null; tasks: TaskRecord[]; events: DeploymentEvent[]; routes: PublishedRouteTable }
+
+export interface ComposeInput { compose_yaml?: string; stack_name?: string; env?: Record<string, string>; profiles?: string[]; spec?: StackSpec }
+export interface StackDeployRequest extends ComposeInput { expected_revision?: number; idempotency_key?: string }
+export interface Diagnostic { severity: "info" | "warning" | "error"; path: string; code: string; message: string; hint: string | null }
+export interface SecretCandidate { service: string; env_key: string; suggested_secret: string }
+export type ServicePlanAction = "create" | "update" | "scale" | "noop" | "remove";
+export interface StackPlan { stack: string; current_revision: number; next_revision: number; services: Record<string, ServicePlanAction> }
+export interface StackDeployResponse { stack: StackRecord; tasks: TaskRecord[]; diagnostics: Diagnostic[]; secret_candidates: SecretCandidate[]; effects_count: number }
+export interface StackPlanResponse { deployable: boolean; spec: StackSpec | null; plan: StackPlan | null; diagnostics: Diagnostic[]; secret_candidates: SecretCandidate[] }
+export interface StackMigrateResponse { deployable: boolean; spec: StackSpec | null; rendered_yaml: string | null; diagnostics: Diagnostic[]; secret_candidates: SecretCandidate[] }
+export interface StackScaleRequest { service: string; replicas: number; idempotency_key?: string }
+export interface StackRollbackRequest { target_revision?: number; idempotency_key?: string }
+export interface StackActionResponse { ok: boolean; stack: StackRecord | null; effects_count: number }
+
+/** What the controller says about a secret. The value itself is never sent back, and a viewer gets no digest. */
+export interface SecretMetadata { name: string; digest?: string; version: number; byte_len: number; updated_at_ms: number }
+export interface GpuDevice { physical_id: string; cdi_id: string; vendor: GpuVendor; model: string; vram_mib: number | null; hooks_free: boolean; vfio_bound: boolean }
+export interface NodeInfo {
+  machine_id: string;
+  approved: boolean;
+  cordoned: boolean;
+  healthy: boolean;
+  lease_expires_at_ms: number;
+  arch: string;
+  labels: Record<string, string>;
+  cpu_millicores_total: number;
+  memory_mib_total: number;
+  gpus: GpuDevice[];
+}

@@ -1398,6 +1398,11 @@ fn stacks_rbac_viewer_is_read_only_and_operator_can_mutate() {
             "/api/v1/stacks/plan",
             Some(json!({ "compose_yaml": "" })),
         ),
+        (
+            "POST",
+            "/api/v1/stacks/migrate",
+            Some(json!({ "compose_yaml": "" })),
+        ),
         ("PUT", "/api/v1/secrets/a", Some(json!({ "value": "x" }))),
         ("DELETE", "/api/v1/secrets/a", None),
         ("POST", "/api/v1/stack-nodes/km-1/fence", None),
@@ -1462,6 +1467,31 @@ fn stacks_rbac_viewer_is_read_only_and_operator_can_mutate() {
         })),
     );
     assert_eq!(st, 200);
+
+    // Migration analysis returns the normalized Compose file, or none when translation is blocked.
+    for (yaml, deployable) in [
+        (
+            "name: demo\nservices:\n  web:\n    image: nginx:1.27\n",
+            true,
+        ),
+        ("name: demo\nservices:\n  web:\n    build: .\n", false),
+    ] {
+        let (st, body) = call_http(
+            &store,
+            "POST",
+            "/api/v1/stacks/migrate",
+            &[("Authorization", &o_auth)],
+            Some(&json!({ "compose_yaml": yaml })),
+        );
+        assert_eq!(st, 200, "migrate failed: {body}");
+        let report: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(report["deployable"], deployable, "{body}");
+        let rendered = report["rendered_yaml"].as_str();
+        assert_eq!(
+            rendered.is_some_and(|y| y.contains("nginx:1.27")),
+            deployable
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1605,6 +1635,8 @@ services:
   web:
     image: ghcr.io/acme/web:1.0
     profiles: ["prod"]
+    environment:
+      APP_API_KEY: viewer-must-not-see-this
     secrets:
       - app_token
     deploy:
@@ -1697,7 +1729,7 @@ services:
         "demoted edge proxy w2 must not block global route cutover"
     );
 
-    // 2. Viewer GET /api/v1/stacks/edge-demo must redact secret digests; Admin receives them.
+    // 2. Viewer GET /api/v1/stacks/edge-demo must redact secret digests AND env values; Admin receives them.
     let (st, v_detail_body) = call_http(
         &store,
         "GET",
@@ -1710,6 +1742,14 @@ services:
         !v_detail_body.contains("\"digest\":\"sha256:"),
         "viewer stack detail must redact secret digests: {v_detail_body}"
     );
+    assert!(
+        !v_detail_body.contains("viewer-must-not-see-this"),
+        "viewer stack detail must redact service env values: {v_detail_body}"
+    );
+    assert!(
+        v_detail_body.contains("[REDACTED]"),
+        "viewer stack detail must replace service env values with [REDACTED]: {v_detail_body}"
+    );
     let (st, a_detail_body) = call_http(
         &store,
         "GET",
@@ -1721,6 +1761,10 @@ services:
     assert!(
         a_detail_body.contains("\"digest\":\"sha256:"),
         "admin stack detail must include secret digests"
+    );
+    assert!(
+        a_detail_body.contains("viewer-must-not-see-this"),
+        "admin stack detail must retain service env values"
     );
 
     // 3. Rotating secret + scaling replicas must plan as `Update`, not `Scale`.

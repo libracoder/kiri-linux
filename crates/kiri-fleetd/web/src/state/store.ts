@@ -2,7 +2,7 @@ import { tidy } from "../lib/telemetry";
 import { useSyncExternalStore } from "react";
 import { api, errorText, get, getToken, isDemo, isUnauthorized, savedToken, setDemo, setToken, setUnauthorizedHandler } from "../api/client";
 import type {
-  AuditEvent, Capabilities, Certificate, Cluster, FleetOverview, JoinToken, Machine, ObsOverview, TeamUser, Telemetry, Vm, Whoami,
+  AuditEvent, Capabilities, Certificate, Cluster, FleetOverview, JoinToken, Machine, ObsOverview, StacksListResponse, TeamUser, Telemetry, Vm, Whoami,
 } from "../api/types";
 import { applyTheme, loadPrefs, loadTheme, savePrefs, type Prefs, type RackFinish, type ThemePick } from "./prefs";
 
@@ -28,6 +28,8 @@ export interface AppState {
   users: TeamUser[];
   audit: AuditEvent[];
   vms: Vm[];
+  /** Null until a controller that runs Kiri Stacks has answered. */
+  stacks: StacksListResponse | null;
   certs: Certificate[];
   obs: ObsOverview | null;
   tele: Record<string, Telemetry>;
@@ -39,7 +41,7 @@ export interface AppState {
 }
 
 const EMPTY = {
-  error: "", syncedAt: 0, tick: 0, apiMs: null, overview: null, caps: null, machines: [], clusters: [], tokens: [], users: [], audit: [], vms: [], certs: [],
+  error: "", syncedAt: 0, tick: 0, apiMs: null, overview: null, caps: null, machines: [], clusters: [], tokens: [], users: [], audit: [], vms: [], stacks: null, certs: [],
   obs: null, tele: {}, wire: {}, driveRates: {},
 } satisfies Partial<AppState>;
 
@@ -104,20 +106,21 @@ export async function refresh(): Promise<void> {
     const began = performance.now();
     let apiMs = state.apiMs;
     const wantCerts = state.demo || Date.now() - certsAt > 15_000;
-    const [overview, machines, clusters, tokens, audit, vms, obs, certs, users] = await Promise.all([
+    const [overview, machines, clusters, tokens, audit, vms, stacks, obs, certs, users] = await Promise.all([
       get<FleetOverview>("/api/v1/overview").then((r) => { apiMs = performance.now() - began; return r; }),
       get<Machine[]>("/api/v1/machines"),
       get<Cluster[]>("/api/v1/clusters"),
       soft<JoinToken[]>("/api/v1/tokens", state.tokens),
       soft<AuditEvent[]>("/api/v1/audit", state.audit),
       soft<Vm[]>("/api/v1/vms", state.vms),
+      soft<StacksListResponse | null>("/api/v1/stacks", state.stacks),
       soft<ObsOverview | null>("/api/v1/observe/overview", state.obs),
       wantCerts ? soft<Certificate[]>("/api/v1/certificates", state.certs) : state.certs,
       isAdmin() ? soft<TeamUser[]>("/api/v1/users", state.users) : state.users,
     ]);
     if (mine !== session) return;
     if (wantCerts) certsAt = Date.now();
-    set({ overview, machines, clusters, tokens, audit, vms, obs, certs, users, apiMs, wire: noteWire(machines), error: "", syncedAt: Date.now() / 1000, tick: state.tick + 1 });
+    set({ overview, machines, clusters, tokens, audit, vms, stacks, obs, certs, users, apiMs, wire: noteWire(machines), error: "", syncedAt: Date.now() / 1000, tick: state.tick + 1 });
     void loadTelemetry();
   } catch (e) {
     if (mine === session && !isUnauthorized(e)) set({ error: errorText(e), tick: state.tick + 1 });

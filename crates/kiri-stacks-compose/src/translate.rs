@@ -614,7 +614,7 @@ fn parse_top_secrets(
                         &spath,
                         "invalid_secrets",
                         "`secrets.<name>.file` must be a file path string",
-                        "Set `external: true` and upload the secret via `kiri secret set`.",
+                        "Set `external: true` and upload the secret via `kirictl stack secret set <name> --from-stdin`.",
                         budget,
                         diags,
                     )? {
@@ -625,7 +625,7 @@ fn parse_top_secrets(
                             "secret_file_upload_required",
                             format!("local secret file {file_hint:?} is not read from worker nodes"),
                             Some(format!(
-                                "Upload this secret to the control plane before deploying: `kiri secret set {quoted_name} < {quoted_file}`."
+                                "Upload this secret to the control plane before deploying: `kirictl stack secret set {quoted_name} --from-stdin < {quoted_file}`."
                             )),
                         ));
                     }
@@ -638,7 +638,7 @@ fn parse_top_secrets(
                         &spath,
                         "invalid_secrets",
                         "`secrets.<name>.environment` must be an environment variable name string",
-                        "Set `external: true` and upload the secret via `kiri secret set`.",
+                        "Set `external: true` and upload the secret via `kirictl stack secret set <name> --from-stdin`.",
                         budget,
                         diags,
                     )? {
@@ -660,7 +660,7 @@ fn parse_top_secrets(
                                     "secret sourced from host env `{var_hint}` must be stored in Kiri Stacks"
                                 ),
                                 Some(format!(
-                                    "Store it once via `printf '%s' \"${{{var_hint}}}\" | kiri secret set {quoted_name}`."
+                                    "Store it once via `printf '%s' \"${{{var_hint}}}\" | kirictl stack secret set {quoted_name} --from-stdin`."
                                 )),
                             ));
                         }
@@ -702,7 +702,7 @@ fn parse_top_secrets(
                 format!("secrets.{sname}.external"),
                 "invalid_secrets",
                 format!("secret `{sname}` sets `external: false` without `file` or `environment`"),
-                "Set `external: true` and upload the secret via `kiri secret set`.",
+                "Set `external: true` and upload the secret via `kirictl stack secret set <name> --from-stdin`.",
             ));
         }
     }

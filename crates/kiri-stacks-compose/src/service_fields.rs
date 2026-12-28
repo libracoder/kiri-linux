@@ -404,7 +404,7 @@ fn record_env(
             "plaintext_secret_env",
             format!("environment variable {key:?} looks like a plaintext credential"),
             Some(format!(
-                "Migrate it to a Kiri secret (`kiri secret set {suggested}`) and mount it via `secrets: [{suggested}]`."
+                "Migrate it to a Kiri secret (`kirictl stack secret set {suggested} --from-stdin`) and mount it via `secrets: [{suggested}]`."
             )),
         ));
     }
