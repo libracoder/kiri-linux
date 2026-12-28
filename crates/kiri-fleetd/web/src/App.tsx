@@ -14,11 +14,12 @@ import { Observe } from "./views/observe";
 import { Overview } from "./views/overview";
 import { Pairing } from "./views/pairing";
 import { Settings } from "./views/settings";
+import { StackDrawer, Stacks } from "./views/stacks";
 import { Storage } from "./views/storage";
 import { VmDrawer, Vms } from "./views/vms";
 
 const VIEW: Record<Page, ComponentType> = {
-  home: Overview, machines: Nodes, ctrs: Containers, vms: Vms, storage: Storage, backups: Backups, netcfg: Network,
+  home: Overview, machines: Nodes, ctrs: Containers, stacks: Stacks, vms: Vms, storage: Storage, backups: Backups, netcfg: Network,
   clusters: Kubernetes, cluster: ClusterPage, create: CreateCluster, media: Pairing, observe: Observe, access: Access, settings: Settings,
 };
 
@@ -34,6 +35,7 @@ export function App() {
         {drawer?.kind === "node" && <NodeDrawer key={drawer.id} id={drawer.id} tab={drawer.tab} />}
         {drawer?.kind === "vm" && <VmDrawer key={drawer.id} id={drawer.id} tab={drawer.tab} />}
         {drawer?.kind === "ctr" && <ContainerDrawer key={drawer.id} id={drawer.id} />}
+        {drawer?.kind === "stack" && <StackDrawer key={drawer.id} name={drawer.id} tab={drawer.tab} />}
       </Guard>
       <ModalHost />
       <Toast />

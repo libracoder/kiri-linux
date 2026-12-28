@@ -18,6 +18,7 @@ use crate::netlink::{self, WgPeerConfig};
 use crate::observe::ObserveCollector;
 #[cfg(target_os = "linux")]
 use crate::console;
+use crate::stacks_runtime::StacksAgent;
 use crate::{NodeEngine, k3s, x25519};
 use kiri_node_config::NodeConfig;
 use crate::ab;
@@ -68,6 +69,28 @@ pub struct FleetBootstrap {
     pub hostname_override: Option<String>,
     pub lan_iface: Option<String>,
     pub lan_ip: Option<String>,
+    /// Listen address of the `kiri-edge` HTTP proxy. `None` unless `kiri.edge=1` is set.
+    pub edge_bind: Option<std::net::SocketAddr>,
+}
+
+/// Where `kiri-edge` listens when it is enabled without `kiri.edge_bind`.
+const DEFAULT_EDGE_BIND: &str = "0.0.0.0:80";
+
+/// Reads the `kiri.edge` / `kiri.edge_bind` opt-in, or `KIRI_EDGE` / `KIRI_EDGE_BIND`.
+fn edge_bind_from(get: impl Fn(&str) -> Option<String>) -> Option<std::net::SocketAddr> {
+    let enabled = get("kiri.edge").is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    if !enabled {
+        return None;
+    }
+    let bind = get("kiri.edge_bind").unwrap_or_else(|| DEFAULT_EDGE_BIND.into());
+    match bind.trim().parse() {
+        Ok(addr) => Some(addr),
+        Err(_) => {
+            // Listening somewhere else than asked could expose the proxy, so it stays off.
+            eprintln!("fleet: invalid kiri.edge_bind '{bind}' (expected ip:port); kiri-edge stays off");
+            None
+        }
+    }
 }
 
 /// Live fleet state surfaced to `/dev/tty0` HUD and console logs.
@@ -507,6 +530,9 @@ pub fn detect_bootstrap_with_userdata(
     let hostname_override = params.get("kiri.hostname").cloned();
     let lan_iface = params.get("kiri.lan_iface").cloned();
     let lan_ip = params.get("kiri.lan_ip").cloned();
+    let edge_bind = edge_bind_from(|key| {
+        params.get(key).cloned().or_else(|| std::env::var(key.replace('.', "_").to_uppercase()).ok())
+    });
 
     Some(FleetBootstrap {
         controller_url,
@@ -518,6 +544,7 @@ pub fn detect_bootstrap_with_userdata(
         hostname_override,
         lan_iface,
         lan_ip,
+        edge_bind,
     })
 }
 
@@ -646,6 +673,64 @@ fn pinned_post_json_with<Req: Serialize, Resp: DeserializeOwned>(
     headers: &[(&str, &str)],
     payload: &Req,
 ) -> Result<(u16, Result<Resp, String>), String> {
+    let (status, body) = pinned_exchange(controller_url, ca_fingerprint, path, headers, payload)?;
+    let resp_body = String::from_utf8_lossy(&body);
+    if (200..300).contains(&status) {
+        let parsed = serde_json::from_str::<Resp>(&resp_body)
+            .map_err(|e| format!("parse JSON from {path}: {e} (body={resp_body})"));
+        Ok((status, parsed))
+    } else {
+        Ok((status, Err(resp_body.trim().to_string())))
+    }
+}
+
+/// One `POST /v1/stacks/worker/sync`. The answer carries secrets, so unlike
+/// [`pinned_post_json`] no error here quotes the body of a successful answer.
+pub(crate) fn post_stacks_sync(
+    boot: &FleetBootstrap,
+    machine_id: &str,
+    machine_token: &str,
+    request: &kiri_initd::stacks_worker::WorkerSyncRequest,
+) -> Result<kiri_initd::stacks_worker::WorkerSyncResponse, String> {
+    let bearer = format!("Bearer {machine_token}");
+    let (status, mut body) = pinned_exchange(
+        &boot.controller_url,
+        &boot.ca_fingerprint,
+        "/v1/stacks/worker/sync",
+        &[("Authorization", &bearer), ("X-Kiri-Machine-Id", machine_id)],
+        request,
+    )?;
+    let result = if !(200..300).contains(&status) {
+        let message: String = String::from_utf8_lossy(&body)
+            .trim()
+            .chars()
+            .take(300)
+            .collect();
+        Err(format!("HTTP {status}: {message}"))
+    } else {
+        parse_stacks_answer(&body)
+    };
+    body.fill(0);
+    std::hint::black_box(&mut body);
+    result
+}
+
+fn parse_stacks_answer(body: &[u8]) -> Result<kiri_initd::stacks_worker::WorkerSyncResponse, String> {
+    // serde_json quotes input in some messages ("invalid type: string ..."), so only say where.
+    serde_json::from_slice(body)
+        .map_err(|e| format!("unreadable sync answer at line {} column {}", e.line(), e.column()))
+}
+
+/// Sends one POST over CA-pinned TLS and returns the status and exact-sized body.
+/// Reads into fixed-size heap chunks that are zeroized before drop so secrets never linger in
+/// reallocated `Vec` buffers or `drain` tails.
+fn pinned_exchange<Req: Serialize>(
+    controller_url: &str,
+    ca_fingerprint: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    payload: &Req,
+) -> Result<(u16, Vec<u8>), String> {
     let (host, _port, addr_str) = parse_controller_url(controller_url)?;
     let cli_cfg = tls::client_config_pinned_ca_fingerprint(ca_fingerprint).map_err(|e| e.to_string())?;
     let sni = tls::server_name_from_addr(&addr_str).map_err(|e| e.to_string())?;
@@ -677,26 +762,80 @@ fn pinned_post_json_with<Req: Serialize, Resp: DeserializeOwned>(
         .and_then(|_| stream.flush())
         .map_err(|e| format!("TLS write {path}: {e}"))?;
 
-    let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let text = String::from_utf8_lossy(&raw);
-    let (head, resp_body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| format!("malformed HTTP response from {path}"))?;
-    let status = head
+    struct SecretChunks(Vec<(Box<[u8; 8192]>, usize)>);
+    impl Drop for SecretChunks {
+        fn drop(&mut self) {
+            for (chunk, _) in &mut self.0 {
+                chunk.fill(0);
+                std::hint::black_box(&mut **chunk);
+            }
+        }
+    }
+
+    let mut chunks = SecretChunks(Vec::new());
+    let mut total_len = 0usize;
+    loop {
+        let mut buf = Box::new([0u8; 8192]);
+        match stream.read(&mut *buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_len = total_len.saturating_add(n);
+                chunks.0.push((buf, n));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    // Locate `\r\n\r\n` without reallocating a growing buffer.
+    let mut header_end: Option<usize> = None;
+    let mut prev3 = [0u8; 3];
+    let mut prev_len = 0usize;
+    let mut offset = 0usize;
+    'find_head: for (chunk, n) in &chunks.0 {
+        for &b in &chunk[..*n] {
+            if prev_len == 3 && prev3 == *b"\r\n\r" && b == b'\n' {
+                header_end = Some(offset - 3);
+                break 'find_head;
+            }
+            if prev_len < 3 {
+                prev3[prev_len] = b;
+                prev_len += 1;
+            } else {
+                prev3[0] = prev3[1];
+                prev3[1] = prev3[2];
+                prev3[2] = b;
+            }
+            offset += 1;
+        }
+    }
+    let head_end = header_end.ok_or_else(|| format!("malformed HTTP response from {path}"))?;
+
+    let mut head_bytes = Vec::with_capacity(head_end);
+    let body_start = head_end + 4;
+    let mut resp_body = Vec::with_capacity(total_len.saturating_sub(body_start));
+    let mut pos = 0usize;
+    for (chunk, n) in &chunks.0 {
+        let slice = &chunk[..*n];
+        let end = pos + *n;
+        if pos < head_end {
+            let take = head_end.min(end) - pos;
+            head_bytes.extend_from_slice(&slice[..take]);
+        }
+        if end > body_start {
+            let start = body_start.saturating_sub(pos);
+            resp_body.extend_from_slice(&slice[start..]);
+        }
+        pos = end;
+    }
+
+    let status = String::from_utf8_lossy(&head_bytes)
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
         .ok_or_else(|| format!("missing HTTP status from {path}"))?;
-
-    if (200..300).contains(&status) {
-        let parsed = serde_json::from_str::<Resp>(resp_body)
-            .map_err(|e| format!("parse JSON from {path}: {e} (body={resp_body})"));
-        Ok((status, parsed))
-    } else {
-        Ok((status, Err(resp_body.trim().to_string())))
-    }
+    Ok((status, resp_body))
 }
 
 /// Converts wire [`MeshPeer`] entries into Linux kernel [`WgPeerConfig`] structs.
@@ -881,6 +1020,7 @@ pub fn spawn_agent(
             read_boot_id(),
         );
         let mut last_cockpit_push: Option<Instant> = None;
+        let stacks = StacksAgent::new(&boot, &identity.machine_id, Arc::clone(&engine), &store_root);
 
         // A bundle flashed before the last reboot that came back rolled back is not retried
         // automatically, or a broken release would flash and reboot the node forever.
@@ -1118,6 +1258,7 @@ pub fn spawn_agent(
                             );
                         }
                         last_peers = Some(Vec::new());
+                        stacks.revoke();
                         if let Some(h) = hud.lock().unwrap().as_mut() {
                             h.revoked = true;
                             h.approved = false;
@@ -1174,6 +1315,14 @@ pub fn spawn_agent(
                             Err(e) => eprintln!("fleet: wg0 peer sync error: {e}"),
                         }
                     }
+
+                    // Kiri Stacks: feed approval, token, and WireGuard IP to the dedicated
+                    // background sync thread so slow config/upgrade steps never starve leases.
+                    stacks.update_credentials(
+                        resp.approved,
+                        machine_token.as_deref(),
+                        last_mesh_ip.as_deref(),
+                    );
 
                     // Apply new Kiri Config strictly when desired_config_rev > applied_fleet_rev (anti-rollback).
                     if resp.approved
@@ -2973,6 +3122,34 @@ mod tests {
         assert_eq!(boot.hostname_override.as_deref(), Some("node-a"));
         assert_eq!(boot.lan_iface.as_deref(), Some("eth1"));
         assert_eq!(boot.lan_ip.as_deref(), Some("192.168.77.10/24"));
+    }
+
+    #[test]
+    fn edge_proxy_is_opt_in_and_never_falls_back_to_another_address() {
+        let bind = |pairs: &[(&str, &str)]| {
+            edge_bind_from(|k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()))
+        };
+        assert_eq!(bind(&[]), None);
+        assert_eq!(bind(&[("kiri.edge", "0")]), None);
+        assert_eq!(bind(&[("kiri.edge_bind", "127.0.0.1:8080")]), None);
+        assert_eq!(bind(&[("kiri.edge", "1")]), Some("0.0.0.0:80".parse().unwrap()));
+        assert_eq!(
+            bind(&[("kiri.edge", "1"), ("kiri.edge_bind", "10.0.0.1:8080")]),
+            Some("10.0.0.1:8080".parse().unwrap())
+        );
+        assert_eq!(bind(&[("kiri.edge", "1"), ("kiri.edge_bind", "localhost")]), None);
+    }
+
+    #[test]
+    fn unreadable_stacks_answers_do_not_quote_secrets() {
+        for body in [
+            r#"{"epoch":"hunter2hunter2","directives":[]}"#,
+            r#"{"epoch":1,"directives":[{"kind":"hunter2hunter2"}]}"#,
+            r#"{"epoch":1,"directives":[{"kind":"dispatch-task","secrets_b64":{"a":"hunter2hunter2""#,
+        ] {
+            let err = parse_stacks_answer(body.as_bytes()).unwrap_err();
+            assert!(!err.contains("hunter2"), "{err}");
+        }
     }
 
     #[test]

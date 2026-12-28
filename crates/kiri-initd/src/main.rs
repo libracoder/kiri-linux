@@ -4,6 +4,8 @@
 //! enforces A/B rootfs rollback on lost connectivity, and serves `kiri-node-proto`.
 
 mod ab;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod cdi;
 mod cgroup;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod console;
@@ -28,6 +30,8 @@ mod oci;
 mod pid1;
 mod seccomp;
 mod services;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod stacks_runtime;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod storage;
 mod telemetry;

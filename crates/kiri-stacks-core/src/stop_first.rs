@@ -37,11 +37,14 @@ impl InMemoryStateMachine {
             }
         }
 
-        // 1. For each StopFirst service, drain up to `parallelism` of its OWN old tasks at a time,
-        //    accounting for draining old tasks, vacant slots, and unready replacement tasks so at
-        //    most `parallelism` replicas are unavailable at once.
+        // 1. For each StopFirst service (or StartFirst service whose exclusive host ports are
+        //    occupied on every eligible node), drain up to `parallelism` of its OWN old tasks at
+        //    a time, accounting for draining old tasks, vacant slots, and unready replacement
+        //    tasks so at most `parallelism` replicas are unavailable at once.
         for (svc_name, svc_spec) in &target_spec.services {
-            if svc_spec.schedule.is_some() || svc_spec.update.order != UpdateOrder::StopFirst {
+            let effective_sf = svc_spec.update.order == UpdateOrder::StopFirst
+                || self.needs_port_stop_first(svc_spec);
+            if svc_spec.schedule.is_some() || !effective_sf {
                 continue;
             }
             let desired = stack.effective_replicas(target_rev, svc_name) as usize;
@@ -89,6 +92,27 @@ impl InMemoryStateMachine {
                 .saturating_add(vacant_slots);
             let budget = if desired == 0 {
                 old_undrained_count
+            } else if svc_spec.update.order != UpdateOrder::StopFirst {
+                // StartFirst port-conflict fallback: never drain an old task while any
+                // replacement is already in flight or when target replica count is already
+                // placed, and cap draining to the ready surplus (min 1 when saturated) so
+                // spare-node surge rollouts keep full ready capacity throughout.
+                if new_unready_count > 0
+                    || old_draining_count > 0
+                    || vacant_slots > 0
+                    || new_active_count >= desired
+                {
+                    0
+                } else {
+                    let surplus = old_undrained_count
+                        .saturating_add(new_active_count)
+                        .saturating_sub(desired);
+                    let cap = surplus.max(1);
+                    parallelism
+                        .min(cap)
+                        .min(desired.saturating_sub(new_active_count))
+                        .min(old_undrained_count)
+                }
             } else {
                 parallelism
                     .saturating_sub(in_flight)
@@ -123,47 +147,56 @@ impl InMemoryStateMachine {
             })
             .map(|(name, _)| name.clone())
             .collect();
-        let used_after_stopping = |draining: &BTreeSet<String>,
-                                   machine_id: &str|
-         -> (u32, u64, BTreeSet<String>, BTreeSet<String>) {
-            let mut cpu = 0u32;
-            let mut mem = 0u64;
-            let mut gpus_phys = BTreeSet::new();
-            let mut gpus_cdi = BTreeSet::new();
-            for task in self.state.tasks.values() {
-                if task.machine_id != machine_id {
-                    continue;
-                }
-                let is_stopping_same_stack = task.stack == stack.name
-                    && task.is_active()
-                    && !task.scheduled_run
-                    && (task.stop_requested || draining.contains(&task.task_id));
-                if is_stopping_same_stack {
-                    continue;
-                }
-                if task.holds_reservation() {
-                    cpu = cpu.saturating_add(task.cpu_millicores);
-                    mem = mem.saturating_add(task.memory_mib);
-                }
-                if task.holds_gpu_lock() {
-                    for g in &task.gpu_physical_ids {
-                        gpus_phys.insert(g.clone());
+        let used_after_stopping =
+            |draining: &BTreeSet<String>,
+             machine_id: &str|
+             -> (u32, u64, BTreeSet<String>, BTreeSet<String>, BTreeSet<u16>) {
+                let mut cpu = 0u32;
+                let mut mem = 0u64;
+                let mut gpus_phys = BTreeSet::new();
+                let mut gpus_cdi = BTreeSet::new();
+                let mut ports = BTreeSet::new();
+                for task in self.state.tasks.values() {
+                    if task.machine_id != machine_id {
+                        continue;
                     }
-                    for c in &task.gpu_cdi_ids {
-                        gpus_cdi.insert(c.clone());
+                    let is_stopping_same_stack = task.stack == stack.name
+                        && task.is_active()
+                        && !task.scheduled_run
+                        && (task.stop_requested || draining.contains(&task.task_id));
+                    if is_stopping_same_stack {
+                        continue;
+                    }
+                    if task.holds_reservation() {
+                        cpu = cpu.saturating_add(task.cpu_millicores);
+                        mem = mem.saturating_add(task.memory_mib);
+                        for &p in &task.reserved_ports {
+                            ports.insert(p);
+                        }
+                    }
+                    if task.holds_gpu_lock() {
+                        for g in &task.gpu_physical_ids {
+                            gpus_phys.insert(g.clone());
+                        }
+                        for c in &task.gpu_cdi_ids {
+                            gpus_cdi.insert(c.clone());
+                        }
                     }
                 }
-            }
-            (cpu, mem, gpus_phys, gpus_cdi)
-        };
+                (cpu, mem, gpus_phys, gpus_cdi, ports)
+            };
         let fits_spec_on_node = |node: &NodeInfo,
                                  spec: &ServiceSpec,
                                  used_cpu: u32,
                                  used_mem: u64,
                                  reserved_phys: &BTreeSet<String>,
-                                 reserved_cdi: &BTreeSet<String>| {
+                                 reserved_cdi: &BTreeSet<String>,
+                                 reserved_ports: &BTreeSet<u16>| {
             let r_cpu = spec.resources.cpu_millicores.unwrap_or(0);
             let r_mem = spec.resources.memory_mib.unwrap_or(0);
+            if !spec.required_host_ports().is_disjoint(reserved_ports) {
+                return false;
+            }
             if used_cpu.saturating_add(r_cpu) > node.cpu_millicores_total
                 || used_mem.saturating_add(r_mem) > node.memory_mib_total
             {
@@ -179,7 +212,11 @@ impl InMemoryStateMachine {
         let mut stop_first_services: Vec<(&String, &ServiceSpec)> = target_spec
             .services
             .iter()
-            .filter(|(_, svc)| svc.schedule.is_none() && svc.update.order == UpdateOrder::StopFirst)
+            .filter(|(_, svc)| {
+                svc.schedule.is_none()
+                    && (svc.update.order == UpdateOrder::StopFirst
+                        || self.needs_port_stop_first(svc))
+            })
             .collect();
         stop_first_services.sort_by(|(a_name, a_spec), (b_name, b_spec)| {
             let a_gpu = a_spec.gpu.as_ref().map_or(0, |g| g.count);
@@ -262,7 +299,8 @@ impl InMemoryStateMachine {
                                 used_cpu: u32,
                                 used_mem: u64,
                                 reserved_phys: &BTreeSet<String>,
-                                reserved_cdi: &BTreeSet<String>| {
+                                reserved_cdi: &BTreeSet<String>,
+                                reserved_ports: &BTreeSet<u16>| {
                 fits_spec_on_node(
                     node,
                     svc_spec,
@@ -270,13 +308,14 @@ impl InMemoryStateMachine {
                     used_mem,
                     reserved_phys,
                     reserved_cdi,
+                    reserved_ports,
                 )
             };
 
             let fits_after_own_stopping = eligible_nodes.iter().any(|node| {
-                let (u_cpu, u_mem, r_phys, r_cdi) =
+                let (u_cpu, u_mem, r_phys, r_cdi, r_ports) =
                     used_after_stopping(&to_drain, &node.machine_id);
-                fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi)
+                fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi, &r_ports)
             });
             if fits_after_own_stopping {
                 loop2_satisfied.push((svc_spec, eligible_nodes));
@@ -293,9 +332,9 @@ impl InMemoryStateMachine {
                                                 candidates: Vec<(&TaskRecord, bool)>,
                                                 base_draining: &BTreeSet<String>|
              -> Option<(usize, usize, Vec<String>)> {
-                let (base_cpu, base_mem, base_phys, base_cdi) =
+                let (base_cpu, base_mem, base_phys, base_cdi, base_ports) =
                     used_after_stopping(base_draining, &node.machine_id);
-                if fits_on_node(node, base_cpu, base_mem, &base_phys, &base_cdi) {
+                if fits_on_node(node, base_cpu, base_mem, &base_phys, &base_cdi, &base_ports) {
                     return Some((0, 0, Vec::new()));
                 }
 
@@ -314,9 +353,9 @@ impl InMemoryStateMachine {
                 for (t, _) in &filtered {
                     trial.insert(t.task_id.clone());
                 }
-                let (all_cpu, all_mem, all_phys, all_cdi) =
+                let (all_cpu, all_mem, all_phys, all_cdi, all_ports) =
                     used_after_stopping(&trial, &node.machine_id);
-                if !fits_on_node(node, all_cpu, all_mem, &all_phys, &all_cdi) {
+                if !fits_on_node(node, all_cpu, all_mem, &all_phys, &all_cdi, &all_ports) {
                     return None;
                 }
 
@@ -406,9 +445,9 @@ impl InMemoryStateMachine {
 
                 for (t, _, _, _) in scored.iter().rev() {
                     trial.remove(&t.task_id);
-                    let (u_cpu, u_mem, r_phys, r_cdi) =
+                    let (u_cpu, u_mem, r_phys, r_cdi, r_ports) =
                         used_after_stopping(&trial, &node.machine_id);
-                    if !fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi) {
+                    if !fits_on_node(node, u_cpu, u_mem, &r_phys, &r_cdi, &r_ports) {
                         trial.insert(t.task_id.clone());
                     }
                 }
@@ -571,9 +610,9 @@ impl InMemoryStateMachine {
                 to_drain.remove(&id);
                 let all_fit = loop2_satisfied.iter().all(|(spec, nodes)| {
                     nodes.iter().any(|node| {
-                        let (u_cpu, u_mem, r_phys, r_cdi) =
+                        let (u_cpu, u_mem, r_phys, r_cdi, r_ports) =
                             used_after_stopping(&to_drain, &node.machine_id);
-                        fits_spec_on_node(node, spec, u_cpu, u_mem, &r_phys, &r_cdi)
+                        fits_spec_on_node(node, spec, u_cpu, u_mem, &r_phys, &r_cdi, &r_ports)
                     })
                 });
                 if !all_fit {

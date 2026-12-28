@@ -462,5 +462,44 @@ pub fn is_specific_gpu_cdi_id(cdi_id: &str) -> bool {
     if prefix.is_empty() || !prefix.contains('/') || device_name.is_empty() {
         return false;
     }
-    device_name != "all"
+    !device_name.eq_ignore_ascii_case("all")
+}
+
+/// Parses and canonicalizes a backend/mesh IP address, rejecting special/unroutable ranges.
+///
+/// IPv4-mapped IPv6 addresses (such as `::ffff:127.0.0.1` or `::ffff:169.254.169.254`) are
+/// unwrapped to IPv4 before checking so they cannot bypass IPv4 restrictions.
+/// Unspecified, multicast, broadcast, and link-local (`169.254.0.0/16`, `fe80::/10`) addresses
+/// are always rejected; loopback is rejected unless `allow_loopback` is explicitly true.
+pub fn parse_backend_ip(raw: &str, allow_loopback: bool) -> Option<std::net::IpAddr> {
+    let parsed: std::net::IpAddr = raw.trim().parse().ok()?;
+    let ip = match parsed {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+        v4 => v4,
+    };
+    let usable = match ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_link_local()
+                && (allow_loopback || !v4.is_loopback())
+        }
+        std::net::IpAddr::V6(v6) => {
+            let is_unicast_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_unicast_link_local
+                && (allow_loopback || !v6.is_loopback())
+        }
+    };
+    usable.then_some(ip)
+}
+
+/// Parses a routable Fleet mesh IP address (rejects loopback, link-local, broadcast, multicast,
+/// unspecified, and IPv4-mapped bypasses).
+pub fn parse_routable_mesh_ip(raw: &str) -> Option<std::net::IpAddr> {
+    parse_backend_ip(raw, false)
 }

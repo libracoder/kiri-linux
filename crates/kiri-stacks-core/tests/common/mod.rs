@@ -45,16 +45,25 @@ pub fn gpu(i: u32) -> GpuDevice {
 }
 
 pub fn svc(img: &str, n: u32, dom: Option<&str>) -> ServiceSpec {
+    svc_port(img, n, dom, 8080)
+}
+
+pub fn svc_port(img: &str, n: u32, dom: Option<&str>, port: u16) -> ServiceSpec {
+    let probe = if dom.is_some() {
+        serde_json::json!({ "kind": "tcp", "port": port })
+    } else {
+        serde_json::json!({ "kind": "exec", "command": ["true"] })
+    };
     let mut s: ServiceSpec = serde_json::from_value(serde_json::json!({
         "image": img,
         "replicas": n,
-        "healthcheck": { "probe": { "kind": "tcp", "port": 8080 } }
+        "healthcheck": { "probe": probe }
     }))
     .unwrap();
     if let Some(d) = dom {
         s.domains.push(DomainSpec {
             host: d.into(),
-            port: 8080,
+            port,
             tls: TlsMode::Auto,
             proxy_protocol: false,
         });

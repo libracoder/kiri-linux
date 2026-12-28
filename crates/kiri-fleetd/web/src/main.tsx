@@ -19,6 +19,7 @@ import "./styles/nodes.css";
 import "./styles/kubernetes.css";
 import "./styles/overlays.css";
 import "./styles/observe.css";
+import "./styles/stacks.css";
 import "./styles/auth.css";
 import "./styles/extras.css";
 import { App } from "./App";

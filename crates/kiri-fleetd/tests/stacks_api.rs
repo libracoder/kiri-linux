@@ -3,12 +3,17 @@
 //! - AES-256-GCM at-rest encryption and zero plaintext leakage in API / SQLite DB / audit log
 //! - Versioned secret preservation across rollback after secret rotation
 //! - SQLite restart persistence + manager epoch increment on reopen
+//! - A real `StacksWorker` and a listening `EdgeProxy` from `kiri-initd` through deploy, rolling
+//!   update, rollback and revocation, with traffic running all the time
 //! - Team RBAC matrix (Viewer 403 / Operator 200) and machine auth/approval/revocation enforcement
 
 use std::collections::BTreeMap;
 use std::io::{self, Cursor, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -19,12 +24,16 @@ use kiri_fleetd::stacks::{
     WorkerSyncResponse,
 };
 use kiri_fleetd::state::{FleetStore, FleetStoreConfig};
+use kiri_initd::edge_proxy::EdgeProxy;
+use kiri_initd::stacks_worker::{
+    HostCapacity, StacksWorker, StartedTask, TaskLaunch, TaskRuntime, TaskStatus, WorkerConfig,
+};
 use kiri_node_proto::fleet::{
     CreateTokenRequest, CreateUserRequest, MachineJoinRequest, MachineSyncRequest,
 };
 use kiri_node_proto::{BootState, HostTelemetry, NodeStatus, Slot};
 use kiri_stacks_core::{RolloutStatus, ServicePlanAction};
-use kiri_stacks_proto::{HealthState, TaskObservation, TaskState};
+use kiri_stacks_proto::{Assignment, HealthState, TaskObservation, TaskState};
 use serde_json::{Value, json};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -448,7 +457,7 @@ services:
                     attempt_id: attempt_id.clone(),
                     generation,
                     container_id: Some("ctr-v1".to_owned()),
-                    mesh_ip: Some("100.88.0.10".to_owned()),
+                    mesh_ip: Some(store.get_machine(&assigned_node).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -580,7 +589,7 @@ services:
                     attempt_id: r2_aid,
                     generation: r2_gen,
                     container_id: Some("ctr-v2".to_owned()),
-                    mesh_ip: Some("100.88.0.12".to_owned()),
+                    mesh_ip: Some(store.get_machine(&r2_node).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -1099,7 +1108,7 @@ services:
                     attempt_id: aid.clone(),
                     generation: gen_num,
                     container_id: Some("c1".to_owned()),
-                    mesh_ip: Some("100.88.0.21".to_owned()),
+                    mesh_ip: Some(store.get_machine(&assigned_mid).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -1389,6 +1398,11 @@ fn stacks_rbac_viewer_is_read_only_and_operator_can_mutate() {
             "/api/v1/stacks/plan",
             Some(json!({ "compose_yaml": "" })),
         ),
+        (
+            "POST",
+            "/api/v1/stacks/migrate",
+            Some(json!({ "compose_yaml": "" })),
+        ),
         ("PUT", "/api/v1/secrets/a", Some(json!({ "value": "x" }))),
         ("DELETE", "/api/v1/secrets/a", None),
         ("POST", "/api/v1/stack-nodes/km-1/fence", None),
@@ -1453,6 +1467,31 @@ fn stacks_rbac_viewer_is_read_only_and_operator_can_mutate() {
         })),
     );
     assert_eq!(st, 200);
+
+    // Migration analysis returns the normalized Compose file, or none when translation is blocked.
+    for (yaml, deployable) in [
+        (
+            "name: demo\nservices:\n  web:\n    image: nginx:1.27\n",
+            true,
+        ),
+        ("name: demo\nservices:\n  web:\n    build: .\n", false),
+    ] {
+        let (st, body) = call_http(
+            &store,
+            "POST",
+            "/api/v1/stacks/migrate",
+            &[("Authorization", &o_auth)],
+            Some(&json!({ "compose_yaml": yaml })),
+        );
+        assert_eq!(st, 200, "migrate failed: {body}");
+        let report: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(report["deployable"], deployable, "{body}");
+        let rendered = report["rendered_yaml"].as_str();
+        assert_eq!(
+            rendered.is_some_and(|y| y.contains("nginx:1.27")),
+            deployable
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1596,6 +1635,8 @@ services:
   web:
     image: ghcr.io/acme/web:1.0
     profiles: ["prod"]
+    environment:
+      APP_API_KEY: viewer-must-not-see-this
     secrets:
       - app_token
     deploy:
@@ -1644,7 +1685,7 @@ services:
                     attempt_id: task.attempt_id.clone(),
                     generation: task.generation,
                     container_id: Some("c-v3".to_owned()),
-                    mesh_ip: Some("100.88.0.31".to_owned()),
+                    mesh_ip: Some(store.get_machine(&task.machine_id).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -1688,7 +1729,7 @@ services:
         "demoted edge proxy w2 must not block global route cutover"
     );
 
-    // 2. Viewer GET /api/v1/stacks/edge-demo must redact secret digests; Admin receives them.
+    // 2. Viewer GET /api/v1/stacks/edge-demo must redact secret digests AND env values; Admin receives them.
     let (st, v_detail_body) = call_http(
         &store,
         "GET",
@@ -1701,6 +1742,14 @@ services:
         !v_detail_body.contains("\"digest\":\"sha256:"),
         "viewer stack detail must redact secret digests: {v_detail_body}"
     );
+    assert!(
+        !v_detail_body.contains("viewer-must-not-see-this"),
+        "viewer stack detail must redact service env values: {v_detail_body}"
+    );
+    assert!(
+        v_detail_body.contains("[REDACTED]"),
+        "viewer stack detail must replace service env values with [REDACTED]: {v_detail_body}"
+    );
     let (st, a_detail_body) = call_http(
         &store,
         "GET",
@@ -1712,6 +1761,10 @@ services:
     assert!(
         a_detail_body.contains("\"digest\":\"sha256:"),
         "admin stack detail must include secret digests"
+    );
+    assert!(
+        a_detail_body.contains("viewer-must-not-see-this"),
+        "admin stack detail must retain service env values"
     );
 
     // 3. Rotating secret + scaling replicas must plan as `Update`, not `Scale`.
@@ -1973,7 +2026,7 @@ services:
                     attempt_id: t.attempt_id.clone(),
                     generation: t.generation,
                     container_id: Some("c-v4-1".to_owned()),
-                    mesh_ip: Some("100.88.0.41".to_owned()),
+                    mesh_ip: Some(store.get_machine(&assigned_node).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -2059,7 +2112,7 @@ services:
                     attempt_id: t_mid.attempt_id.clone(),
                     generation: t_mid.generation,
                     container_id: Some("c-v4-mid".to_owned()),
-                    mesh_ip: Some("100.88.0.45".to_owned()),
+                    mesh_ip: Some(store.get_machine(&t_mid.machine_id).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -2088,6 +2141,28 @@ services:
         mid_gen,
         "delayed ack-only sync from demoted w2 must never re-enter quorum and block w1"
     );
+    // Worker finishes stopping rev 1 task so its host port is free for rev 3.
+    store
+        .stacks_worker_sync(
+            &assigned_node,
+            WorkerSyncRequest {
+                observations: vec![TaskObservation {
+                    task_id: t.task_id.clone(),
+                    attempt_id: t.attempt_id.clone(),
+                    generation: t.generation,
+                    container_id: Some("c-v4-1".to_owned()),
+                    mesh_ip: None,
+                    state: TaskState::Stopped,
+                    health: HealthState::Unknown,
+                    exit_code: Some(0),
+                    oom_killed: false,
+                    error: None,
+                    last_logs: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
     // Demoting the ONLY remaining edge (w1) must keep subsequent route cutovers waiting safely,
     // and a subsequent ack-only sync (heartbeat: None) from demoted w1 must NOT advance cutover.
@@ -2135,7 +2210,7 @@ services:
                     attempt_id: t2.attempt_id.clone(),
                     generation: t2.generation,
                     container_id: Some("c-v4-2".to_owned()),
-                    mesh_ip: Some("100.88.0.42".to_owned()),
+                    mesh_ip: Some(store.get_machine(&n2).unwrap().mesh_ip),
                     state: TaskState::Running,
                     health: HealthState::Healthy,
                     exit_code: None,
@@ -2252,5 +2327,428 @@ services:
         "rolled-back secret must not exist after reopen"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs each task as an HTTP server on its routed port that answers `<image tag> <secret>`.
+#[derive(Debug, Default)]
+struct HttpTaskRuntime {
+    /// Per container: the flag that ends its server, and the server thread.
+    servers: Mutex<BTreeMap<String, HttpTask>>,
+}
+
+#[derive(Debug)]
+struct HttpTask {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl TaskRuntime for HttpTaskRuntime {
+    fn capacity(&self) -> HostCapacity {
+        HostCapacity {
+            healthy: true,
+            arch: "amd64".to_owned(),
+            cpu_millicores: 4000,
+            memory_mib: 8192,
+            gpus: Vec::new(),
+        }
+    }
+
+    fn prepare(&self, _assignment: &Assignment) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn start(&self, launch: &TaskLaunch<'_>) -> Result<StartedTask, String> {
+        let spec = &launch.assignment.spec;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, spec.domains[0].port))
+            .map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).unwrap();
+        let secret = launch.secrets_dir.unwrap().join("db_password");
+        let body = format!(
+            "{} {}",
+            spec.image.rsplit(':').next().unwrap(),
+            std::fs::read_to_string(secret).unwrap()
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !raw.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let container_id = format!("http-{}", launch.assignment.attempt_id);
+        self.servers
+            .lock()
+            .unwrap()
+            .insert(container_id.clone(), HttpTask { stop, thread });
+        Ok(StartedTask {
+            container_id,
+            mesh_ip: None,
+        })
+    }
+
+    fn status(&self, id: &str) -> TaskStatus {
+        match self.servers.lock().unwrap().get(id) {
+            Some(task) if !task.thread.is_finished() => TaskStatus::Running,
+            _ => TaskStatus::Exited {
+                code: 0,
+                oom_killed: false,
+            },
+        }
+    }
+
+    fn terminate(&self, id: &str) {
+        self.servers.lock().unwrap()[id]
+            .stop
+            .store(true, Ordering::SeqCst);
+    }
+
+    fn kill(&self, id: &str) {
+        self.terminate(id);
+    }
+
+    fn logs(&self, _id: &str, _max: usize) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn remove(&self, id: &str) {
+        self.servers.lock().unwrap().remove(id);
+    }
+}
+
+fn free_port_pair() -> (u16, u16) {
+    // Keep both listeners bound simultaneously so the OS can never hand out the same port twice.
+    let l1 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let l2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    (
+        l1.local_addr().unwrap().port(),
+        l2.local_addr().unwrap().port(),
+    )
+}
+
+/// One request through the proxy: status code and body.
+fn edge_get(edge: SocketAddr, host: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(edge).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(stream, "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").expect("complete response");
+    (head[9..12].parse().unwrap(), body.to_owned())
+}
+
+#[test]
+fn worker_and_edge_serve_deploy_rolling_update_rollback_and_revocation_end_to_end() {
+    const HOST: &str = "shop.example.com";
+    let dir = temp_data_dir("worker-edge");
+    let startup = FleetStore::open(FleetStoreConfig {
+        data_dir: dir.clone(),
+        fleet_name: "prod-fleet".to_owned(),
+        controller_url: "https://127.0.0.1:8443".to_owned(),
+        extra_sans: vec!["127.0.0.1".to_owned()],
+        admin_token_override: Some("kfa_test_admin_token_001".to_owned()),
+        releases_dir: None,
+        database_url: None,
+        oidc: None,
+    })
+    .expect("open FleetStore");
+    let store = startup.store;
+    let auth_admin = format!("Bearer {}", startup.admin_token);
+    let tok = store
+        .create_token(
+            CreateTokenRequest {
+                label: "workers".to_owned(),
+                labels: BTreeMap::new(),
+                ttl_secs: 3600,
+                max_uses: 1,
+                auto_approve: false,
+            },
+            "admin",
+        )
+        .expect("create join token");
+    let (machine_id, machine_token) = enroll_machine(&store, &tok.token, "node-1", true);
+    let fleet_mesh_ip = store.get_machine(&machine_id).unwrap().mesh_ip;
+
+    let secrets_root = dir.join("run-secrets");
+    let worker = StacksWorker::new(
+        WorkerConfig {
+            machine_id: machine_id.clone(),
+            secrets_root: secrets_root.clone(),
+            require_tmpfs: false,
+            journal: Some(dir.join("active.json")),
+            lease_ttl: Duration::from_secs(60),
+            poll_interval: Duration::from_millis(5),
+        },
+        Arc::new(HttpTaskRuntime::default()),
+    );
+    let edge = Arc::new(
+        EdgeProxy::start_with_limits(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            kiri_initd::edge_proxy::EdgeLimits {
+                allow_loopback_backends: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    worker.set_mesh_ip(Some(fleet_mesh_ip.parse().unwrap()));
+    worker.set_edge(Some(Arc::clone(&edge)));
+
+    let sync = || {
+        worker.sync_once(|req| {
+            let (st, body) = call_http(
+                &store,
+                "POST",
+                "/v1/stacks/worker/sync",
+                &[
+                    ("Authorization", &format!("Bearer {machine_token}")),
+                    ("X-Kiri-Machine-Id", &machine_id),
+                ],
+                Some(&serde_json::to_value(req).unwrap()),
+            );
+            if st != 200 {
+                return Err(format!("HTTP {st}: {body}"));
+            }
+            let mut resp: kiri_initd::stacks_worker::WorkerSyncResponse =
+                serde_json::from_str(&body).unwrap();
+            // Verify kiri-fleetd publishes only the machine's authoritative Fleet mesh IP,
+            // then remap to loopback solely for the local macOS in-process EdgeProxy socket.
+            if let Some(table) = resp.route_table.as_mut() {
+                for r in &mut table.routes {
+                    for b in &mut r.backends {
+                        assert_eq!(b.address, fleet_mesh_ip);
+                        b.address = Ipv4Addr::LOCALHOST.to_string();
+                    }
+                }
+            }
+            Ok(resp)
+        })
+    };
+    let admin = |method: &str, path: &str, body: Value| {
+        let (st, resp) = call_http(
+            &store,
+            method,
+            path,
+            &[("Authorization", &auth_admin)],
+            Some(&body),
+        );
+        assert_eq!(st, 200, "{method} {path}: {resp}");
+    };
+    // Syncs like the fleet loop does until `revision` is steady and only its task is left.
+    let converge = |revision: u64| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            sync().unwrap();
+            let (_, body) = call_http(
+                &store,
+                "GET",
+                "/api/v1/stacks/shop",
+                &[("Authorization", &auth_admin)],
+                None,
+            );
+            let detail: StackDetailResponse = serde_json::from_str(&body).unwrap();
+            let secret_dirs = std::fs::read_dir(&secrets_root).map_or(0, |d| d.count());
+            if detail.stack.status == RolloutStatus::Steady
+                && detail.stack.active_revision == revision
+                && secret_dirs == 1
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "revision {revision} did not converge: {body}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let routes = store.stacks_routes();
+        assert_eq!(routes.generation, routes.acked_generation);
+        assert_eq!(edge.acked_generation(), Some(routes.generation));
+        routes.generation
+    };
+    // Revisions use different ports because both run on one host during the update.
+    let compose = |tag: &str, port: u16| {
+        json!({ "compose_yaml": format!(
+            r#"
+name: shop
+secrets:
+  db_password:
+    external: true
+services:
+  web:
+    image: ghcr.io/acme/shop:{tag}
+    secrets:
+      - db_password
+    x-kiri:
+      domains:
+        - host: {HOST}
+          port: {port}
+"#
+        ) })
+    };
+    let (port_v1, port_v2) = free_port_pair();
+
+    // Deploy: dispatch, running, routes, acknowledgement, steady.
+    admin(
+        "PUT",
+        "/api/v1/secrets/db_password",
+        json!({ "value": "first-password" }),
+    );
+    sync().unwrap();
+    assert_eq!(edge_get(edge.local_addr(), HOST).0, 404, "not deployed yet");
+    admin("POST", "/api/v1/stacks", compose("v1", port_v1));
+    let gen_v1 = converge(1);
+    let v1 = (200, "v1 first-password".to_owned());
+    assert_eq!(edge_get(edge.local_addr(), HOST), v1);
+    assert_eq!(edge_get(edge.local_addr(), "other.example.com").0, 404);
+
+    // Traffic that runs through both cutovers and must never see an error.
+    let done = Arc::new(AtomicBool::new(false));
+    let traffic = {
+        let (done, addr) = (Arc::clone(&done), edge.local_addr());
+        std::thread::spawn(move || {
+            let mut seen: Vec<String> = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                let (code, body) = edge_get(addr, HOST);
+                assert_eq!(code, 200, "request failed during a cutover: {body}");
+                if seen.last() != Some(&body) {
+                    seen.push(body);
+                }
+            }
+            seen
+        })
+    };
+
+    // Rolling update to revision 2 with a rotated secret.
+    admin(
+        "PUT",
+        "/api/v1/secrets/db_password",
+        json!({ "value": "second-password" }),
+    );
+    admin("POST", "/api/v1/stacks", compose("v2", port_v2));
+    let gen_v2 = converge(2);
+    assert!(gen_v2 > gen_v1);
+    let v2 = (200, "v2 second-password".to_owned());
+    assert_eq!(edge_get(edge.local_addr(), HOST), v2);
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port_v1)).is_err());
+
+    // Rollback brings back the image, the port and the secret version of revision 1.
+    admin(
+        "POST",
+        "/api/v1/stacks/shop/rollback",
+        json!({ "target_revision": 1 }),
+    );
+    assert!(converge(3) > gen_v2);
+    assert_eq!(edge_get(edge.local_addr(), HOST), v1);
+    done.store(true, Ordering::SeqCst);
+    assert_eq!(
+        traffic.join().unwrap(),
+        [v1.1.as_str(), v2.1.as_str(), v1.1.as_str()],
+        "each cutover happens once and in one direction"
+    );
+
+    // Single-node rolling update on the EXACT SAME port (default start-first) must drain the
+    // old task first so it never collides with "Address already in use".
+    admin("POST", "/api/v1/stacks", compose("v3-same-port", port_v1));
+    let gen_v4 = converge(4);
+    assert!(gen_v4 > gen_v2);
+    assert_eq!(
+        edge_get(edge.local_addr(), HOST),
+        (200, "v3-same-port second-password".to_owned())
+    );
+
+    // Spoofed/malformed observation mesh_ip values from a compromised worker must never enter
+    // PublishedRouteTable.
+    let detail_v4: StackDetailResponse = {
+        let (_, body) = call_http(
+            &store,
+            "GET",
+            "/api/v1/stacks/shop",
+            &[("Authorization", &auth_admin)],
+            None,
+        );
+        serde_json::from_str(&body).unwrap()
+    };
+    let active_task = detail_v4
+        .tasks
+        .iter()
+        .find(|t| t.revision == 4 && t.state == TaskState::Running)
+        .expect("active v4 task");
+    for bad_ip in [
+        "169.254.169.254",
+        "127.0.0.1",
+        "::ffff:127.0.0.1",
+        "0.0.0.0",
+        "evil.invalid",
+        "100.88.0.250",
+    ] {
+        let (st, _) = call_http(
+            &store,
+            "POST",
+            "/v1/stacks/worker/sync",
+            &[
+                ("Authorization", &format!("Bearer {machine_token}")),
+                ("X-Kiri-Machine-Id", &machine_id),
+            ],
+            Some(
+                &serde_json::to_value(WorkerSyncRequest {
+                    observations: vec![TaskObservation {
+                        task_id: active_task.task_id.clone(),
+                        attempt_id: active_task.attempt_id.clone(),
+                        generation: active_task.generation,
+                        container_id: Some("ctr-spoof".to_owned()),
+                        mesh_ip: Some(bad_ip.to_owned()),
+                        state: TaskState::Running,
+                        health: HealthState::Healthy,
+                        exit_code: None,
+                        oom_killed: false,
+                        error: None,
+                        last_logs: Vec::new(),
+                    }],
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+        );
+        assert_eq!(st, 200);
+        let routes = store.stacks_routes();
+        for r in &routes.routes {
+            for b in &r.backends {
+                assert_eq!(
+                    b.address, fleet_mesh_ip,
+                    "spoofed mesh_ip {bad_ip:?} leaked into route table: {routes:?}"
+                );
+            }
+        }
+    }
+
+    // A revoked machine gets no answer any more, and drops everything it had.
+    store.revoke_machine(&machine_id, "admin").unwrap();
+    let refused = sync().unwrap_err();
+    assert!(refused.contains("HTTP 40"), "{refused}");
+    worker.revoke(Duration::from_secs(5));
+    assert_eq!(edge_get(edge.local_addr(), HOST).0, 404);
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port_v1)).is_err());
+    assert_eq!(std::fs::read_dir(&secrets_root).unwrap().count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

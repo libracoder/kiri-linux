@@ -9,12 +9,12 @@ import { closeModal, modalOpen, useTrap } from "./overlay";
 import { Btn, copyText, cx, IconBtn, Seg } from "./ui";
 
 const NAV: { page: Page; label: string; icon: IconName }[] = [
-  { page: "home", label: "Overview", icon: "home" }, { page: "machines", label: "Nodes", icon: "node" }, { page: "ctrs", label: "Containers", icon: "ctr" }, { page: "vms", label: "Virtual machines", icon: "vm" }, { page: "clusters", label: "Kubernetes", icon: "kube" },
+  { page: "home", label: "Overview", icon: "home" }, { page: "machines", label: "Nodes", icon: "node" }, { page: "ctrs", label: "Containers", icon: "ctr" }, { page: "stacks", label: "Stacks", icon: "stack" }, { page: "vms", label: "Virtual machines", icon: "vm" }, { page: "clusters", label: "Kubernetes", icon: "kube" },
   { page: "storage", label: "Storage", icon: "storage" }, { page: "backups", label: "Backups", icon: "backup" }, { page: "netcfg", label: "Network", icon: "network" }, { page: "media", label: "Pairing", icon: "pair" }, { page: "observe", label: "Observability", icon: "observe" },
 ];
 const ADMIN: typeof NAV = [{ page: "access", label: "Access and audit", icon: "access" }, { page: "settings", label: "Settings", icon: "settings" }];
 export const TAB_NAME: Partial<Record<Page, Record<string, string>>> = {
-  home: { look: "Nodes", capacity: "Capacity", usage: "Usage", activity: "Activity" }, machines: { table: "Table", cards: "Hardware cards" }, vms: { list: "All", templates: "Templates", new: "Create VM" }, ctrs: { list: "All", new: "Run a container" }, storage: { pools: "Pools", disks: "Disks", content: "Content" },
+  home: { look: "Nodes", capacity: "Capacity", usage: "Usage", activity: "Activity" }, machines: { table: "Table", cards: "Hardware cards" }, vms: { list: "All", templates: "Templates", new: "Create VM" }, ctrs: { list: "All", new: "Run a container" }, stacks: { list: "All", deploy: "Deploy and migrate", secrets: "Secrets", routes: "Routes and nodes" }, storage: { pools: "Pools", disks: "Disks", content: "Content" },
   backups: { list: "Virtual machines", etcd: "etcd" }, netcfg: { map: "Traffic map", firewall: "Firewall", interfaces: "Interfaces" }, clusters: { list: "Clusters", upgrades: "Upgrades", backups: "etcd backups" }, media: { waiting: "Waiting for approval", new: "New join token", tokens: "Join tokens", boot: "Boot profile" },
   observe: { metrics: "Metrics", flows: "Network flows", alerts: "Runtime alerts", rules: "Rules", gpus: "GPUs" }, access: { team: "Team", api: "API access", certs: "Certificates", audit: "Audit log" }, settings: { appearance: "Appearance", live: "Live data and warnings", account: "Your account", notify: "Notifications", controller: "Controller" },
 };
@@ -33,7 +33,7 @@ function Sidebar({ on, close }: { on: boolean; close: () => void }) {
   useEffect(() => () => clearTimeout(copyTimer.current), []);
   const copyAddr = (): void => { void copyText(s.overview?.controller_url ?? "", ""); setCopied(true); clearTimeout(copyTimer.current); copyTimer.current = window.setTimeout(() => setCopied(false), 1800); };
   const shut = (d: React.RefObject<HTMLDetailsElement | null>, run: () => void): void => { if (d.current) d.current.open = false; close(); run(); };
-  const count: Partial<Record<Page, [number, string?]>> = { machines: [nodes.length], ctrs: [plainCtrs().length], vms: [s.vms.length], clusters: [s.clusters.length], ...(s.overview?.pending_machines ? { media: [s.overview.pending_machines, "warn"] } : {}), ...(s.obs?.open_alerts ? { observe: [s.obs.open_alerts, "bad"] } : {}) };
+  const count: Partial<Record<Page, [number, string?]>> = { machines: [nodes.length], ctrs: [plainCtrs().length], ...(s.stacks ? { stacks: [s.stacks.stacks.length] as [number] } : {}), vms: [s.vms.length], clusters: [s.clusters.length], ...(s.overview?.pending_machines ? { media: [s.overview.pending_machines, "warn"] } : {}), ...(s.obs?.open_alerts ? { observe: [s.obs.open_alerts, "bad"] } : {}) };
   const item = ({ page, label, icon }: (typeof NAV)[number]): ReactNode => { const n = count[page]; return <button type="button" key={page} className={at === page ? "on" : ""} aria-current={at === page ? "page" : undefined} onClick={() => { close(); go(page); }}><Icon n={icon} />{label}{n && <span className={cx("n", n[1])}>{n[0]}</span>}</button>; };
   const bars: [string, number | null][] = [["CPU", c.cpu], ["RAM", c.mem], ["Disk", c.disk]];
   return (
@@ -61,7 +61,7 @@ function Trail() {
   const r = useRoute(), s = useStore(), root: Page = r.page === "cluster" || r.page === "create" ? "clusters" : r.page, steps: [string, (() => void) | null][] = [[PAGE_NAME[r.page], () => go(root)]];
   if (r.page === "cluster") steps.push([r.name, closeDrawer]);
   else if (r.page === "create") steps.push(["Create cluster", closeDrawer]);
-  else if (r.page !== "home" && r.tab && (r.tab !== TABS[r.page]?.[0] || !["vms", "ctrs", "machines"].includes(r.page))) steps.push([TAB_NAME[r.page]?.[r.tab] ?? r.tab, closeDrawer]);
+  else if (r.page !== "home" && r.tab && (r.tab !== TABS[r.page]?.[0] || !["vms", "ctrs", "stacks", "machines"].includes(r.page))) steps.push([TAB_NAME[r.page]?.[r.tab] ?? r.tab, closeDrawer]);
   if (r.drawer) { const { kind, id } = r.drawer; steps.push([kind === "node" ? hostOf(id) : kind === "vm" ? s.vms.find((v) => v.id === id)?.name ?? id : plainCtrs().find((c) => c.id === id)?.name ?? id, null]); }
   return (
     <nav className="trail" id="trail" aria-label="Where you are"><IconBtn icon="back" label="Back to where you were" disabled={!canGoBack()} onClick={() => history.back()} />
@@ -75,13 +75,14 @@ function everything(): Hit[] {
   const s = S(), out: Hit[] = [], page = (p: Page, tab: string, keys = ""): void => { out.push({ group: "Go to", icon: [...NAV, ...ADMIN].find((n) => n.page === p)?.icon ?? "right", title: TAB_NAME[p]?.[tab] ?? tab, sub: PAGE_NAME[p], keys, run: () => go(p, { tab }) }); };
   for (const m of s.machines) out.push({ group: "Nodes", icon: "node", title: m.hostname, sub: m.state === "pending" ? "Waiting for approval" : `${nodePlace(m)} · ${m.mesh_ip}`, keys: `${m.id} ${m.cluster ?? ""} ${m.lan_ip ?? ""} ${m.state}`, run: () => (m.state === "pending" ? go("media") : go("machines", { drawer: { kind: "node", id: m.id, tab: "" } })) });
   for (const c of plainCtrs()) out.push({ group: "Containers", icon: "ctr", title: c.name, sub: `${c.image} · ${c.node.hostname}`, keys: c.state, run: () => go("ctrs", { drawer: { kind: "ctr", id: c.id, tab: "" } }) });
+  for (const k of s.stacks?.stacks ?? []) out.push({ group: "Stacks", icon: "stack", title: k.name, sub: plural(k.services_count, "service"), keys: `${k.status} ${k.domains.join(" ")} compose`, run: () => go("stacks", { drawer: { kind: "stack", id: k.name, tab: "" } }) });
   for (const v of s.vms) out.push({ group: "Virtual machines", icon: "vm", title: v.name, sub: `${v.guestOs} · ${hostOf(v.machineId)}`, keys: `${v.ipAddress} ${v.status} ${v.isTemplate ? "template" : ""}`, run: () => go("vms", { drawer: { kind: "vm", id: v.id, tab: "" } }) });
   for (const c of s.clusters) out.push({ group: "Clusters", icon: "kube", title: c.name, sub: `${c.k3s_enabled ? c.k3s_version : "Containers"} · ${plural(c.control_plane.length + c.workers.length, "node")}`, keys: "kubernetes", run: () => go("cluster", { name: c.name }) });
   for (const n of [...NAV, ...ADMIN]) out.push({ group: "Go to", icon: n.icon, title: n.label, sub: "", keys: "page", run: () => go(n.page) });
-  const keys: Record<string, string> = { "storage/disks": "smart wear health", "netcfg/firewall": "rules ports", "vms/templates": "clone golden image", "media/boot": "pxe ipxe netboot", "observe/alerts": "security", "observe/gpus": "nvidia amd vram", "backups/etcd": "restore", "settings/live": "refresh thresholds", "access/audit": "log security" };
-  for (const p of ["vms", "storage", "netcfg", "backups", "clusters", "media", "observe", "access", "settings"] as const) for (const t of TABS[p] ?? []) if (t !== "list" && t !== "new") page(p, t, keys[`${p}/${t}`]);
+  const keys: Record<string, string> = { "stacks/deploy": "compose yaml swarm plan", "stacks/secrets": "password key rotate", "stacks/routes": "domains ingress edge cordon worker", "storage/disks": "smart wear health", "netcfg/firewall": "rules ports", "vms/templates": "clone golden image", "media/boot": "pxe ipxe netboot", "observe/alerts": "security", "observe/gpus": "nvidia amd vram", "backups/etcd": "restore", "settings/live": "refresh thresholds", "access/audit": "log security" };
+  for (const p of ["stacks", "vms", "storage", "netcfg", "backups", "clusters", "media", "observe", "access", "settings"] as const) for (const t of TABS[p] ?? []) if (t !== "list" && t !== "new") page(p, t, keys[`${p}/${t}`]);
   const act = (icon: IconName, title: string, k: string, run: () => void): void => { out.push({ group: "Actions", icon, title, sub: "", keys: k, run }); };
-  if (canEdit()) { act("plus", "Pair a node", "new join token", () => go("media", { tab: "new" })); act("plus", "Run a container", "new docker image", () => go("ctrs", { tab: "new" })); act("plus", "Create a virtual machine", "new vm", () => go("vms", { tab: "new" })); act("plus", "Create a cluster", "new kubernetes", () => go("create")); }
+  if (canEdit()) { act("plus", "Pair a node", "new join token", () => go("media", { tab: "new" })); act("plus", "Run a container", "new docker image", () => go("ctrs", { tab: "new" })); act("plus", "Deploy a stack", "new compose yaml", () => go("stacks", { tab: "deploy" })); act("plus", "Create a virtual machine", "new vm", () => go("vms", { tab: "new" })); act("plus", "Create a cluster", "new kubernetes", () => go("create")); }
   act("sun", "Switch theme", "dark light mode", flip);
   return out;
 }

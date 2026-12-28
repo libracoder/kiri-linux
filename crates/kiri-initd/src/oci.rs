@@ -582,6 +582,10 @@ pub fn ensure_image_with_registries(
     let rootfs = img_dir.join("rootfs");
     let cfg_file = img_dir.join("config.json");
 
+    // Two pulls of one image would unpack into the same temporary directory.
+    let pull_lock = image_pull_lock(&img_dir);
+    let _pulling = pull_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
     if rootfs.is_dir() && cfg_file.is_file() {
         let raw = fs::read_to_string(&cfg_file).map_err(|e| format!("read cached config: {e}"))?;
         let cfg: ImageRuntimeConfig = serde_json::from_str(&raw).map_err(|e| format!("parse cached config: {e}"))?;
@@ -607,6 +611,13 @@ pub fn ensure_image_with_registries(
     fs::write(&cfg_file, serde_json::to_string_pretty(&runtime_cfg).unwrap()).map_err(|e| format!("write cached config: {e}"))?;
     eprintln!("oci: ready {image_raw} -> {}", rootfs.display());
     Ok((rootfs, runtime_cfg))
+}
+
+fn image_pull_lock(img_dir: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    type Locks = std::collections::BTreeMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>;
+    static LOCKS: std::sync::Mutex<Locks> = std::sync::Mutex::new(Locks::new());
+    let mut locks = LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::sync::Arc::clone(locks.entry(img_dir.to_path_buf()).or_default())
 }
 
 fn pull_from_endpoints(

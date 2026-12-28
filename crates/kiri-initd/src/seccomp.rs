@@ -78,8 +78,8 @@ pub const CLONE_NEW_NAMESPACE_MASK: u32 = 0x7E02_0080;
 
 /// Architecture-independent Linux syscall numbers (Linux 5.1+ unified numbering).
 const SYS_IO_URING_SETUP: i64 = 425;
-const SYS_OPEN_TREE: i64 = 428;
-const SYS_MOVE_MOUNT: i64 = 429;
+pub(crate) const SYS_OPEN_TREE: i64 = 428;
+pub(crate) const SYS_MOVE_MOUNT: i64 = 429;
 const SYS_FSOPEN: i64 = 430;
 const SYS_FSCONFIG: i64 = 431;
 const SYS_FSMOUNT: i64 = 432;

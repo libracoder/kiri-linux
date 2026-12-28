@@ -413,6 +413,7 @@ impl InMemoryStateMachine {
                                 true
                             } else if svc_spec.update.order == UpdateOrder::StopFirst
                                 || svc_spec.has_writable_volume()
+                                || self.needs_port_stop_first(svc_spec)
                             {
                                 false
                             } else {
@@ -556,11 +557,15 @@ impl InMemoryStateMachine {
                     .get(&backoff_key)
                     .is_some_and(|b| now_ms < b.next_allowed_spawn_ms);
 
-            // StopFirst only spawns into slots vacated by stopped old tasks (`old_active + new < desired`).
-            // If obsolete tasks or scaled-down/draining sibling services in the same stack are
-            // still freeing capacity that `can_structurally_place` already verified will be
-            // available, defer spawning until their stop completes instead of failing the deploy.
-            if svc_spec.update.order == UpdateOrder::StopFirst {
+            // StopFirst (and StartFirst when exclusive host ports are saturated by same-stack
+            // old tasks on every eligible node) only spawns into slots vacated by stopped old
+            // tasks (`old_active + new < desired`). If obsolete tasks or scaled-down/draining
+            // sibling services in the same stack are still freeing capacity that
+            // `can_structurally_place` already verified will be available, defer spawning until
+            // their stop completes instead of failing the deploy.
+            let effective_port_stop_first =
+                (is_rolling || is_rolled_back) && self.needs_port_stop_first(svc_spec);
+            if svc_spec.update.order == UpdateOrder::StopFirst || effective_port_stop_first {
                 if !in_crash_backoff {
                     let has_capacity_freeing_same_stack =
                         self.state.tasks.values().any(|t| {
@@ -648,6 +653,21 @@ impl InMemoryStateMachine {
                 desired
             };
 
+            let has_port_freeing_same_stack = (is_rolling || is_rolled_back) && {
+                let req_ports = svc_spec.required_host_ports();
+                !req_ports.is_empty()
+                    && self.state.tasks.values().any(|t| {
+                        t.stack == stack_name
+                            && t.is_active()
+                            && !t.scheduled_run
+                            && t.reserved_ports.iter().any(|p| req_ports.contains(p))
+                            && (t.stop_requested
+                                || !self.task_matches_service_revision(
+                                    stack_name, &t.service, target_rev, t,
+                                )
+                                || stack.effective_replicas(target_rev, &t.service) == 0)
+                    })
+            };
             let current_new = compatible_undrained.len();
             if !in_crash_backoff && current_new < allowed_new {
                 for _ in current_new..allowed_new {
@@ -655,6 +675,11 @@ impl InMemoryStateMachine {
                         now_ms, stack_name, svc_name, target_rev, svc_spec, false, effects,
                     ) {
                         Ok(_) => {}
+                        Err(ApplyError::InsufficientCapacity { .. })
+                            if has_port_freeing_same_stack =>
+                        {
+                            break;
+                        }
                         Err(err) if strict_this_svc => return Err(err),
                         Err(_) => break,
                     }
@@ -1106,8 +1131,9 @@ impl InMemoryStateMachine {
             }
         }
 
-        // Pre-check structural placement for StopFirst / writable-volume services before stopping
-        // any healthy running revision (prevents permanent outage from unplaceable specs).
+        // Pre-check structural placement for StopFirst, writable-volume, and host-port-bound
+        // services before stopping any healthy running revision (prevents permanent outage from
+        // unplaceable specs or cross-stack port conflicts).
         // Services scaled to replicas == 0 in the incoming spec free their resources too.
         let retained_stack_services: BTreeSet<String> = spec
             .services
@@ -1119,7 +1145,8 @@ impl InMemoryStateMachine {
             if svc_spec.schedule.is_none()
                 && svc_spec.replicas > 0
                 && (svc_spec.update.order == UpdateOrder::StopFirst
-                    || svc_spec.has_writable_volume())
+                    || svc_spec.has_writable_volume()
+                    || !svc_spec.required_host_ports().is_empty())
                 && !self.can_structurally_place(
                     now_ms,
                     &spec.name,
@@ -1133,6 +1160,15 @@ impl InMemoryStateMachine {
                     service: svc_name.clone(),
                     reason: if let Some(pin) = &svc_spec.placement.node {
                         format!("pinned node {pin:?} is unavailable or does not exist")
+                    } else if !svc_spec.required_host_ports().is_empty() {
+                        format!(
+                            "not enough eligible workers with free host port(s) {:?} for {} replica(s)",
+                            svc_spec
+                                .required_host_ports()
+                                .into_iter()
+                                .collect::<Vec<_>>(),
+                            svc_spec.replicas
+                        )
                     } else {
                         "no eligible healthy worker can host this stop-first service".to_owned()
                     },

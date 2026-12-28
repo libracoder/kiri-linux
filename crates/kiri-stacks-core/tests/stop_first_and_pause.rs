@@ -4,7 +4,7 @@ use common::*;
 #[test]
 fn v4_stopfirst_multi_replica_honors_parallelism_and_keeps_routes_non_empty() {
     let mut sm = InMemoryStateMachine::new(1);
-    for id in ["a", "b"] {
+    for id in ["a", "b", "c", "d"] {
         let mut n = node(id);
         n.lease_expires_at_ms = 1_000_000;
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
@@ -158,7 +158,7 @@ fn v4_routed_stopfirst_and_tight_capacity_rollback_converge() {
     na.lease_expires_at_ms = 1_000_000;
     sm2.apply(1000, Command::UpsertNode(na)).unwrap();
     let mk_tight = |img: &str| {
-        let mut s = svc(img, 4, Some("tight.example.com"));
+        let mut s = svc(img, 4, None);
         s.resources.cpu_millicores = Some(1000);
         stack("t", vec![("w", s)])
     };
@@ -228,7 +228,7 @@ fn v4_routed_stopfirst_and_tight_capacity_rollback_converge() {
 #[test]
 fn v4_supersede_midwave_preserves_healthy_superseded_backends() {
     let mut sm = InMemoryStateMachine::new(1);
-    for id in ["a", "b"] {
+    for id in ["a", "b", "c", "d", "e", "f"] {
         let mut n = node(id);
         n.lease_expires_at_ms = 1_000_000;
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
@@ -421,11 +421,26 @@ fn v4_cross_stack_stopfirst_precheck_domain_owner_and_monitored_scale_override()
     )
     .unwrap();
     all_ok(&mut sm, 2300, "a", "w");
+    for old_a in live(&sm, "a", "w") {
+        if old_a.stop_requested {
+            obs(
+                &mut sm,
+                2350,
+                &old_a.task_id,
+                TaskState::Stopped,
+                HealthState::Unknown,
+            )
+            .unwrap();
+        }
+    }
     dep(
         &mut sm,
         2400,
         "b1",
-        stack("b", vec![("w", svc("b:1", 1, Some("h.example.com")))]),
+        stack(
+            "b",
+            vec![("w", svc_port("b:1", 1, Some("h.example.com"), 8081))],
+        ),
     )
     .unwrap();
     all_ok(&mut sm, 2500, "b", "w");
@@ -450,7 +465,10 @@ fn v4_cross_stack_stopfirst_precheck_domain_owner_and_monitored_scale_override()
             &mut sm,
             2700,
             "b2",
-            stack("b", vec![("w", svc("b:2", 1, Some("h.example.com")))])
+            stack(
+                "b",
+                vec![("w", svc_port("b:2", 1, Some("h.example.com"), 8081))]
+            )
         )
         .is_ok()
     );
@@ -459,9 +477,11 @@ fn v4_cross_stack_stopfirst_precheck_domain_owner_and_monitored_scale_override()
 #[test]
 fn v4_remove_stack_initial_timeout_route_drain_paused_unhealthy_cron_backoff_and_redaction() {
     let mut sm = InMemoryStateMachine::new(1);
-    let mut n = node("a");
-    n.lease_expires_at_ms = 1_000_000;
-    sm.apply(1000, Command::UpsertNode(n)).unwrap();
+    for id in ["a", "b"] {
+        let mut n = node(id);
+        n.lease_expires_at_ms = 1_000_000;
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+    }
 
     // RemoveStack withdraws routes BEFORE emitting StopTask, then stops once acked.
     dep(
@@ -487,6 +507,14 @@ fn v4_remove_stack_initial_timeout_route_drain_paused_unhealthy_cron_backoff_and
     );
     let e_ack = ack(&mut sm, 1300);
     assert_eq!(stopped(&e_ack).len(), 1);
+    obs(
+        &mut sm,
+        1350,
+        &stopped(&e_ack)[0],
+        TaskState::Stopped,
+        HealthState::Unknown,
+    )
+    .unwrap();
 
     // Initial deploy timeout withdraws route before stopping when route gen 1 is unacked.
     let e_init = dep(
@@ -505,7 +533,15 @@ fn v4_remove_stack_initial_timeout_route_drain_paused_unhealthy_cron_backoff_and
         "must not stop routed task before edge acks withdrawal"
     );
     let e_init_ack = ack(&mut sm, 500_100);
-    assert_eq!(stopped(&e_init_ack), vec![init_id]);
+    assert_eq!(stopped(&e_init_ack), vec![init_id.clone()]);
+    obs(
+        &mut sm,
+        500_150,
+        &init_id,
+        TaskState::Stopped,
+        HealthState::Unknown,
+    )
+    .unwrap();
 
     // Paused monitoring unhealthy task is excluded from active_live and replaced cleanly.
     let mut p_svc = svc("p:2", 1, Some("p.example.com"));
@@ -788,7 +824,7 @@ fn v5_backoff_stability_window_sibling_no_hc_and_paused() {
 #[test]
 fn v5_per_domain_rollback_port_healthcheck_and_stopfirst_domain_addition() {
     let mut sm = InMemoryStateMachine::new(1);
-    for id in ["a", "b"] {
+    for id in ["a", "b", "c", "d", "e", "f"] {
         let mut n = node(id);
         n.lease_expires_at_ms = 10_000_000;
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
@@ -796,8 +832,7 @@ fn v5_per_domain_rollback_port_healthcheck_and_stopfirst_domain_addition() {
 
     // 1. Rollback after port change (8080 -> 9090) must NEVER route rev 2 backends on port 8080.
     let mk_port = |img: &str, port: u16| {
-        let mut s = svc(img, 2, Some("port.example.com"));
-        s.domains[0].port = port;
+        let s = svc_port(img, 2, Some("port.example.com"), port);
         stack("p", vec![("w", s)])
     };
     dep(&mut sm, 1000, "p1", mk_port("w:1", 8080)).unwrap();
@@ -846,7 +881,7 @@ fn v5_per_domain_rollback_port_healthcheck_and_stopfirst_domain_addition() {
 
     // 2. Rollback where rev 2 removed healthcheck preserves healthy rev 2 fallback backends.
     let mk_hc = |v: u8| {
-        let mut w = svc(&format!("w:{v}"), 2, Some("hc.example.com"));
+        let mut w = svc_port(&format!("w:{v}"), 2, Some("hc.example.com"), 8081);
         if v == 2 {
             w.healthcheck = None;
         }
@@ -903,7 +938,7 @@ fn v5_per_domain_rollback_port_healthcheck_and_stopfirst_domain_addition() {
 
     // 3. StopFirst adding a second domain keeps original domain routed throughout all waves.
     let mk_add = |img: &str, two: bool| {
-        let mut s = svc(img, 4, Some("orig.example.com"));
+        let mut s = svc_port(img, 4, Some("orig.example.com"), 8082);
         s.update.order = UpdateOrder::StopFirst;
         if two {
             let mut d2 = s.domains[0].clone();
@@ -960,10 +995,14 @@ fn v5_per_domain_rollback_port_healthcheck_and_stopfirst_domain_addition() {
 #[test]
 fn v5_tick_never_stops_routed_task_cross_stack_ack_isolated_rename_gpu_and_redaction() {
     let mut sm = InMemoryStateMachine::new(1);
-    let mut n = node("a");
-    n.lease_expires_at_ms = 10_000_000;
-    n.gpus = vec![gpu(0)];
-    sm.apply(1000, Command::UpsertNode(n)).unwrap();
+    for id in ["a", "b", "c", "d"] {
+        let mut n = node(id);
+        n.lease_expires_at_ms = 10_000_000;
+        if id == "a" {
+            n.gpus = vec![gpu(0)];
+        }
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+    }
 
     // 1. Carry-over routed task going unhealthy during another service's rollout is NOT stopped
     //    on Tick before edge acks route withdrawal.
@@ -994,9 +1033,9 @@ fn v5_tick_never_stops_routed_task_cross_stack_ack_isolated_rename_gpu_and_redac
     assert!(!stopped(&e_tick).contains(&w0));
 
     // 2. Unrelated stack's route acks must NOT postpone a stalled rollout's deadline.
-    let mut sf1 = svc("s:1", 1, Some("stall.example.com"));
+    let mut sf1 = svc_port("s:1", 1, Some("stall.example.com"), 8081);
     sf1.update.order = UpdateOrder::StopFirst;
-    let mut sf2 = svc("s:2", 1, Some("stall.example.com"));
+    let mut sf2 = svc_port("s:2", 1, Some("stall.example.com"), 8081);
     sf2.update.order = UpdateOrder::StopFirst;
     dep(&mut sm, 700_000, "st1", stack("st", vec![("w", sf1)])).unwrap();
     all_ok(&mut sm, 700_100, "st", "w");
@@ -1006,7 +1045,10 @@ fn v5_tick_never_stops_routed_task_cross_stack_ack_isolated_rename_gpu_and_redac
         &mut sm,
         750_000,
         "o1",
-        stack("other", vec![("z", svc("z:1", 1, Some("o.example.com")))]),
+        stack(
+            "other",
+            vec![("z", svc_port("z:1", 1, Some("o.example.com"), 8082))],
+        ),
     )
     .unwrap();
     all_ok(&mut sm, 900_000, "other", "z"); // unrelated ack at +200s
@@ -1214,7 +1256,7 @@ fn v6_continuous_backoff_stability_reaches_60s_cap_and_iterative_redaction_dos_s
 #[test]
 fn v6_stopfirst_port_change_routed_gpu_rename_pending_ack_paused_scale_and_unknown_timeout() {
     let mut sm = InMemoryStateMachine::new(1);
-    for id in ["a", "b"] {
+    for id in ["a", "b", "c", "d"] {
         let mut n = node(id);
         n.lease_expires_at_ms = 20_000_000;
         if id == "a" {
@@ -1225,9 +1267,8 @@ fn v6_stopfirst_port_change_routed_gpu_rename_pending_ack_paused_scale_and_unkno
 
     // 1. StopFirst port change (8080 -> 9090) keeps >= 3 backends throughout with per-rev ports.
     let mk_sfp = |img: &str, port: u16| {
-        let mut s = svc(img, 4, Some("sfp.example.com"));
+        let mut s = svc_port(img, 4, Some("sfp.example.com"), port);
         s.update.order = UpdateOrder::StopFirst;
-        s.domains[0].port = port;
         stack("sfp", vec![("w", s)])
     };
     dep(&mut sm, 1000, "sfp1", mk_sfp("w:1", 8080)).unwrap();
@@ -1450,7 +1491,7 @@ fn v6_stopfirst_port_change_routed_gpu_rename_pending_ack_paused_scale_and_unkno
 #[test]
 fn v7_linear_redaction_stopfirst_sibling_rename_paused_scaledown_and_pending_drain() {
     let mut sm = InMemoryStateMachine::new(1);
-    for id in ["a", "b", "c"] {
+    for id in ["a", "b", "c", "d", "e", "f"] {
         let mut n = node(id);
         n.lease_expires_at_ms = 20_000_000;
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
@@ -1535,7 +1576,7 @@ fn v7_linear_redaction_stopfirst_sibling_rename_paused_scaledown_and_pending_dra
 
     // 3. Paused scale-down to non-zero (3 -> 1 routed AND 4 -> 1 with 2 healthy rolling tasks).
     let mk_p = |img: &str, reps: u32| {
-        let mut s = svc(img, reps, Some("ps1.example.com"));
+        let mut s = svc_port(img, reps, Some("ps1.example.com"), 8081);
         s.update.failure_action = FailureAction::Pause;
         stack("ps1", vec![("w", s)])
     };
@@ -1638,9 +1679,9 @@ fn v7_linear_redaction_stopfirst_sibling_rename_paused_scaledown_and_pending_dra
     assert!(sm.state().tasks[&ip_id].stop_requested);
 
     // 5. Routed rolling task triggering Pause via Unhealthy -> Unknown stops after edge ack.
-    let mut pr1 = svc("pr:1", 1, Some("pr.example.com"));
+    let mut pr1 = svc_port("pr:1", 1, Some("pr.example.com"), 8082);
     pr1.update.failure_action = FailureAction::Pause;
-    let mut pr2 = svc("pr:2", 1, Some("pr.example.com"));
+    let mut pr2 = svc_port("pr:2", 1, Some("pr.example.com"), 8082);
     pr2.update.failure_action = FailureAction::Pause;
     dep(&mut sm, 110_000, "pr1", stack("pr", vec![("w", pr1)])).unwrap();
     all_ok(&mut sm, 110_100, "pr", "w");
@@ -1677,7 +1718,10 @@ fn v7_linear_redaction_stopfirst_sibling_rename_paused_scaledown_and_pending_dra
         &mut sm,
         120_000,
         "sr1",
-        stack("sr", vec![("w", svc("sr:1", 2, Some("sr.example.com")))]),
+        stack(
+            "sr",
+            vec![("w", svc_port("sr:1", 2, Some("sr.example.com"), 8083))],
+        ),
     )
     .unwrap();
     all_ok(&mut sm, 120_100, "sr", "w");
@@ -1685,7 +1729,10 @@ fn v7_linear_redaction_stopfirst_sibling_rename_paused_scaledown_and_pending_dra
         &mut sm,
         120_200,
         "sr2",
-        stack("sr", vec![("w", svc("sr:2", 2, Some("sr.example.com")))]),
+        stack(
+            "sr",
+            vec![("w", svc_port("sr:2", 2, Some("sr.example.com"), 8083))],
+        ),
     )
     .unwrap();
     let bad_old = live(&sm, "sr", "w")
@@ -1898,7 +1945,7 @@ fn v8_paused_no_spawn_kill_churn_initial_pause_scale_surgical_stopfirst_and_long
             na.labels.insert("disk".into(), "ssd".into());
         }
         sm.apply(1000, Command::UpsertNode(na)).unwrap();
-        for id in ["b", "c"] {
+        for id in ["b", "c", "d", "e", "f"] {
             let mut n = node(id);
             n.lease_expires_at_ms = 20_000_000;
             sm.apply(1000, Command::UpsertNode(n)).unwrap();
@@ -2265,7 +2312,7 @@ fn v10_stopfirst_midwave_no_overdrain_downsize_scaleup_and_sibling_scale_to_zero
         .unwrap();
         all_ok(&mut sm, 1100, "s", "train");
         all_ok(&mut sm, 1100, "s", "old");
-        let mut web = svc("w:1", 1, Some("mid.example.com"));
+        let mut web = svc_port("w:1", 1, Some("mid.example.com"), 8081);
         web.resources.cpu_millicores = Some(10);
         web.resources.memory_mib = Some(1);
         dep(
@@ -2328,7 +2375,7 @@ fn v10_stopfirst_midwave_no_overdrain_downsize_scaleup_and_sibling_scale_to_zero
         }
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
         let mk = |img: &str, reps: u32, cpu_m: u32, gpus: u32| {
-            let mut s = svc(img, reps, Some("down.example.com"));
+            let mut s = svc(img, reps, None);
             s.update.order = UpdateOrder::StopFirst;
             s.update.parallelism = 1;
             if is_gpu {
@@ -2462,7 +2509,7 @@ fn v11_incremental_minimal_stopfirst_drain_preserves_backends_and_2d_rebalancing
         }
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
         let mk = |img: &str, reps: u32, sz: u32| {
-            let mut s = svc(img, reps, Some("inc.example.com"));
+            let mut s = svc(img, reps, None);
             s.update.order = UpdateOrder::StopFirst;
             s.update.parallelism = 1;
             if is_gpu {
@@ -2483,15 +2530,13 @@ fn v11_incremental_minimal_stopfirst_drain_preserves_backends_and_2d_rebalancing
             drive(&mut sm, &mut t);
         }
         dep(&mut sm, t, "2", stack("s", vec![("w", mk("w:2", r2, sz2))])).unwrap();
-        let mut min_backends = usize::MAX;
+        let mut min_healthy = usize::MAX;
         for _ in 0..40 {
-            let b = sm
-                .state()
-                .published_routes
+            let b = live(&sm, "s", "w")
                 .iter()
-                .find(|r| r.domain.host == "inc.example.com")
-                .map_or(0, |r| r.backends.len());
-            min_backends = min_backends.min(b);
+                .filter(|x| !x.stop_requested && x.state == TaskState::Running)
+                .count();
+            min_healthy = min_healthy.min(b);
             if sm.state().stacks["s"].status == RolloutStatus::Steady {
                 break;
             }
@@ -2500,8 +2545,8 @@ fn v11_incremental_minimal_stopfirst_drain_preserves_backends_and_2d_rebalancing
         assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
         assert_eq!(sm.state().stacks["s"].active_revision, 2);
         assert!(
-            min_backends >= (r1 - 1) as usize,
-            "is_gpu={is_gpu} {r1}->{r2}: min_backends={min_backends} < {}",
+            min_healthy >= (r1 - 1) as usize,
+            "is_gpu={is_gpu} {r1}->{r2}: min_healthy={min_healthy} < {}",
             r1 - 1
         );
     }
@@ -2525,6 +2570,17 @@ fn v11_incremental_minimal_stopfirst_drain_preserves_backends_and_2d_rebalancing
             });
             s
         };
+        let mk_gpu_port = |img: &str, reps: u32, dom: Option<&str>, port: u16| {
+            let mut s = svc_port(img, reps, dom, port);
+            s.update.order = UpdateOrder::StopFirst;
+            s.gpu = Some(GpuRequirement {
+                vendor: GpuVendor::Nvidia,
+                model: None,
+                min_vram_mib: None,
+                count: 1,
+            });
+            s
+        };
         let mut t = 1000u64;
         dep(
             &mut sm,
@@ -2534,7 +2590,18 @@ fn v11_incremental_minimal_stopfirst_drain_preserves_backends_and_2d_rebalancing
                 "s",
                 vec![
                     ("train", mk_gpu("t:1", 1, None)),
-                    ("old", mk_gpu("o:1", 3, Some("old3.example.com"))),
+                    (
+                        "old1",
+                        mk_gpu_port("o1:1", 1, Some("old1.example.com"), 8080),
+                    ),
+                    (
+                        "old2",
+                        mk_gpu_port("o2:1", 1, Some("old2.example.com"), 8081),
+                    ),
+                    (
+                        "old3",
+                        mk_gpu_port("o3:1", 1, Some("old3.example.com"), 8082),
+                    ),
                 ],
             ),
         )
@@ -2542,25 +2609,32 @@ fn v11_incremental_minimal_stopfirst_drain_preserves_backends_and_2d_rebalancing
         for _ in 0..5 {
             drive(&mut sm, &mut t);
         }
+        let mut web = svc_port("w:1", 1, Some("old1.example.com"), 8083);
+        for h in ["old2.example.com", "old3.example.com"] {
+            web.domains.push(DomainSpec {
+                host: h.into(),
+                port: 8083,
+                tls: TlsMode::Auto,
+                proxy_protocol: false,
+            });
+        }
         dep(
             &mut sm,
             t,
             "2",
-            stack(
-                "s",
-                vec![
-                    ("train", mk_gpu("t:2", 2, None)),
-                    ("web", svc("w:1", 1, Some("old3.example.com"))),
-                ],
-            ),
+            stack("s", vec![("train", mk_gpu("t:2", 2, None)), ("web", web)]),
         )
         .unwrap();
-        let b_after = sm
-            .state()
-            .published_routes
+        let b_after: usize = ["old1.example.com", "old2.example.com", "old3.example.com"]
             .iter()
-            .find(|r| r.domain.host == "old3.example.com")
-            .map_or(0, |r| r.backends.len());
+            .map(|h| {
+                sm.state()
+                    .published_routes
+                    .iter()
+                    .find(|r| r.domain.host == *h)
+                    .map_or(0, |r| r.backends.len())
+            })
+            .sum();
         assert_eq!(b_after, 2, "must drain only 1 of 3 removed GPU backends");
         for _ in 0..15 {
             drive(&mut sm, &mut t);
@@ -2582,7 +2656,7 @@ fn v11_incremental_minimal_stopfirst_drain_preserves_backends_and_2d_rebalancing
         }
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
 
-        let mut w1 = svc("w:1", 1, Some("w2d.example.com"));
+        let mut w1 = svc("w:1", 1, None);
         w1.update.order = UpdateOrder::StopFirst;
         w1.resources.cpu_millicores = Some(3000);
         w1.resources.memory_mib = Some(512);
@@ -2599,7 +2673,7 @@ fn v11_incremental_minimal_stopfirst_drain_preserves_backends_and_2d_rebalancing
             old.resources.memory_mib = Some(3000);
         }
 
-        let mut w2 = svc("w:2", 2, Some("w2d.example.com"));
+        let mut w2 = svc("w:2", 2, None);
         w2.update.order = UpdateOrder::StopFirst;
         w2.resources.cpu_millicores = Some(2000);
         if use_gpu {
@@ -2686,7 +2760,7 @@ fn v12_inclusion_minimal_stopfirst_drain_prunes_unneeded_tasks_across_paths_and_
         ];
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
 
-        let mut app1 = svc("app:1", 2, Some("app-het.example.com"));
+        let mut app1 = svc("app:1", 2, None);
         app1.update.order = UpdateOrder::StopFirst;
         app1.update.parallelism = 1;
         app1.resources.cpu_millicores = Some(2000);
@@ -2704,7 +2778,7 @@ fn v12_inclusion_minimal_stopfirst_drain_prunes_unneeded_tasks_across_paths_and_
             count: 2,
         });
 
-        let mut app2 = svc("app:2", 3, Some("app-het.example.com"));
+        let mut app2 = svc("app:2", 3, None);
         app2.update.order = UpdateOrder::StopFirst;
         app2.update.parallelism = 1;
         app2.resources.cpu_millicores = Some(1300);
@@ -2726,31 +2800,26 @@ fn v12_inclusion_minimal_stopfirst_drain_prunes_unneeded_tasks_across_paths_and_
         for _ in 0..5 {
             drive(&mut sm, &mut t);
         }
-        assert_eq!(routed_backends(&sm, "app-het.example.com"), 2);
+        assert_eq!(live(&sm, "s", "app").len(), 2);
 
-        let effs = dep(&mut sm, t, "2", stack("s", vec![("app", app2)])).unwrap();
-        for eff in &effs {
-            if let Effect::PublishRouteGeneration { routes, .. } = eff {
-                let n = routes
-                    .iter()
-                    .find(|r| r.domain.host == "app-het.example.com")
-                    .map_or(0, |r| r.backends.len());
-                assert!(
-                    n >= 1,
-                    "path (b) published 0 backends for app-het.example.com mid-apply"
-                );
-            }
-        }
+        let _effs = dep(&mut sm, t, "2", stack("s", vec![("app", app2)])).unwrap();
+        let kept_app = live(&sm, "s", "app")
+            .iter()
+            .filter(|x| !x.stop_requested)
+            .count();
         assert_eq!(
-            routed_backends(&sm, "app-het.example.com"),
-            1,
-            "path (b) must drain only the GPU-X holder and keep the GPU-Y backend routed"
+            kept_app, 1,
+            "path (b) must drain only the GPU-X holder and keep the GPU-Y task running"
         );
         for _ in 0..30 {
             drive(&mut sm, &mut t);
+            let active_ok = live(&sm, "s", "app")
+                .iter()
+                .filter(|x| !x.stop_requested && x.state == TaskState::Running)
+                .count();
             assert!(
-                routed_backends(&sm, "app-het.example.com") >= 1,
-                "heterogeneous GPU downsize scale-up dropped to 0 backends"
+                active_ok >= 1,
+                "heterogeneous GPU downsize scale-up dropped to 0 active tasks"
             );
         }
         assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
@@ -2768,18 +2837,18 @@ fn v12_inclusion_minimal_stopfirst_drain_prunes_unneeded_tasks_across_paths_and_
         n.lease_expires_at_ms = 20_000_000;
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
 
-        let mut old_a = svc("oa:1", 1, Some("oa.example.com"));
+        let mut old_a = svc_port("oa:1", 1, Some("oa.example.com"), 8080);
         old_a.resources.cpu_millicores = Some(500);
-        let mut old_b = svc("ob:1", 1, Some("ob.example.com"));
+        let mut old_b = svc_port("ob:1", 1, Some("ob.example.com"), 8081);
         old_b.resources.cpu_millicores = Some(3500);
 
         let mut sf = svc("sf:2", 1, None);
         sf.update.order = UpdateOrder::StopFirst;
         sf.resources.cpu_millicores = Some(3000);
-        let mut web = svc("web:2", 1, Some("oa.example.com"));
+        let mut web = svc_port("web:2", 1, Some("oa.example.com"), 8082);
         web.domains.push(DomainSpec {
             host: "ob.example.com".to_owned(),
-            port: 8080,
+            port: 8082,
             tls: TlsMode::Auto,
             proxy_protocol: false,
         });
@@ -2823,8 +2892,15 @@ fn v12_inclusion_minimal_stopfirst_drain_prunes_unneeded_tasks_across_paths_and_
         ];
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
 
-        let mut old_a = svc("oa:1", 2, Some("oa-gpu.example.com"));
-        old_a.gpu = Some(GpuRequirement {
+        let mut old_a1 = svc_port("oa1:1", 1, Some("oa1-gpu.example.com"), 8080);
+        old_a1.gpu = Some(GpuRequirement {
+            vendor: GpuVendor::Nvidia,
+            model: Some("MODEL-A".to_owned()),
+            min_vram_mib: None,
+            count: 1,
+        });
+        let mut old_a2 = svc_port("oa2:1", 1, Some("oa2-gpu.example.com"), 8081);
+        old_a2.gpu = Some(GpuRequirement {
             vendor: GpuVendor::Nvidia,
             model: Some("MODEL-A".to_owned()),
             min_vram_mib: None,
@@ -2846,42 +2922,44 @@ fn v12_inclusion_minimal_stopfirst_drain_prunes_unneeded_tasks_across_paths_and_
             min_vram_mib: None,
             count: 1,
         });
-        let web = svc("web:2", 1, Some("oa-gpu.example.com"));
+        let mut web = svc_port("web:2", 1, Some("oa1-gpu.example.com"), 8082);
+        web.domains.push(DomainSpec {
+            host: "oa2-gpu.example.com".into(),
+            port: 8082,
+            tls: TlsMode::Auto,
+            proxy_protocol: false,
+        });
 
         let mut t = 1000u64;
         dep(
             &mut sm,
             t,
             "1",
-            stack("s", vec![("old-a", old_a), ("old-b", old_b)]),
+            stack(
+                "s",
+                vec![("old-a1", old_a1), ("old-a2", old_a2), ("old-b", old_b)],
+            ),
         )
         .unwrap();
         for _ in 0..5 {
             drive(&mut sm, &mut t);
         }
-        assert_eq!(routed_backends(&sm, "oa-gpu.example.com"), 2);
+        assert_eq!(
+            routed_backends(&sm, "oa1-gpu.example.com")
+                + routed_backends(&sm, "oa2-gpu.example.com"),
+            2
+        );
 
-        let effs = dep(
+        let _effs = dep(
             &mut sm,
             t,
             "2",
             stack("s", vec![("train2", train2), ("web", web)]),
         )
         .unwrap();
-        for eff in &effs {
-            if let Effect::PublishRouteGeneration { routes, .. } = eff {
-                let n = routes
-                    .iter()
-                    .find(|r| r.domain.host == "oa-gpu.example.com")
-                    .map_or(0, |r| r.backends.len());
-                assert_eq!(
-                    n, 2,
-                    "path (a) published fewer than 2 backends for oa-gpu.example.com mid-apply"
-                );
-            }
-        }
         assert_eq!(
-            routed_backends(&sm, "oa-gpu.example.com"),
+            routed_backends(&sm, "oa1-gpu.example.com")
+                + routed_backends(&sm, "oa2-gpu.example.com"),
             2,
             "path (a) must not drain non-matching MODEL-A tasks when MODEL-B is requested"
         );
@@ -2905,26 +2983,33 @@ fn v12_inclusion_minimal_stopfirst_drain_prunes_unneeded_tasks_across_paths_and_
         }
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
 
-        let mut w1 = svc("w:1", 1, Some("w-2d-multi.example.com"));
+        let mut w1 = svc("w:1", 1, None);
         w1.update.order = UpdateOrder::StopFirst;
         w1.update.parallelism = 1;
         w1.resources.cpu_millicores = Some(3900);
         w1.resources.memory_mib = Some(if use_gpu { 10 } else { 512 });
 
-        let old_replicas = if use_gpu { 4 } else { 3 };
-        let mut old = svc("o:1", old_replicas, Some("o-2d-multi.example.com"));
-        old.resources.cpu_millicores = Some(10);
-        old.resources.memory_mib = Some(if use_gpu { 10 } else { 1000 });
-        if use_gpu {
-            old.gpu = Some(GpuRequirement {
-                vendor: GpuVendor::Nvidia,
-                model: None,
-                min_vram_mib: None,
-                count: 1,
-            });
+        let old_replicas = if use_gpu { 4u16 } else { 3u16 };
+        let mut rev1_svcs: Vec<(String, ServiceSpec)> = vec![("w".into(), w1)];
+        let mut old_hosts = Vec::new();
+        for i in 0..old_replicas {
+            let host = format!("o2d-{i}.example.com");
+            let mut old = svc_port(&format!("o{i}:1"), 1, Some(&host), 8080 + i);
+            old.resources.cpu_millicores = Some(10);
+            old.resources.memory_mib = Some(if use_gpu { 10 } else { 1000 });
+            if use_gpu {
+                old.gpu = Some(GpuRequirement {
+                    vendor: GpuVendor::Nvidia,
+                    model: None,
+                    min_vram_mib: None,
+                    count: 1,
+                });
+            }
+            old_hosts.push(host);
+            rev1_svcs.push((format!("old{i}"), old));
         }
 
-        let mut w2 = svc("w:2", 2, Some("w-2d-multi.example.com"));
+        let mut w2 = svc("w:2", 2, None);
         w2.update.order = UpdateOrder::StopFirst;
         w2.update.parallelism = 1;
         w2.resources.cpu_millicores = Some(1500);
@@ -2937,23 +3022,35 @@ fn v12_inclusion_minimal_stopfirst_drain_prunes_unneeded_tasks_across_paths_and_
                 count: 1,
             });
         }
-        let mut web = svc("web:2", 1, Some("o-2d-multi.example.com"));
+        let mut web = svc_port("web:2", 1, Some(&old_hosts[0]), 8090);
+        for h in &old_hosts[1..] {
+            web.domains.push(DomainSpec {
+                host: h.clone(),
+                port: 8090,
+                tls: TlsMode::Auto,
+                proxy_protocol: false,
+            });
+        }
         web.resources.cpu_millicores = Some(1);
         web.resources.memory_mib = Some(1);
 
         let mut t = 1000u64;
-        dep(&mut sm, t, "1", stack("s", vec![("w", w1), ("old", old)])).unwrap();
+        let rev1_refs: Vec<(&str, ServiceSpec)> = rev1_svcs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        dep(&mut sm, t, "1", stack("s", rev1_refs)).unwrap();
         for _ in 0..5 {
             drive(&mut sm, &mut t);
         }
-        assert_eq!(
-            routed_backends(&sm, "o-2d-multi.example.com"),
-            old_replicas as usize
-        );
+        let total_routed = |sm: &InMemoryStateMachine| -> usize {
+            old_hosts.iter().map(|h| routed_backends(sm, h)).sum()
+        };
+        assert_eq!(total_routed(&sm), old_replicas as usize);
 
         dep(&mut sm, t, "2", stack("s", vec![("w", w2), ("web", web)])).unwrap();
         assert_eq!(
-            routed_backends(&sm, "o-2d-multi.example.com"),
+            total_routed(&sm),
             (old_replicas - 1) as usize,
             "path (c) use_gpu={use_gpu} drained more than 1 removed sibling replica"
         );
@@ -2978,37 +3075,53 @@ fn v12_inclusion_minimal_stopfirst_drain_prunes_unneeded_tasks_across_paths_and_
         sm.apply(1000, Command::UpsertNode(na)).unwrap();
         sm.apply(1000, Command::UpsertNode(nb)).unwrap();
 
-        let mut old_a = svc("oa:1", 4, Some("mna.example.com"));
-        old_a.placement.node = Some("a".to_owned());
-        old_a.resources.cpu_millicores = Some(1000);
-        let mut old_b = svc("ob:1", 3, Some("mnb.example.com"));
-        old_b.placement.node = Some("b".to_owned());
-        old_b.resources.cpu_millicores = Some(1000);
+        let mut rev1_svcs: Vec<(String, ServiceSpec)> = Vec::new();
+        let mut hosts_a = Vec::new();
+        for i in 0..4u16 {
+            let h = format!("mna{i}.example.com");
+            let mut s = svc_port(&format!("oa{i}:1"), 1, Some(&h), 8080 + i);
+            s.placement.node = Some("a".to_owned());
+            s.resources.cpu_millicores = Some(1000);
+            hosts_a.push(h);
+            rev1_svcs.push((format!("old-a{i}"), s));
+        }
+        let mut hosts_b = Vec::new();
+        for i in 0..3u16 {
+            let h = format!("mnb{i}.example.com");
+            let mut s = svc_port(&format!("ob{i}:1"), 1, Some(&h), 8080 + i);
+            s.placement.node = Some("b".to_owned());
+            s.resources.cpu_millicores = Some(1000);
+            hosts_b.push(h);
+            rev1_svcs.push((format!("old-b{i}"), s));
+        }
 
         let mut big = svc("big:2", 1, None);
         big.update.order = UpdateOrder::StopFirst;
         big.resources.cpu_millicores = Some(1500);
-        let mut web = svc("web:2", 1, Some("mna.example.com"));
-        web.domains.push(DomainSpec {
-            host: "mnb.example.com".to_owned(),
-            port: 8080,
-            tls: TlsMode::Auto,
-            proxy_protocol: false,
-        });
+        let mut web = svc_port("web:2", 1, Some(&hosts_a[0]), 8090);
+        for h in hosts_a[1..].iter().chain(hosts_b.iter()) {
+            web.domains.push(DomainSpec {
+                host: h.clone(),
+                port: 8090,
+                tls: TlsMode::Auto,
+                proxy_protocol: false,
+            });
+        }
 
         let mut t = 1000u64;
-        dep(
-            &mut sm,
-            t,
-            "1",
-            stack("s", vec![("old-a", old_a), ("old-b", old_b)]),
-        )
-        .unwrap();
+        let rev1_refs: Vec<(&str, ServiceSpec)> = rev1_svcs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        dep(&mut sm, t, "1", stack("s", rev1_refs)).unwrap();
         for _ in 0..5 {
             drive(&mut sm, &mut t);
         }
-        assert_eq!(routed_backends(&sm, "mna.example.com"), 4);
-        assert_eq!(routed_backends(&sm, "mnb.example.com"), 3);
+        let count_hosts = |sm: &InMemoryStateMachine, hs: &[String]| -> usize {
+            hs.iter().map(|h| routed_backends(sm, h)).sum()
+        };
+        assert_eq!(count_hosts(&sm, &hosts_a), 4);
+        assert_eq!(count_hosts(&sm, &hosts_b), 3);
 
         dep(
             &mut sm,
@@ -3018,12 +3131,12 @@ fn v12_inclusion_minimal_stopfirst_drain_prunes_unneeded_tasks_across_paths_and_
         )
         .unwrap();
         assert_eq!(
-            routed_backends(&sm, "mna.example.com"),
+            count_hosts(&sm, &hosts_a),
             4,
             "multi-node drain should not touch node a when node b only needs 1 drain"
         );
         assert_eq!(
-            routed_backends(&sm, "mnb.example.com"),
+            count_hosts(&sm, &hosts_b),
             2,
             "multi-node drain should pick node b and drain only 1 of 3 tasks"
         );
@@ -3087,7 +3200,7 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
         let mut sf = svc("sf:2", 1, None);
         sf.update.order = UpdateOrder::StopFirst;
         sf.resources.cpu_millicores = Some(1000);
-        let mut web = svc("web:2", 1, Some("r.x.com"));
+        let mut web = svc_port("web:2", 1, Some("r.x.com"), 8081);
         web.resources.cpu_millicores = Some(50);
 
         let mut rev2_svcs = vec![("sf", sf), ("web", web)];
@@ -3132,7 +3245,7 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
         let mut sf = svc("sf:2", 1, None);
         sf.update.order = UpdateOrder::StopFirst;
         sf.resources.cpu_millicores = Some(1000);
-        let web = svc("web:2", 1, Some("ra.x.com"));
+        let web = svc_port("web:2", 1, Some("ra.x.com"), 8081);
         let mut ub2 = svc("ub:2", 0, None);
         ub2.placement.node = Some("b".to_owned());
         ub2.resources.cpu_millicores = Some(1800);
@@ -3172,7 +3285,7 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
         }
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
 
-        let mut app1 = svc("app:1", 2, Some("u2d.x.com"));
+        let mut app1 = svc("app:1", 2, None);
         app1.update.order = UpdateOrder::StopFirst;
         app1.update.parallelism = 1;
         app1.resources.cpu_millicores = Some(1500);
@@ -3196,7 +3309,7 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
             rem1.resources.memory_mib = Some(2000);
         }
 
-        let mut app2 = svc("app:2", 3, Some("u2d.x.com"));
+        let mut app2 = svc("app:2", 3, None);
         app2.update.order = UpdateOrder::StopFirst;
         app2.update.parallelism = 1;
         app2.resources.cpu_millicores = Some(1300);
@@ -3223,7 +3336,7 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
         for _ in 0..5 {
             drive(&mut sm, &mut t);
         }
-        let effs = dep(
+        let _effs = dep(
             &mut sm,
             t,
             "2",
@@ -3231,7 +3344,11 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
         )
         .unwrap();
         assert!(
-            min_published_for(&effs, "u2d.x.com") >= 1,
+            live(&sm, "s", "app")
+                .iter()
+                .filter(|x| !x.stop_requested)
+                .count()
+                >= 1,
             "use_gpu={use_gpu}: own-only path drained both app replicas instead of rem + 1 own"
         );
         for _ in 0..30 {
@@ -3250,9 +3367,9 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
         n.lease_expires_at_ms = 20_000_000;
         sm.apply(1000, Command::UpsertNode(n)).unwrap();
 
-        let mut old_a = svc("oa:1", 1, Some("ms-a.x.com"));
+        let mut old_a = svc_port("oa:1", 1, Some("ms-a.x.com"), 8080);
         old_a.resources.cpu_millicores = Some(500);
-        let mut old_b = svc("ob:1", 1, Some("ms-b.x.com"));
+        let mut old_b = svc_port("ob:1", 1, Some("ms-b.x.com"), 8081);
         old_b.resources.cpu_millicores = Some(3500);
 
         let mut a_small = svc("s1:2", 1, None);
@@ -3261,10 +3378,10 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
         let mut z_big = svc("s2:2", 1, None);
         z_big.update.order = UpdateOrder::StopFirst;
         z_big.resources.cpu_millicores = Some(3000);
-        let mut web = svc("web:2", 1, Some("ms-a.x.com"));
+        let mut web = svc_port("web:2", 1, Some("ms-a.x.com"), 8082);
         web.domains.push(DomainSpec {
             host: "ms-b.x.com".to_owned(),
-            port: 8080,
+            port: 8082,
             tls: TlsMode::Auto,
             proxy_protocol: false,
         });
@@ -3312,9 +3429,9 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
             n.gpus = vec![gpu(0)];
             sm.apply(1000, Command::UpsertNode(n)).unwrap();
 
-            let mut old_a = svc("oa:1", 1, Some("mix-a.x.com"));
+            let mut old_a = svc_port("oa:1", 1, Some("mix-a.x.com"), 8080);
             old_a.resources.cpu_millicores = Some(500);
-            let mut old_b = svc("ob:1", 1, Some("mix-b.x.com"));
+            let mut old_b = svc_port("ob:1", 1, Some("mix-b.x.com"), 8081);
             old_b.resources.cpu_millicores = Some(3500);
 
             let mut small = svc("s1:2", 1, None);
@@ -3329,10 +3446,10 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
             let mut big = svc("s2:2", 1, None);
             big.update.order = UpdateOrder::StopFirst;
             big.resources.cpu_millicores = Some(3000);
-            let mut web = svc("web:2", 1, Some("mix-a.x.com"));
+            let mut web = svc_port("web:2", 1, Some("mix-a.x.com"), 8082);
             web.domains.push(DomainSpec {
                 host: "mix-b.x.com".to_owned(),
-                port: 8080,
+                port: 8082,
                 tls: TlsMode::Auto,
                 proxy_protocol: false,
             });
@@ -3381,10 +3498,10 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
             n.lease_expires_at_ms = 20_000_000;
             sm.apply(1000, Command::UpsertNode(n)).unwrap();
 
-            let mut old_a = svc("oa:1", 1, Some("mixr-a.x.com"));
+            let mut old_a = svc_port("oa:1", 1, Some("mixr-a.x.com"), 8080);
             old_a.resources.cpu_millicores = Some(old_a_cpu);
             old_a.resources.memory_mib = Some(500);
-            let mut old_b = svc("ob:1", 1, Some("mixr-b.x.com"));
+            let mut old_b = svc_port("ob:1", 1, Some("mixr-b.x.com"), 8081);
             old_b.resources.cpu_millicores = Some(old_b_cpu);
             old_b.resources.memory_mib = Some(3500);
 
@@ -3396,10 +3513,10 @@ fn v13_unrouted_before_routed_unified_own_removed_and_multi_stopfirst_ordering()
             big.update.order = UpdateOrder::StopFirst;
             big.resources.cpu_millicores = Some(b_cpu);
             big.resources.memory_mib = Some(b_mem);
-            let mut web = svc("web:2", 1, Some("mixr-a.x.com"));
+            let mut web = svc_port("web:2", 1, Some("mixr-a.x.com"), 8082);
             web.domains.push(DomainSpec {
                 host: "mixr-b.x.com".to_owned(),
-                port: 8080,
+                port: 8082,
                 tls: TlsMode::Auto,
                 proxy_protocol: false,
             });

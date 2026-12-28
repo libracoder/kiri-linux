@@ -21,7 +21,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use kiri_node_proto::fleet::{AuditEvent, MachineState};
 use kiri_stacks_compose::{
     ComposeError, Diagnostic, MigrationReport, SecretCandidate, TranslateOptions,
-    analyze_migration, translate_compose,
+    analyze_migration, render_compose_yaml, translate_compose,
 };
 use kiri_stacks_core::{
     ApplyError, ClusterSnapshot, Command, DEFAULT_STATEFUL_LEASE_SECS, Effect,
@@ -255,6 +255,8 @@ pub struct StackPlanResponse {
 pub struct StackMigrateResponse {
     pub deployable: bool,
     pub spec: Option<StackSpec>,
+    /// Normalized Compose YAML rendered from `spec` (absent when translation was blocked).
+    pub rendered_yaml: Option<String>,
     pub diagnostics: Vec<Diagnostic>,
     pub secret_candidates: Vec<SecretCandidate>,
 }
@@ -829,7 +831,8 @@ impl FleetStore {
 
     /// Returns detailed state for a single stack, or `None` if not found.
     /// When `include_secret_digests` is `false` (Viewer role), redacts all `SecretRef.digest`
-    /// fields in `stack.revision_secrets` and `tasks[].pinned_secrets`.
+    /// fields in `stack.revision_secrets` and `tasks[].pinned_secrets`, and masks all service
+    /// `env` values in `stack.revisions`, `active_spec`, and `rolling_spec`.
     pub fn stack_detail(
         &self,
         name: &str,
@@ -838,8 +841,6 @@ impl FleetStore {
         let stacks_guard = self.lock_stacks();
         let snap = &stacks_guard.snapshot;
         let mut rec = snap.stacks.get(name)?.clone();
-        let active_spec = active_spec_for_stack(&rec).cloned();
-        let rolling_spec = rolling_spec_for_stack(&rec).cloned();
         let mut tasks: Vec<TaskRecord> = snap
             .tasks
             .values()
@@ -847,6 +848,13 @@ impl FleetStore {
             .cloned()
             .collect();
         if !include_secret_digests {
+            for spec in rec.revisions.values_mut() {
+                for svc in spec.services.values_mut() {
+                    for val in svc.env.values_mut() {
+                        *val = "[REDACTED]".to_owned();
+                    }
+                }
+            }
             for pins in rec.revision_secrets.values_mut() {
                 for sref in pins.values_mut() {
                     sref.digest.clear();
@@ -858,6 +866,8 @@ impl FleetStore {
                 }
             }
         }
+        let active_spec = active_spec_for_stack(&rec).cloned();
+        let rolling_spec = rolling_spec_for_stack(&rec).cloned();
         let events: Vec<DeploymentEvent> = stacks_guard
             .recent_events
             .iter()
@@ -906,6 +916,7 @@ impl FleetStore {
         let report = translate_input_for_migration(input);
         StackMigrateResponse {
             deployable: report.is_deployable(),
+            rendered_yaml: report.spec.as_ref().map(render_compose_yaml),
             spec: report.spec,
             diagnostics: report.diagnostics,
             secret_candidates: report.secret_candidates,
@@ -1455,9 +1466,9 @@ impl FleetStore {
                 ));
             }
             // Re-verify machine approval inside the CAS critical section (syncing fresh Fleet
-            // state on Postgres) and read strictly operator-assigned labels only (never
-            // machine-reported join labels or telemetry).
-            let (approved_active, fleet_labels, fleet_arch) = {
+            // state on Postgres) and read strictly operator-assigned labels and the authoritative
+            // Fleet mesh IP (never trust worker-asserted labels or arbitrary IPs).
+            let (approved_active, fleet_labels, fleet_arch, fleet_mesh_ip) = {
                 let fleet_data = self.lock_state();
                 match fleet_data.machines.get(machine_id) {
                     Some(stored) => {
@@ -1469,9 +1480,10 @@ impl FleetStore {
                             ok,
                             stored.operator_labels.clone(),
                             stored.machine.arch.clone(),
+                            stored.machine.mesh_ip.trim().to_owned(),
                         )
                     }
-                    None => (false, BTreeMap::new(), String::new()),
+                    None => (false, BTreeMap::new(), String::new(), String::new()),
                 }
             };
             if !approved_active {
@@ -1525,7 +1537,23 @@ impl FleetStore {
                 changed = true;
             }
 
-            for observation in req.observations.clone() {
+            let authoritative_mesh_ip = kiri_stacks_proto::parse_routable_mesh_ip(&fleet_mesh_ip);
+            for mut observation in req.observations.clone() {
+                // Validate worker-reported mesh_ip against canonical routable IP rules and the
+                // machine's enrolled Fleet mesh IP so a compromised worker cannot inject IMDS,
+                // loopback, another node's IP, or malformed strings into edge route tables.
+                if let Some(reported) = observation.mesh_ip.take() {
+                    if let Some(parsed) = kiri_stacks_proto::parse_routable_mesh_ip(&reported)
+                        && authoritative_mesh_ip == Some(parsed)
+                    {
+                        observation.mesh_ip = Some(parsed.to_string());
+                    } else {
+                        eprintln!(
+                            "stacks: ignored unverified observation mesh_ip {:?} from machine {}",
+                            reported, machine_id
+                        );
+                    }
+                }
                 let prev_snap = stacks.snapshot.clone();
                 let effs = apply_core_command(
                     stacks,

@@ -256,6 +256,263 @@ fn stop_pid(pid: Option<i32>) {
     let _ = pid;
 }
 
+/// What a Kiri Stacks task needs beyond a [`ContainerWorkload`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Default)]
+pub struct TaskExtras {
+    /// Private directory for the task's writable layer. The image stays untouched, so tasks that
+    /// share an image do not see each other's files.
+    pub dir: PathBuf,
+    /// Replaces the image entrypoint, and with it the image command, unless empty.
+    pub entrypoint: Vec<String>,
+    /// Replaces the image command unless empty.
+    pub args: Vec<String>,
+    pub mounts: Vec<TaskMount>,
+    /// Container paths that get an empty tmpfs.
+    pub tmpfs: Vec<String>,
+    /// (host device node, path below `/dev` in the container)
+    pub devices: Vec<(String, String)>,
+    /// Content of `/etc/hosts`.
+    pub hosts: String,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskMount {
+    pub source: PathBuf,
+    pub target: String,
+    pub read_only: bool,
+}
+
+/// A running task container. Unlike [`ContainerManager`], which only looks for the PID, this keeps
+/// the exit code and calls a container gone only when its cgroup is empty.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
+pub struct TaskContainer {
+    name: String,
+    pid: i32,
+    ebpf_guard: Option<ebpf::CgroupEbpfGuard>,
+    #[cfg(target_os = "linux")]
+    reaped: std::sync::mpsc::Receiver<libc::c_int>,
+    lost_since: Option<std::time::Instant>,
+    code: Option<i32>,
+    exit: Option<(i32, bool)>,
+}
+
+#[cfg(target_os = "linux")]
+impl TaskContainer {
+    pub fn spawn(
+        store_root: &Path,
+        name: &str,
+        spec: &ContainerWorkload,
+        log_path: &Path,
+        registries: &[RegistryConfig],
+        extras: &TaskExtras,
+    ) -> Result<Self, String> {
+        let (pid, ebpf_guard) = spawn_container(store_root, name, spec, log_path, registries, Some(extras))?;
+        Ok(Self {
+            name: name.to_string(),
+            pid,
+            ebpf_guard,
+            reaped: crate::pid1::register_supervised_pid(pid),
+            lost_since: None,
+            code: None,
+            exit: None,
+        })
+    }
+
+    /// Exit code and whether memory ran out, once every process of the container is gone.
+    pub fn try_wait(&mut self) -> Option<(i32, bool)> {
+        if self.exit.is_some() {
+            return self.exit;
+        }
+        if self.code.is_none() {
+            self.code = self.reap_supervisor();
+        }
+        let code = self.code?;
+        if cgroup::has_processes(&self.name) {
+            // The supervisor died before the processes it watched.
+            cgroup::kill_all(&self.name);
+            return None;
+        }
+        let oom_killed = code != 0 && cgroup::was_oom_killed(&self.name);
+        self.ebpf_guard = None;
+        cgroup::cleanup_container_cgroup(&self.name);
+        self.exit = Some((code, oom_killed));
+        self.exit
+    }
+
+    fn reap_supervisor(&mut self) -> Option<i32> {
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid writes one int into `status`.
+        let rc = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+        if rc == 0 {
+            return None;
+        }
+        if rc != self.pid {
+            // PID 1's reaper was faster and hands the status over a moment later.
+            match self.reaped.try_recv() {
+                Ok(s) => status = s,
+                Err(_) if self.lost_since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs() < 2 => return None,
+                Err(_) => return Some(125),
+            }
+        }
+        Some(exit_code(status))
+    }
+
+    /// Sends SIGTERM to the container's init.
+    pub fn terminate(&self) {
+        if self.code.is_none() {
+            stop_pid(Some(self.pid));
+        }
+    }
+
+    /// Sends SIGKILL to every process of the container.
+    pub fn kill(&self) {
+        cgroup::kill_all(&self.name);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TaskContainer {
+    fn drop(&mut self) {
+        crate::pid1::unregister_supervised_pid(self.pid);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn exit_code(status: libc::c_int) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        125
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl TaskContainer {
+    pub fn spawn(
+        _store_root: &Path,
+        _name: &str,
+        _spec: &ContainerWorkload,
+        _log_path: &Path,
+        _registries: &[RegistryConfig],
+        _extras: &TaskExtras,
+    ) -> Result<Self, String> {
+        Err("container execution requires Linux".into())
+    }
+
+    pub fn try_wait(&mut self) -> Option<(i32, bool)> {
+        self.exit
+    }
+
+    pub fn terminate(&self) {}
+
+    pub fn kill(&self) {}
+}
+
+/// Command line of a task, with the same precedence as `docker run --entrypoint`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn task_argv(extras: &TaskExtras, image_entrypoint: &[String], image_cmd: &[String]) -> Vec<String> {
+    let (entrypoint, default_args): (&[String], &[String]) = if extras.entrypoint.is_empty() {
+        (image_entrypoint, image_cmd)
+    } else {
+        (&extras.entrypoint, &[])
+    };
+    let args = if extras.args.is_empty() { default_args } else { &extras.args };
+    [entrypoint, args].concat()
+}
+
+/// `/a/b/c` as `/a`, `/a/b`, `/a/b/c`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn path_and_parents(path: &str) -> Vec<String> {
+    let path = path.trim_end_matches('/');
+    path.char_indices()
+        .filter(|(i, c)| *c == '/' && *i > 0)
+        .map(|(i, _)| path[..i].to_string())
+        .chain(std::iter::once(path.to_string()))
+        .collect()
+}
+
+/// Most mounts one task may have. The forked child keeps their descriptors in a fixed array.
+#[cfg(target_os = "linux")]
+const MAX_TASK_MOUNTS: usize = 128;
+
+#[cfg(target_os = "linux")]
+struct PlannedMount {
+    /// `None` mounts an empty tmpfs.
+    source: Option<std::ffi::CString>,
+    target: std::ffi::CString,
+    /// Directories to create first, outermost first.
+    dirs: Vec<std::ffi::CString>,
+    is_file: bool,
+    read_only: bool,
+}
+
+/// The task part of [`InitPlan`].
+#[cfg(target_os = "linux")]
+struct TaskPlan {
+    overlay_opts: std::ffi::CString,
+    mounts: Vec<PlannedMount>,
+    dev_dirs: Vec<std::ffi::CString>,
+}
+
+#[cfg(target_os = "linux")]
+fn build_task_plan(extras: &TaskExtras, image_rootfs: &Path, rootfs: &Path) -> Result<TaskPlan, String> {
+    let layer = |p: &Path| {
+        let s = p.to_string_lossy().into_owned();
+        // These separate overlay options and layers.
+        if s.contains([',', ':', '\\']) { Err(format!("path {s} cannot be an overlay layer")) } else { Ok(s) }
+    };
+    let overlay_opts = cstring(format!(
+        "lowerdir={},upperdir={},workdir={}",
+        layer(image_rootfs)?,
+        layer(&extras.dir.join("upper"))?,
+        layer(&extras.dir.join("work"))?
+    ))?;
+
+    let mut mounts = Vec::new();
+    for m in &extras.mounts {
+        let is_file = !fs::metadata(&m.source).map_err(|e| format!("mount source {}: {e}", m.source.display()))?.is_dir();
+        mounts.push((m.target.as_str(), Some(cstring(m.source.to_string_lossy())?), is_file, m.read_only));
+    }
+    mounts.extend(extras.tmpfs.iter().map(|t| (t.as_str(), None, false, false)));
+    if mounts.len() > MAX_TASK_MOUNTS {
+        return Err(format!("a task can have at most {MAX_TASK_MOUNTS} mounts"));
+    }
+    // A mount below another one has to come after it.
+    mounts.sort_by_key(|(target, ..)| target.trim_end_matches('/').matches('/').count());
+    let mounts = mounts
+        .into_iter()
+        .map(|(target, source, is_file, read_only)| {
+            let mut dirs = path_and_parents(target);
+            if is_file {
+                dirs.pop();
+            }
+            Ok(PlannedMount {
+                source,
+                target: cstring(target)?,
+                dirs: dirs.iter().map(cstring).collect::<Result<_, String>>()?,
+                is_file,
+                read_only,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+
+    let mut dev_dirs = Vec::new();
+    for (_, target) in &extras.devices {
+        let mut dirs = path_and_parents(target);
+        dirs.pop();
+        // `/dev` itself is mounted already.
+        for dir in dirs.iter().skip(1) {
+            dev_dirs.push(cstring(rootfs.join(dir.trim_start_matches('/')).to_string_lossy())?);
+        }
+    }
+    Ok(TaskPlan { overlay_opts, mounts, dev_dirs })
+}
+
 /// Everything the forked children need, converted to C strings in the parent so the children
 /// only make system calls and never allocate paths.
 #[cfg(target_os = "linux")]
@@ -276,6 +533,9 @@ struct InitPlan {
     env: Vec<std::ffi::CString>,
     privileged: bool,
     read_only: bool,
+    /// Seconds between SIGTERM and SIGKILL, 0 when the caller sends SIGKILL itself.
+    stop_grace_secs: libc::c_uint,
+    task: Option<TaskPlan>,
 }
 
 #[cfg(target_os = "linux")]
@@ -318,6 +578,8 @@ fn build_init_plan(name: &str, rootfs: &Path, spec: &ContainerWorkload, argv: &[
         env: env_entries,
         privileged: spec.privileged,
         read_only: spec.read_only_rootfs,
+        stop_grace_secs: STOP_GRACE_SECS,
+        task: None,
     })
 }
 
@@ -329,10 +591,33 @@ fn spawn_linux_container(
     log_path: &Path,
     registries: &[RegistryConfig],
 ) -> Result<(i32, Option<ebpf::CgroupEbpfGuard>), String> {
+    spawn_container(store_root, name, spec, log_path, registries, None)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_container(
+    store_root: &Path,
+    name: &str,
+    spec: &ContainerWorkload,
+    log_path: &Path,
+    registries: &[RegistryConfig],
+    task: Option<&TaskExtras>,
+) -> Result<(i32, Option<ebpf::CgroupEbpfGuard>), String> {
     use crate::oci;
     use std::os::unix::io::IntoRawFd;
 
-    let (rootfs, img_cfg) = oci::ensure_image_with_registries(store_root, &spec.image, registries)?;
+    let (image_rootfs, img_cfg) = oci::ensure_image_with_registries(store_root, &spec.image, registries)?;
+    // `rootfs` becomes the container's root. Files are prepared in `prepare_in`, which for a task
+    // is its empty upper layer, where the image cannot have placed a symlink to a host path.
+    let (rootfs, prepare_in) = match task {
+        Some(t) => (t.dir.join("root"), t.dir.join("upper")),
+        None => (image_rootfs.clone(), image_rootfs.clone()),
+    };
+    if let Some(t) = task {
+        for dir in [&rootfs, &prepare_in, &t.dir.join("work")] {
+            fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        }
+    }
 
     if let Some(parent) = log_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -346,6 +631,9 @@ fn spawn_linux_container(
         v.extend(img_cfg.cmd.clone());
         v
     };
+    if let Some(t) = task {
+        argv_strings = task_argv(t, &img_cfg.entrypoint, &img_cfg.cmd);
+    }
     if argv_strings.is_empty() {
         argv_strings.push("/bin/sh".into());
     }
@@ -364,14 +652,23 @@ fn spawn_linux_container(
 
     // Mountpoints inside rootfs, and resolver config for the container.
     for dir in ["etc", "proc", "dev", "tmp", ".pivot_old"] {
-        let _ = fs::create_dir_all(rootfs.join(dir));
+        let _ = fs::create_dir_all(prepare_in.join(dir));
     }
     if let Ok(resolv) = fs::read("/etc/resolv.conf") {
-        let _ = fs::write(rootfs.join("etc/resolv.conf"), resolv);
+        let _ = fs::write(prepare_in.join("etc/resolv.conf"), resolv);
     }
 
     let workdir = if img_cfg.working_dir.is_empty() { "/" } else { img_cfg.working_dir.as_str() };
-    let plan = build_init_plan(name, &rootfs, spec, &argv_strings, &env_map, workdir)?;
+    let mut plan = build_init_plan(name, &rootfs, spec, &argv_strings, &env_map, workdir)?;
+    if let Some(t) = task {
+        fs::write(prepare_in.join("etc/hosts"), &t.hosts).map_err(|e| format!("write /etc/hosts: {e}"))?;
+        for (host, target) in &t.devices {
+            let inside = rootfs.join(target.trim_start_matches('/'));
+            plan.dev_binds.push((cstring(host)?, cstring(inside.to_string_lossy())?));
+        }
+        plan.task = Some(build_task_plan(t, &image_rootfs, &rootfs)?);
+        plan.stop_grace_secs = 0;
+    }
 
     let log_file = fs::OpenOptions::new()
         .create(true)
@@ -424,7 +721,8 @@ fn spawn_linux_container(
     let cgroup_dir = match cgroup::setup_container_cgroup(name, pid, &limits) {
         Ok(dir) => Some(dir),
         Err(e) => {
-            if limits.is_empty() && spec.network.allow_ingress && spec.network.allow_egress {
+            // A task is only known to be gone when its cgroup is empty, so it needs one.
+            if task.is_none() && limits.is_empty() && spec.network.allow_ingress && spec.network.allow_egress {
                 eprintln!("container: {name}: cgroup setup skipped: {e}");
                 None
             } else {
@@ -489,6 +787,10 @@ static CONTAINER_INIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI
 #[cfg(target_os = "linux")]
 const STOP_GRACE_SECS: libc::c_uint = 3;
 
+/// Grace of this supervisor's container. Set once before the handlers are installed.
+#[cfg(target_os = "linux")]
+static STOP_GRACE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(STOP_GRACE_SECS);
+
 #[cfg(target_os = "linux")]
 extern "C" fn on_term(_sig: libc::c_int) {
     let init = CONTAINER_INIT.load(std::sync::atomic::Ordering::SeqCst);
@@ -496,7 +798,8 @@ extern "C" fn on_term(_sig: libc::c_int) {
         // SAFETY: kill(2) and alarm(2) are async-signal-safe.
         unsafe {
             libc::kill(init, libc::SIGTERM);
-            libc::alarm(STOP_GRACE_SECS);
+            // alarm(0) sets no timer.
+            libc::alarm(STOP_GRACE.load(std::sync::atomic::Ordering::SeqCst));
         }
     }
 }
@@ -560,6 +863,7 @@ fn supervisor_child(gate_fd: libc::c_int, log_fd: libc::c_int, plan: &InitPlan) 
             libc::close(log_fd);
         }
     }
+    close_inherited_fds(gate_fd);
 
     // SAFETY: unshare(2) with namespace flags only. The new PID namespace applies to the next fork.
     if unsafe { libc::unshare(libc::CLONE_NEWUTS | libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWPID) } != 0 {
@@ -585,6 +889,7 @@ fn supervisor_child(gate_fd: libc::c_int, log_fd: libc::c_int, plan: &InitPlan) 
         run_container_init(plan);
     }
 
+    STOP_GRACE.store(plan.stop_grace_secs, std::sync::atomic::Ordering::SeqCst);
     CONTAINER_INIT.store(init, std::sync::atomic::Ordering::SeqCst);
     install_handler(libc::SIGTERM, on_term);
     install_handler(libc::SIGALRM, on_grace_expired);
@@ -599,6 +904,74 @@ fn supervisor_child(gate_fd: libc::c_int, log_fd: libc::c_int, plan: &InitPlan) 
         libc::alarm(0);
         libc::_exit(code)
     }
+}
+
+/// Closes every descriptor except stdio and `keep`. The supervisor never execs, so close-on-exec
+/// does not help: it would hold the daemon's listeners and client connections open for as long as
+/// the container runs.
+#[cfg(target_os = "linux")]
+fn close_inherited_fds(keep: libc::c_int) {
+    const SYS_CLOSE_RANGE: libc::c_long = 436;
+    let keep = keep as libc::c_uint;
+    for (first, last) in [(3, keep.saturating_sub(1)), (keep + 1, libc::c_uint::MAX)] {
+        if first > last {
+            continue;
+        }
+        // SAFETY: close_range(2) takes integers; nothing in this process uses these descriptors.
+        let rc = unsafe { libc::syscall(SYS_CLOSE_RANGE, first, last, 0 as libc::c_uint) };
+        if rc != 0 {
+            // Kernels before 5.9.
+            for fd in first..=last.min(65_535) {
+                // SAFETY: closing an unused or unopened descriptor is harmless here.
+                unsafe { libc::close(fd as libc::c_int) };
+            }
+        }
+    }
+}
+
+/// Takes a detached copy of the mount at `source`. It stays usable after the host root is gone.
+#[cfg(target_os = "linux")]
+fn clone_mount(source: &std::ffi::CStr) -> std::io::Result<libc::c_int> {
+    const OPEN_TREE_CLONE: libc::c_uint = 1;
+    // SAFETY: open_tree(2) with a valid NUL-terminated path.
+    let fd = unsafe { libc::syscall(seccomp::SYS_OPEN_TREE as libc::c_long, libc::AT_FDCWD, source.as_ptr(), OPEN_TREE_CLONE | libc::O_CLOEXEC as libc::c_uint) };
+    if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(fd as libc::c_int) }
+}
+
+/// Places one task mount. Runs inside the new root, so a symlink in the image or in a volume can
+/// only lead to another path of the same container.
+#[cfg(target_os = "linux")]
+fn place_task_mount(m: &PlannedMount, fd: libc::c_int) -> std::io::Result<()> {
+    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x04;
+    const MOVE_MOUNT_T_SYMLINKS: libc::c_uint = 0x10;
+    for dir in &m.dirs {
+        // SAFETY: mkdir(2) with a valid path. If it fails for another reason than an existing
+        // directory, the mount below fails too and is reported.
+        unsafe { libc::mkdir(dir.as_ptr(), 0o755) };
+    }
+    if m.is_file {
+        create_mount_target(&m.target)?;
+    }
+    if m.source.is_none() {
+        return sys_mount(Some(c"tmpfs"), &m.target, Some(c"tmpfs"), libc::MS_NOSUID | libc::MS_NODEV, Some(c"mode=1777"));
+    }
+    // SAFETY: move_mount(2) with an open detached mount and valid NUL-terminated paths.
+    let rc = unsafe {
+        libc::syscall(
+            seccomp::SYS_MOVE_MOUNT as libc::c_long,
+            fd,
+            c"".as_ptr(),
+            libc::AT_FDCWD,
+            m.target.as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_SYMLINKS,
+        )
+    };
+    let moved = if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+    // SAFETY: closing the descriptor from `clone_mount`.
+    unsafe { libc::close(fd) };
+    moved?;
+    let read_only = if m.read_only { libc::MS_RDONLY } else { 0 };
+    sys_mount(None, &m.target, None, libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV | read_only, None)
 }
 
 /// mount(2) with optional source, filesystem type and data.
@@ -646,6 +1019,21 @@ fn run_container_init(plan: &InitPlan) -> ! {
     if let Err(e) = sys_mount(None, c"/", None, private, None) {
         init_fail(&format!("make / private failed: {e}"));
     }
+    // A task gets its own writable layer over the image, and copies of its mounts while their
+    // host paths can still be seen.
+    let mut mount_fds = [-1 as libc::c_int; MAX_TASK_MOUNTS];
+    if let Some(task) = &plan.task {
+        if let Err(e) = sys_mount(Some(c"overlay"), plan.rootfs.as_c_str(), Some(c"overlay"), 0, Some(task.overlay_opts.as_c_str())) {
+            init_fail(&format!("mount overlay root failed: {e}"));
+        }
+        for (m, fd) in task.mounts.iter().zip(mount_fds.iter_mut()) {
+            let Some(source) = &m.source else { continue };
+            match clone_mount(source) {
+                Ok(cloned) => *fd = cloned,
+                Err(e) => init_fail(&format!("open mount for {} failed: {e}", m.target.to_string_lossy())),
+            }
+        }
+    }
     // 2. pivot_root needs the new root to be a mount point, so bind the rootfs onto itself.
     if let Err(e) = sys_mount(Some(plan.rootfs.as_c_str()), plan.rootfs.as_c_str(), None, libc::MS_BIND | libc::MS_REC, None) {
         init_fail(&format!("bind rootfs failed: {e}"));
@@ -666,6 +1054,10 @@ fn run_container_init(plan: &InitPlan) -> ! {
     } else {
         if let Err(e) = sys_mount(Some(c"tmpfs"), plan.dev_target.as_c_str(), Some(c"tmpfs"), libc::MS_NOSUID | libc::MS_STRICTATIME, Some(plan.dev_tmpfs_opts.as_c_str())) {
             eprintln!("container init: mount /dev failed: {e}");
+        }
+        for dir in plan.task.iter().flat_map(|t| &t.dev_dirs) {
+            // SAFETY: mkdir(2) with a valid path; an existing directory is fine.
+            unsafe { libc::mkdir(dir.as_ptr(), 0o755) };
         }
         for (host, target) in &plan.dev_binds {
             let bound = create_mount_target(target.as_c_str()).and_then(|_| sys_mount(Some(host.as_c_str()), target.as_c_str(), None, libc::MS_BIND, None));
@@ -700,6 +1092,19 @@ fn run_container_init(plan: &InitPlan) -> ! {
             }
             libc::chdir(c"/".as_ptr());
             libc::rmdir(plan.pivot_old_inside.as_ptr());
+        }
+    }
+
+    if let Some(task) = &plan.task {
+        // Many images log to /dev/stdout and /dev/stderr.
+        for (to, link) in [(c"/proc/self/fd", c"/dev/fd"), (c"/proc/self/fd/0", c"/dev/stdin"), (c"/proc/self/fd/1", c"/dev/stdout"), (c"/proc/self/fd/2", c"/dev/stderr")] {
+            // SAFETY: symlink(2) with valid NUL-terminated paths.
+            unsafe { libc::symlink(to.as_ptr(), link.as_ptr()) };
+        }
+        for (m, fd) in task.mounts.iter().zip(mount_fds) {
+            if let Err(e) = place_task_mount(m, fd) {
+                init_fail(&format!("mount {} failed: {e}", m.target.to_string_lossy()));
+            }
         }
     }
 
@@ -846,6 +1251,25 @@ fn spawn_linux_container(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_argv_follows_docker_precedence() {
+        let v = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        let argv = |entrypoint: &str, args: &str| {
+            let extras = TaskExtras { entrypoint: v(entrypoint), args: v(args), ..Default::default() };
+            task_argv(&extras, &v("/entry"), &v("serve --all")).join(" ")
+        };
+        assert_eq!(argv("", ""), "/entry serve --all");
+        assert_eq!(argv("", "migrate"), "/entry migrate");
+        assert_eq!(argv("/bin/sh -c", ""), "/bin/sh -c", "drops the image command");
+        assert_eq!(argv("/bin/sh -c", "true"), "/bin/sh -c true");
+    }
+
+    #[test]
+    fn mount_parents_are_listed_outermost_first() {
+        assert_eq!(path_and_parents("/a/b/c/"), ["/a", "/a/b", "/a/b/c"]);
+        assert_eq!(path_and_parents("/data"), ["/data"]);
+    }
 
     #[test]
     fn container_manager_tracks_registry_policies_and_reconciles() {

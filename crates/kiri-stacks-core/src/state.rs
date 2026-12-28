@@ -369,6 +369,9 @@ pub struct TaskRecord {
     pub gpu_physical_ids: Vec<String>,
     /// Qualified CDI device IDs passed to the worker.
     pub gpu_cdi_ids: Vec<String>,
+    /// Exclusive host TCP ports reserved by this task on `machine_id`.
+    #[serde(default)]
+    pub reserved_ports: Vec<u16>,
     /// Writable named persistent volumes mounted by this task.
     #[serde(default)]
     pub writable_volumes: Vec<String>,
