@@ -375,6 +375,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiri-stacks-core"
+version = "0.3.0-alpha.3"
+dependencies = [
+ "kiri-stacks-proto",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "kiri-stacks-proto"
+version = "0.3.0-alpha.3"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
