@@ -2880,3 +2880,436 @@ fn v4_cron_replace_waits_for_fencing_and_drops_pending_when_converted_to_service
     .unwrap();
     assert_eq!(live(&sm, "cron", "j").len(), 1);
 }
+
+#[test]
+fn v5_backoff_stability_window_sibling_no_hc_and_paused() {
+    let mut sm = InMemoryStateMachine::new(1);
+    let mut n = node("a");
+    n.lease_expires_at_ms = 10_000_000;
+    sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+    // 1. No-healthcheck container reporting Running then exiting immediately still backs off.
+    let mut no_hc = svc("nohc:1", 1, None);
+    no_hc.healthcheck = None;
+    dep(&mut sm, 1000, "nh1", stack("nh", vec![("w", no_hc)])).unwrap();
+    let first = live(&sm, "nh", "w")[0].task_id.clone();
+    obs(
+        &mut sm,
+        1100,
+        &first,
+        TaskState::Running,
+        HealthState::Unknown,
+    )
+    .unwrap();
+    let seq0 = sm.state().next_task_seq;
+    for i in 0..40u64 {
+        let t = 2000 + i * 10;
+        if let Some(x) = live(&sm, "nh", "w").first().cloned() {
+            obs(
+                &mut sm,
+                t,
+                &x.task_id,
+                TaskState::Running,
+                HealthState::Unknown,
+            )
+            .unwrap();
+            obs(
+                &mut sm,
+                t + 5,
+                &x.task_id,
+                TaskState::Failed,
+                HealthState::Unknown,
+            )
+            .unwrap();
+        } else {
+            sm.apply(t, Command::Tick).unwrap();
+        }
+    }
+    assert!(sm.state().next_task_seq - seq0 <= 2);
+
+    // 2. Healthy sibling heartbeats must NOT clear backoff for a crashing sibling.
+    dep(
+        &mut sm,
+        10_000,
+        "sib1",
+        stack("sib", vec![("w", svc("sib:1", 2, None))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 10_100, "sib", "w");
+    let good = live(&sm, "sib", "w")[0].task_id.clone();
+    let seq1 = sm.state().next_task_seq;
+    for i in 0..40u64 {
+        let t = 11_000 + i * 10;
+        if let Some(bad) = live(&sm, "sib", "w")
+            .into_iter()
+            .find(|x| x.task_id != good)
+        {
+            obs(
+                &mut sm,
+                t,
+                &bad.task_id,
+                TaskState::Failed,
+                HealthState::Unhealthy,
+            )
+            .unwrap();
+        }
+        ok(&mut sm, t + 5, &good);
+        sm.apply(t + 6, Command::Tick).unwrap();
+    }
+    assert!(sm.state().next_task_seq - seq1 <= 2);
+
+    // 3. Paused stacks respect crash-loop backoff too.
+    let mk_p = |img: &str| {
+        let mut s = svc(img, 1, None);
+        s.update.failure_action = FailureAction::Pause;
+        stack("p", vec![("w", s)])
+    };
+    dep(&mut sm, 20_000, "p1", mk_p("p:1")).unwrap();
+    all_ok(&mut sm, 20_100, "p", "w");
+    dep(&mut sm, 20_200, "p2", mk_p("p:2")).unwrap();
+    let p2 = live(&sm, "p", "w")
+        .into_iter()
+        .find(|x| x.revision == 2)
+        .unwrap()
+        .task_id;
+    obs(
+        &mut sm,
+        20_300,
+        &p2,
+        TaskState::Failed,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
+    assert_eq!(sm.state().stacks["p"].status, RolloutStatus::Paused);
+    let seq2 = sm.state().next_task_seq;
+    for i in 0..40u64 {
+        let t = 21_000 + i * 10;
+        if let Some(x) = live(&sm, "p", "w").first().cloned() {
+            obs(
+                &mut sm,
+                t,
+                &x.task_id,
+                TaskState::Failed,
+                HealthState::Unhealthy,
+            )
+            .unwrap();
+        }
+        sm.apply(t + 5, Command::Tick).unwrap();
+    }
+    assert!(sm.state().next_task_seq - seq2 <= 2);
+}
+
+#[test]
+fn v5_per_domain_rollback_port_healthcheck_and_stopfirst_domain_addition() {
+    let mut sm = InMemoryStateMachine::new(1);
+    for id in ["a", "b"] {
+        let mut n = node(id);
+        n.lease_expires_at_ms = 10_000_000;
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+    }
+
+    // 1. Rollback after port change (8080 -> 9090) must NEVER route rev 2 backends on port 8080.
+    let mk_port = |img: &str, port: u16| {
+        let mut s = svc(img, 2, Some("port.example.com"));
+        s.domains[0].port = port;
+        stack("p", vec![("w", s)])
+    };
+    dep(&mut sm, 1000, "p1", mk_port("w:1", 8080)).unwrap();
+    all_ok(&mut sm, 1100, "p", "w");
+    dep(&mut sm, 2000, "p2", mk_port("w:2", 9090)).unwrap();
+    for step_i in 0..10u64 {
+        let t = 2100 + step_i * 100;
+        for x in live(&sm, "p", "w") {
+            if x.stop_requested {
+                obs(
+                    &mut sm,
+                    t,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else {
+                ok(&mut sm, t, &x.task_id);
+            }
+        }
+        ack(&mut sm, t);
+    }
+    assert_eq!(sm.state().stacks["p"].active_revision, 2);
+    let victim = live(&sm, "p", "w")[0].task_id.clone();
+    obs(
+        &mut sm,
+        3500,
+        &victim,
+        TaskState::Failed,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
+    for r in &sm.state().published_routes {
+        if r.domain.host == "port.example.com" {
+            for b in &r.backends {
+                assert!(
+                    !b.task_id.contains("-r2-") || b.port == 9090,
+                    "rev 2 task {} routed to wrong port {}",
+                    b.task_id,
+                    b.port
+                );
+            }
+        }
+    }
+
+    // 2. Rollback where rev 2 removed healthcheck preserves healthy rev 2 fallback backends.
+    let mk_hc = |v: u8| {
+        let mut w = svc(&format!("w:{v}"), 2, Some("hc.example.com"));
+        if v == 2 {
+            w.healthcheck = None;
+        }
+        stack("hc", vec![("w", w), ("x", svc(&format!("x:{v}"), 1, None))])
+    };
+    dep(&mut sm, 4000, "h1", mk_hc(1)).unwrap();
+    all_ok(&mut sm, 4100, "hc", "w");
+    all_ok(&mut sm, 4100, "hc", "x");
+    dep(&mut sm, 5000, "h2", mk_hc(2)).unwrap();
+    for step_i in 0..15u64 {
+        let t = 5100 + step_i * 100;
+        for x in live(&sm, "hc", "w").into_iter().chain(live(&sm, "hc", "x")) {
+            if x.stop_requested {
+                obs(
+                    &mut sm,
+                    t,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else if x.service == "w" && x.revision == 2 {
+                obs(
+                    &mut sm,
+                    t,
+                    &x.task_id,
+                    TaskState::Running,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else {
+                ok(&mut sm, t, &x.task_id);
+            }
+        }
+        ack(&mut sm, t);
+    }
+    assert_eq!(sm.state().stacks["hc"].active_revision, 2);
+    let x2 = live(&sm, "hc", "x")[0].task_id.clone();
+    obs(
+        &mut sm,
+        7000,
+        &x2,
+        TaskState::Failed,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
+    let hc_backends = sm
+        .state()
+        .published_routes
+        .iter()
+        .find(|r| r.domain.host == "hc.example.com")
+        .map_or(0, |r| r.backends.len());
+    assert_eq!(hc_backends, 2);
+
+    // 3. StopFirst adding a second domain keeps original domain routed throughout all waves.
+    let mk_add = |img: &str, two: bool| {
+        let mut s = svc(img, 4, Some("orig.example.com"));
+        s.update.order = UpdateOrder::StopFirst;
+        if two {
+            let mut d2 = s.domains[0].clone();
+            d2.host = "extra.example.com".into();
+            s.domains.push(d2);
+        }
+        stack("sfadd", vec![("w", s)])
+    };
+    dep(&mut sm, 10_000, "sf1", mk_add("w:1", false)).unwrap();
+    all_ok(&mut sm, 10_100, "sfadd", "w");
+    dep(&mut sm, 11_000, "sf2", mk_add("w:2", true)).unwrap();
+    let mut t = 11_000;
+    for _ in 0..30 {
+        t += 1000;
+        for x in live(&sm, "sfadd", "w") {
+            if x.stop_requested {
+                obs(
+                    &mut sm,
+                    t,
+                    &x.task_id,
+                    TaskState::Stopped,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            } else if x.revision == 1 || t >= x.created_at_ms + 3000 {
+                ok(&mut sm, t, &x.task_id);
+            } else {
+                obs(
+                    &mut sm,
+                    t,
+                    &x.task_id,
+                    TaskState::Running,
+                    HealthState::Unknown,
+                )
+                .unwrap();
+            }
+        }
+        ack(&mut sm, t);
+        sm.apply(t, Command::Tick).unwrap();
+        let orig_backends = sm
+            .state()
+            .published_routes
+            .iter()
+            .find(|r| r.domain.host == "orig.example.com")
+            .map_or(0, |r| r.backends.len());
+        assert!(
+            orig_backends >= 3,
+            "orig.example.com dropped to {orig_backends} backends during StopFirst domain addition"
+        );
+    }
+    assert_eq!(sm.state().stacks["sfadd"].active_revision, 2);
+}
+
+#[test]
+fn v5_tick_never_stops_routed_task_cross_stack_ack_isolated_rename_gpu_and_redaction() {
+    let mut sm = InMemoryStateMachine::new(1);
+    let mut n = node("a");
+    n.lease_expires_at_ms = 10_000_000;
+    n.gpus = vec![gpu(0)];
+    sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+    // 1. Carry-over routed task going unhealthy during another service's rollout is NOT stopped
+    //    on Tick before edge acks route withdrawal.
+    let mk_co = |v: u8| {
+        stack(
+            "co",
+            vec![
+                ("w", svc("w:1", 2, Some("co.example.com"))),
+                ("x", svc(&format!("x:{v}"), 1, None)),
+            ],
+        )
+    };
+    dep(&mut sm, 1000, "co1", mk_co(1)).unwrap();
+    all_ok(&mut sm, 1100, "co", "w");
+    all_ok(&mut sm, 1100, "co", "x");
+    dep(&mut sm, 600_000, "co2", mk_co(2)).unwrap();
+    let w0 = live(&sm, "co", "w")[0].task_id.clone();
+    let e_obs = obs(
+        &mut sm,
+        600_001,
+        &w0,
+        TaskState::Running,
+        HealthState::Unhealthy,
+    )
+    .unwrap();
+    let e_tick = sm.apply(600_002, Command::Tick).unwrap();
+    assert!(!stopped(&e_obs).contains(&w0));
+    assert!(!stopped(&e_tick).contains(&w0));
+
+    // 2. Unrelated stack's route acks must NOT postpone a stalled rollout's deadline.
+    let mut sf1 = svc("s:1", 1, Some("stall.example.com"));
+    sf1.update.order = UpdateOrder::StopFirst;
+    let mut sf2 = svc("s:2", 1, Some("stall.example.com"));
+    sf2.update.order = UpdateOrder::StopFirst;
+    dep(&mut sm, 700_000, "st1", stack("st", vec![("w", sf1)])).unwrap();
+    all_ok(&mut sm, 700_100, "st", "w");
+    dep(&mut sm, 700_200, "st2", stack("st", vec![("w", sf2)])).unwrap();
+    ack(&mut sm, 700_300); // old task stops requested, never confirms Stopped -> stalled!
+    dep(
+        &mut sm,
+        750_000,
+        "o1",
+        stack("other", vec![("z", svc("z:1", 1, Some("o.example.com")))]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 900_000, "other", "z"); // unrelated ack at +200s
+    sm.apply(1_100_000, Command::Tick).unwrap(); // +400s -> must roll back!
+    assert_ne!(sm.state().stacks["st"].status, RolloutStatus::RollingOut);
+
+    // 3. Same-stack StopFirst service rename on a 1-GPU node passes placement precheck.
+    let mut g1 = svc("llm:1", 1, None);
+    g1.update.order = UpdateOrder::StopFirst;
+    g1.gpu = Some(GpuRequirement {
+        vendor: GpuVendor::Nvidia,
+        model: None,
+        min_vram_mib: None,
+        count: 1,
+    });
+    let mut g2 = g1.clone();
+    g2.image = "llm:2".into();
+    dep(
+        &mut sm,
+        1_200_000,
+        "g1",
+        stack("gpu", vec![("old-llm", g1)]),
+    )
+    .unwrap();
+    all_ok(&mut sm, 1_200_100, "gpu", "old-llm");
+    assert!(
+        dep(
+            &mut sm,
+            1_200_200,
+            "g2",
+            stack("gpu", vec![("new-llm", g2)])
+        )
+        .is_ok()
+    );
+
+    // 4. Exhaustive redaction: no-space colon, tabs, spaced =, quoted multi-word, bare URL token,
+    //    query string, escaped JSON, unquoted JSON value, and truncated long private key.
+    let t_rec = live(&sm, "other", "z")[0].clone();
+    let long_key = format!(
+        "{{\"private_key\":\"-----BEGIN PRIVATE KEY-----hunter2{}\"}}",
+        "A".repeat(3200)
+    );
+    let e_red = sm
+        .apply(
+            1_300_000,
+            Command::ReportObservation {
+                machine_id: t_rec.machine_id,
+                observation: TaskObservation {
+                    task_id: t_rec.task_id,
+                    attempt_id: t_rec.attempt_id,
+                    generation: t_rec.generation,
+                    container_id: None,
+                    mesh_ip: None,
+                    state: TaskState::Failed,
+                    health: HealthState::Unhealthy,
+                    exit_code: Some(1),
+                    oom_killed: false,
+                    error: Some("Authorization:Bearer hunter2".into()),
+                    last_logs: vec![
+                        "password:hunter2".into(),
+                        "password = hunter2".into(),
+                        "{\"password\":123, \"pin\":1}".into(),
+                        "PASSWORD=\"a hunter2\"".into(),
+                        "Bearer\thunter2".into(),
+                        "https://hunter2@github.com/x".into(),
+                        "GET /x?user=bob&password=hunter2".into(),
+                        "{\\\"password\\\":\\\"hunter2\\\"}".into(),
+                        "--password \"two hunter2\"".into(),
+                        "{\"password\":\"hunter2".into(),
+                        long_key,
+                    ],
+                },
+            },
+        )
+        .unwrap();
+    for eff in e_red {
+        if let Effect::EmitEvent(ev) = eff {
+            assert!(
+                !ev.message.contains("hunter2"),
+                "leaked in message: {}",
+                ev.message
+            );
+            for line in ev.last_logs {
+                assert!(
+                    !line.contains("hunter2") && !line.contains(":123"),
+                    "leaked: {line}"
+                );
+                assert!(line.len() <= 512);
+            }
+        }
+    }
+}
