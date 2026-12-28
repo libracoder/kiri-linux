@@ -32,6 +32,9 @@ const MAX_TRAILER_BYTES: usize = 8 * 1024;
 const MAX_CONNECT_ATTEMPTS: usize = 3;
 /// Informational (1xx) answers skipped while waiting for the final one.
 const MAX_INTERIM_RESPONSES: usize = 8;
+/// Read poll slice used by the upload loop so early backend responses stop it without shutting
+/// down the client's read half.
+const UPLOAD_CANCEL_POLL: Duration = Duration::from_millis(25);
 const PROXY_V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
 
 /// Route snapshot as `kiri-fleetd` publishes it (`PublishedRouteTable` on the wire).
@@ -499,25 +502,54 @@ enum Failure {
     Abort,
 }
 
+fn lingering_close(stream: &TcpStream) {
+    // RFC 9112 section 9.6: closing with unread input resets the connection and can discard the
+    // answer we just wrote, so half-close write and drain briefly first.
+    let _ = stream.shutdown(Shutdown::Write);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut last_wait = None;
+    let mut sink = vec![0u8; COPY_BUF_BYTES];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let wait = remaining.min(Duration::from_millis(200));
+        if last_wait != Some(wait) {
+            let _ = stream.set_read_timeout(Some(wait));
+            last_wait = Some(wait);
+        }
+        match (&*stream).read(&mut sink) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
 fn serve_connection(inner: &Inner, stream: &TcpStream, peer: SocketAddr) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(inner.limits.io_timeout));
     let mut client = Conn::new(stream, inner.limits.io_timeout);
     let mut head_only = false;
-    if let Err(Failure::Status(code)) = proxy_request(inner, &mut client, peer, &mut head_only) {
-        if (&*stream)
-            .write_all(&plain_response(code, !head_only))
-            .is_err()
-        {
-            return;
+    let mut drain_client = false;
+    match proxy_request(inner, &mut client, peer, &mut head_only, &mut drain_client) {
+        Ok(()) => {
+            if drain_client {
+                lingering_close(stream);
+            }
         }
-        // Closing with unread input resets the connection and can discard the answer, so let the
-        // client finish briefly first.
-        let _ = stream.shutdown(Shutdown::Write);
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-        let deadline = Instant::now() + Duration::from_millis(500);
-        let mut sink = [0u8; 4096];
-        while Instant::now() < deadline && matches!((&*stream).read(&mut sink), Ok(n) if n > 0) {}
+        Err(Failure::Status(code)) => {
+            if (&*stream)
+                .write_all(&plain_response(code, !head_only))
+                .is_err()
+            {
+                return;
+            }
+            lingering_close(stream);
+        }
+        Err(Failure::Abort) => {}
     }
 }
 
@@ -526,6 +558,7 @@ fn proxy_request(
     client: &mut Conn<'_>,
     peer: SocketAddr,
     head_only: &mut bool,
+    drain_client: &mut bool,
 ) -> Result<(), Failure> {
     let limits = &inner.limits;
     client.deadline = Some(Instant::now() + limits.head_timeout);
@@ -579,7 +612,7 @@ fn proxy_request(
         let mut out = client.stream;
         out.write_all(&head).map_err(|_| Failure::Abort)?;
         let rechunk = resp.framing == Framing::Chunked && !dechunk;
-        return copy_body(&mut backend, &mut out, resp.framing, rechunk, None)
+        return copy_body(&mut backend, &mut out, resp.framing, rechunk, None, None)
             .map_err(|_| Failure::Abort);
     }
 
@@ -610,21 +643,18 @@ fn proxy_request(
             .spawn_scoped(s, || -> Result<(), Failure> {
                 struct ReaderExit<'a> {
                     reader_done: &'a AtomicBool,
-                    client_writer: &'a TcpStream,
                     upstream_reader: &'a TcpStream,
                 }
                 impl Drop for ReaderExit<'_> {
                     fn drop(&mut self) {
                         self.reader_done.store(true, Ordering::SeqCst);
-                        // Wake a blocked client upload immediately without closing the client
-                        // write half, so 502/504 or early responses can still finish cleanly.
-                        let _ = self.client_writer.shutdown(Shutdown::Read);
+                        // Unblock any stalled upstream write immediately. Keep the client read
+                        // half open so lingering_close can drain active uploads without RST.
                         let _ = self.upstream_reader.shutdown(Shutdown::Both);
                     }
                 }
                 let _exit = ReaderExit {
                     reader_done: &reader_done,
-                    client_writer: &client_writer,
                     upstream_reader: &upstream_reader,
                 };
 
@@ -638,8 +668,12 @@ fn proxy_request(
                 let mut out = &client_writer;
                 out.write_all(&head).map_err(|_| Failure::Abort)?;
                 let rechunk = resp.framing == Framing::Chunked && !dechunk;
-                copy_body(&mut backend, &mut out, resp.framing, rechunk, None)
-                    .map_err(|_| Failure::Abort)
+                copy_body(&mut backend, &mut out, resp.framing, rechunk, None, None)
+                    .map_err(|_| Failure::Abort)?;
+                // Deliver EOF to the client immediately while keeping the read half open for
+                // lingering_close if the upload is still in flight.
+                let _ = client_writer.shutdown(Shutdown::Write);
+                Ok(())
             }) {
             Ok(handle) => handle,
             Err(_) => return (Ok(()), Err(Failure::Status(503))),
@@ -652,6 +686,7 @@ fn proxy_request(
             req_framing,
             chunked,
             Some(limits.max_body_bytes),
+            Some(&reader_done),
         );
         upload_done.store(true, Ordering::SeqCst);
         match w {
@@ -676,6 +711,9 @@ fn proxy_request(
             Err(CopyError::Read) => return Err(Failure::Abort),
             Ok(()) | Err(CopyError::Write) => {}
         }
+    }
+    if write_res.is_err() {
+        *drain_client = true;
     }
     read_res
 }
@@ -1142,6 +1180,7 @@ struct Conn<'a> {
     stream: &'a TcpStream,
     idle: Duration,
     deadline: Option<Instant>,
+    last_read_timeout: Option<Duration>,
     buf: Vec<u8>,
     pos: usize,
 }
@@ -1152,6 +1191,7 @@ impl<'a> Conn<'a> {
             stream,
             idle,
             deadline: None,
+            last_read_timeout: None,
             buf: Vec::new(),
             pos: 0,
         }
@@ -1163,31 +1203,63 @@ impl<'a> Conn<'a> {
 
     /// Reads more input into the buffer. Returns false at the end of the stream.
     fn fill(&mut self) -> io::Result<bool> {
-        let mut wait = self.idle;
-        if let Some(deadline) = self.deadline {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            wait = wait.min(left);
-        }
-        self.stream.set_read_timeout(Some(wait))?;
+        self.fill_cancelable(None)
+    }
+
+    fn fill_cancelable(&mut self, cancel: Option<&AtomicBool>) -> io::Result<bool> {
+        let idle_deadline = Instant::now() + self.idle;
         if self.pos > 0 {
             self.buf.drain(..self.pos);
             self.pos = 0;
         }
-        let old = self.buf.len();
-        self.buf.resize(old + COPY_BUF_BYTES, 0);
-        let mut stream = self.stream;
-        let read = loop {
-            match stream.read(&mut self.buf[old..]) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                other => break other,
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "cancelled",
+                ));
             }
-        };
-        self.buf
-            .truncate(old + read.as_ref().copied().unwrap_or_default());
-        Ok(read? > 0)
+            let now = Instant::now();
+            let mut limit = idle_deadline.saturating_duration_since(now);
+            if let Some(deadline) = self.deadline {
+                limit = limit.min(deadline.saturating_duration_since(now));
+            }
+            if limit.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let wait = if cancel.is_some() {
+                limit.min(UPLOAD_CANCEL_POLL)
+            } else {
+                limit
+            };
+            if self.last_read_timeout != Some(wait) {
+                self.stream.set_read_timeout(Some(wait))?;
+                self.last_read_timeout = Some(wait);
+            }
+            let old = self.buf.len();
+            self.buf.resize(old + COPY_BUF_BYTES, 0);
+            let mut stream = self.stream;
+            let read = loop {
+                match stream.read(&mut self.buf[old..]) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    other => break other,
+                }
+            };
+            match read {
+                Ok(n) => {
+                    self.buf.truncate(old + n);
+                    return Ok(n > 0);
+                }
+                Err(e) if is_timeout(&e) && cancel.is_some() => {
+                    self.buf.truncate(old);
+                    continue;
+                }
+                Err(e) => {
+                    self.buf.truncate(old);
+                    return Err(e);
+                }
+            }
+        }
     }
 
     /// Reads up to and including the empty line; returns the head without it.
@@ -1254,8 +1326,11 @@ impl<'a> Conn<'a> {
     }
 
     /// Reads one CRLF line of at most `max` bytes, without its CRLF.
-    fn read_line(&mut self, max: usize) -> Result<Vec<u8>, CopyError> {
+    fn read_line(&mut self, max: usize, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, CopyError> {
         loop {
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(CopyError::Read);
+            }
             let data = self.buffered();
             if let Some(end) = data.iter().position(|b| *b == b'\n') {
                 if end == 0 || data[end - 1] != b'\r' || end > max {
@@ -1268,7 +1343,7 @@ impl<'a> Conn<'a> {
             if data.len() > max {
                 return Err(CopyError::Malformed);
             }
-            if !self.fill()? {
+            if !self.fill_cancelable(cancel)? {
                 return Err(CopyError::Read);
             }
         }
@@ -1282,22 +1357,26 @@ fn copy_body(
     framing: Framing,
     rechunk: bool,
     max: Option<u64>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), CopyError> {
     match framing {
         Framing::None => Ok(()),
-        Framing::Length(n) => copy_exact(from, to, n, false),
+        Framing::Length(n) => copy_exact(from, to, n, false, cancel),
         Framing::UntilClose => loop {
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(CopyError::Read);
+            }
             let data = from.buffered();
             to.write_all(data).map_err(|_| CopyError::Write)?;
             from.pos = from.buf.len();
-            if !from.fill()? {
+            if !from.fill_cancelable(cancel)? {
                 return Ok(());
             }
         },
         Framing::Chunked => {
             let mut total = 0u64;
             loop {
-                let line = from.read_line(MAX_CHUNK_LINE_BYTES)?;
+                let line = from.read_line(MAX_CHUNK_LINE_BYTES, cancel)?;
                 let size = parse_chunk_size(&line).ok_or(CopyError::Malformed)?;
                 if size == 0 {
                     break;
@@ -1306,15 +1385,15 @@ fn copy_body(
                 if max.is_some_and(|max| total > max) {
                     return Err(CopyError::TooLarge);
                 }
-                copy_exact(from, to, size, rechunk)?;
-                if !from.read_line(2)?.is_empty() {
+                copy_exact(from, to, size, rechunk, cancel)?;
+                if !from.read_line(2, cancel)?.is_empty() {
                     return Err(CopyError::Malformed);
                 }
             }
             // Trailers are read to find the end of the body, and dropped.
             let mut trailer_bytes = 0usize;
             loop {
-                let line = from.read_line(MAX_TRAILER_BYTES)?;
+                let line = from.read_line(MAX_TRAILER_BYTES, cancel)?;
                 if line.is_empty() {
                     break;
                 }
@@ -1336,9 +1415,13 @@ fn copy_exact(
     to: &mut impl Write,
     mut left: u64,
     rechunk: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), CopyError> {
     while left > 0 {
-        if from.buffered().is_empty() && !from.fill()? {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(CopyError::Read);
+        }
+        if from.buffered().is_empty() && !from.fill_cancelable(cancel)? {
             return Err(CopyError::Read);
         }
         let data = from.buffered();
@@ -1878,6 +1961,85 @@ mod tests {
                 started.elapsed() < Duration::from_millis(1000),
                 "401 stalled for {:?}",
                 started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn early_response_or_drop_during_large_upload_drains_cleanly() {
+        let drop_backend = TcpListener::bind(LOCAL).unwrap();
+        let drop_addr = drop_backend.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in drop_backend.incoming().flatten() {
+                drop(s);
+            }
+        });
+
+        let auth_backend = TcpListener::bind(LOCAL).unwrap();
+        let auth_addr = auth_backend.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for conn in auth_backend.incoming() {
+                let Ok(mut s) = conn else { continue };
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny",
+                );
+                let _ = s.shutdown(Shutdown::Write);
+                let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = s.read(&mut buf);
+            }
+        });
+
+        let p = proxy();
+        p.apply_routes(
+            1,
+            vec![
+                route("drop-big.example.com", "/", &[drop_addr]),
+                route("auth-big.example.com", "/", &[auth_addr]),
+            ],
+        )
+        .unwrap();
+
+        let payload = vec![b'z'; 5 * 1024 * 1024];
+
+        for iter in 0..5 {
+            let mut c = TcpStream::connect(p.local_addr()).unwrap();
+            c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let head = format!(
+                "POST /up HTTP/1.1\r\nHost: drop-big.example.com\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            c.write_all(head.as_bytes()).unwrap();
+            c.write_all(&payload)
+                .unwrap_or_else(|e| panic!("drop iter {iter} write_all failed: {e}"));
+            let mut out = Vec::new();
+            c.read_to_end(&mut out)
+                .unwrap_or_else(|e| panic!("drop iter {iter} read_to_end failed: {e}"));
+            let text = String::from_utf8_lossy(&out);
+            assert_eq!(status(&text), 502, "drop iter {iter}: {text:?}");
+        }
+
+        for iter in 0..5 {
+            let mut c = TcpStream::connect(p.local_addr()).unwrap();
+            c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let head = format!(
+                "POST /up HTTP/1.1\r\nHost: auth-big.example.com\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            c.write_all(head.as_bytes()).unwrap();
+            c.write_all(&payload)
+                .unwrap_or_else(|e| panic!("auth iter {iter} write_all failed: {e}"));
+            let mut out = Vec::new();
+            c.read_to_end(&mut out)
+                .unwrap_or_else(|e| panic!("auth iter {iter} read_to_end failed: {e}"));
+            let text = String::from_utf8_lossy(&out);
+            assert_eq!(
+                (status(&text), body(&text)),
+                (401, "deny"),
+                "auth iter {iter}: {text:?}"
             );
         }
     }
