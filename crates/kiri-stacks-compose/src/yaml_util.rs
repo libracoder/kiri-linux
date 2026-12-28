@@ -250,27 +250,29 @@ impl BoundedLoader {
             }
             Event::Scalar(val, style, anchor, tag) => {
                 if let Some(t) = tag.as_ref()
-                    && !matches!(t.suffix.as_str(), "str" | "int" | "float" | "bool" | "null")
+                    && !is_std_yaml_tag(t, "str")
                 {
                     return Err(ComposeError::Yaml(format!(
-                        "unsupported YAML tag `{}` on scalar at line {}",
+                        "unsupported YAML tag `{}{}` on scalar at line {} (only standard `!!str` is supported)",
+                        t.handle,
                         t.suffix,
                         marker.line()
                     )));
                 }
                 let is_plain_merge = style == TScalarStyle::Plain
                     && val == "<<"
-                    && !tag.as_ref().is_some_and(|t| t.suffix == "str");
+                    && !tag.as_ref().is_some_and(|t| is_std_yaml_tag(t, "str"));
                 self.bump_budget(1, val.len())?;
                 let node = parse_scalar(val, style, tag.as_ref());
                 self.insert_node(node, anchor, is_plain_merge, marker)
             }
             Event::SequenceStart(anchor, tag) => {
                 if let Some(t) = tag.as_ref()
-                    && t.suffix != "seq"
+                    && !is_std_yaml_tag(t, "seq")
                 {
                     return Err(ComposeError::Yaml(format!(
-                        "unsupported YAML tag `{}` on sequence at line {} (run `docker compose config` to resolve Compose tags such as `!reset` or `!override`)",
+                        "unsupported YAML tag `{}{}` on sequence at line {} (run `docker compose config` to resolve Compose tags such as `!reset` or `!override`)",
+                        t.handle,
                         t.suffix,
                         marker.line()
                     )));
@@ -296,10 +298,11 @@ impl BoundedLoader {
             }
             Event::MappingStart(anchor, tag) => {
                 if let Some(t) = tag.as_ref()
-                    && t.suffix != "map"
+                    && !is_std_yaml_tag(t, "map")
                 {
                     return Err(ComposeError::Yaml(format!(
-                        "unsupported YAML tag `{}` on mapping at line {} (run `docker compose config` to resolve Compose tags such as `!reset` or `!override`)",
+                        "unsupported YAML tag `{}{}` on mapping at line {} (run `docker compose config` to resolve Compose tags such as `!reset` or `!override`)",
+                        t.handle,
                         t.suffix,
                         marker.line()
                     )));
@@ -409,12 +412,16 @@ fn apply_merge(
     Ok(())
 }
 
+fn is_std_yaml_tag(tag: &Tag, suffix: &str) -> bool {
+    tag.handle == "tag:yaml.org,2002:" && tag.suffix == suffix
+}
+
 fn parse_scalar(val: String, style: TScalarStyle, tag: Option<&Tag>) -> Node {
     if style != TScalarStyle::Plain {
         return Node::Str(val);
     }
     if let Some(t) = tag
-        && t.suffix == "str"
+        && is_std_yaml_tag(t, "str")
     {
         return Node::Str(val);
     }

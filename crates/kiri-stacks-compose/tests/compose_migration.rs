@@ -1482,3 +1482,126 @@ volumes:
     assert!(msgs.iter().any(|m| m.contains("more than 1 replica")));
     assert!(msgs.iter().any(|m| m.contains("stop-first")));
 }
+
+#[test]
+fn v4_bare_key_bounds_strict_yaml_tags_project_name_precedence_and_hc_order() {
+    // 1. Bare list-form env passthrough (`- KEY`) and `.env` keys enforce the 1024-byte key cap.
+    let long_key = "K".repeat(1025);
+    let bare_passthrough_yaml = format!(
+        "name: bk\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      - {long_key}\n"
+    );
+    let err = translate_compose(
+        &bare_passthrough_yaml,
+        &TranslateOptions {
+            stack_name: None,
+            env: BTreeMap::from([(long_key.clone(), "val".to_owned())]),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ComposeError::LimitExceeded(_)),
+        "expected LimitExceeded for 1025-byte bare passthrough key, got {err:?}"
+    );
+    assert!(matches!(
+        parse_dotenv(&format!("{long_key}=val\n")).unwrap_err(),
+        ComposeError::LimitExceeded(_)
+    ));
+
+    // 2. Explicit typed YAML scalar tags (`!!null`, `!!int`, `!!bool`) and local custom tags
+    //    (`!str`, `!seq`, `!map`) are rejected, while standard `!!str`, `!!seq`, `!!map` work.
+    for bad_tag_yaml in [
+        "name: t\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      A: !!null \"null\"\n",
+        "name: t\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      A: !!int \"010\"\n",
+        "name: t\nservices:\n  web:\n    image: nginx:1.27\n    environment:\n      A: !!bool banana\n",
+        "name: t\nservices:\n  web:\n    image: !str nginx:1.27\n",
+        "name: t\nservices:\n  web:\n    image: nginx:1.27\n    command: !seq [\"a\"]\n",
+        "name: t\nservices:\n  web: !map\n    image: nginx:1.27\n",
+    ] {
+        assert!(
+            matches!(
+                translate_compose(bad_tag_yaml, &TranslateOptions::default()).unwrap_err(),
+                ComposeError::Yaml(_)
+            ),
+            "expected ComposeError::Yaml for tagged input: {bad_tag_yaml}"
+        );
+    }
+    let std_tags_yaml = "name: t\nservices:\n  web: !!map\n    image: !!str nginx:1.27\n    command: !!seq [\"serve\"]\n";
+    let res = translate_compose(std_tags_yaml, &TranslateOptions::default())
+        .expect("standard !!str, !!seq, !!map tags must be accepted");
+    assert_eq!(res.spec.services["web"].command, vec!["serve"]);
+
+    // 3. `COMPOSE_PROJECT_NAME` matches Docker Compose precedence across all four combinations.
+    let with_file_name = r#"
+name: bar
+services:
+  api:
+    image: reg.io/${COMPOSE_PROJECT_NAME}/api:1
+"#;
+    // Row 1: `--name qa` overrides env `foo` and file `bar`.
+    let r1 = translate_compose(
+        with_file_name,
+        &TranslateOptions {
+            stack_name: Some("qa".to_owned()),
+            env: BTreeMap::from([("COMPOSE_PROJECT_NAME".to_owned(), "foo".to_owned())]),
+        },
+    )
+    .unwrap();
+    assert_eq!(r1.spec.name, "qa");
+    assert_eq!(r1.spec.services["api"].image, "reg.io/qa/api:1");
+
+    // Row 2: no `--name`, non-empty env `foo` overrides file `bar`.
+    let r2 = translate_compose(
+        with_file_name,
+        &TranslateOptions {
+            stack_name: None,
+            env: BTreeMap::from([("COMPOSE_PROJECT_NAME".to_owned(), "foo".to_owned())]),
+        },
+    )
+    .unwrap();
+    assert_eq!(r2.spec.name, "foo");
+    assert_eq!(r2.spec.services["api"].image, "reg.io/foo/api:1");
+
+    // Row 3: no `--name`, empty env `""` falls back to file `bar` and overwrites env var.
+    let r3 = translate_compose(
+        with_file_name,
+        &TranslateOptions {
+            stack_name: None,
+            env: BTreeMap::from([("COMPOSE_PROJECT_NAME".to_owned(), String::new())]),
+        },
+    )
+    .unwrap();
+    assert_eq!(r3.spec.name, "bar");
+    assert_eq!(r3.spec.services["api"].image, "reg.io/bar/api:1");
+
+    // Row 4: no file `name:`, non-empty env `foo` sets both stack name and variable.
+    let no_file_name = r#"
+services:
+  api:
+    image: reg.io/${COMPOSE_PROJECT_NAME}/api:1
+"#;
+    let r4 = translate_compose(
+        no_file_name,
+        &TranslateOptions {
+            stack_name: None,
+            env: BTreeMap::from([("COMPOSE_PROJECT_NAME".to_owned(), "foo".to_owned())]),
+        },
+    )
+    .unwrap();
+    assert_eq!(r4.spec.name, "foo");
+    assert_eq!(r4.spec.services["api"].image, "reg.io/foo/api:1");
+
+    // 4. `healthcheck` with `test: [NONE]` and `disable: false` behaves identically in both key orders.
+    for hc_yaml in [
+        "name: hc1\nservices:\n  web:\n    image: nginx:1.27\n    healthcheck:\n      test: [\"NONE\"]\n      disable: false\n",
+        "name: hc2\nservices:\n  web:\n    image: nginx:1.27\n    healthcheck:\n      disable: false\n      test: [\"NONE\"]\n",
+    ] {
+        let res = translate_compose(hc_yaml, &TranslateOptions::default())
+            .expect("test: [NONE] + disable: false must be key-order independent");
+        assert!(res.spec.services["web"].healthcheck.is_none());
+        assert!(
+            res.diagnostics
+                .iter()
+                .any(|d| d.code == "healthcheck_disabled_note")
+        );
+    }
+}

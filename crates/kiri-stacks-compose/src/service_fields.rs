@@ -331,6 +331,11 @@ pub(crate) fn parse_environment(
                 );
             } else {
                 let k = raw.trim();
+                if k.len() > MAX_YAML_KEY_BYTES {
+                    return Err(ComposeError::LimitExceeded(format!(
+                        "environment key at {ipath} exceeds maximum length ({MAX_YAML_KEY_BYTES} bytes)"
+                    )));
+                }
                 if let Some(v) = env.get(k) {
                     charge_passthrough_env(v, &ipath, budget)?;
                     record_env(
@@ -1168,7 +1173,8 @@ pub(crate) fn parse_compose_healthcheck(
         return Ok(None);
     };
 
-    let mut disabled = false;
+    let mut disable_flag = false;
+    let mut test_none = false;
     let mut probe: Option<HealthProbe> = None;
     let mut saw_test_error = false;
     // Docker Compose defaults: interval 30s, timeout 30s, retries 3, start_period 0s.
@@ -1191,7 +1197,7 @@ pub(crate) fn parse_compose_healthcheck(
                     budget,
                     diags,
                 )? {
-                    disabled = b;
+                    disable_flag = b;
                 }
             }
             "test" => {
@@ -1236,7 +1242,7 @@ pub(crate) fn parse_compose_healthcheck(
                                     "Use `test: [\"NONE\"]` or `disable: true`.",
                                 ));
                             } else {
-                                disabled = true;
+                                test_none = true;
                             }
                         }
                         Some("CMD") => {
@@ -1412,7 +1418,7 @@ pub(crate) fn parse_compose_healthcheck(
         }
     }
 
-    if disabled {
+    if disable_flag || test_none {
         diags.push(Diagnostic::warning(
             path,
             "healthcheck_disabled_note",

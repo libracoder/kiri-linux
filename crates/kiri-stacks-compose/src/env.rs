@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diagnostic::{ComposeError, DiagSink, Diagnostic};
+use crate::yaml_util::MAX_YAML_KEY_BYTES;
 
 /// Maximum `.env` file size accepted (256 KiB).
 pub const MAX_DOTENV_BYTES: usize = 256 * 1024;
@@ -107,6 +108,11 @@ pub fn parse_dotenv(content: &str) -> Result<BTreeMap<String, String>, ComposeEr
                 line: entry_line,
                 message: format!("invalid variable name {key:?}"),
             });
+        }
+        if key.len() > MAX_YAML_KEY_BYTES {
+            return Err(ComposeError::LimitExceeded(format!(
+                ".env key at line {entry_line} exceeds maximum length ({MAX_YAML_KEY_BYTES} bytes)"
+            )));
         }
         i += 1; // skip `=`
 

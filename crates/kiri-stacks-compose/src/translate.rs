@@ -104,10 +104,22 @@ fn analyze_migration_inner(
         )?;
     }
 
+    // Match Docker Compose project-name precedence:
+    // 1. explicit `--name` (`opts.stack_name`),
+    // 2. non-empty `COMPOSE_PROJECT_NAME` in `opts.env`,
+    // 3. top-level `name:` in `compose.yml`.
+    let env_project_name = opts
+        .env
+        .get("COMPOSE_PROJECT_NAME")
+        .filter(|s| !s.is_empty())
+        .cloned();
     let raw_name = opts
         .stack_name
-        .clone()
-        .or(file_stack_name)
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(env_project_name)
+        .or_else(|| file_stack_name.filter(|s| !s.is_empty()))
         .unwrap_or_default();
     let mut missing_name = false;
     let stack_name = if raw_name.is_empty() {
@@ -132,9 +144,10 @@ fn analyze_migration_inner(
         normalized
     };
 
-    // Match Docker Compose behavior: provide `COMPOSE_PROJECT_NAME` when not already set in env.
+    // Match Docker Compose behavior: always bind `COMPOSE_PROJECT_NAME` to the resolved project
+    // name so `${COMPOSE_PROJECT_NAME}` never disagrees with the stack name.
     let effective_env_owned;
-    let effective_env = if !missing_name && !opts.env.contains_key("COMPOSE_PROJECT_NAME") {
+    let effective_env = if !missing_name {
         let mut cloned = opts.env.clone();
         cloned.insert("COMPOSE_PROJECT_NAME".to_owned(), raw_name);
         effective_env_owned = cloned;
