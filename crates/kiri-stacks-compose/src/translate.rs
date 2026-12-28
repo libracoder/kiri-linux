@@ -228,10 +228,12 @@ fn analyze_migration_inner(
         }
     }
 
-    // Merge explicit `opts.profiles` with `COMPOSE_PROFILES` env var (comma-separated,
-    // matching Docker Compose semantics).
+    // Match Docker Compose precedence: explicit `--profile` flags override `COMPOSE_PROFILES`;
+    // fall back to `COMPOSE_PROFILES` (comma-separated) only when `opts.profiles` is empty.
     let mut active_profiles = opts.profiles.clone();
-    if let Some(raw_profiles) = effective_env.get("COMPOSE_PROFILES") {
+    if active_profiles.is_empty()
+        && let Some(raw_profiles) = effective_env.get("COMPOSE_PROFILES")
+    {
         for p in raw_profiles.split(',') {
             let trimmed = p.trim();
             if !trimmed.is_empty() {

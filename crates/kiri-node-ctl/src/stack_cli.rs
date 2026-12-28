@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use kiri_stacks_compose::{
-    Diagnostic, DiagnosticSeverity, SecretCandidate, TranslateOptions, analyze_migration,
-    parse_dotenv, render_compose_yaml,
+    Diagnostic, DiagnosticSeverity, TranslateOptions, analyze_migration, parse_dotenv,
+    render_compose_yaml,
 };
 use serde_json::{Value, json};
 
@@ -225,9 +225,51 @@ fn read_bounded_text(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))
 }
 
-/// Extracts variable identifiers referenced in Compose YAML (`$VAR`, `${VAR...}`, and Compose
-/// control variables) so the CLI overlays matching shell environment variables (matching Docker
-/// Compose precedence) without transmitting unrelated host environment variables over the network.
+fn is_env_ident(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= 128
+        && (tok.as_bytes()[0].is_ascii_alphabetic() || tok.as_bytes()[0] == b'_')
+        && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Strips an unquoted YAML inline `# comment` from a line.
+fn strip_yaml_inline_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single
+            && !in_double
+            && b == b'#'
+            && (idx == 0 || bytes[idx - 1].is_ascii_whitespace())
+        {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+/// Extracts variable identifiers referenced in Compose YAML (`$VAR`, `${VAR...}`, bare passthrough
+/// `environment` entries in block or flow syntax, and Compose control variables) so the CLI
+/// overlays matching shell environment variables (matching Docker Compose precedence) without
+/// transmitting unrelated host environment variables over the network.
 fn extract_referenced_env_keys(compose_yaml: &str) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     keys.insert("COMPOSE_PROJECT_NAME".to_owned());
@@ -261,10 +303,10 @@ fn extract_referenced_env_keys(compose_yaml: &str) -> BTreeSet<String> {
         }
         i += 1;
     }
-    // Also include bare passthrough environment keys (`- FOO` or `FOO:` with null value)
-    // heuristically by scanning uppercase identifier tokens on short lines.
-    for line in compose_yaml.lines() {
-        let trimmed = line.trim();
+    // Also include bare passthrough environment keys in block syntax (`- FOO`, `FOO:`, `FOO: null`,
+    // including trailing `# comments`) and inline flow syntax (`environment: [FOO, BAR=1]`).
+    for raw_line in compose_yaml.lines() {
+        let trimmed = strip_yaml_inline_comment(raw_line).trim();
         let candidate = trimmed
             .strip_prefix("- ")
             .map(str::trim)
@@ -273,14 +315,19 @@ fn extract_referenced_env_keys(compose_yaml: &str) -> BTreeSet<String> {
             .or_else(|| trimmed.strip_suffix(": ~").map(str::trim));
         if let Some(tok) = candidate {
             let unquoted = tok.trim_matches('"').trim_matches('\'');
-            if !unquoted.is_empty()
-                && unquoted.len() <= 128
-                && (unquoted.as_bytes()[0].is_ascii_alphabetic() || unquoted.as_bytes()[0] == b'_')
-                && unquoted
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
+            if is_env_ident(unquoted) {
                 keys.insert(unquoted.to_owned());
+            }
+        }
+        if let Some(open) = trimmed.find('[')
+            && let Some(close) = trimmed[open + 1..].rfind(']')
+        {
+            let inner = &trimmed[open + 1..open + 1 + close];
+            for elem in inner.split(',') {
+                let unquoted = elem.trim().trim_matches('"').trim_matches('\'');
+                if is_env_ident(unquoted) {
+                    keys.insert(unquoted.to_owned());
+                }
             }
         }
     }
@@ -329,7 +376,7 @@ fn load_compose_and_env(
     Ok((compose_yaml, env))
 }
 
-fn print_diagnostics(diags: &[Diagnostic], candidates: &[SecretCandidate]) {
+fn print_diagnostics_and_hints(diags: &[Diagnostic], candidate_rows: &[Value]) {
     for d in diags {
         let tag = match d.severity {
             DiagnosticSeverity::Error => "ERROR",
@@ -341,14 +388,17 @@ fn print_diagnostics(diags: &[Diagnostic], candidates: &[SecretCandidate]) {
             println!("          hint: {hint}");
         }
     }
-    if !candidates.is_empty() {
+    if !candidate_rows.is_empty() {
         println!("\nSuggested external credential names:");
-        for item in candidates {
-            let suggested_name = item.suggested_secret.as_str();
-            let svc_name = item.service.as_str();
-            let key_name = item.env_key.as_str();
-            println!("  - {suggested_name} ({svc_name}.environment.{key_name})");
-            println!("    upload: kirictl stack secret set {suggested_name} --from-stdin");
+        for row in candidate_rows {
+            let target_id = row
+                .get("suggested_secret")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let svc = row.get("service").and_then(Value::as_str).unwrap_or("-");
+            let env_k = row.get("env_key").and_then(Value::as_str).unwrap_or("-");
+            println!("  - {target_id} ({svc}.environment.{env_k})");
+            println!("    upload: kirictl stack secret set {target_id} --from-stdin");
         }
     }
 }
@@ -364,44 +414,48 @@ fn run_migrate(args: &[String]) -> Result<(), String> {
     let report = analyze_migration(&compose_yaml, &opts);
     let deployable = report.is_deployable();
     let rendered = report.spec.as_ref().map(render_compose_yaml);
+    let spec_json = report
+        .spec
+        .as_ref()
+        .and_then(|s| serde_json::to_value(s).ok())
+        .unwrap_or(Value::Null);
+    let candidate_rows: Vec<Value> = report
+        .secret_candidates
+        .iter()
+        .filter_map(|c| serde_json::to_value(c).ok())
+        .collect();
 
-    let mut written_path: Option<PathBuf> = None;
-    if let Some(out_path) = &cfg.write_path
-        && deployable
-        && let Some(yaml) = &rendered
-    {
-        fs::write(out_path, yaml)
-            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
-        written_path = Some(out_path.clone());
-    }
-
+    // Always emit diagnostics before attempting `--write` so write I/O failures never hide them.
     if cfg.json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "deployable": deployable,
-                "spec": report.spec,
+                "spec": spec_json,
                 "diagnostics": report.diagnostics,
-                "secret_candidates": report.secret_candidates,
-                "written_to": written_path.as_ref().map(|p| p.display().to_string()),
+                "secret_candidates": candidate_rows,
+                "written_to": cfg.write_path.as_ref().filter(|_| deployable).map(|p| p.display().to_string()),
             }))
             .unwrap_or_default()
         );
     } else {
-        if let Some(spec) = &report.spec {
-            let svc_count = spec.services.len();
-            let ref_count = spec.secrets.len();
+        if let Some(spec_obj) = (!spec_json.is_null()).then_some(&spec_json) {
+            let stack_name = spec_obj.get("name").and_then(Value::as_str).unwrap_or("-");
+            let svc_count = spec_obj
+                .get("services")
+                .and_then(Value::as_object)
+                .map_or(0, serde_json::Map::len);
+            let ext_count = spec_obj
+                .get("secrets")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
             println!(
-                "Stack '{}' is ready to deploy ({svc_count} service(s), {ref_count} external ref(s)).",
-                spec.name
+                "Stack '{stack_name}' is ready to deploy ({svc_count} service(s), {ext_count} external ref(s))."
             );
-            if let Some(out_path) = &written_path {
-                println!("Wrote normalized Compose file to {}.", out_path.display());
-            }
         } else {
             println!("Compose file is not yet deployable to Kiri Stacks:");
         }
-        print_diagnostics(&report.diagnostics, &report.secret_candidates);
+        print_diagnostics_and_hints(&report.diagnostics, &candidate_rows);
     }
 
     if !deployable {
@@ -411,6 +465,16 @@ fn run_migrate(args: &[String]) -> Result<(), String> {
             .filter(|d| d.severity == DiagnosticSeverity::Error)
             .count();
         return Err(format!("migration found {errs} blocking error(s)"));
+    }
+
+    if let Some(out_path) = &cfg.write_path
+        && let Some(yaml) = &rendered
+    {
+        fs::write(out_path, yaml)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        if !cfg.json_out {
+            println!("Wrote normalized Compose file to {}.", out_path.display());
+        }
     }
     Ok(())
 }
@@ -467,12 +531,13 @@ fn run_plan(args: &[String]) -> Result<(), String> {
         .get("diagnostics")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
-    let candidates: Vec<SecretCandidate> = val
+    let candidates: Vec<Value> = val
         .get("secret_candidates")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .and_then(Value::as_array)
+        .cloned()
         .unwrap_or_default();
     if !diags.is_empty() || !candidates.is_empty() {
-        print_diagnostics(&diags, &candidates);
+        print_diagnostics_and_hints(&diags, &candidates);
     }
     if !deployable {
         return Err("stack plan reported blocking diagnostics".into());
@@ -521,12 +586,13 @@ fn run_deploy(args: &[String]) -> Result<(), String> {
         .get("diagnostics")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
-    let candidates: Vec<SecretCandidate> = val
+    let candidates: Vec<Value> = val
         .get("secret_candidates")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .and_then(Value::as_array)
+        .cloned()
         .unwrap_or_default();
     if !diags.is_empty() || !candidates.is_empty() {
-        print_diagnostics(&diags, &candidates);
+        print_diagnostics_and_hints(&diags, &candidates);
     }
     Ok(())
 }

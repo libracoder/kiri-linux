@@ -1456,3 +1456,334 @@ fn stacks_rbac_viewer_is_read_only_and_operator_can_mutate() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v3_edge_demotion_revoke_race_token_labels_viewer_redaction_audit_and_plan_rotation() {
+    let dir = temp_data_dir("v3-hardening");
+    let cfg = FleetStoreConfig {
+        data_dir: dir.clone(),
+        fleet_name: "v3-fleet".to_owned(),
+        controller_url: "https://127.0.0.1:8443".to_owned(),
+        extra_sans: vec!["127.0.0.1".to_owned()],
+        admin_token_override: Some("kfa_v3_admin_001".to_owned()),
+        releases_dir: None,
+        database_url: None,
+        oidc: None,
+    };
+    let startup = FleetStore::open(cfg.clone()).expect("open FleetStore");
+    let store = startup.store;
+    let auth_admin = format!("Bearer {}", startup.admin_token);
+
+    let viewer = store
+        .create_user(
+            CreateUserRequest {
+                name: "v3-viewer".to_owned(),
+                email: "v3v@example.com".to_owned(),
+                role: "viewer".to_owned(),
+            },
+            "admin",
+        )
+        .unwrap();
+    let v_auth = format!("Bearer {}", viewer.token);
+
+    // 1. Operator token label `pool=batch` must override machine self-reported `pool=apps`.
+    let mut tok_labels = BTreeMap::new();
+    tok_labels.insert("pool".to_owned(), "batch".to_owned());
+    let tok = store
+        .create_token(
+            CreateTokenRequest {
+                label: "v3-workers".to_owned(),
+                labels: tok_labels,
+                ttl_secs: 3600,
+                max_uses: 10,
+                auto_approve: true,
+            },
+            "admin",
+        )
+        .unwrap();
+
+    // `enroll_machine` self-reports `pool=apps`; operator token label `pool=batch` must win.
+    let (w1_id, w1_tok) = enroll_machine(&store, &tok.token, "v3-edge-1", false);
+    let w1_machine = store
+        .list_machines()
+        .into_iter()
+        .find(|m| m.id == w1_id)
+        .unwrap();
+    assert_eq!(
+        w1_machine.labels.get("pool").map(String::as_str),
+        Some("batch"),
+        "operator token label must win over machine self-reported label"
+    );
+
+    let (w2_id, w2_tok) = enroll_machine(&store, &tok.token, "v3-edge-2", false);
+
+    // Register both w1 and w2 as edge proxies, then demote w2 (`edge_proxy: false`).
+    for (mid, mtok) in [(&w1_id, &w1_tok), (&w2_id, &w2_tok)] {
+        let (st, _) = call_http(
+            &store,
+            "POST",
+            "/v1/stacks/worker/sync",
+            &[
+                ("Authorization", &format!("Bearer {mtok}")),
+                ("X-Kiri-Machine-Id", mid),
+            ],
+            Some(
+                &serde_json::to_value(WorkerSyncRequest {
+                    heartbeat: Some(WorkerHeartbeat {
+                        machine_id: mid.to_string(),
+                        healthy: true,
+                        arch: "amd64".to_owned(),
+                        labels: BTreeMap::new(),
+                        cpu_millicores_total: 4000,
+                        memory_mib_total: 8192,
+                        gpus: Vec::new(),
+                        lease_ttl_ms: Some(60_000),
+                        edge_proxy: true,
+                    }),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+        );
+        assert_eq!(st, 200);
+    }
+
+    // Demote w2 from edge_proxy -> false.
+    let (st, _) = call_http(
+        &store,
+        "POST",
+        "/v1/stacks/worker/sync",
+        &[
+            ("Authorization", &format!("Bearer {w2_tok}")),
+            ("X-Kiri-Machine-Id", &w2_id),
+        ],
+        Some(
+            &serde_json::to_value(WorkerSyncRequest {
+                heartbeat: Some(WorkerHeartbeat {
+                    machine_id: w2_id.clone(),
+                    healthy: true,
+                    arch: "amd64".to_owned(),
+                    labels: BTreeMap::new(),
+                    cpu_millicores_total: 4000,
+                    memory_mib_total: 8192,
+                    gpus: Vec::new(),
+                    lease_ttl_ms: Some(60_000),
+                    edge_proxy: false,
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    );
+    assert_eq!(st, 200);
+
+    // Put secret and deploy a domain-backed stack + verify COMPOSE_PROFILES works via env.
+    let (st, _) = call_http(
+        &store,
+        "PUT",
+        "/api/v1/secrets/app_token",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "value": "secret-v1" })),
+    );
+    assert_eq!(st, 200);
+
+    let compose_v1 = r#"
+name: edge-demo
+secrets:
+  app_token:
+    external: true
+services:
+  web:
+    image: ghcr.io/acme/web:1.0
+    profiles: ["prod"]
+    secrets:
+      - app_token
+    deploy:
+      replicas: 1
+    x-kiri:
+      domains:
+        - host: edge.example.com
+          port: 8080
+"#;
+    let (st, deploy_body) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({
+            "compose_yaml": compose_v1,
+            "env": { "COMPOSE_PROFILES": "prod" }
+        })),
+    );
+    assert_eq!(
+        st, 200,
+        "deploy with COMPOSE_PROFILES failed: {deploy_body}"
+    );
+    let deploy_resp: StackDeployResponse = serde_json::from_str(&deploy_body).unwrap();
+    assert_eq!(deploy_resp.tasks.len(), 1);
+    let task = &deploy_resp.tasks[0];
+    let assigned_tok = if task.machine_id == w1_id {
+        &w1_tok
+    } else {
+        &w2_tok
+    };
+
+    // Report task Running and have ONLY w1 (the sole remaining edge proxy) ack route generation.
+    let (st, sync_body) = call_http(
+        &store,
+        "POST",
+        "/v1/stacks/worker/sync",
+        &[
+            ("Authorization", &format!("Bearer {assigned_tok}")),
+            ("X-Kiri-Machine-Id", &task.machine_id),
+        ],
+        Some(
+            &serde_json::to_value(WorkerSyncRequest {
+                observations: vec![TaskObservation {
+                    task_id: task.task_id.clone(),
+                    attempt_id: task.attempt_id.clone(),
+                    generation: task.generation,
+                    container_id: Some("c-v3".to_owned()),
+                    mesh_ip: Some("100.88.0.31".to_owned()),
+                    state: TaskState::Running,
+                    health: HealthState::Healthy,
+                    exit_code: None,
+                    oom_killed: false,
+                    error: None,
+                    last_logs: Vec::new(),
+                }],
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    );
+    assert_eq!(st, 200);
+    let sync_resp: WorkerSyncResponse = serde_json::from_str(&sync_body).unwrap();
+    let route_gen = sync_resp
+        .route_table
+        .as_ref()
+        .map_or(1, |rt| rt.generation.max(1));
+    let (st, _) = call_http(
+        &store,
+        "POST",
+        "/v1/stacks/worker/sync",
+        &[
+            ("Authorization", &format!("Bearer {w1_tok}")),
+            ("X-Kiri-Machine-Id", &w1_id),
+        ],
+        Some(
+            &serde_json::to_value(WorkerSyncRequest {
+                edge_ack_generation: Some(route_gen),
+                last_seen_route_generation: route_gen,
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    );
+    assert_eq!(st, 200);
+    store.stacks_tick(sync_resp.server_time_ms + 1_000).unwrap();
+    assert_eq!(
+        store.stacks_routes().acked_generation,
+        route_gen,
+        "demoted edge proxy w2 must not block global route cutover"
+    );
+
+    // 2. Viewer GET /api/v1/stacks/edge-demo must redact secret digests; Admin receives them.
+    let (st, v_detail_body) = call_http(
+        &store,
+        "GET",
+        "/api/v1/stacks/edge-demo",
+        &[("Authorization", &v_auth)],
+        None,
+    );
+    assert_eq!(st, 200);
+    assert!(
+        !v_detail_body.contains("\"digest\":\"sha256:"),
+        "viewer stack detail must redact secret digests: {v_detail_body}"
+    );
+    let (st, a_detail_body) = call_http(
+        &store,
+        "GET",
+        "/api/v1/stacks/edge-demo",
+        &[("Authorization", &auth_admin)],
+        None,
+    );
+    assert_eq!(st, 200);
+    assert!(
+        a_detail_body.contains("\"digest\":\"sha256:"),
+        "admin stack detail must include secret digests"
+    );
+
+    // 3. Rotating secret + scaling replicas must plan as `Update`, not `Scale`.
+    let (st, _) = call_http(
+        &store,
+        "PUT",
+        "/api/v1/secrets/app_token",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({ "value": "secret-v2" })),
+    );
+    assert_eq!(st, 200);
+    let compose_v2 = compose_v1.replace("replicas: 1", "replicas: 2");
+    let (st, plan_body) = call_http(
+        &store,
+        "POST",
+        "/api/v1/stacks/plan",
+        &[("Authorization", &auth_admin)],
+        Some(&json!({
+            "compose_yaml": compose_v2,
+            "env": { "COMPOSE_PROFILES": "prod" }
+        })),
+    );
+    assert_eq!(st, 200, "{plan_body}");
+    let plan: StackPlanResponse = serde_json::from_str(&plan_body).unwrap();
+    let plan_spec = plan.plan.expect("expected plan");
+    assert_eq!(
+        plan_spec.services.get("web"),
+        Some(&ServicePlanAction::Update),
+        "secret rotation + scale must plan as Update"
+    );
+
+    // 4. Revoking w2 prevents direct stacks_worker_sync from re-approving it.
+    store.revoke_machine(&w2_id, "admin").unwrap();
+    let sync_after_revoke = store.stacks_worker_sync(
+        &w2_id,
+        WorkerSyncRequest {
+            heartbeat: Some(WorkerHeartbeat {
+                machine_id: w2_id.clone(),
+                healthy: true,
+                arch: "amd64".to_owned(),
+                labels: BTreeMap::new(),
+                cpu_millicores_total: 4000,
+                memory_mib_total: 8192,
+                gpus: Vec::new(),
+                lease_ttl_ms: Some(60_000),
+                edge_proxy: false,
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(
+        sync_after_revoke.is_err(),
+        "revoked machine must be rejected inside stacks_worker_sync"
+    );
+    let w2_after = store
+        .stacks_nodes()
+        .into_iter()
+        .find(|n| n.machine_id == w2_id)
+        .unwrap();
+    assert!(
+        !w2_after.approved,
+        "revoked machine must never be re-approved by sync"
+    );
+
+    // 5. Stacks audit events must survive controller restart.
+    drop(store);
+    let restarted = FleetStore::open(cfg).expect("reopen FleetStore").store;
+    let audit = restarted.list_audit();
+    assert!(
+        audit.iter().any(|ev| ev.action == "stack.deploy"),
+        "stack.deploy audit event must persist across restarts"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

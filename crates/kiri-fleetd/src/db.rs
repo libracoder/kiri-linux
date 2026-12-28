@@ -26,11 +26,12 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: &str = "3";
-/// Error marker returned by [`FleetDb::save_state_cas`] when another PostgreSQL replica
-/// committed a newer `fleet_snapshot.rev` before this transaction acquired the lock.
+/// Error marker returned by [`FleetDb::save_stacks_cas`] when another PostgreSQL replica
+/// committed a newer `stacks_snapshot.rev` before this transaction acquired the lock.
 pub(crate) const PG_CAS_CONFLICT: &str = "pg_cas_conflict";
 
 const PG_FLEET_LOCK_KEY: &str = "75474931";
+const PG_STACKS_LOCK_KEY: &str = "75474932";
 const MAX_FLOWS_PER_SYNC: usize = 256;
 const MAX_OBSERVE_METRICS_ROWS: usize = 20_000;
 const MAX_OBSERVE_FLOWS_ROWS: usize = 50_000;
@@ -85,6 +86,12 @@ CREATE TABLE IF NOT EXISTS fleet_snapshot (
     payload_json TEXT NOT NULL
 );
 ALTER TABLE fleet_snapshot ADD COLUMN IF NOT EXISTS rev BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS stacks_snapshot (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    rev BIGINT NOT NULL DEFAULT 0,
+    updated_epoch_secs BIGINT NOT NULL,
+    payload_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS machines (
     id TEXT PRIMARY KEY,
     hostname TEXT NOT NULL,
@@ -372,6 +379,12 @@ impl FleetDb {
                  updated_epoch_secs INTEGER NOT NULL,
                  payload_json TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS stacks_snapshot (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 rev INTEGER NOT NULL DEFAULT 0,
+                 updated_epoch_secs INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS machines (
                  id TEXT PRIMARY KEY,
                  hostname TEXT NOT NULL,
@@ -596,7 +609,11 @@ impl FleetDb {
         for (table, column, kind) in [
             ("machine_telemetry", "cpu_temp_c", "REAL"),
             ("machine_telemetry", "power_watts", "REAL"),
-            ("machine_telemetry", "rtt_probes_json", "TEXT NOT NULL DEFAULT '[]'"),
+            (
+                "machine_telemetry",
+                "rtt_probes_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
             ("machine_telemetry", "disk_used_pct", "REAL"),
             ("hypervisor_vms", "image_url", "TEXT"),
             ("hypervisor_vms", "iso_url", "TEXT"),
@@ -605,15 +622,22 @@ impl FleetDb {
             ("hypervisor_vms", "network_bridge", "TEXT"),
             ("hypervisor_vms", "uefi", "INTEGER"),
             ("hypervisor_vms", "gpu_pci_bdf", "TEXT"),
-            ("hypervisor_vms", "is_template", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "hypervisor_vms",
+                "is_template",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("hypervisor_vms", "template_id", "TEXT"),
         ] {
             if !conn
                 .column_exists(None, table, column)
                 .map_err(|e| format!("inspect {table}: {e}"))?
             {
-                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"), [])
-                    .map_err(|e| format!("add {table}.{column}: {e}"))?;
+                conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"),
+                    [],
+                )
+                .map_err(|e| format!("add {table}.{column}: {e}"))?;
             }
         }
         // Columns added after the console tables were first created.
@@ -744,7 +768,8 @@ impl FleetDb {
                         },
                     )
                     .map_err(|e| format!("read sqlite fleet_pki: {e}"))?;
-                tx.commit().map_err(|e| format!("commit sqlite pki tx: {e}"))?;
+                tx.commit()
+                    .map_err(|e| format!("commit sqlite pki tx: {e}"))?;
                 Ok(rec)
             }
             DbBackend::Postgres { client, .. } => {
@@ -800,10 +825,8 @@ impl FleetDb {
             }
             DbBackend::Postgres { client, .. } => {
                 let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
-                let rows = client.query(
-                    "SELECT rev::text FROM fleet_snapshot WHERE id = 1",
-                    &[],
-                )?;
+                let rows =
+                    client.query("SELECT rev::text FROM fleet_snapshot WHERE id = 1", &[])?;
                 Ok(rows
                     .into_iter()
                     .next()
@@ -880,26 +903,168 @@ impl FleetDb {
             DbBackend::Sqlite { conn, .. } => save_state_sqlite(conn, now, batch, related),
             DbBackend::Postgres { client, .. } => {
                 related(None)?;
-                save_state_postgres(client, now, None, batch)
+                save_state_postgres(client, now, batch)
             }
         }
     }
 
-    /// Saves `batch` atomically, verifying on PostgreSQL that `fleet_snapshot.rev == expected_rev`
-    /// inside `pg_advisory_xact_lock` (returning [`PG_CAS_CONFLICT`] if another replica committed).
-    pub(crate) fn save_state_cas(
+    /// Loads the persisted Kiri Stacks snapshot and monotonic revision (`stacks_snapshot`),
+    /// completely isolated from `fleet_snapshot` so Fleet and Stacks writes never overwrite each other.
+    pub(crate) fn load_stacks_with_rev(&self) -> Result<Option<(u64, String)>, String> {
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                conn.query_row(
+                    "SELECT rev, payload_json FROM stacks_snapshot WHERE id = 1",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(|e| format!("load sqlite stacks_snapshot: {e}"))
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let rows = client.query(
+                    "SELECT rev::text, payload_json FROM stacks_snapshot WHERE id = 1",
+                    &[],
+                )?;
+                let Some(row) = rows.into_iter().next() else {
+                    return Ok(None);
+                };
+                if row.len() < 2 {
+                    return Err("malformed postgres stacks_snapshot row".to_owned());
+                }
+                let rev = row[0]
+                    .as_deref()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                let json = row[1].clone().unwrap_or_default();
+                Ok(Some((rev, json)))
+            }
+        }
+    }
+
+    /// Returns the latest committed `stacks_snapshot.rev` (`0` if never written).
+    pub(crate) fn current_stacks_rev(&self) -> Result<u64, String> {
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let rev: Option<i64> = conn
+                    .query_row("SELECT rev FROM stacks_snapshot WHERE id = 1", [], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .map_err(|e| format!("read sqlite stacks_snapshot rev: {e}"))?;
+                Ok(rev.unwrap_or(0).max(0) as u64)
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let rows =
+                    client.query("SELECT rev::text FROM stacks_snapshot WHERE id = 1", &[])?;
+                let rev = rows
+                    .into_iter()
+                    .next()
+                    .and_then(|r| r.into_iter().next())
+                    .flatten()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                Ok(rev)
+            }
+        }
+    }
+
+    /// Saves `stacks_snapshot` atomically with compare-and-swap (`rev == expected_rev`) on both
+    /// SQLite WAL and PostgreSQL HA (using `pg_advisory_xact_lock(PG_STACKS_LOCK_KEY)`).
+    pub(crate) fn save_stacks_cas(
         &self,
         expected_rev: u64,
-        batch: &StateWriteBatch<'_>,
+        payload_json: &str,
     ) -> Result<u64, String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         match &self.backend {
-            DbBackend::Sqlite { conn, .. } => save_state_sqlite(conn, now, batch, |_| Ok(())),
+            DbBackend::Sqlite { conn, .. } => {
+                let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| format!("begin sqlite stacks tx: {e}"))?;
+                let cur_rev: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE((SELECT rev FROM stacks_snapshot WHERE id = 1), 0)",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| format!("read sqlite stacks rev: {e}"))?;
+                if cur_rev.max(0) as u64 != expected_rev {
+                    return Err(PG_CAS_CONFLICT.to_owned());
+                }
+                let next_rev = (expected_rev + 1) as i64;
+                tx.execute(
+                    "INSERT INTO stacks_snapshot (id, rev, updated_epoch_secs, payload_json)
+                     VALUES (1, ?1, ?2, ?3)
+                     ON CONFLICT(id) DO UPDATE SET
+                       rev = excluded.rev,
+                       updated_epoch_secs = excluded.updated_epoch_secs,
+                       payload_json = excluded.payload_json",
+                    params![next_rev, now, payload_json],
+                )
+                .map_err(|e| format!("upsert sqlite stacks_snapshot: {e}"))?;
+                tx.commit()
+                    .map_err(|e| format!("commit sqlite stacks tx: {e}"))?;
+                Ok(next_rev as u64)
+            }
             DbBackend::Postgres { client, .. } => {
-                save_state_postgres(client, now, Some(expected_rev), batch)
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let now_s = now.to_string();
+                let next_rev_s = (expected_rev + 1).to_string();
+                client.transaction(|tx| {
+                    tx.execute(
+                        "SELECT pg_advisory_xact_lock($1::bigint)",
+                        &[Some(PG_STACKS_LOCK_KEY)],
+                    )?;
+                    let cur_rows = tx.query(
+                        "SELECT COALESCE((SELECT rev FROM stacks_snapshot WHERE id = 1), 0)::text",
+                        &[],
+                    )?;
+                    let cur_rev = cur_rows
+                        .into_iter()
+                        .next()
+                        .and_then(|r| r.into_iter().next())
+                        .flatten()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                    if cur_rev != expected_rev {
+                        return Err(PG_CAS_CONFLICT.to_owned());
+                    }
+                    let rev_rows = tx.query(
+                        "INSERT INTO stacks_snapshot (id, rev, updated_epoch_secs, payload_json)
+                         VALUES (1, $1::bigint, $2::bigint, $3)
+                         ON CONFLICT (id) DO UPDATE SET
+                           rev = EXCLUDED.rev,
+                           updated_epoch_secs = EXCLUDED.updated_epoch_secs,
+                           payload_json = EXCLUDED.payload_json
+                         RETURNING rev::text",
+                        &[
+                            Some(next_rev_s.as_str()),
+                            Some(now_s.as_str()),
+                            Some(payload_json),
+                        ],
+                    )?;
+                    let new_rev = rev_rows
+                        .into_iter()
+                        .next()
+                        .and_then(|r| r.into_iter().next())
+                        .flatten()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or((expected_rev + 1) as i64)
+                        .max(0) as u64;
+                    Ok(new_rev)
+                })
             }
         }
     }
@@ -908,7 +1073,13 @@ impl FleetDb {
         conn.execute(
             "INSERT INTO audit_events (epoch_secs, actor, action, target, detail)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![ev.epoch_secs as i64, ev.actor, ev.action, ev.target, ev.detail],
+            params![
+                ev.epoch_secs as i64,
+                ev.actor,
+                ev.action,
+                ev.target,
+                ev.detail
+            ],
         )
         .map_err(|e| format!("insert audit_event: {e}"))?;
         Ok(())
@@ -1895,9 +2066,7 @@ fn pg_parse_bool(val: Option<&str>) -> bool {
 }
 
 fn pg_parse_u64(val: Option<&str>) -> u64 {
-    val.and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0)
-        .max(0) as u64
+    val.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0).max(0) as u64
 }
 
 fn pg_parse_opt_u64(val: Option<&str>) -> Option<u64> {
@@ -2569,7 +2738,6 @@ fn save_state_sqlite(
 fn save_state_postgres(
     client_mutex: &Mutex<PgClient>,
     now: i64,
-    expected_rev: Option<u64>,
     batch: &StateWriteBatch<'_>,
 ) -> Result<u64, String> {
     let mut client = client_mutex.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2580,23 +2748,6 @@ fn save_state_postgres(
             "SELECT pg_advisory_xact_lock($1::bigint)",
             &[Some(PG_FLEET_LOCK_KEY)],
         )?;
-        if let Some(exp) = expected_rev {
-            let cur_rows = tx.query(
-                "SELECT COALESCE((SELECT rev FROM fleet_snapshot WHERE id = 1), 0)::text",
-                &[],
-            )?;
-            let cur_rev = cur_rows
-                .into_iter()
-                .next()
-                .and_then(|r| r.into_iter().next())
-                .flatten()
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0)
-                .max(0) as u64;
-            if cur_rev != exp {
-                return Err(PG_CAS_CONFLICT.to_owned());
-            }
-        }
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('fleet_name', $1)
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
@@ -2934,7 +3085,9 @@ mod tests {
                             }
                             let r_s = next_rev.to_string();
                             pg_write_row(&mut sock, &[Some(r_s.as_str())]);
-                        } else if last_sql.contains("SELECT rev::text, payload_json FROM fleet_snapshot") {
+                        } else if last_sql
+                            .contains("SELECT rev::text, payload_json FROM fleet_snapshot")
+                        {
                             if let Some((r, ref s)) = snapshot {
                                 let r_s = r.to_string();
                                 pg_write_row(&mut sock, &[Some(r_s.as_str()), Some(s.as_str())]);
@@ -2976,7 +3129,10 @@ mod tests {
             }
         });
 
-        let url = format!("postgres://kiri:pw@127.0.0.1:{}/fleet?sslmode=disable", addr.port());
+        let url = format!(
+            "postgres://kiri:pw@127.0.0.1:{}/fleet?sslmode=disable",
+            addr.port()
+        );
         let db = FleetDb::open_configured(PathBuf::from("unused.db"), Some(&url))
             .expect("open postgres backend");
         assert!(db.is_postgres());
@@ -3017,7 +3173,13 @@ mod tests {
         srv.join().unwrap();
     }
 
-    fn make_test_alert(id: &str, epoch: u64, sev: AlertSeverity, act: SecurityAction, rule: &str) -> RuntimeSecurityAlert {
+    fn make_test_alert(
+        id: &str,
+        epoch: u64,
+        sev: AlertSeverity,
+        act: SecurityAction,
+        rule: &str,
+    ) -> RuntimeSecurityAlert {
         RuntimeSecurityAlert {
             id: id.into(),
             epoch_secs: epoch,
@@ -3042,10 +3204,8 @@ mod tests {
 
     #[test]
     fn sqlite_observe_ingest_filters_dedupe_and_ack_roundtrip() {
-        let dir = std::env::temp_dir().join(format!(
-            "kiri-fleet-db-observe-rt-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("kiri-fleet-db-observe-rt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let db = FleetDb::open(dir.join("fleet-state.db")).expect("open sqlite db");
 
@@ -3169,7 +3329,9 @@ mod tests {
 
         let only_km1 = db.query_observe_metrics(Some("km-1"), None, 100).unwrap();
         assert_eq!(only_km1.len(), 1);
-        let since_200 = db.query_observe_metrics(None, Some(1_700_000_200), 100).unwrap();
+        let since_200 = db
+            .query_observe_metrics(None, Some(1_700_000_200), 100)
+            .unwrap();
         assert_eq!(since_200.len(), 1);
         assert_eq!(since_200[0].hostname, "edge-02");
 
@@ -3202,7 +3364,13 @@ mod tests {
 
         // Alert queries, ack, and dedupe preservation.
         let crit = db
-            .query_observe_alerts(Some("km-1"), Some("critical"), Some("KIRI-SEC-001"), true, 100)
+            .query_observe_alerts(
+                Some("km-1"),
+                Some("critical"),
+                Some("KIRI-SEC-001"),
+                true,
+                100,
+            )
             .unwrap();
         assert_eq!(crit.len(), 1);
         assert!(!crit[0].acknowledged);
@@ -3213,11 +3381,15 @@ mod tests {
         // Re-ingesting the same alert ID must NOT overwrite acknowledged=true.
         db.ingest_observe_snapshot("km-1", "gpu-01", &snap1)
             .expect("re-ingest snap1");
-        let unacked = db.query_observe_alerts(None, None, None, true, 100).unwrap();
+        let unacked = db
+            .query_observe_alerts(None, None, None, true, 100)
+            .unwrap();
         assert_eq!(unacked.len(), 1);
         assert_eq!(unacked[0].id, "alrt-2");
 
-        let all_alerts = db.query_observe_alerts(None, None, None, false, 100).unwrap();
+        let all_alerts = db
+            .query_observe_alerts(None, None, None, false, 100)
+            .unwrap();
         assert_eq!(all_alerts.len(), 2);
         let alrt1 = all_alerts.iter().find(|a| a.id == "alrt-1").unwrap();
         assert!(alrt1.acknowledged);
@@ -3293,7 +3465,9 @@ mod tests {
         };
         db.ingest_observe_snapshot("km-cap", "cap-node", &big_snap)
             .expect("ingest capped flows");
-        let stored_flows = db.query_observe_flows(Some("km-cap"), None, None, None, 1000).unwrap();
+        let stored_flows = db
+            .query_observe_flows(Some("km-cap"), None, None, None, 1000)
+            .unwrap();
         assert_eq!(stored_flows.len(), MAX_FLOWS_PER_SYNC);
 
         // 2. Bounded retention pruning across all 4 tables.
@@ -3369,7 +3543,9 @@ mod tests {
         assert_eq!(gpus[0].epoch_secs, 1_700_001_004);
         assert_eq!(gpus[2].epoch_secs, 1_700_001_006);
 
-        let alerts = db.query_observe_alerts(None, None, None, false, 100).unwrap();
+        let alerts = db
+            .query_observe_alerts(None, None, None, false, 100)
+            .unwrap();
         assert_eq!(alerts.len(), 2);
         assert_eq!(alerts[0].id, "alrt-p-6");
         assert_eq!(alerts[1].id, "alrt-p-5");

@@ -74,10 +74,13 @@ pub(crate) fn dispatch_stacks_admin(
             };
             Some(HttpResponse::json(200, &store.stacks_migrate(body)))
         }
-        ("GET", ["stacks", name]) => Some(match store.stack_detail(name) {
-            Some(detail) => HttpResponse::json(200, &detail),
-            None => HttpResponse::error(404, format!("stack {name:?} not found")),
-        }),
+        ("GET", ["stacks", name]) => {
+            let include_secret_digests = principal.role >= TeamRole::Operator;
+            Some(match store.stack_detail(name, include_secret_digests) {
+                Some(detail) => HttpResponse::json(200, &detail),
+                None => HttpResponse::error(404, format!("stack {name:?} not found")),
+            })
+        }
         ("POST", ["stacks", name, "scale"]) => {
             let body: StackScaleRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
