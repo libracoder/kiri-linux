@@ -4845,3 +4845,382 @@ fn v11_incremental_minimal_stopfirst_drain_preserves_backends_and_2d_rebalancing
         assert_eq!(live(&sm, "s", "w").len(), 2);
     }
 }
+
+#[test]
+fn v12_inclusion_minimal_stopfirst_drain_prunes_unneeded_tasks_across_paths_and_nodes() {
+    let drive = |sm: &mut InMemoryStateMachine, t: &mut u64| {
+        *t += 1000;
+        let ids: Vec<TaskRecord> = sm
+            .state()
+            .tasks
+            .values()
+            .filter(|x| x.is_active())
+            .cloned()
+            .collect();
+        for x in ids {
+            if x.stop_requested {
+                obs(sm, *t, &x.task_id, TaskState::Stopped, HealthState::Unknown).unwrap();
+            } else {
+                ok(sm, *t, &x.task_id);
+            }
+        }
+        ack(sm, *t);
+        sm.apply(*t, Command::Tick).unwrap();
+    };
+    let routed_backends = |sm: &InMemoryStateMachine, host: &str| -> usize {
+        sm.state()
+            .published_routes
+            .iter()
+            .find(|r| r.domain.host == host)
+            .map_or(0, |r| r.backends.len())
+    };
+    let model_gpu = |idx: u32, model: &str| GpuDevice {
+        physical_id: format!("0000:0{idx}:00.0"),
+        cdi_id: format!("nvidia.com/gpu={idx}"),
+        vendor: GpuVendor::Nvidia,
+        model: model.to_owned(),
+        vram_mib: Some(24_576),
+        hooks_free: true,
+        vfio_bound: false,
+    };
+
+    // 1. Path (b) heterogeneous GPU: [Y, X, X, X] on a 4000m node. Two routed 2000m replicas hold
+    //    Y and X while a removed sibling holds the other two X GPUs. Updating to 3x1300m requiring
+    //    model X with parallelism=1 must drain ONLY the X-holder (1 replica), preserving 1 backend.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.cpu_millicores_total = 4000;
+        n.lease_expires_at_ms = 20_000_000;
+        n.gpus = vec![
+            model_gpu(0, "GPU-Y"),
+            model_gpu(1, "GPU-X"),
+            model_gpu(2, "GPU-X"),
+            model_gpu(3, "GPU-X"),
+        ];
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+        let mut app1 = svc("app:1", 2, Some("app-het.example.com"));
+        app1.update.order = UpdateOrder::StopFirst;
+        app1.update.parallelism = 1;
+        app1.resources.cpu_millicores = Some(2000);
+        app1.gpu = Some(GpuRequirement {
+            vendor: GpuVendor::Nvidia,
+            model: None,
+            min_vram_mib: None,
+            count: 1,
+        });
+        let mut rem = svc("rem:1", 1, None);
+        rem.gpu = Some(GpuRequirement {
+            vendor: GpuVendor::Nvidia,
+            model: Some("GPU-X".to_owned()),
+            min_vram_mib: None,
+            count: 2,
+        });
+
+        let mut app2 = svc("app:2", 3, Some("app-het.example.com"));
+        app2.update.order = UpdateOrder::StopFirst;
+        app2.update.parallelism = 1;
+        app2.resources.cpu_millicores = Some(1300);
+        app2.gpu = Some(GpuRequirement {
+            vendor: GpuVendor::Nvidia,
+            model: Some("GPU-X".to_owned()),
+            min_vram_mib: None,
+            count: 1,
+        });
+
+        let mut t = 1000u64;
+        dep(
+            &mut sm,
+            t,
+            "1",
+            stack("s", vec![("app", app1), ("rem", rem)]),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(routed_backends(&sm, "app-het.example.com"), 2);
+
+        dep(&mut sm, t, "2", stack("s", vec![("app", app2)])).unwrap();
+        assert_eq!(
+            routed_backends(&sm, "app-het.example.com"),
+            1,
+            "path (b) must drain only the GPU-X holder and keep the GPU-Y backend routed"
+        );
+        for _ in 0..30 {
+            drive(&mut sm, &mut t);
+            assert!(
+                routed_backends(&sm, "app-het.example.com") >= 1,
+                "heterogeneous GPU downsize scale-up dropped to 0 backends"
+            );
+        }
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+        assert_eq!(live(&sm, "s", "app").len(), 3);
+    }
+
+    // 2. Path (a) small task before large task: 4000m node with removed routed old-a (500m) and
+    //    old-b (3500m). New StopFirst needs 3000m while web takes over old-a's domain. Must drain
+    //    ONLY old-b (3500m) and keep old-a's route at 1 backend until cutover.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.cpu_millicores_total = 4000;
+        n.lease_expires_at_ms = 20_000_000;
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+        let mut old_a = svc("oa:1", 1, Some("oa.example.com"));
+        old_a.resources.cpu_millicores = Some(500);
+        let mut old_b = svc("ob:1", 1, Some("ob.example.com"));
+        old_b.resources.cpu_millicores = Some(3500);
+
+        let mut sf = svc("sf:2", 1, None);
+        sf.update.order = UpdateOrder::StopFirst;
+        sf.resources.cpu_millicores = Some(3000);
+        let mut web = svc("web:2", 1, Some("oa.example.com"));
+        web.domains.push(DomainSpec {
+            host: "ob.example.com".to_owned(),
+            port: 8080,
+            tls: TlsMode::Auto,
+            proxy_protocol: false,
+        });
+
+        let mut t = 1000u64;
+        dep(
+            &mut sm,
+            t,
+            "1",
+            stack("s", vec![("old-a", old_a), ("old-b", old_b)]),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            drive(&mut sm, &mut t);
+        }
+
+        dep(&mut sm, t, "2", stack("s", vec![("sf", sf), ("web", web)])).unwrap();
+        assert_eq!(
+            routed_backends(&sm, "oa.example.com"),
+            1,
+            "path (a) must not drain small old-a when draining old-b alone satisfies 3000m"
+        );
+        for _ in 0..20 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+    }
+
+    // 3. Path (a) wrong GPU model: [A, A, B]. Removed old-a holds 2x model A (routed on oa),
+    //    removed old-b holds 1x model B. New StopFirst train2 needs 1x model B while web takes
+    //    over oa. Must drain ONLY old-b and keep both oa backends routed.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.lease_expires_at_ms = 20_000_000;
+        n.gpus = vec![
+            model_gpu(0, "MODEL-A"),
+            model_gpu(1, "MODEL-A"),
+            model_gpu(2, "MODEL-B"),
+        ];
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+        let mut old_a = svc("oa:1", 2, Some("oa-gpu.example.com"));
+        old_a.gpu = Some(GpuRequirement {
+            vendor: GpuVendor::Nvidia,
+            model: Some("MODEL-A".to_owned()),
+            min_vram_mib: None,
+            count: 1,
+        });
+        let mut old_b = svc("ob:1", 1, None);
+        old_b.gpu = Some(GpuRequirement {
+            vendor: GpuVendor::Nvidia,
+            model: Some("MODEL-B".to_owned()),
+            min_vram_mib: None,
+            count: 1,
+        });
+
+        let mut train2 = svc("train:2", 1, None);
+        train2.update.order = UpdateOrder::StopFirst;
+        train2.gpu = Some(GpuRequirement {
+            vendor: GpuVendor::Nvidia,
+            model: Some("MODEL-B".to_owned()),
+            min_vram_mib: None,
+            count: 1,
+        });
+        let web = svc("web:2", 1, Some("oa-gpu.example.com"));
+
+        let mut t = 1000u64;
+        dep(
+            &mut sm,
+            t,
+            "1",
+            stack("s", vec![("old-a", old_a), ("old-b", old_b)]),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(routed_backends(&sm, "oa-gpu.example.com"), 2);
+
+        dep(
+            &mut sm,
+            t,
+            "2",
+            stack("s", vec![("train2", train2), ("web", web)]),
+        )
+        .unwrap();
+        assert_eq!(
+            routed_backends(&sm, "oa-gpu.example.com"),
+            2,
+            "path (a) must not drain non-matching MODEL-A tasks when MODEL-B is requested"
+        );
+        for _ in 0..20 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+    }
+
+    // 4. Path (c) multi-replica removed sibling (CPU+GPU and CPU+RAM): must drain only 1 of the
+    //    removed sibling's replicas alongside own w, preserving the remaining routed backends.
+    for use_gpu in [true, false] {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut n = node("a");
+        n.cpu_millicores_total = 4000;
+        n.memory_mib_total = 4096;
+        n.lease_expires_at_ms = 20_000_000;
+        if use_gpu {
+            n.gpus = vec![gpu(0), gpu(1), gpu(2), gpu(3)];
+        }
+        sm.apply(1000, Command::UpsertNode(n)).unwrap();
+
+        let mut w1 = svc("w:1", 1, Some("w-2d-multi.example.com"));
+        w1.update.order = UpdateOrder::StopFirst;
+        w1.update.parallelism = 1;
+        w1.resources.cpu_millicores = Some(3900);
+        w1.resources.memory_mib = Some(if use_gpu { 10 } else { 512 });
+
+        let old_replicas = if use_gpu { 4 } else { 3 };
+        let mut old = svc("o:1", old_replicas, Some("o-2d-multi.example.com"));
+        old.resources.cpu_millicores = Some(10);
+        old.resources.memory_mib = Some(if use_gpu { 10 } else { 1000 });
+        if use_gpu {
+            old.gpu = Some(GpuRequirement {
+                vendor: GpuVendor::Nvidia,
+                model: None,
+                min_vram_mib: None,
+                count: 1,
+            });
+        }
+
+        let mut w2 = svc("w:2", 2, Some("w-2d-multi.example.com"));
+        w2.update.order = UpdateOrder::StopFirst;
+        w2.update.parallelism = 1;
+        w2.resources.cpu_millicores = Some(1500);
+        w2.resources.memory_mib = Some(if use_gpu { 10 } else { 1400 });
+        if use_gpu {
+            w2.gpu = Some(GpuRequirement {
+                vendor: GpuVendor::Nvidia,
+                model: None,
+                min_vram_mib: None,
+                count: 1,
+            });
+        }
+        let mut web = svc("web:2", 1, Some("o-2d-multi.example.com"));
+        web.resources.cpu_millicores = Some(1);
+        web.resources.memory_mib = Some(1);
+
+        let mut t = 1000u64;
+        dep(&mut sm, t, "1", stack("s", vec![("w", w1), ("old", old)])).unwrap();
+        for _ in 0..5 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(
+            routed_backends(&sm, "o-2d-multi.example.com"),
+            old_replicas as usize
+        );
+
+        dep(&mut sm, t, "2", stack("s", vec![("w", w2), ("web", web)])).unwrap();
+        assert_eq!(
+            routed_backends(&sm, "o-2d-multi.example.com"),
+            (old_replicas - 1) as usize,
+            "path (c) use_gpu={use_gpu} drained more than 1 removed sibling replica"
+        );
+        for _ in 0..25 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+        assert_eq!(live(&sm, "s", "w").len(), 2);
+    }
+
+    // 5. Multi-node minimal drain choice: node a (4000m, 4x1000m) needs 2 drains to fit 1500m,
+    //    whereas node b (3500m, 3x1000m) needs only 1 drain. Must pick node b and drain 1 task.
+    {
+        let mut sm = InMemoryStateMachine::new(1);
+        let mut na = node("a");
+        na.cpu_millicores_total = 4000;
+        na.lease_expires_at_ms = 20_000_000;
+        let mut nb = node("b");
+        nb.cpu_millicores_total = 3500;
+        nb.lease_expires_at_ms = 20_000_000;
+        sm.apply(1000, Command::UpsertNode(na)).unwrap();
+        sm.apply(1000, Command::UpsertNode(nb)).unwrap();
+
+        let mut old_a = svc("oa:1", 4, Some("mna.example.com"));
+        old_a.placement.node = Some("a".to_owned());
+        old_a.resources.cpu_millicores = Some(1000);
+        let mut old_b = svc("ob:1", 3, Some("mnb.example.com"));
+        old_b.placement.node = Some("b".to_owned());
+        old_b.resources.cpu_millicores = Some(1000);
+
+        let mut big = svc("big:2", 1, None);
+        big.update.order = UpdateOrder::StopFirst;
+        big.resources.cpu_millicores = Some(1500);
+        let mut web = svc("web:2", 1, Some("mna.example.com"));
+        web.domains.push(DomainSpec {
+            host: "mnb.example.com".to_owned(),
+            port: 8080,
+            tls: TlsMode::Auto,
+            proxy_protocol: false,
+        });
+
+        let mut t = 1000u64;
+        dep(
+            &mut sm,
+            t,
+            "1",
+            stack("s", vec![("old-a", old_a), ("old-b", old_b)]),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(routed_backends(&sm, "mna.example.com"), 4);
+        assert_eq!(routed_backends(&sm, "mnb.example.com"), 3);
+
+        dep(
+            &mut sm,
+            t,
+            "2",
+            stack("s", vec![("big", big), ("web", web)]),
+        )
+        .unwrap();
+        assert_eq!(
+            routed_backends(&sm, "mna.example.com"),
+            4,
+            "multi-node drain should not touch node a when node b only needs 1 drain"
+        );
+        assert_eq!(
+            routed_backends(&sm, "mnb.example.com"),
+            2,
+            "multi-node drain should pick node b and drain only 1 of 3 tasks"
+        );
+        for _ in 0..20 {
+            drive(&mut sm, &mut t);
+        }
+        assert_eq!(sm.state().stacks["s"].status, RolloutStatus::Steady);
+        assert_eq!(sm.state().stacks["s"].active_revision, 2);
+    }
+}
