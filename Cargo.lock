@@ -315,7 +315,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kiri-fleetd"
-version = "0.3.0-alpha.3"
+version = "0.4.0-alpha.1"
 dependencies = [
  "base64",
  "flate2",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-imgbuild"
-version = "0.3.0-alpha.3"
+version = "0.4.0-alpha.1"
 dependencies = [
  "base64",
  "crc32fast",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-initd"
-version = "0.3.0-alpha.3"
+version = "0.4.0-alpha.1"
 dependencies = [
  "base64",
  "flate2",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-node-config"
-version = "0.3.0-alpha.3"
+version = "0.4.0-alpha.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-node-ctl"
-version = "0.3.0-alpha.3"
+version = "0.4.0-alpha.1"
 dependencies = [
  "base64",
  "kiri-node-config",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-node-proto"
-version = "0.3.0-alpha.3"
+version = "0.4.0-alpha.1"
 dependencies = [
  "kiri-node-config",
  "rcgen",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-stacks-compose"
-version = "0.3.0-alpha.3"
+version = "0.4.0-alpha.1"
 dependencies = [
  "kiri-stacks-proto",
  "serde",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-stacks-core"
-version = "0.3.0-alpha.3"
+version = "0.4.0-alpha.1"
 dependencies = [
  "kiri-stacks-proto",
  "serde",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-stacks-proto"
-version = "0.3.0-alpha.3"
+version = "0.4.0-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
