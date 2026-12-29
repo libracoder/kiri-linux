@@ -256,7 +256,7 @@ fn stop_pid(pid: Option<i32>) {
     let _ = pid;
 }
 
-/// What a Kiri Stacks task needs beyond a [`ContainerWorkload`].
+/// What a Kiri Hive task needs beyond a [`ContainerWorkload`].
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Default)]
 pub struct TaskExtras {

@@ -4,10 +4,11 @@ crates/kiri-node-config/src/lib.rs::http_mirrors_require_explicit_permission_out
 crates/kiri-node-config/src/lib.rs::redacted_registry_password_is_bound_to_mirror_destinations	#5	restoring redacted OCI registry passwords allowed redirecting stored secrets to a newly changed mirror URL
 crates/kiri-node-config/src/lib.rs::restore_only_matching_credentials	#5	secret restoration copied prior credentials across unrelated registry or fleet entries
 crates/kiri-node-ctl/src/deploy_cli.rs::rejects_shell_metacharacters_in_deploy_inputs	3a1ea86	kirictl deploy template renderer must reject shell metacharacters in provider deploy inputs
+crates/kiri-node-ctl/src/hive_cli.rs::hive_cli_rejects_surplus_arguments_and_unsupported_flags	#16	kirictl hive CLI silently ignored surplus positional arguments and unknown flags
+crates/kiri-node-ctl/src/hive_cli.rs::hive_plan_posts_to_hives_plan_endpoint	#23	kirictl hive plan posted to singular /api/v1/hive/plan instead of /api/v1/hives/plan and returned HTTP 404
 crates/kiri-node-ctl/src/lib.rs::pki_init_refuses_overwrite_without_force_and_replaces_with_force	#7	kiri-node pki init silently overwrote an existing ca.key without --force
-crates/kiri-node-ctl/src/stack_cli.rs::stack_cli_rejects_surplus_arguments_and_unsupported_flags	#16	kirictl stack CLI silently ignored surplus positional arguments and unknown flags
+crates/kiri-node-ctl/tests/hive_migrate.rs::hive_migrate_json_write_failure_reports_null_written_to	#16	kirictl hive migrate --json --write reported written_to before checking if fs::write succeeded
 crates/kiri-node-ctl/tests/pki_init.rs::pki_init_respects_dir_ignores_single_cluster_and_guards_existing_ca	#7	kiri-node pki init ignored explicit --dir when one local cluster existed and overwrote that cluster live CA key
-crates/kiri-node-ctl/tests/stack_migrate.rs::stack_migrate_json_write_failure_reports_null_written_to	#16	kirictl stack migrate --json --write reported written_to before checking if fs::write succeeded
 crates/kiri-node-proto/src/rbac.rs::unknown_operation_names_are_refused_for_every_role	00454ef	RBAC evaluator must fail closed on unknown operation names for every role including admin
 crates/kiri-node-proto/src/tls.rs::der_walker_rejects_malformed_and_truncated_certificates	de6360d	custom X.509 DER walker must reject malformed or truncated certificates without panicking or misreading OU roles
 crates/kiri-node-proto/src/tls.rs::extracts_role_only_from_the_subject_organizational_unit	de6360d	mTLS role extraction must inspect only the Subject OU field and ignore issuer or extension strings

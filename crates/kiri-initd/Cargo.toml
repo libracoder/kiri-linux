@@ -18,7 +18,7 @@ base64.workspace = true
 flate2.workspace = true
 kiri-node-config = { path = "../kiri-node-config" }
 kiri-node-proto = { path = "../kiri-node-proto" }
-kiri-stacks-proto = { path = "../kiri-stacks-proto" }
+kiri-hive-proto = { path = "../kiri-hive-proto" }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

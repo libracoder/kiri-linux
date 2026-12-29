@@ -17,7 +17,7 @@ path = "src/bin/kiri-node.rs"
 base64.workspace = true
 kiri-node-config = { path = "../kiri-node-config" }
 kiri-node-proto = { path = "../kiri-node-proto" }
-kiri-stacks-compose = { path = "../kiri-stacks-compose" }
+kiri-hive-compose = { path = "../kiri-hive-compose" }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

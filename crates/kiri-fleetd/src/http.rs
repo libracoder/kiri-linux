@@ -682,9 +682,9 @@ fn dispatch(
         );
     }
 
-    // Machine-authenticated Kiri Stacks worker sync.
-    if req.path == "/v1/stacks/worker/sync" {
-        return crate::stacks_http::dispatch_stacks_worker_sync(store, req, bearer_token(req));
+    // Machine-authenticated Kiri Hive worker sync.
+    if req.path == "/v1/hive/worker/sync" {
+        return crate::hive_http::dispatch_hive_worker_sync(store, req, bearer_token(req));
     }
 
     // OS release artifacts (authenticated machine or operator/admin bearer token).
@@ -1236,7 +1236,7 @@ fn dispatch_admin(
         return resp;
     }
 
-    if let Some(resp) = crate::stacks_http::dispatch_stacks_admin(store, req, &seg_refs, principal)
+    if let Some(resp) = crate::hive_http::dispatch_hive_admin(store, req, &seg_refs, principal)
     {
         return resp;
     }

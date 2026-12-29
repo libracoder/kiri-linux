@@ -4,7 +4,7 @@ import type {
   AlertAnswer, BootProfile, BootProfileRequest, Cluster, ConfigDiff, CreateClusterRequest, CreateVmRequest, EtcdSnapshot, Flow, FlowAnswer, Gpu, HealthDay, LogLine, Machine, MetricPoint,
   MintTokenRequest, NodeCommand, NodeConfig, ObsOverview, PatchVmRequest, Role, RolloutNode, StreamAnswer, StreamEntry, Telemetry, Vm, VmBackup, VmStatus,
 } from "../types";
-import { createStacks, STACK_ROOTS } from "./stacks";
+import { createHive, HIVE_ROOTS } from "./hive";
 import { CONTROLLER, DAY, IMG, makeCert, makePoint, nowS, seedWorld, type World } from "./seed";
 
 /* Answers the console's own API calls from memory. Shapes match kiri-fleetd, so every view runs the same code on sample and real data. */
@@ -23,7 +23,7 @@ export function createDemo(role: Role): { answer: (method: Method, path: string,
   const hostOf = (id: string): string => w.machines.find((m) => m.id === id)?.hostname ?? id;
   const vmsOn = (id: string): Vm[] => w.vms.filter((v) => v.machineId === id);
 
-  const stacks = createStacks({ w, viewer: role === "viewer", later, log });
+  const hive = createHive({ w, viewer: role === "viewer", later, log });
 
   /* The node that is mid-reboot in the sample comes back, as a real one would. */
   later(50, () => { const m = w.machines.find((x) => x.state === "rebooting"); if (m) { m.state = m.cluster ? "running" : "free"; m.online = true; m.uptime_secs = 4; event(m, "Rebooted", "back after a firmware update"); } });
@@ -501,7 +501,7 @@ export function createDemo(role: Role): { answer: (method: Method, path: string,
     const [p = "", qs = ""] = path.replace("/api/v1/", "").split("?");
     const s = p.split("/").map(decodeURIComponent), q = new URLSearchParams(qs), t = nowS();
     if (role === "viewer" && method !== "GET") throw new Error("your role can only look");
-    if (STACK_ROOTS.includes(s[0] ?? "")) return stacks(method, s, body);
+    if (HIVE_ROOTS.includes(s[0] ?? "")) return hive(method, s, body);
     switch (s[0]) {
       case "whoami": return { name: "Operator", role };
       case "capabilities": return { edition: "oss", version: "0.4.2", modules: [] };

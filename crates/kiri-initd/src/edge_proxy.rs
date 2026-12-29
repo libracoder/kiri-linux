@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use kiri_stacks_proto::{PublishedRoute, validate_host};
+use kiri_hive_proto::{PublishedRoute, validate_host};
 use serde::{Deserialize, Serialize};
 
 /// Stack size of a connection thread. Buffers live on the heap.
@@ -195,7 +195,7 @@ impl EdgeProxy {
             .map(|mut r| {
                 r.backends.retain(|addr| {
                     addr.port() != 0
-                        && kiri_stacks_proto::parse_backend_ip(
+                        && kiri_hive_proto::parse_backend_ip(
                             &addr.ip().to_string(),
                             allow_loopback,
                         )
@@ -294,17 +294,17 @@ fn edge_route_from_published(
     route: &PublishedRoute,
     allow_loopback: bool,
 ) -> Result<EdgeRoute, String> {
-    let label = format!("route {}/{}", route.stack, route.service);
+    let label = format!("route {}/{}", route.hive, route.service);
     validate_host(&route.domain.host).map_err(|e| format!("{label}: {e}"))?;
     // Drop invalid or disallowed individual backends rather than rejecting the whole table, so
-    // one bad worker cannot freeze routing for unrelated healthy stacks.
+    // one bad worker cannot freeze routing for unrelated healthy hives.
     let mut backends = Vec::with_capacity(route.backends.len());
     for b in &route.backends {
         if b.port == 0 {
             eprintln!("kiri-edge: {label}: dropped backend with port 0");
             continue;
         }
-        let Some(ip) = kiri_stacks_proto::parse_backend_ip(&b.address, allow_loopback) else {
+        let Some(ip) = kiri_hive_proto::parse_backend_ip(&b.address, allow_loopback) else {
             eprintln!(
                 "kiri-edge: {label}: dropped unusable or disallowed backend address {:?}",
                 b.address
@@ -1452,7 +1452,7 @@ fn parse_chunk_size(line: &[u8]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiri_stacks_proto::{DomainSpec, RouteBackend, TlsMode};
+    use kiri_hive_proto::{DomainSpec, RouteBackend, TlsMode};
     use std::sync::mpsc;
 
     const LOCAL: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -1540,7 +1540,7 @@ mod tests {
             generation,
             acked_generation: 0,
             routes: vec![PublishedRoute {
-                stack: "shop".into(),
+                hive: "shop".into(),
                 service: "web".into(),
                 domain: DomainSpec {
                     host: host.into(),
@@ -1697,7 +1697,7 @@ mod tests {
             generation: 1,
             acked_generation: 0,
             routes: vec![PublishedRoute {
-                stack: "bad".into(),
+                hive: "bad".into(),
                 service: "web".into(),
                 domain: DomainSpec {
                     host: "ssrf.example.com".into(),
@@ -1721,11 +1721,11 @@ mod tests {
         assert_eq!(prod.acked_generation(), Some(1));
         assert_eq!(get(&prod, "ssrf.example.com", "/").0, 503);
 
-        // With loopback enabled for testing, a bad backend in one stack never blocks another stack.
+        // With loopback enabled for testing, a bad backend in one hive never blocks another hive.
         let p = proxy();
         let mut mixed = published(2, "healthy.example.com", &[a.addr]);
         mixed.routes.push(PublishedRoute {
-            stack: "broken".into(),
+            hive: "broken".into(),
             service: "web".into(),
             domain: DomainSpec {
                 host: "broken.example.com".into(),

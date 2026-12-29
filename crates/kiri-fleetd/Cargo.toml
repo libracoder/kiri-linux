@@ -14,9 +14,9 @@ base64.workspace = true
 flate2.workspace = true
 kiri-node-config = { path = "../kiri-node-config" }
 kiri-node-proto = { path = "../kiri-node-proto" }
-kiri-stacks-compose = { path = "../kiri-stacks-compose" }
-kiri-stacks-core = { path = "../kiri-stacks-core" }
-kiri-stacks-proto = { path = "../kiri-stacks-proto" }
+kiri-hive-compose = { path = "../kiri-hive-compose" }
+kiri-hive-core = { path = "../kiri-hive-core" }
+kiri-hive-proto = { path = "../kiri-hive-proto" }
 rcgen.workspace = true
 ring.workspace = true
 rusqlite.workspace = true

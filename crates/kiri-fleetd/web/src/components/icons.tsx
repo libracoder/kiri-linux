@@ -1,7 +1,7 @@
 import {
   ArrowCircleUp, ArrowDown, ArrowLeft, ArrowSquareOut, ArrowUp, ArrowsClockwise, ArrowsInSimple, ArrowsOutSimple, BellSimple, Camera, CaretDown, CaretLeft, CaretRight, CaretUpDown, Certificate, ChartLineUp, Check,
   CheckCircle, Clock, ClockCountdown, ClockCounterClockwise, Copy, Cpu, Cube, Database, Desktop, Disc, DotsThree, DownloadSimple, Eye, FileText, FloppyDisk, GraphicsCard, HardDrive, HardDrives, Images, Key,
-  Lightning, LinkSimple, List, LockKey, MagnifyingGlass, Memory, Moon, Network, PaperPlaneTilt, Pause, PencilSimple, Play, Plus, Power, Prohibit, SealCheck, ShareNetwork, SignOut, SlidersHorizontal, SquaresFour, Stack, StackSimple, Stop, Sun, Table, TerminalWindow, Timer,
+  Lightning, LinkSimple, List, LockKey, MagnifyingGlass, Memory, Moon, Network, PaperPlaneTilt, Pause, PencilSimple, Play, Plus, Power, Prohibit, SealCheck, ShareNetwork, SignOut, SlidersHorizontal, SquaresFour, Hexagon, Stack, Stop, Sun, Table, TerminalWindow, Timer,
   Trash, TrayArrowDown, Usb, Users, Wall, WarningCircle, X, XCircle,
   type Icon as PhosphorIcon,
 } from "@phosphor-icons/react";
@@ -16,7 +16,7 @@ const KubeHelm = ({ className }: { className?: string }) => (
 
 /* Phosphor icons by what they stand for here. */
 const SET = {
-  home: SquaresFour, node: HardDrives, ctr: Cube, stack: StackSimple, vm: Desktop, kube: KubeHelm, storage: Database, vmdisk: Stack, backup: FloppyDisk, network: ShareNetwork, pair: LinkSimple, observe: ChartLineUp, access: LockKey, seal: SealCheck, settings: SlidersHorizontal,
+  home: SquaresFour, node: HardDrives, ctr: Cube, hive: Hexagon, vm: Desktop, kube: KubeHelm, storage: Database, vmdisk: Stack, backup: FloppyDisk, network: ShareNetwork, pair: LinkSimple, observe: ChartLineUp, access: LockKey, seal: SealCheck, settings: SlidersHorizontal,
   up: ArrowCircleUp, look: Eye, people: Users, log: FileText, download: DownloadSimple, plus: Plus, key: Key, cert: Certificate, find: MagnifyingGlass, menu: List, x: X, sun: Sun, moon: Moon, play: Play, stop: Stop,
   refresh: ArrowsClockwise, snap: Camera, copy: Copy, alert: WarningCircle, ok: CheckCircle, wait: ClockCountdown, undo: ClockCounterClockwise, clock: Clock, term: TerminalWindow, arrowUp: ArrowUp, arrowDown: ArrowDown,
   back: ArrowLeft, left: CaretLeft, right: CaretRight, down: CaretDown, prohibit: Prohibit, xCircle: XCircle, bell: BellSimple, table: Table, grid: SquaresFour, expand: ArrowsOutSimple, collapse: ArrowsInSimple, power: Power,

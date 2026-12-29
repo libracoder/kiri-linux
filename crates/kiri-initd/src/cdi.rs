@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use kiri_node_proto::observe::GpuTelemetrySample;
-use kiri_stacks_proto::{GpuDevice, GpuVendor};
+use kiri_hive_proto::{GpuDevice, GpuVendor};
 use serde::Deserialize;
 
 /// Directories that hold CDI specs. A device in a later one replaces the same device before it.
@@ -168,7 +168,7 @@ fn usable_gpu(
         "intel.com/gpu" => GpuVendor::Intel,
         _ => return None,
     };
-    if !kiri_stacks_proto::is_specific_gpu_cdi_id(id) || id.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    if !kiri_hive_proto::is_specific_gpu_cdi_id(id) || id.bytes().any(|b| b <= 0x20 || b >= 0x7f)
     {
         return None;
     }
@@ -335,7 +335,7 @@ mod tests {
         let gpus = load(&[&dir], &hardware, bdf_of);
         assert_eq!(gpus.len(), 1, "{gpus:?}");
         assert_eq!(gpus[0].device.cdi_id, "amd.com/gpu=card0");
-        assert!(kiri_stacks_proto::is_specific_gpu_cdi_id(
+        assert!(kiri_hive_proto::is_specific_gpu_cdi_id(
             &gpus[0].device.cdi_id
         ));
         let _ = fs::remove_dir_all(&dir);

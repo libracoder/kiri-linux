@@ -319,12 +319,12 @@ version = "0.4.0-alpha.1"
 dependencies = [
  "base64",
  "flate2",
+ "kiri-hive-compose",
+ "kiri-hive-core",
+ "kiri-hive-proto",
  "kiri-initd",
  "kiri-node-config",
  "kiri-node-proto",
- "kiri-stacks-compose",
- "kiri-stacks-core",
- "kiri-stacks-proto",
  "rcgen",
  "ring",
  "rusqlite",
@@ -337,6 +337,35 @@ dependencies = [
  "toml",
  "ureq",
  "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "kiri-hive-compose"
+version = "0.4.0-alpha.1"
+dependencies = [
+ "kiri-hive-proto",
+ "serde",
+ "thiserror",
+ "yaml-rust2",
+]
+
+[[package]]
+name = "kiri-hive-core"
+version = "0.4.0-alpha.1"
+dependencies = [
+ "kiri-hive-proto",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "kiri-hive-proto"
+version = "0.4.0-alpha.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -360,9 +389,9 @@ version = "0.4.0-alpha.1"
 dependencies = [
  "base64",
  "flate2",
+ "kiri-hive-proto",
  "kiri-node-config",
  "kiri-node-proto",
- "kiri-stacks-proto",
  "libc",
  "ring",
  "rustls",
@@ -386,9 +415,9 @@ name = "kiri-node-ctl"
 version = "0.4.0-alpha.1"
 dependencies = [
  "base64",
+ "kiri-hive-compose",
  "kiri-node-config",
  "kiri-node-proto",
- "kiri-stacks-compose",
  "rustls",
  "serde",
  "serde_json",
@@ -404,35 +433,6 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-pemfile",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "kiri-stacks-compose"
-version = "0.4.0-alpha.1"
-dependencies = [
- "kiri-stacks-proto",
- "serde",
- "thiserror",
- "yaml-rust2",
-]
-
-[[package]]
-name = "kiri-stacks-core"
-version = "0.4.0-alpha.1"
-dependencies = [
- "kiri-stacks-proto",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "kiri-stacks-proto"
-version = "0.4.0-alpha.1"
-dependencies = [
  "serde",
  "serde_json",
  "thiserror",
