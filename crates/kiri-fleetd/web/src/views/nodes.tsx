@@ -4,7 +4,7 @@ import type { AlertAnswer, ConfigDiff, Drive, GpuAnswer, LogLine, Machine, Nic, 
 import { DiffNotes, DiffView, pushConfig } from "../components/configEdit";
 import { isNvme, linkUp, SilDrive } from "../components/hardware";
 import { Icon } from "../components/icons";
-import { Blade, bladeScale, EnvBadge, FirstNode, MiniCell, Slots, Temp } from "../components/node";
+import { Blade, bladeScale, EnvBadge, FirstNode, Slots, Temp } from "../components/node";
 import { SidePanel } from "../components/overlay";
 import { Banner, Btn, cx, Kv, Li, Link, Meter, Mono, Muted, NodeState, opts, Pager, Pill, Row, Search, Sec, Seg, Select, St, Sub, Table, Tabs, Usage, usePaged } from "../components/ui";
 import { actWord, bulkAct, nodeAct, revoke, type NodeAction } from "../lib/actions";
@@ -46,7 +46,7 @@ export function Nodes() {
             <Row key={m.id} className={picked.has(m.id) ? "picked" : ""} onOpen={() => openDrawer("node", m.id)}>
               <td className="selc" onClick={(e) => e.stopPropagation()}><input type="checkbox" checked={picked.has(m.id)} aria-label={`Select ${m.hostname}`} onChange={(e) => toggle([m.id], e.target.checked)} /></td>
               <td><b>{m.hostname}</b><EnvBadge m={m} /><Sub>{nodePlace(m)}</Sub></td><td><NodeState state={m.state} />{cordoned(m) && <Sub>Cordoned</Sub>}</td><td className="lo">{m.cluster ? <>{m.cluster}<Sub>{roleName(m.role)}</Sub></> : <Muted>None</Muted>}</td>
-              <td className="lo nw"><Mono>{shortImage(m.os_image)}</Mono> &nbsp;<Slots m={m} /></td><td className="lo"><MiniCell m={m} k="cpu" h={history} /></td><td><MiniCell m={m} k="mem" h={history} /></td><td className="lo tcell"><Temp m={m} none={<Muted>n/a</Muted>} /></td><td className="lo muted nw">{fmtAgo(m.last_seen_epoch_secs)}</td>
+              <td className="lo nw"><Mono>{shortImage(m.os_image)}</Mono> &nbsp;<Slots m={m} /></td><td className="lo"><Meter value={cpuPct(m)} /></td><td><Meter value={memPct(m)} /></td><td className="lo tcell"><Temp m={m} none={<Muted>n/a</Muted>} /></td><td className="lo muted nw">{fmtAgo(m.last_seen_epoch_secs)}</td>
             </Row>))}
         </Table>}
       <div className="pgfoot"><Select value={String(per)} onChange={(v) => setPer(Number(v))} label="Nodes per page" options={opts(["15", "15 per page"], ["25", "25 per page"], ["50", "50 per page"], ["100", "100 per page"])} /><Pager page={page} per={per} total={list.length} noun="nodes" onPage={setPage} /></div>

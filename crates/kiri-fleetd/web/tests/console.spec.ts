@@ -303,3 +303,17 @@ test("stylesheets serialize cleanly through CSSOM without empty shorthand longha
   ).toEqual([]);
   await guards.assertClean("cssom serialization");
 });
+
+test("nodes table renders horizontal progress meters for CPU and memory", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const guards = attachGuards(page);
+  await guards.installCspListener();
+
+  await page.goto("/?demo=1#nodes", { waitUntil: "networkidle" });
+  await expect(page.locator("#p-machines tbody tr").first()).toBeVisible();
+  await expect(page.locator("#p-machines tbody .mini")).toHaveCount(0);
+  const meters = page.locator("#p-machines tbody .mt .bar");
+  expect(await meters.count()).toBeGreaterThanOrEqual(2);
+
+  await guards.assertClean("nodes table meters");
+});

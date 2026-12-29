@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import type { Machine } from "../api/types";
 import { cpuPct, level, memPct, nodePlace, online, rateOf, roleName, stateTone, tempOf, tempTone } from "../lib/fleet";
 import { cap, fmtAgo, fmtRate, plural } from "../lib/format";
-import { peak, spanWord, ticks, type History } from "../lib/series";
+import { peak, ticks, type History } from "../lib/series";
 import { go, openDrawer } from "../state/router";
 import { S } from "../state/store";
 import { Sil1U } from "./hardware";
@@ -29,10 +29,6 @@ export function Wave({ down, up, max }: { down: (number | null)[]; up: (number |
   const n = Math.max(1, down.length - 1), top = max || 1;
   const d = (a: (number | null)[], dir: number): string => a.map((v, i) => `${i ? "L" : "M"}${((i / n) * 100).toFixed(1)} ${(50 - dir * Math.max(2, Math.min(47, ((v ?? 0) / top) * 47))).toFixed(1)}`).join("");
   return <svg className="wv" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path className="s1 f" d={`${d(down, 1)}L100 50L0 50Z`} /><path className="s1" d={d(down, 1)} /><path className="s2 f" d={`${d(up, -1)}L100 50L0 50Z`} /><path className="s2" d={d(up, -1)} /><path className="ax" d="M0 50H100" /></svg>;
-}
-export function MiniCell({ m, k, h }: { m: Machine; k: "cpu" | "mem"; h: History | null }) {
-  const v = k === "cpu" ? cpuPct(m) : memPct(m), p = Math.round(v), t = level(p);
-  return <span className="mc" title={spanWord(h?.nodes.span)}><span className={cx("mini", t === "bad" ? "t-crit" : t === "warn" ? "t-warn" : "s1")} style={{ clipPath: comb(ticks(h, m.id, k, v).slice(-18), 100) }} aria-hidden="true" /><b>{p}%</b></span>;
 }
 
 const readTone = (p: number, base: string): string => { const t = level(p); return t === "bad" ? "t-crit" : t === "warn" ? "t-warn" : base; };
