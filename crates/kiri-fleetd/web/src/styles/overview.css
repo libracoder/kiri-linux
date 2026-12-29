@@ -55,15 +55,12 @@ button.bn{cursor:pointer}button.bn:hover{--bn-edge:color-mix(in srgb,var(--bt) 5
 @container (max-width:340px){.sil{width:73px;height:15px;top:12px}.bl1.say+.sil,.bl2 .rg{display:none}.bl3{gap:9px}}
 /* Tick bars: two series back to back, cut out of an even comb so every tick lands on a whole pixel */
 .tks{display:grid;grid-template-rows:1fr 1fr;gap:1px;height:35px;margin-top:5px}
-.tks i,.mini{display:block;background:repeating-linear-gradient(90deg,currentColor 0 2px,transparent 2px 3px)}
+.tks i{display:block;background:repeating-linear-gradient(90deg,currentColor 0 2px,transparent 2px 3px)}
 .wv{display:block;width:100%;height:35px;margin-top:5px;overflow:visible}
 .wv path{fill:none;stroke:currentColor;stroke-width:1.3;stroke-linejoin:round;vector-effect:non-scaling-stroke}
 .wv .f{stroke:none;fill:currentColor;opacity:.17}
 .wv .ax{stroke:var(--line-strong);stroke-width:1;stroke-dasharray:2 3}
 .tkf{display:flex;justify-content:space-between;gap:8px;margin-top:4px;font-size:11.5px;line-height:13px;color:var(--fg-faint);white-space:nowrap}
-.mini{width:54px;height:18px;flex:none}
-.mc{display:inline-flex;align-items:center;gap:9px;vertical-align:middle}
-.mc b{font:400 12px/1 var(--f-mono);min-width:30px;text-align:right}
 
 /* Allocation */
 .stk{display:flex;gap:2px;height:14px;border-radius:4px;overflow:hidden}
