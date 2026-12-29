@@ -20,7 +20,7 @@
 }
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
-body{margin:0;background:var(--canvas);color:var(--fg);font:13px/1.5 var(--f-text);min-height:100vh;-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
+body{margin:0;background:var(--canvas);color:var(--fg);font-family:var(--f-text);font-size:13px;line-height:1.5;min-height:100vh;-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
 body.locked{overflow:hidden}
 a{color:var(--link)}
 h1,h2,h3,h4{color:var(--fg);text-wrap:balance}

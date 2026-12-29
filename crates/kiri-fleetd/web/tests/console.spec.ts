@@ -272,3 +272,34 @@ test("viewer role hides or disables admin mutation controls", async ({ page }) =
 
   await guards.assertClean("viewer RBAC");
 });
+
+test("stylesheets serialize cleanly through CSSOM without empty shorthand longhands", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const guards = attachGuards(page);
+  await guards.installCspListener();
+
+  await page.goto("/?demo=1#overview", { waitUntil: "networkidle" });
+  const brokenRules = await page.evaluate(() => {
+    const out: string[] = [];
+    for (const sheet of Array.from(document.styleSheets)) {
+      let rules: CSSRuleList;
+      try {
+        rules = sheet.cssRules;
+      } catch {
+        continue;
+      }
+      for (const rule of Array.from(rules)) {
+        if (rule.cssText.includes(": ;")) out.push(rule.cssText);
+      }
+    }
+    return out;
+  });
+
+  expect(
+    brokenRules,
+    "CSS rules using var() shorthands with sub-property overrides lose properties in CSSOM serialization",
+  ).toEqual([]);
+  await guards.assertClean("cssom serialization");
+});
