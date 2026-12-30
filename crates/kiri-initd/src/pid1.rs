@@ -628,9 +628,22 @@ mod imp {
     }
 
     /// Runs the disk installer for `kiri.install=<disk>`. With `kiri.install_url=` (and the
-    /// required `kiri.install_sha256=`) the release bundle is downloaded first; otherwise the
-    /// running `/boot/kiri` slots are copied. Never panics: failures are logged and boot continues.
+    /// required `kiri.install_sha256=`) the release bundle is downloaded first; otherwise live
+    /// optical ISO media (`/dev/sr*`) is preferred when present, falling back to `/boot/kiri`.
+    /// Never panics: failures are logged and boot continues.
     fn run_installer(params: &std::collections::BTreeMap<String, String>) {
+        struct IsoMountGuard(Option<String>);
+        impl Drop for IsoMountGuard {
+            fn drop(&mut self) {
+                if let Some(m) = self.0.take()
+                    && let Ok(c_m) = CString::new(m)
+                {
+                    // SAFETY: valid NUL-terminated mount point path.
+                    let _ = unsafe { libc::umount2(c_m.as_ptr(), libc::MNT_DETACH) };
+                }
+            }
+        }
+
         let target = params.get("kiri.install").cloned().unwrap_or_default();
         eprintln!("pid1: install: kiri.install={target} requested");
         let bundle = match (params.get("kiri.install_url"), params.get("kiri.install_sha256")) {
@@ -653,9 +666,42 @@ mod imp {
             }
             _ => None,
         };
+
+        // Prefer live optical ISO (/dev/sr0..) when present so unattended `kiri.install=/dev/sdX`
+        // from the hybrid ISO locates slots, EFI binaries, and Legacy BIOS GRUB payloads even when
+        // no KIRI_BOOT partition is mounted at /boot/kiri.
+        let mut iso_guard = IsoMountGuard(None);
+        let mut source_boot_dir = std::path::PathBuf::from(BOOT_MOUNT);
+        let iso_mnt = "/run/kiri/install-iso";
+        let _ = fs::create_dir_all(iso_mnt);
+        for dev in ["/dev/sr0", "/dev/sr1", "/dev/cdrom"] {
+            if !Path::new(dev).exists() {
+                continue;
+            }
+            if let (Ok(c_src), Ok(c_dst), Ok(c_fs)) =
+                (CString::new(dev), CString::new(iso_mnt), CString::new("iso9660"))
+            {
+                // SAFETY: valid NUL-terminated strings for read-only mount(2).
+                let rc = unsafe {
+                    libc::mount(c_src.as_ptr(), c_dst.as_ptr(), c_fs.as_ptr(), libc::MS_RDONLY, ptr::null())
+                };
+                if rc == 0 {
+                    let mnt_path = Path::new(iso_mnt);
+                    if crate::ab::source_has_bootable_slot(mnt_path) {
+                        iso_guard.0 = Some(iso_mnt.to_string());
+                        source_boot_dir = mnt_path.to_path_buf();
+                        eprintln!("pid1: install: using live ISO media {dev} mounted at {iso_mnt}");
+                        break;
+                    }
+                    // SAFETY: valid NUL-terminated mount point path.
+                    let _ = unsafe { libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH) };
+                }
+            }
+        }
+
         let opts = crate::ab::InstallOptions {
             target: target.clone(),
-            source_boot_dir: Path::new(BOOT_MOUNT).to_path_buf(),
+            source_boot_dir,
             bundle,
             cmdline: fs::read_to_string("/proc/cmdline").unwrap_or_default(),
             force: params.get("kiri.install_force").is_some_and(|v| v == "1"),
@@ -668,6 +714,7 @@ mod imp {
                     report.partitions.len(),
                     report.boot_files.len()
                 );
+                drop(iso_guard);
                 if params.get("kiri.install_reboot").is_some_and(|v| v == "1") {
                     eprintln!("pid1: install: kiri.install_reboot=1, rebooting into the installed disk");
                     // SAFETY: sync(2) and reboot(2) with a valid command; this process is PID 1.
