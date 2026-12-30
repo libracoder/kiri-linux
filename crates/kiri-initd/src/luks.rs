@@ -212,13 +212,13 @@ pub fn prepare_state_partition(
     let blob_path = boot_mount.join(TPM2_SEALED_BLOB_NAME);
     let tpm_dev = find_tpm2_device();
 
-    if let Ok(Some(hdr)) = probe_luks2(Path::new(state_dev)) {
+    if let Ok(Some(_hdr)) = probe_luks2(Path::new(state_dev)) {
         let key = resolve_unlock_key(tpm_dev.as_deref(), &blob_path, keyfile_opt.as_deref())?;
         cryptsetup_open(state_dev, STATE_MAPPER_NAME, &key)?;
         return Ok(StateUnlockResult {
             mount_device: STATE_MAPPER_PATH.to_string(),
             encrypted: true,
-            summary: format!("unlocked LUKS2 KIRI_STATE (uuid={}) -> {STATE_MAPPER_PATH}", hdr.uuid),
+            summary: format!("unlocked LUKS2 KIRI_STATE -> {STATE_MAPPER_PATH}"),
         });
     }
 
@@ -805,11 +805,21 @@ pub mod tpm2 {
         take_u32(&rsp, &mut off)
     }
 
+    /// Generates a fresh 16-byte CSPRNG `nonceCaller` for `TPM2_StartAuthSession`.
+    pub fn random_tpm_nonce() -> Result<[u8; 16], String> {
+        use ring::rand::SecureRandom;
+        let mut nonce = [0u8; 16];
+        ring::rand::SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| "CSPRNG failed generating TPM 2.0 session nonce".to_string())?;
+        Ok(nonce)
+    }
+
     fn compute_pcr_policy_digest(dev: &Path, pcrs: &[u8]) -> Result<Vec<u8>, String> {
         if pcrs.is_empty() {
             return Ok(Vec::new());
         }
-        let nonce = [0x4bu8; 16];
+        let nonce = random_tpm_nonce()?;
         let start_rsp = transmit(dev, &build_start_policy_session_cmd(TPM_SE_TRIAL, &nonce))?;
         let mut off = 10;
         let session = take_u32(&start_rsp, &mut off)?;
@@ -853,7 +863,7 @@ pub mod tpm2 {
                 let (auth_session, cleanup_session) = if pcrs.is_empty() {
                     (TPM_RS_PW, None)
                 } else {
-                    let nonce = [0x55u8; 16];
+                    let nonce = random_tpm_nonce()?;
                     let s_rsp = transmit(dev, &build_start_policy_session_cmd(TPM_SE_POLICY, &nonce))?;
                     let mut soff = 10;
                     let s_handle = take_u32(&s_rsp, &mut soff)?;
@@ -981,5 +991,14 @@ mod tests {
         let sealed_cmd = tpm2::build_create_sealed_cmd(0x8000_0000, &[0xaa; 32], &[0xbb; 32]);
         assert_eq!(u32::from_be_bytes(sealed_cmd[2..6].try_into().unwrap()) as usize, sealed_cmd.len());
         assert_eq!(&sealed_cmd[6..10], &tpm2::TPM_CC_CREATE.to_be_bytes());
+    }
+
+    #[test]
+    fn tpm2_session_nonces_are_fresh_csprng_bytes() {
+        let n1 = tpm2::random_tpm_nonce().unwrap();
+        let n2 = tpm2::random_tpm_nonce().unwrap();
+        assert_ne!(n1, [0u8; 16]);
+        assert_ne!(n2, [0u8; 16]);
+        assert_ne!(n1, n2, "consecutive TPM 2.0 session nonces must be distinct");
     }
 }

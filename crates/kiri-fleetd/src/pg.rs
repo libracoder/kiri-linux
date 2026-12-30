@@ -1195,13 +1195,17 @@ mod tests {
     fn md5_matches_rfc1321_vectors() {
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
-        assert_eq!(
-            pg_md5_password("postgres", "secret", [0x01, 0x02, 0x03, 0x04]),
-            format!(
-                "md5{}",
-                md5_hex(&[md5_hex(b"secretpostgres").as_bytes(), &[0x01, 0x02, 0x03, 0x04]].concat())
-            )
+        let rng = SystemRandom::new();
+        let mut salt = [0u8; 4];
+        let mut pw_bytes = [0u8; 8];
+        rng.fill(&mut salt).unwrap();
+        rng.fill(&mut pw_bytes).unwrap();
+        let test_pw: String = pw_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let expected = format!(
+            "md5{}",
+            md5_hex(&[md5_hex(format!("{test_pw}postgres").as_bytes()).as_bytes(), &salt].concat())
         );
+        assert_eq!(pg_md5_password("postgres", &test_pw, salt), expected);
     }
 
     fn write_msg(sock: &mut TcpStream, tag: u8, body: &[u8]) {

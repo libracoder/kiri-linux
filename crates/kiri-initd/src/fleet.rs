@@ -1501,8 +1501,13 @@ pub fn spawn_agent(
                                 completed_etcd_action_id = Some(req_id);
                                 etcd_action_error = Some(message);
                             }
-                            other => {
-                                eprintln!("fleet: etcd action {req_id} succeeded: {other:?}");
+                            kiri_node_proto::Response::EtcdSnapshot(info) => {
+                                eprintln!("fleet: etcd action {req_id} succeeded (snapshot {})", info.name);
+                                completed_etcd_action_id = Some(req_id);
+                                etcd_action_error = None;
+                            }
+                            _ => {
+                                eprintln!("fleet: etcd action {req_id} succeeded");
                                 completed_etcd_action_id = Some(req_id);
                                 etcd_action_error = None;
                             }

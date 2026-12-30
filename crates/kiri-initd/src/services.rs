@@ -108,9 +108,13 @@ fn check_writable_spec_metadata(dir: &Path, path: &Path) -> Result<(), String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat failed: {e}"))?;
     let require_root = !cfg!(test);
     if !is_safe_writable_spec_mode(meta.uid(), meta.mode(), require_root) {
+        let reason = if require_root && meta.uid() != 0 {
+            "non-root owner"
+        } else {
+            "group/world writable"
+        };
         return Err(format!(
-            "unsafe ownership/permissions (uid={}, mode={:04o}) in writable dir {}",
-            meta.uid(),
+            "unsafe ownership/permissions ({reason}, mode={:04o}) in writable dir {}",
             meta.mode() & 0o7777,
             dir.display()
         ));

@@ -28,6 +28,7 @@ crates/kiri-initd/src/hive_worker.rs::stale_epoch_and_superseded_generation_are_
 crates/kiri-initd/src/hive_worker.rs::stopping_an_unknown_or_finished_task_confirms_the_exact_generation	#17	StopTask for an unknown or already-stopped task must confirm Stopped with the exact generation so volume locks drain
 crates/kiri-initd/src/hive_worker.rs::unsafe_secret_names_and_task_ids_are_refused	#17	Hive worker must reject path traversal or invalid characters in secret names and task IDs
 crates/kiri-initd/src/hw.rs::assign_partitions_recognizes_three_and_five_partition_bios_gpt_layouts	#28	GPT partition discovery only recognized ROOT_A and ROOT_B and missed interactive installer KIRI_ROOT_A and KIRI_ROOT_B labels
+crates/kiri-initd/src/luks.rs::tpm2_session_nonces_are_fresh_csprng_bytes	#32	TPM 2.0 StartAuthSession used hardcoded nonceCaller bytes instead of fresh CSPRNG nonces
 crates/kiri-initd/src/main.rs::apply_config_preserves_redacted_secrets_from_get_config	#5	applying a redacted config snapshot returned by get_config could overwrite live node secrets with placeholder strings
 crates/kiri-initd/src/main.rs::watchdog_ignores_wall_clock_sntp_jump	32a7438	A/B upgrade rollback watchdog used wall-clock time instead of monotonic time and could misfire after an SNTP clock jump
 crates/kiri-initd/src/oci.rs::credentials_require_trusted_https_token_realms	#5	OCI bearer token auth could leak registry credentials to untrusted or plain-HTTP token realms
