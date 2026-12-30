@@ -49,11 +49,17 @@ pub fn init_cluster_dir(name: &str) -> Result<PathBuf, String> {
 /// mTLS PKI, `kiri-config.toml`, `node-cp.toml`, `node-worker.toml`, `node-cp-join.toml`, and
 /// exact copy-paste Node 1 + worker/HA-CP join commands.
 pub fn run_init(args: &[String]) -> Result<(), String> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        eprintln!(
-            "Usage: kirictl init <name> --ip <node1-ip> [--runtime kiri|containerd] [--version <v1.31.4+k3s1>] [--out-dir <dir>]\n\
-             Generates mTLS PKI, declarative Kiri Configs, and 1-line commands to boot Node 1 (HA etcd + Kiri CRI)\n\
-             and join Node 2..N as workers or extra control planes without running a separate Fleet controller."
+    if args.is_empty()
+        || args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        println!(
+            "{}",
+            crate::format_usage(
+                "Usage: kirictl init <name> --ip <node1-ip> [--runtime kiri|containerd] [--version <v1.31.4+k3s1>] [--out-dir <dir>]\n\
+                 Generates mTLS PKI, declarative Kiri Configs, and 1-line commands to boot Node 1 (HA etcd + Kiri CRI)\n\
+                 and join Node 2..N as workers or extra control planes without running a separate Fleet controller."
+            )
         );
         return Ok(());
     }
@@ -200,7 +206,10 @@ pub fn run_init(args: &[String]) -> Result<(), String> {
     println!("     --k8s --k8s-role server --k8s-server https://{ip}:6443 --k8s-token {k3s_token}");
     println!();
     println!("3. Fetch kubeconfig from your laptop as soon as Node 1 boots:");
-    println!("   kirictl kubeconfig -c {name} -o ./{name}.kubeconfig");
+    println!(
+        "{}",
+        crate::format_usage(&format!("   kirictl kubeconfig -c {name} -o ./{name}.kubeconfig"))
+    );
     Ok(())
 }
 
@@ -336,8 +345,11 @@ fn write_secret_file(path: &Path, content: &str) -> Result<(), String> {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        eprintln!("{}", k8s_usage());
+    if args.is_empty()
+        || args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        println!("{}", crate::format_usage(k8s_usage()));
         return Ok(());
     }
 
@@ -358,10 +370,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut init_kit: Option<String> = None;
     while i < args.len() {
         match args[i].as_str() {
-            "-h" | "--help" => {
-                eprintln!("{}", k8s_usage());
-                return Ok(());
-            }
             "-c" | "--context" if i + 1 < args.len() => {
                 init_kit = Some(args[i + 1].clone());
                 i += 2;
@@ -647,7 +655,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         println!("Kubernetes ready. Wrote kubeconfig to {}", out.display());
                         println!("Try: kubectl --kubeconfig {} get nodes", out.display());
                     } else {
-                        println!("Kubernetes ready. Fetch kubeconfig with: kirictl k8s kubeconfig --out ./kubeconfig");
+                        println!(
+                            "{}",
+                            crate::format_usage(
+                                "Kubernetes ready. Fetch kubeconfig with: kirictl k8s kubeconfig --out ./kubeconfig"
+                            )
+                        );
                     }
                     return Ok(());
                 }
@@ -694,7 +707,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     }
                 }
                 if !found {
-                    println!("kubernetes: disabled (run `kirictl k8s start` to enable)");
+                    println!(
+                        "{}",
+                        crate::format_usage(
+                            "kubernetes: disabled (run `kirictl k8s start` to enable)"
+                        )
+                    );
                 }
                 Ok(())
             }

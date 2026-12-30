@@ -197,8 +197,15 @@ pub fn is_fleet_logged_in() -> bool {
 
 /// `kirictl login [https://host:8443] --ca-fp <sha256> --token <key> [--out <path>]`
 pub fn run_login(args: &[String]) -> Result<(), String> {
-    if args.first().is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
-        println!("Usage: kirictl login [https://host:8443] --ca-fp <sha256> --token <key> [--out <path>]");
+    if args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        println!(
+            "{}",
+            crate::format_usage(
+                "Usage: kirictl login [https://host:8443] --ca-fp <sha256> --token <key> [--out <path>]"
+            )
+        );
         return Ok(());
     }
     let a = FleetArgs::parse(args)?;
@@ -241,7 +248,7 @@ pub fn run_logout(args: &[String]) -> Result<(), String> {
 
 fn run_logout_with_env(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
-        println!("Usage: kirictl logout");
+        println!("{}", crate::format_usage("Usage: kirictl logout"));
         return Ok(());
     }
     if let Some(bad) = args.first() {
@@ -268,6 +275,12 @@ fn run_logout_with_env(args: &[String], env: &dyn Fn(&str) -> Option<String>) ->
 
 /// `kirictl whoami [--json]`
 pub fn run_whoami(args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        println!("{}", crate::format_usage("Usage: kirictl whoami [--json]"));
+        return Ok(());
+    }
     let a = FleetArgs::parse(args)?;
     let json = a.flag("--json");
     let env = |k: &str| std::env::var(k).ok();
@@ -320,6 +333,21 @@ pub fn run_whoami(args: &[String]) -> Result<(), String> {
 
 /// `kirictl use [<cluster> | --none]`
 pub fn run_use(args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        println!(
+            "{}",
+            crate::format_usage("Usage: kirictl use [<cluster> | --none]")
+        );
+        return Ok(());
+    }
+    if args.len() > 1 {
+        let bad = args[1].split('=').next().unwrap_or(args[1].as_str());
+        return Err(format!(
+            "unexpected argument '{bad}' (usage: kirictl use [<cluster> | --none])"
+        ));
+    }
     let env = |k: &str| std::env::var(k).ok();
     let path = config_path(&env).ok_or("cannot find a settings path: set HOME/USERPROFILE or KIRI_CONFIG")?;
     let mut s = load_settings_file(&path)?;
@@ -327,7 +355,10 @@ pub fn run_use(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         match &s.active_cluster {
             Some(c) => println!("{c}"),
-            None => println!("(no active cluster; run `kirictl use <cluster>`)"),
+            None => println!(
+                "{}",
+                crate::format_usage("(no active cluster; run `kirictl use <cluster>`)")
+            ),
         }
         return Ok(());
     }
@@ -335,10 +366,6 @@ pub fn run_use(args: &[String]) -> Result<(), String> {
         s.active_cluster = None;
         save_settings_file(&path, &s)?;
         println!("Cleared active cluster.");
-        return Ok(());
-    }
-    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        println!("Usage: kirictl use [<cluster> | --none]");
         return Ok(());
     }
     let name = args[0].trim();
@@ -1418,12 +1445,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if pos.first().copied() == Some("observe")
         && (a.flag("--help") || a.flag("-h") || matches!(pos.get(1).copied(), Some("help")))
     {
-        println!("{}", observe_usage());
+        println!("{}", crate::format_usage(observe_usage()));
         return Ok(());
     }
 
     if a.flag("--help") || a.flag("-h") || pos.is_empty() || pos[0] == "help" {
-        println!("{}", fleet_usage());
+        println!("{}", crate::format_usage(fleet_usage()));
         return Ok(());
     }
 
@@ -1681,8 +1708,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 println!("  {}", p.display());
             }
             println!("Use them with:");
-            println!("  kirictl status --addr {} --pki-dir {}", e.addr, dir.display());
-            println!("  KIRI_CONFIG={} kirictl status", dir.join("kiri-config.toml").display());
+            println!(
+                "{}",
+                crate::format_usage(&format!(
+                    "  kirictl status --addr {} --pki-dir {}",
+                    e.addr,
+                    dir.display()
+                ))
+            );
+            println!(
+                "{}",
+                crate::format_usage(&format!(
+                    "  KIRI_CONFIG={} kirictl status",
+                    dir.join("kiri-config.toml").display()
+                ))
+            );
             Ok(())
         }
         ["cluster", "create"] | ["cluster", "create", _] => {

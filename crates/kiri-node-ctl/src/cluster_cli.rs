@@ -372,7 +372,10 @@ pub fn print_local_nodes(cluster_filter: Option<&str>) -> Result<(), String> {
         .filter(|c| cluster_filter.is_none_or(|f| c.name == f))
         .collect();
     if locals.is_empty() {
-        println!("No local nodes. Start a cluster with: kirictl cluster create");
+        println!(
+            "{}",
+            crate::format_usage("No local nodes. Start a cluster with: kirictl cluster create")
+        );
         return Ok(());
     }
     println!("{:<24} {:<14} {:<14} {:<12} API", "NODE", "CLUSTER", "ROLE", "ENGINE");
@@ -679,7 +682,7 @@ fn fleet_create_forward_args(args: &[String]) -> Option<Vec<String>> {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        println!("{}", cluster_usage());
+        println!("{}", crate::format_usage(cluster_usage()));
         return Ok(());
     }
 
@@ -716,7 +719,10 @@ fn run_leave(args: &[String]) -> Result<(), String> {
         return Err("usage: kirictl cluster leave [cluster] <node...>".into());
     }
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
-        println!("Usage: kirictl cluster leave [cluster] <node...>");
+        println!(
+            "{}",
+            crate::format_usage("Usage: kirictl cluster leave [cluster] <node...>")
+        );
         return Ok(());
     }
     // Explicit Fleet flags always target Fleet and must never touch local containers or pass
@@ -804,6 +810,12 @@ fn run_leave(args: &[String]) -> Result<(), String> {
 }
 
 fn run_create(args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        println!("{}", crate::format_usage(cluster_usage()));
+        return Ok(());
+    }
     let mut name: Option<String> = None;
     let mut provisioner = "auto".to_string();
     let mut engine_pref: Option<String> = None;
@@ -826,10 +838,6 @@ fn run_create(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "-h" | "--help" => {
-                println!("{}", cluster_usage());
-                return Ok(());
-            }
             "--provisioner" if i + 1 < args.len() => {
                 provisioner = args[i + 1].clone();
                 i += 2;
@@ -1118,16 +1126,34 @@ fn run_create(args: &[String]) -> Result<(), String> {
     println!();
     println!("Try:");
     println!("  kubectl --kubeconfig {} get nodes -o wide", shown_kc.display());
-    println!("  kirictl status -c {name}");
-    println!("  kirictl cluster join {name}");
-    println!("  kirictl cluster destroy {name}");
+    println!(
+        "{}",
+        crate::format_usage(&format!("  kirictl status -c {name}"))
+    );
+    println!(
+        "{}",
+        crate::format_usage(&format!("  kirictl cluster join {name}"))
+    );
+    println!(
+        "{}",
+        crate::format_usage(&format!("  kirictl cluster destroy {name}"))
+    );
     Ok(())
 }
 
 fn run_list(args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        println!("{}", crate::format_usage(cluster_usage()));
+        return Ok(());
+    }
     let locals = list_local_clusters();
     if locals.is_empty() && !fleet_is_configured(args) {
-        println!("No local clusters. Start one with: kirictl cluster create");
+        println!(
+            "{}",
+            crate::format_usage("No local clusters. Start one with: kirictl cluster create")
+        );
         return Ok(());
     }
     if !locals.is_empty() {
@@ -1160,6 +1186,12 @@ fn run_list(args: &[String]) -> Result<(), String> {
 }
 
 fn run_join(args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        println!("{}", crate::format_usage(cluster_usage()));
+        return Ok(());
+    }
     let locals = list_local_clusters();
     let mut name: Option<String> = None;
     let mut role = "worker".to_string();
@@ -1281,6 +1313,15 @@ fn run_join(args: &[String]) -> Result<(), String> {
 }
 
 fn run_kubeconfig(args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        println!(
+            "{}",
+            crate::format_usage("Usage: kirictl kubeconfig [cluster] [-o <path>]")
+        );
+        return Ok(());
+    }
     let mut name: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut i = 0;
@@ -1403,7 +1444,10 @@ fn parse_destroy_target(
 
 fn run_destroy(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
-        println!("Usage: kirictl cluster destroy [name]");
+        println!(
+            "{}",
+            crate::format_usage("Usage: kirictl cluster destroy [name]")
+        );
         return Ok(());
     }
     let explicit_fleet = has_explicit_fleet_flag(args);
