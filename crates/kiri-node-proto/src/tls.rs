@@ -129,22 +129,16 @@ fn write_atomic(path: &Path, content: &str, secret: bool) -> Result<(), TlsError
 }
 
 fn write_then_rename(tmp: &Path, path: &Path, content: &str, secret: bool) -> Result<(), TlsError> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
     if secret {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(tmp)?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    #[cfg(unix)]
-    if secret {
-        use std::os::unix::fs::PermissionsExt;
-        // `mode` only applies when the file is created; a leftover temp file may be wider.
-        fs::set_permissions(tmp, fs::Permissions::from_mode(0o600))?;
+        crate::fs_private::write_private_file(tmp, content.as_bytes())?;
+    } else {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
     }
     fs::rename(tmp, path)?;
     if let Some(parent) = path.parent()

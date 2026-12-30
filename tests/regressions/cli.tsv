@@ -3,12 +3,23 @@
 crates/kiri-node-config/src/lib.rs::http_mirrors_require_explicit_permission_outside_loopback	#5	plain HTTP OCI registry mirrors outside loopback were accepted without explicit allow_insecure_http opt-in
 crates/kiri-node-config/src/lib.rs::redacted_registry_password_is_bound_to_mirror_destinations	#5	restoring redacted OCI registry passwords allowed redirecting stored secrets to a newly changed mirror URL
 crates/kiri-node-config/src/lib.rs::restore_only_matching_credentials	#5	secret restoration copied prior credentials across unrelated registry or fleet entries
+crates/kiri-node-ctl/src/cluster_cli.rs::cluster_destroy_with_leading_flag_never_deletes_wrong_local_cluster	#24	cluster destroy with a leading flag ignored the named cluster and fell back to destroying the sole local cluster
+crates/kiri-node-ctl/src/cluster_cli.rs::cluster_leave_help_is_readonly	#24	cluster leave with trailing --help removed nodes instead of printing usage
+crates/kiri-node-ctl/src/cluster_cli.rs::cluster_list_explicit_fleet_forms_propagate_error	#24	cluster ls silently ignored --fleet= and --url flags when no default fleet URL was saved
 crates/kiri-node-ctl/src/deploy_cli.rs::rejects_shell_metacharacters_in_deploy_inputs	3a1ea86	kirictl deploy template renderer must reject shell metacharacters in provider deploy inputs
+crates/kiri-node-ctl/src/fleet_cli.rs::fleet_rejects_cluster_flag_outside_machines	#24	--cluster and -c were accepted globally in fleet_cli and silently ignored by mutating fleet commands
+crates/kiri-node-ctl/src/fleet_cli.rs::logout_clears_all_credentials_and_help_is_readonly	#24	logout short-circuited on fleet_url and retained admin_token and --help modified credentials
+crates/kiri-node-ctl/src/fleet_cli.rs::settings_roundtrip_escapes_windows_backslash_paths	#24	kiri-config.toml interpolated unescaped Windows backslash paths into TOML basic strings
 crates/kiri-node-ctl/src/hive_cli.rs::hive_cli_rejects_surplus_arguments_and_unsupported_flags	#16	kirictl hive CLI silently ignored surplus positional arguments and unknown flags
 crates/kiri-node-ctl/src/hive_cli.rs::hive_plan_posts_to_hives_plan_endpoint	#23	kirictl hive plan posted to singular /api/v1/hive/plan instead of /api/v1/hives/plan and returned HTTP 404
+crates/kiri-node-ctl/src/k8s_cli.rs::k8s_cluster_flag_routes_start_to_fleet_and_kubeconfig_to_context	#24	k8s start --cluster was shadowed by context parsing and dropped the Fleet cluster name
+crates/kiri-node-ctl/src/lib.rs::fleet_dispatch_handles_leading_flags_and_audit_routing	#24	kiri fleet misrouted leading flags before subcommands and sent audit to local nodes instead of the fleet controller
+crates/kiri-node-ctl/src/lib.rs::library_entrypoints_return_cleanly_without_exiting_process	#24	embedded kiri hive and kiri fleet entrypoints must never call process::exit or execute destructive actions on --help
 crates/kiri-node-ctl/src/lib.rs::pki_init_refuses_overwrite_without_force_and_replaces_with_force	#7	kiri-node pki init silently overwrote an existing ca.key without --force
 crates/kiri-node-ctl/tests/hive_migrate.rs::hive_migrate_json_write_failure_reports_null_written_to	#16	kirictl hive migrate --json --write reported written_to before checking if fs::write succeeded
 crates/kiri-node-ctl/tests/pki_init.rs::pki_init_respects_dir_ignores_single_cluster_and_guards_existing_ca	#7	kiri-node pki init ignored explicit --dir when one local cluster existed and overwrote that cluster live CA key
+crates/kiri-node-proto/src/fs_private.rs::write_private_file_preserves_symlinks_and_avoids_tmp_collision	#24	private file writer replaced symlinks, failed on redirected /dev/stdout, and deleted colliding sibling temp files
+crates/kiri-node-proto/src/fs_private.rs::write_private_file_tightens_existing_permissive_file	#24	overwriting an existing permissive secret file left wide permissions intact instead of tightening before writing
 crates/kiri-node-proto/src/rbac.rs::unknown_operation_names_are_refused_for_every_role	00454ef	RBAC evaluator must fail closed on unknown operation names for every role including admin
 crates/kiri-node-proto/src/tls.rs::der_walker_rejects_malformed_and_truncated_certificates	de6360d	custom X.509 DER walker must reject malformed or truncated certificates without panicking or misreading OU roles
 crates/kiri-node-proto/src/tls.rs::extracts_role_only_from_the_subject_organizational_unit	de6360d	mTLS role extraction must inspect only the Subject OU field and ignore issuer or extension strings

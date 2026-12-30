@@ -12,10 +12,10 @@ use kiri_node_config::NodeConfig;
 use kiri_node_proto::fleet::sha256_hex;
 use kiri_node_proto::tls;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::net::TcpListener;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -139,8 +139,8 @@ fn detect_container_engine(preferred: Option<&str>) -> Result<DetectedEngine, St
     if let Some(pref) = preferred {
         match pref {
             "kiri" => {
-                if let Some(home) = std::env::var_os("HOME") {
-                    let sock = PathBuf::from(home).join(".kiri/run/docker.sock");
+                if let Some(home) = crate::user_home_dir() {
+                    let sock = home.join(".kiri/run/docker.sock");
                     if sock.exists()
                         && let Some(e) = probe_engine("docker", &["-H", &format!("unix://{}", sock.display())])
                     {
@@ -170,8 +170,8 @@ fn detect_container_engine(preferred: Option<&str>) -> Result<DetectedEngine, St
         return Ok(e);
     }
     // Check Kiri Runtime sockets directly if default docker context isn't running.
-    if let Some(home) = std::env::var_os("HOME") {
-        let sock = PathBuf::from(home).join(".kiri/run/docker.sock");
+    if let Some(home) = crate::user_home_dir() {
+        let sock = home.join(".kiri/run/docker.sock");
         if sock.exists()
             && let Some(e) = probe_engine("docker", &["-H", &format!("unix://{}", sock.display())])
         {
@@ -194,13 +194,13 @@ fn detect_container_engine(preferred: Option<&str>) -> Result<DetectedEngine, St
 }
 
 fn clusters_root() -> Result<PathBuf, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
-    Ok(PathBuf::from(home).join(".kiri").join("clusters"))
+    let home = crate::user_home_dir().ok_or_else(|| "HOME/USERPROFILE is not set".to_string())?;
+    Ok(home.join(".kiri").join("clusters"))
 }
 
 fn cache_root() -> Result<PathBuf, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
-    Ok(PathBuf::from(home).join(".kiri").join("cache"))
+    let home = crate::user_home_dir().ok_or_else(|| "HOME/USERPROFILE is not set".to_string())?;
+    Ok(home.join(".kiri").join("cache"))
 }
 
 fn pick_free_port(preferred: u16) -> Result<u16, String> {
@@ -216,20 +216,8 @@ fn pick_free_port(preferred: u16) -> Result<u16, String> {
 }
 
 fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(p).map_err(|e| format!("create {}: {e}", p.display()))?;
-    }
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    f.write_all(content.as_bytes())
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod {}: {e}", path.display()))
+    kiri_node_proto::fs_private::write_private_file(path, content.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 fn normalize_linux_arch(raw: &str) -> &'static str {
@@ -335,6 +323,7 @@ fn ensure_linux_initd_binary(arch: &str) -> Option<PathBuf> {
         && unpack_dir.join("kiri-initd").is_file()
         && fs::rename(unpack_dir.join("kiri-initd"), &cached).is_ok()
     {
+        #[cfg(unix)]
         let _ = fs::set_permissions(&cached, fs::Permissions::from_mode(0o755));
         let _ = fs::remove_dir_all(&unpack_dir);
         return Some(cached);
@@ -631,10 +620,23 @@ fn wait_for_ready_nodes(
     ))
 }
 
+fn has_explicit_fleet_flag(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--fleet" | "--url" | "--token" | "--admin-token" | "--ca-fp"
+        ) || a.starts_with("--fleet=")
+            || a.starts_with("--url=")
+            || a.starts_with("--token=")
+            || a.starts_with("--admin-token=")
+            || a.starts_with("--ca-fp=")
+    })
+}
+
 fn fleet_is_configured(args: &[String]) -> bool {
     fleet_cli::load_default_settings().ok().and_then(|s| s.fleet_url).is_some()
         || std::env::var("KIRI_FLEET").ok().is_some_and(|v| !v.is_empty())
-        || args.iter().any(|a| a == "--fleet")
+        || has_explicit_fleet_flag(args)
 }
 
 fn has_fleet_cluster_flags(args: &[String]) -> bool {
@@ -696,29 +698,76 @@ pub fn run(args: &[String]) -> Result<(), String> {
             f.extend_from_slice(&args[1..]);
             fleet_cli::run(&f)
         }
+        sub @ ("upgrade" | "rollout-abort" | "rollout-retry") => {
+            let mut f = vec!["cluster".to_string(), (*sub).to_string()];
+            f.extend_from_slice(&args[1..]);
+            fleet_cli::run(&f)
+        }
         "kubeconfig" | "kc" => run_kubeconfig(&args[1..]),
         "destroy" | "delete" | "rm" | "down" => run_destroy(&args[1..]),
         other => Err(format!(
-            "unknown `kirictl cluster` subcommand '{other}' (expected create|ls|join|leave|backup|restore|destroy)"
+            "unknown `kirictl cluster` subcommand '{other}' (expected create|ls|join|leave|backup|restore|upgrade|rollout-abort|rollout-retry|destroy)"
         )),
     }
 }
 
 fn run_leave(args: &[String]) -> Result<(), String> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+    if args.is_empty() {
+        return Err("usage: kirictl cluster leave [cluster] <node...>".into());
+    }
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
+        println!("Usage: kirictl cluster leave [cluster] <node...>");
+        return Ok(());
+    }
+    // Explicit Fleet flags always target Fleet and must never touch local containers or pass
+    // flag tokens (such as `--token <secret>`) to `docker rm`.
+    if has_explicit_fleet_flag(args) {
+        let mut f = vec!["cluster".to_string(), "remove".to_string()];
+        let logged_in = fleet_cli::is_fleet_logged_in();
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--fleet" {
+                let next_is_url = args.get(i + 1).is_some_and(|v| {
+                    !v.starts_with('-')
+                        && (!logged_in
+                            || v.contains("://")
+                            || v.contains(':')
+                            || v.contains('.')
+                            || v.eq_ignore_ascii_case("localhost"))
+                });
+                if next_is_url {
+                    f.push(args[i].clone());
+                    f.push(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            f.push(args[i].clone());
+            i += 1;
+        }
+        return fleet_cli::run(&f);
+    }
+    let pos: Vec<&String> = args.iter().filter(|a| a.as_str() != "--json").collect();
+    if let Some(bad) = pos.iter().find(|a| a.starts_with('-')) {
+        let flag = bad.split('=').next().unwrap_or(bad.as_str());
+        return Err(format!("unknown flag '{flag}' for cluster leave"));
+    }
+    if pos.is_empty() {
         return Err("usage: kirictl cluster leave [cluster] <node...>".into());
     }
     // Check if targeting a local cluster first.
     let locals = list_local_clusters();
-    let (local_cluster, target_nodes): (Option<String>, &[String]) = if load_local_meta(&args[0]).is_some() {
-        (Some(args[0].clone()), &args[1..])
+    let (local_cluster, target_nodes): (Option<String>, Vec<&String>) = if load_local_meta(pos[0]).is_some() {
+        (Some(pos[0].clone()), pos[1..].to_vec())
     } else if locals.len() == 1
-        && (locals[0].workers.iter().any(|w| w == &args[0])
-            || locals[0].controlplanes.iter().any(|c| c == &args[0]))
+        && (locals[0].workers.iter().any(|w| w == pos[0])
+            || locals[0].controlplanes.iter().any(|c| c == pos[0]))
     {
-        (Some(locals[0].name.clone()), args)
+        (Some(locals[0].name.clone()), pos)
     } else {
-        (None, args)
+        (None, pos)
     };
 
     if let Some(cname) = local_cluster {
@@ -901,12 +950,12 @@ fn run_create(args: &[String]) -> Result<(), String> {
     bundle.write_to_dir(&pki_dir).map_err(|e| e.to_string())?;
     let token = format!("k3t_{}", &sha256_hex(bundle.ca_key_pem.as_bytes())[..32]);
 
-    let kiri_cfg = format!(
-        "addr = \"127.0.0.1:{mtls_port}\"\n\
-         pki_dir = \"{}\"\n\
-         role = \"admin\"\n",
-        pki_dir.display()
-    );
+    let kiri_cfg = fleet_cli::render_settings(&fleet_cli::KiriSettings {
+        addr: Some(format!("127.0.0.1:{mtls_port}")),
+        pki_dir: Some(pki_dir.clone()),
+        role: Some("admin".to_string()),
+        ..fleet_cli::KiriSettings::default()
+    });
     write_private_file(&dir.join("kiri-config.toml"), &kiri_cfg)?;
 
     let initd_bin = if is_kiri_node_image(&image) {
@@ -1101,7 +1150,11 @@ fn run_list(args: &[String]) -> Result<(), String> {
         }
         let mut f = vec!["cluster".to_string(), "list".to_string()];
         f.extend_from_slice(args);
-        let _ = fleet_cli::run(&f);
+        if has_explicit_fleet_flag(args) {
+            fleet_cli::run(&f)?;
+        } else {
+            let _ = fleet_cli::run(&f);
+        }
     }
     Ok(())
 }
@@ -1276,22 +1329,129 @@ fn run_kubeconfig(args: &[String]) -> Result<(), String> {
     k8s_cli::run(&k)
 }
 
-fn run_destroy(args: &[String]) -> Result<(), String> {
-    let locals = list_local_clusters();
-    let name = match args.first().filter(|a| !a.starts_with('-')) {
-        Some(n) => n.clone(),
-        None if locals.len() == 1 => locals[0].name.clone(),
-        None if locals.is_empty() => return Err("no local clusters to destroy".into()),
-        None => {
-            let names: Vec<&str> = locals.iter().map(|c| c.name.as_str()).collect();
-            return Err(format!("specify which cluster to destroy: {}", names.join(", ")));
+fn parse_destroy_target(
+    args: &[String],
+    locals: &[LocalClusterMeta],
+    explicit_fleet: bool,
+) -> Result<String, String> {
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => i += 1,
+            "--fleet" => {
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                    && (next.contains("://")
+                        || next.contains(':')
+                        || next.contains('.')
+                        || next.eq_ignore_ascii_case("localhost"))
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--url" | "--ca-fp" | "--token" | "--admin-token" => {
+                if i + 1 >= args.len() {
+                    return Err(format!("{} requires a value", args[i]));
+                }
+                i += 2;
+            }
+            a if a.starts_with("--fleet=")
+                || a.starts_with("--url=")
+                || a.starts_with("--ca-fp=")
+                || a.starts_with("--token=")
+                || a.starts_with("--admin-token=") =>
+            {
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                let flag = other.split('=').next().unwrap_or(other);
+                return Err(format!("unknown flag '{flag}' for cluster destroy"));
+            }
+            other => {
+                pos.push(other);
+                i += 1;
+            }
         }
-    };
+    }
+    match pos.as_slice() {
+        [name] => {
+            if name.trim().is_empty()
+                || *name == "."
+                || *name == ".."
+                || name.contains('/')
+                || name.contains('\\')
+            {
+                return Err(format!("invalid cluster name '{name}'"));
+            }
+            Ok((*name).to_string())
+        }
+        [] if explicit_fleet => {
+            Err("usage: kirictl cluster destroy <name> (explicit --fleet requires a cluster name)".into())
+        }
+        [] if locals.len() == 1 => Ok(locals[0].name.clone()),
+        [] if locals.is_empty() => Err("no local clusters to destroy".into()),
+        [] => {
+            let names: Vec<&str> = locals.iter().map(|c| c.name.as_str()).collect();
+            Err(format!("specify which cluster to destroy: {}", names.join(", ")))
+        }
+        _ => Err("usage: kirictl cluster destroy [name]".into()),
+    }
+}
+
+fn run_destroy(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
+        println!("Usage: kirictl cluster destroy [name]");
+        return Ok(());
+    }
+    let explicit_fleet = has_explicit_fleet_flag(args);
+    let locals = list_local_clusters();
+    let name = parse_destroy_target(args, &locals, explicit_fleet)?;
 
     let meta = load_local_meta(&name);
     let dir = clusters_root()?.join(&name);
-    if meta.is_none() && !dir.exists() && fleet_is_configured(args) {
-        return fleet_cli::run(&["cluster".into(), "delete".into(), name]);
+    if explicit_fleet || (meta.is_none() && !dir.exists() && fleet_is_configured(args)) {
+        let mut f = vec!["cluster".into(), "delete".into(), name];
+        // Forward fleet connection flags (e.g. --fleet, --url, --ca-fp, --token, --json) cleanly.
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a == "--json"
+                || a.starts_with("--fleet=")
+                || a.starts_with("--url=")
+                || a.starts_with("--ca-fp=")
+                || a.starts_with("--token=")
+                || a.starts_with("--admin-token=")
+            {
+                f.push(args[i].clone());
+                i += 1;
+            } else if a == "--fleet" {
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                    && (next.contains("://")
+                        || next.contains(':')
+                        || next.contains('.')
+                        || next.eq_ignore_ascii_case("localhost"))
+                {
+                    f.push(args[i].clone());
+                    f.push(next.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if matches!(a, "--url" | "--ca-fp" | "--token" | "--admin-token")
+                && i + 1 < args.len()
+            {
+                f.push(args[i].clone());
+                f.push(args[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        return fleet_cli::run(&f);
     }
     let engine = match &meta {
         Some(m) => detect_container_engine(Some(&m.engine_cli))
@@ -1384,5 +1544,131 @@ mod tests {
 
         let local: Vec<String> = ["demo", "--nodes", "2"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(fleet_create_forward_args(&local), None);
+    }
+
+    #[test]
+    fn cluster_destroy_with_leading_flag_never_deletes_wrong_local_cluster() {
+        let sole_local = vec![LocalClusterMeta {
+            name: "demo".into(),
+            network: "kiri-cluster-demo".into(),
+            api_port: 6443,
+            mtls_port: 7443,
+            image: "kiri:test".into(),
+            engine_cli: "docker".into(),
+            engine_name: "Docker".into(),
+            arch: "arm64".into(),
+            runtime: "kiri".into(),
+            token: "k3t_test".into(),
+            ha: false,
+            controlplanes: vec!["kiri-demo-cp-1".into()],
+            workers: vec![],
+        }];
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        // Flag before name must still resolve "prod", NEVER falling back to sole local "demo".
+        assert_eq!(
+            parse_destroy_target(&args(&["--json", "prod"]), &sole_local, false).unwrap(),
+            "prod"
+        );
+        assert_eq!(
+            parse_destroy_target(
+                &args(&["--fleet", "https://prod.invalid:8443", "prod"]),
+                &sole_local,
+                true,
+            )
+            .unwrap(),
+            "prod"
+        );
+        assert_eq!(
+            parse_destroy_target(&args(&["prod", "--json"]), &sole_local, false).unwrap(),
+            "prod"
+        );
+        // Explicit Fleet flag (including credential flags like --token) with no cluster name
+        // must NEVER fall back to the sole local cluster.
+        assert!(has_explicit_fleet_flag(&args(&["--token", "SECRETTOK"])));
+        assert!(has_explicit_fleet_flag(&args(&["--token=SECRETTOK"])));
+        assert!(has_explicit_fleet_flag(&args(&["--admin-token", "SECRETTOK"])));
+        assert!(has_explicit_fleet_flag(&args(&["--ca-fp=00"])));
+        assert!(
+            parse_destroy_target(
+                &args(&["--fleet", "https://prod.invalid:8443"]),
+                &sole_local,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_destroy_target(
+                &args(&["--token", "SECRETTOK"]),
+                &sole_local,
+                has_explicit_fleet_flag(&args(&["--token", "SECRETTOK"])),
+            )
+            .is_err()
+        );
+        // Empty or path-traversal names and unknown flags must fail safely.
+        assert!(parse_destroy_target(&args(&[""]), &sole_local, false).is_err());
+        assert!(parse_destroy_target(&args(&["../other"]), &sole_local, false).is_err());
+        let bogus_err = parse_destroy_target(&args(&["demo", "--bogus=SECRETVAL"]), &sole_local, false)
+            .expect_err("unknown flag must fail");
+        assert!(bogus_err.contains("--bogus"), "{bogus_err}");
+        assert!(!bogus_err.contains("SECRETVAL"), "{bogus_err}");
+        // Only when no name, no explicit fleet flag, and no unknown flags are given does it select the sole local cluster.
+        assert_eq!(parse_destroy_target(&args(&[]), &sole_local, false).unwrap(), "demo");
+    }
+
+    #[test]
+    fn cluster_leave_help_is_readonly() {
+        let args: Vec<String> = ["demo", "wk1", "--help"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(run_leave(&args).is_ok());
+        // Unknown flags on local cluster leave must fail instead of being treated as node names,
+        // and must never echo `=SECRET` flag values back to stderr.
+        let bad: Vec<String> = ["demo", "wk1", "--bogus=SECRETVAL"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let bad_err = run_leave(&bad).expect_err("unknown flag must fail");
+        assert!(bad_err.contains("--bogus"), "{bad_err}");
+        assert!(!bad_err.contains("SECRETVAL"), "{bad_err}");
+        // Explicit Fleet flags (both URL and credential-only forms) must route to Fleet
+        // rather than running local docker rm or leaking token values.
+        let fleet_leave: Vec<String> = [
+            "demo",
+            "wk1",
+            "--fleet",
+            "not-a-url",
+            "--token",
+            "SECRETTOK",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let err = run_leave(&fleet_leave).expect_err("bad explicit fleet URL must fail");
+        assert!(!err.contains("SECRETTOK"), "{err}");
+        let tok_leave: Vec<String> = ["demo", "wk1", "--token=SECRETTOK"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let tok_err = run_leave(&tok_leave).expect_err("unconfigured fleet token leave must fail");
+        assert!(!tok_err.contains("SECRETTOK"), "{tok_err}");
+        assert!(!tok_err.contains("unknown flag"), "{tok_err}");
+    }
+
+    #[test]
+    fn cluster_list_explicit_fleet_forms_propagate_error() {
+        for flag_args in [
+            vec!["--fleet=not-a-url".to_string()],
+            vec!["--url".to_string(), "not-a-url".to_string()],
+            vec!["--url=not-a-url".to_string()],
+        ] {
+            assert!(has_explicit_fleet_flag(&flag_args));
+            assert!(fleet_is_configured(&flag_args));
+            let err = run_list(&flag_args).expect_err("explicit bad fleet URL must fail");
+            assert!(
+                !err.is_empty(),
+                "expected non-empty error for {flag_args:?}"
+            );
+        }
     }
 }

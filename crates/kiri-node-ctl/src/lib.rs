@@ -10,8 +10,21 @@ use kiri_node_config::{DiffOp, NodeConfig};
 use kiri_node_proto::{ClientRole, Request, Response, read_frame, tls, write_frame};
 use std::fs;
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+
+/// Returns the user's home directory from `HOME` (Unix/MSYS) or `USERPROFILE` (Windows).
+pub(crate) fn home_dir_from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| env("USERPROFILE").filter(|h| !h.is_empty()))
+        .map(PathBuf::from)
+}
+
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    home_dir_from_env(&|k| std::env::var(k).ok())
+}
 
 pub(crate) enum Target {
     Unix(String),
@@ -25,9 +38,19 @@ pub(crate) enum Target {
 pub(crate) fn send(target: &Target, req: &Request) -> Result<Response, String> {
     match target {
         Target::Unix(socket) => {
-            let mut stream = UnixStream::connect(socket).map_err(|e| format!("failed to connect to {socket}: {e}"))?;
-            write_frame(&mut stream, req).map_err(|e| format!("write error: {e}"))?;
-            read_frame(&mut stream).map_err(|e| format!("read error: {e}"))
+            #[cfg(unix)]
+            {
+                let mut stream = UnixStream::connect(socket)
+                    .map_err(|e| format!("failed to connect to {socket}: {e}"))?;
+                write_frame(&mut stream, req).map_err(|e| format!("write error: {e}"))?;
+                read_frame(&mut stream).map_err(|e| format!("read error: {e}"))
+            }
+            #[cfg(not(unix))]
+            {
+                Err(format!(
+                    "Unix domain socket '{socket}' is only supported on Unix; use --addr or --fleet"
+                ))
+            }
         }
         Target::Mtls { addr, pki_dir, role } => {
             let client_cfg = tls::client_config_for_role(pki_dir, *role)
@@ -114,10 +137,249 @@ Standalone & Air-Gapped:
 }
 
 pub fn main_entry() {
-    if let Err(e) = run() {
-        eprintln!("error: {e}");
-        std::process::exit(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run_args(&args) {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
     }
+}
+
+/// Runs `kiri hive <args...>` in-process without calling `std::process::exit`.
+/// Suitable for embedding `kiri hive ...` inside the `kiri` CLI binary.
+pub fn run_hive(args: &[String]) -> Result<(), String> {
+    hive_cli::run_with_bin("kiri", args)
+}
+
+fn print_fleet_usage() {
+    println!(
+        "Kiri Fleet commands (manage Kiri Linux controllers, clusters, and nodes):
+  kiri fleet login <https://host:8443> --ca-fp <sha256> --token <key>
+  kiri fleet logout | whoami | use <cluster>
+  kiri fleet context set|show | overview | machines | join-cmd
+  kiri fleet node ls|approve|reject|revoke|join-cmd|export [args...]
+  kiri fleet cluster create|ls|upgrade|rollout-abort|rollout-retry|destroy [args...]
+  kiri fleet kubeconfig [cluster] [-o <path>]
+  kiri fleet deploy providers|<provider>|userdata [args...]
+  kiri fleet status | apply | diff | validate | logs | exec | upgrade | etcd | reboot | audit
+  kiri fleet observe [overview|flows|alerts|ack|gpus|metrics|audit] [args...]
+  kiri fleet token|user|release|pki|k8s [args...]
+
+For multi-node Compose deployments, use `kiri hive --help`."
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FleetDispatch {
+    Help,
+    FleetCli,
+    TopLevel(usize),
+}
+
+fn is_known_fleet_subcommand(s: &str) -> bool {
+    matches!(
+        s,
+        "help"
+            | "login"
+            | "logout"
+            | "whoami"
+            | "use"
+            | "cluster"
+            | "hive"
+            | "hives"
+            | "deploy"
+            | "node"
+            | "nodes"
+            | "token"
+            | "tokens"
+            | "user"
+            | "users"
+            | "release"
+            | "releases"
+            | "observe"
+            | "fleet"
+            | "k8s"
+            | "kubeconfig"
+            | "pki"
+            | "status"
+            | "apply"
+            | "diff"
+            | "validate"
+            | "logs"
+            | "upgrade"
+            | "exec"
+            | "etcd"
+            | "reboot"
+            | "audit"
+            | "context"
+            | "overview"
+            | "machines"
+            | "approve"
+            | "reject"
+            | "revoke"
+            | "join-cmd"
+            | "config"
+    )
+}
+
+/// Inspects `kiri fleet <args...>` past leading global flags to choose whether the command
+/// belongs directly to `fleet_cli::run` or to the top-level `kirictl` dispatcher.
+fn classify_fleet_dispatch(args: &[String]) -> FleetDispatch {
+    if args.is_empty() {
+        return FleetDispatch::Help;
+    }
+    let mut i = 0;
+    let mut first_pos: Option<(usize, &str)> = None;
+    let mut saw_help = false;
+    let mut has_direct_node_flag = false;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if matches!(a, "-h" | "--help") {
+            if first_pos.is_none() {
+                saw_help = true;
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--") && a.contains('=') {
+            let key = a.split('=').next().unwrap_or("");
+            if matches!(
+                key,
+                "--addr" | "--socket" | "--cluster" | "--context" | "--pki-dir" | "--dir"
+            ) {
+                has_direct_node_flag = true;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            a,
+            "--addr" | "--socket" | "-c" | "--cluster" | "--context" | "--pki-dir" | "--dir"
+        ) {
+            has_direct_node_flag = true;
+            i += if i + 1 < args.len() { 2 } else { 1 };
+            continue;
+        }
+        if matches!(
+            a,
+            "--fleet"
+                | "--url"
+                | "--ca-fp"
+                | "--admin-token"
+                | "--token"
+                | "-o"
+                | "--out"
+                | "-n"
+                | "--node"
+                | "--dir"
+                | "--role"
+                | "--tail"
+                | "--ttl"
+                | "--reason"
+                | "--session"
+                | "--label"
+                | "--labels"
+                | "--disk"
+                | "--max-uses"
+                | "--cp"
+                | "--workers"
+                | "--runtime"
+                | "--k3s-version"
+                | "--rollback-timeout"
+                | "--name"
+                | "--ip"
+                | "--version"
+                | "--out-dir"
+        ) {
+            // `--fleet` can be either a value flag (`--fleet https://...`, `--fleet localhost`)
+            // or a boolean switch on node commands (`status --fleet`); consume the next token
+            // whenever it is not a flag and not a known subcommand.
+            if a == "--fleet" {
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                    && !is_known_fleet_subcommand(next)
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += if i + 1 < args.len() { 2 } else { 1 };
+            }
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if first_pos.is_none() {
+            first_pos = Some((i, a));
+        }
+        i += 1;
+    }
+
+    match first_pos {
+        None | Some((_, "help")) => FleetDispatch::Help,
+        Some(_) if saw_help => FleetDispatch::Help,
+        Some((
+            _,
+            "context"
+            | "overview"
+            | "machines"
+            | "approve"
+            | "reject"
+            | "revoke"
+            | "join-cmd"
+            | "config"
+            | "observe",
+        )) => FleetDispatch::FleetCli,
+        Some((_, "audit")) if !has_direct_node_flag => FleetDispatch::FleetCli,
+        Some((idx, _)) => FleetDispatch::TopLevel(idx),
+    }
+}
+
+fn rewrite_fleet_error(err: String) -> String {
+    err.replace("kirictl fleet ", "kiri fleet ")
+        .replace("kirictl hive ", "kiri hive ")
+        .replace("kirictl ", "kiri fleet ")
+}
+
+/// Runs Kiri Linux fleet and node management commands (`kiri fleet <args...>`) in-process.
+/// Accepts both fleet-specific subcommands (`context`, `overview`, `machines`, `approve`,
+/// `reject`, `revoke`, `join-cmd`, `config`, `observe`, `audit`) and all top-level `kirictl`
+/// subcommands (`login`, `node`, `cluster`, `deploy`, `upgrade`, `logs`, `exec`, etc.)
+/// at a single level without requiring `kiri fleet fleet ...`.
+pub fn run_fleet(args: &[String]) -> Result<i32, String> {
+    let res = match classify_fleet_dispatch(args) {
+        FleetDispatch::Help => {
+            print_fleet_usage();
+            Ok(0)
+        }
+        FleetDispatch::FleetCli => fleet_cli::run(args).map(|()| 0),
+        FleetDispatch::TopLevel(0) => run_args_with_usage(args, print_fleet_usage),
+        FleetDispatch::TopLevel(cmd_idx) => {
+            // Move leading global flags (for example `--json cluster destroy prod` or
+            // `--fleet <url> cluster ls`) after the subcommand and its arguments, before any `--`,
+            // so positional arguments like cluster names are never displaced by flags.
+            let split = args[cmd_idx..]
+                .iter()
+                .position(|a| a == "--")
+                .map(|rel| cmd_idx + rel)
+                .unwrap_or(args.len());
+            let mut reordered = Vec::with_capacity(args.len());
+            reordered.extend_from_slice(&args[cmd_idx..split]);
+            reordered.extend_from_slice(&args[..cmd_idx]);
+            reordered.extend_from_slice(&args[split..]);
+            run_args_with_usage(&reordered, print_fleet_usage)
+        }
+    };
+    res.map_err(rewrite_fleet_error)
 }
 
 fn run_node(args: &[String]) -> Result<(), String> {
@@ -129,6 +391,9 @@ fn run_node(args: &[String]) -> Result<(), String> {
             if matches!(rest[i].as_str(), "-c" | "--cluster") && i + 1 < rest.len() {
                 cluster_filter = Some(rest[i + 1].clone());
                 i += 2;
+            } else if let Some(v) = rest[i].strip_prefix("--cluster=") {
+                cluster_filter = Some(v.to_string());
+                i += 1;
             } else {
                 i += 1;
             }
@@ -269,7 +534,10 @@ fn run_release_keygen(args: &[String]) -> Result<(), String> {
     kp.write_private_file(&priv_path).map_err(|e| e.to_string())?;
     kp.write_public_file(&pub_path).map_err(|e| e.to_string())?;
     println!("Generated offline Ed25519 release signing keypair:");
+    #[cfg(unix)]
     println!("  private key : {} (mode 0600, keep offline)", priv_path.display());
+    #[cfg(not(unix))]
+    println!("  private key : {} (keep offline)", priv_path.display());
     println!("  public key  : {}", pub_path.display());
     println!("  key id      : {}", kp.key_id());
     println!("  pin value   : {}", kp.public_key_string());
@@ -435,45 +703,54 @@ fn run_pki_init(pki_dir: &Path, node_name: &str, sans: &[String], force: bool) -
     Ok(())
 }
 
-fn run() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+/// Runs `kirictl <args...>` in-process, returning the desired exit code instead of exiting.
+pub fn run_args(args: &[String]) -> Result<i32, String> {
+    run_args_with_usage(args, print_usage)
+}
+
+fn run_args_with_usage(args: &[String], show_usage: fn()) -> Result<i32, String> {
     if args.is_empty() {
-        print_usage();
-        std::process::exit(2);
+        show_usage();
+        return Ok(2);
     }
     match args[0].as_str() {
         "-h" | "--help" | "help" => {
-            print_usage();
-            return Ok(());
+            show_usage();
+            return Ok(0);
         }
-        "login" => return fleet_cli::run_login(&args[1..]),
-        "logout" => return fleet_cli::run_logout(),
-        "whoami" => return fleet_cli::run_whoami(&args[1..]),
-        "use" => return fleet_cli::run_use(&args[1..]),
-        "cluster" => return cluster_cli::run(&args[1..]),
-        "hive" | "hives" => return hive_cli::run(&args[1..]),
-        "deploy" => return deploy_cli::run(&args[1..]),
-        "node" | "nodes" => return run_node(&args[1..]),
-        "token" | "tokens" => return run_token(&args[1..]),
-        "user" | "users" => return run_user(&args[1..]),
-        "release" | "releases" => return run_release(&args[1..]),
-        "observe" => return fleet_cli::run(&args),
-        "fleet" => return fleet_cli::run(&args[1..]),
-        "k8s" => return k8s_cli::run(&args[1..]),
+        "login" => return fleet_cli::run_login(&args[1..]).map(|()| 0),
+        "logout" => return fleet_cli::run_logout(&args[1..]).map(|()| 0),
+        "whoami" => return fleet_cli::run_whoami(&args[1..]).map(|()| 0),
+        "use" => return fleet_cli::run_use(&args[1..]).map(|()| 0),
+        "cluster" => return cluster_cli::run(&args[1..]).map(|()| 0),
+        "hive" | "hives" => return hive_cli::run(&args[1..]).map(|()| 0),
+        "deploy" => return deploy_cli::run(&args[1..]).map(|()| 0),
+        "node" | "nodes" => return run_node(&args[1..]).map(|()| 0),
+        "token" | "tokens" => return run_token(&args[1..]).map(|()| 0),
+        "user" | "users" => return run_user(&args[1..]).map(|()| 0),
+        "release" | "releases" => return run_release(&args[1..]).map(|()| 0),
+        "observe" => return fleet_cli::run(args).map(|()| 0),
+        "fleet" => return fleet_cli::run(&args[1..]).map(|()| 0),
+        "k8s" => return k8s_cli::run(&args[1..]).map(|()| 0),
         "kubeconfig" => {
             let rest = &args[1..];
-            let direct_flags = rest
-                .iter()
-                .any(|a| matches!(a.as_str(), "--addr" | "--pki-dir" | "--dir" | "--socket" | "--role"));
+            let direct_flags = rest.iter().any(|a| {
+                let key = a.split('=').next().unwrap_or(a.as_str());
+                matches!(key, "--addr" | "--pki-dir" | "--dir" | "--socket" | "--role")
+            });
             if !direct_flags {
-                if rest.iter().any(|a| a == "-c" || a == "--context") {
+                let has_ctx = rest.iter().any(|a| {
+                    let key = a.split('=').next().unwrap_or(a.as_str());
+                    matches!(key, "-c" | "--context" | "--cluster")
+                });
+                if has_ctx {
                     let mut k = vec!["kubeconfig".to_string()];
                     k.extend_from_slice(rest);
-                    return k8s_cli::run(&k);
+                    return k8s_cli::run(&k).map(|()| 0);
                 }
                 let mut v = vec!["kubeconfig".to_string()];
                 v.extend_from_slice(rest);
-                return cluster_cli::run(&v);
+                return cluster_cli::run(&v).map(|()| 0);
             }
         }
         _ => {}
@@ -481,7 +758,7 @@ fn run() -> Result<(), String> {
 
     // Handle `kirictl pki kit ...` (direct air-gapped cluster kit generator)
     if args.len() >= 2 && args[0] == "pki" && args[1] == "kit" {
-        return k8s_cli::run_init(&args[2..]);
+        return k8s_cli::run_init(&args[2..]).map(|()| 0);
     }
 
     // Handle `kirictl upgrade abort|retry` cleanly against Fleet
@@ -490,12 +767,12 @@ fn run() -> Result<(), String> {
             "abort" => {
                 let mut f = vec!["cluster".to_string(), "rollout-abort".to_string()];
                 f.extend_from_slice(&args[2..]);
-                return fleet_cli::run(&f);
+                return fleet_cli::run(&f).map(|()| 0);
             }
             "retry" => {
                 let mut f = vec!["cluster".to_string(), "rollout-retry".to_string()];
                 f.extend_from_slice(&args[2..]);
-                return fleet_cli::run(&f);
+                return fleet_cli::run(&f).map(|()| 0);
             }
             _ => {}
         }
@@ -540,13 +817,30 @@ fn run() -> Result<(), String> {
                 socket_given = true;
                 i += 2;
             }
+            s if s.starts_with("--socket=") => {
+                socket = s["--socket=".len()..].to_string();
+                socket_given = true;
+                i += 1;
+            }
             "--addr" if i + 1 < args.len() => {
                 addr = Some(args[i + 1].clone());
                 i += 2;
             }
+            s if s.starts_with("--addr=") => {
+                addr = Some(s["--addr=".len()..].to_string());
+                i += 1;
+            }
             "-c" | "--cluster" | "--context" if i + 1 < args.len() => {
                 cluster_ctx = Some(args[i + 1].clone());
                 i += 2;
+            }
+            s if s.starts_with("--cluster=") => {
+                cluster_ctx = Some(s["--cluster=".len()..].to_string());
+                i += 1;
+            }
+            s if s.starts_with("--context=") => {
+                cluster_ctx = Some(s["--context=".len()..].to_string());
+                i += 1;
             }
             "-n" if i + 1 < args.len() => {
                 fleet_node_id = Some(args[i + 1].clone());
@@ -565,6 +859,16 @@ fn run() -> Result<(), String> {
                 pki_dir_given = true;
                 i += 2;
             }
+            s if s.starts_with("--pki-dir=") => {
+                pki_dir = PathBuf::from(&s["--pki-dir=".len()..]);
+                pki_dir_given = true;
+                i += 1;
+            }
+            s if s.starts_with("--dir=") => {
+                pki_dir = PathBuf::from(&s["--dir=".len()..]);
+                pki_dir_given = true;
+                i += 1;
+            }
             "--force" => {
                 force = true;
                 i += 1;
@@ -578,6 +882,16 @@ fn run() -> Result<(), String> {
                 })?;
                 role = Some(parsed);
                 i += 2;
+            }
+            s if s.starts_with("--role=") => {
+                let val = &s["--role=".len()..];
+                let parsed = ClientRole::parse(val).ok_or_else(|| {
+                    format!(
+                        "invalid --role '{val}' (expected viewer|operator|break-glass|admin)"
+                    )
+                })?;
+                role = Some(parsed);
+                i += 1;
             }
             "--node" if i + 1 < args.len() => {
                 node_name = args[i + 1].clone();
@@ -615,20 +929,33 @@ fn run() -> Result<(), String> {
         }
     }
 
+    if pos.iter().any(|a| matches!(*a, "-h" | "--help")) {
+        show_usage();
+        return Ok(0);
+    }
+
     // Route Fleet-backed Day-2 operations cleanly when logged in and no direct node flag is set.
     let direct_given = addr.is_some() || socket_given;
     let fleet_logged_in = fleet_cli::is_fleet_logged_in();
 
+    if matches!(pos.as_slice(), ["status"] | ["audit"]) && force_fleet && cluster_ctx.is_some() {
+        return Err("cannot combine --fleet with --context/--cluster".into());
+    }
+
     if pos.as_slice() == ["status"]
         && !direct_given
-        && cluster_ctx.as_deref().is_none_or(|c| !cluster_cli::has_local_cluster(c))
-        && (force_fleet || (fleet_logged_in && defaults.addr.is_none() && cluster_cli::sole_local_cluster().is_none()))
+        && cluster_ctx.is_none()
+        && (force_fleet
+            || (!pki_dir_given
+                && fleet_logged_in
+                && defaults.addr.is_none()
+                && cluster_cli::sole_local_cluster().is_none()))
     {
         let mut f = vec!["overview".to_string()];
         if json_flag {
             f.push("--json".to_string());
         }
-        return fleet_cli::run(&f);
+        return fleet_cli::run(&f).map(|()| 0);
     }
 
     if let ["apply", path] = pos.as_slice()
@@ -648,19 +975,23 @@ fn run() -> Result<(), String> {
         if json_flag {
             f.push("--json".to_string());
         }
-        return fleet_cli::run(&f);
+        return fleet_cli::run(&f).map(|()| 0);
     }
 
     if pos.as_slice() == ["audit"]
         && !direct_given
-        && cluster_ctx.as_deref().is_none_or(|c| !cluster_cli::has_local_cluster(c))
-        && (force_fleet || (fleet_logged_in && defaults.addr.is_none() && cluster_cli::sole_local_cluster().is_none()))
+        && cluster_ctx.is_none()
+        && (force_fleet
+            || (!pki_dir_given
+                && fleet_logged_in
+                && defaults.addr.is_none()
+                && cluster_cli::sole_local_cluster().is_none()))
     {
         let mut f = vec!["audit".to_string(), "--tail".to_string(), tail.to_string()];
         if json_flag {
             f.push("--json".to_string());
         }
-        return fleet_cli::run(&f);
+        return fleet_cli::run(&f).map(|()| 0);
     }
 
     if let ["upgrade", target_ver] = pos.as_slice()
@@ -683,7 +1014,7 @@ fn run() -> Result<(), String> {
             if json_flag {
                 f.push("--json".to_string());
             }
-            return fleet_cli::run(&f);
+            return fleet_cli::run(&f).map(|()| 0);
         }
     }
 
@@ -743,7 +1074,7 @@ fn run() -> Result<(), String> {
     };
 
     match pos.as_slice() {
-        ["pki", "init"] => run_pki_init(&pki_dir, &node_name, &sans, force),
+        ["pki", "init"] => run_pki_init(&pki_dir, &node_name, &sans, force).map(|()| 0),
         ["pki", "rotate"] => {
             let ca_cert = fs::read_to_string(pki_dir.join("ca.crt")).map_err(|e| format!("read ca.crt: {e}"))?;
             let ca_key = fs::read_to_string(pki_dir.join("ca.key")).map_err(|e| format!("read ca.key: {e}"))?;
@@ -757,7 +1088,7 @@ fn run() -> Result<(), String> {
                     node_key_pem,
                 },
             )?;
-            emit_response(&resp)
+            emit_response(&resp).map(|()| 0)
         }
         ["validate", path] => {
             let cfg = load_config(path)?;
@@ -769,7 +1100,7 @@ fn run() -> Result<(), String> {
                 cfg.workloads.vms.len(),
                 cfg.workloads.kubernetes.enabled
             );
-            Ok(())
+            Ok(0)
         }
         ["diff", cur, des] => {
             let a = load_config(cur)?;
@@ -788,41 +1119,41 @@ fn run() -> Result<(), String> {
                 }
                 println!("reboot_required={} rollback_armed={}", diff.reboot_required, diff.rollback_armed);
             }
-            Ok(())
+            Ok(0)
         }
         ["status"] => {
             let resp = send(&target, &Request::GetStatus)?;
-            emit_response(&resp)
+            emit_response(&resp).map(|()| 0)
         }
         ["apply", path] => {
             let desired = load_config(path)?;
             let resp = send(&target, &Request::ApplyConfig { desired, dry_run })?;
-            emit_response(&resp)
+            emit_response(&resp).map(|()| 0)
         }
         ["upgrade", "confirm"] => {
             let resp = send(&target, &Request::ConfirmTransaction)?;
-            emit_response(&resp)
+            emit_response(&resp).map(|()| 0)
         }
         ["upgrade", "rollback"] => {
             let resp = send(&target, &Request::Rollback)?;
-            emit_response(&resp)
+            emit_response(&resp).map(|()| 0)
         }
         ["upgrade", oci_ref] => {
             let resp = send(&target, &Request::StageUpgrade { oci_ref: (*oci_ref).to_string() })?;
-            emit_response(&resp)
+            emit_response(&resp).map(|()| 0)
         }
         ["reboot"] => {
             let resp = send(&target, &Request::Reboot)?;
-            emit_response(&resp)
+            emit_response(&resp).map(|()| 0)
         }
         ["kubeconfig"] => {
             let resp = send(&target, &Request::GetKubeconfig)?;
             match resp {
                 Response::Kubeconfig { kubeconfig } => {
                     print!("{kubeconfig}");
-                    Ok(())
+                    Ok(0)
                 }
-                other => emit_response(&other),
+                other => emit_response(&other).map(|()| 0),
             }
         }
         ["logs", name] => {
@@ -832,9 +1163,9 @@ fn run() -> Result<(), String> {
                     for line in lines {
                         println!("{line}");
                     }
-                    Ok(())
+                    Ok(0)
                 }
-                other => emit_response(&other),
+                other => emit_response(&other).map(|()| 0),
             }
         }
         ["exec"] => {
@@ -849,7 +1180,7 @@ fn run() -> Result<(), String> {
                 }
                 match send(&target, &Request::OpenBreakGlass { ttl_secs, reason })? {
                     Response::BreakGlassGranted { session_id, .. } => session_id,
-                    other => return emit_response(&other),
+                    other => return emit_response(&other).map(|()| 0),
                 }
             };
             let resp = send(&target, &Request::ExecBreakGlass { session_id: sid, command: exec_cmd })?;
@@ -861,12 +1192,9 @@ fn run() -> Result<(), String> {
                     if !stderr.is_empty() {
                         eprint!("{stderr}");
                     }
-                    if exit_code != 0 {
-                        std::process::exit(exit_code);
-                    }
-                    Ok(())
+                    Ok(exit_code)
                 }
-                other => emit_response(&other),
+                other => emit_response(&other).map(|()| 0),
             }
         }
         ["audit"] => {
@@ -876,29 +1204,31 @@ fn run() -> Result<(), String> {
                     for line in lines {
                         println!("{line}");
                     }
-                    Ok(())
+                    Ok(0)
                 }
-                other => emit_response(&other),
+                other => emit_response(&other).map(|()| 0),
             }
         }
-        ["etcd", "ls"] | ["etcd", "list"] => emit_response(&send(&target, &Request::EtcdListSnapshots)?),
-        ["etcd", "snapshot"] => emit_response(&send(&target, &Request::EtcdSnapshot { name: None })?),
-        ["etcd", "snapshot", name] => emit_response(&send(&target, &Request::EtcdSnapshot { name: Some(name.to_string()) })?),
+        ["etcd", "ls"] | ["etcd", "list"] => emit_response(&send(&target, &Request::EtcdListSnapshots)?).map(|()| 0),
+        ["etcd", "snapshot"] => emit_response(&send(&target, &Request::EtcdSnapshot { name: None })?).map(|()| 0),
+        ["etcd", "snapshot", name] => emit_response(&send(&target, &Request::EtcdSnapshot { name: Some(name.to_string()) })?).map(|()| 0),
         ["etcd", "restore", snapshot] => emit_response(&send(
             &target,
             &Request::EtcdRestore {
                 snapshot: snapshot.to_string(),
             },
-        )?),
+        )?)
+        .map(|()| 0),
         ["etcd", "remove-member", node_name] => emit_response(&send(
             &target,
             &Request::EtcdRemoveMember {
                 node_name: node_name.to_string(),
             },
-        )?),
+        )?)
+        .map(|()| 0),
         _ => {
-            print_usage();
-            std::process::exit(2);
+            show_usage();
+            Ok(2)
         }
     }
 }
@@ -906,6 +1236,119 @@ fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_entrypoints_return_cleanly_without_exiting_process() {
+        assert!(run_hive(&["--help".into()]).is_ok());
+        assert_eq!(run_fleet(&[]).unwrap(), 0);
+        assert_eq!(run_fleet(&["--help".into()]).unwrap(), 0);
+        assert_eq!(run_fleet(&["status".into(), "--help".into()]).unwrap(), 0);
+        assert_eq!(run_fleet(&["upgrade".into(), "--help".into()]).unwrap(), 0);
+        assert_eq!(run_fleet(&["logout".into(), "--help".into()]).unwrap(), 0);
+        assert_eq!(
+            run_fleet(&["cluster".into(), "destroy".into(), "--help".into()]).unwrap(),
+            0
+        );
+        assert_eq!(run_args(&[]).unwrap(), 2);
+        assert_eq!(run_args(&["--help".into()]).unwrap(), 0);
+        assert_eq!(
+            home_dir_from_env(&|k| (k == "USERPROFILE").then(|| "C:/Users/alice".into())),
+            Some(PathBuf::from("C:/Users/alice"))
+        );
+    }
+
+    #[test]
+    fn fleet_dispatch_handles_leading_flags_and_audit_routing() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(classify_fleet_dispatch(&s(&[])), FleetDispatch::Help);
+        assert_eq!(classify_fleet_dispatch(&s(&["--json", "--help"])), FleetDispatch::Help);
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["--json", "overview"])),
+            FleetDispatch::FleetCli
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["--json", "context", "show"])),
+            FleetDispatch::FleetCli
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&[
+                "--fleet",
+                "https://fleet.example:8443",
+                "--ca-fp",
+                "abc",
+                "machines",
+            ])),
+            FleetDispatch::FleetCli
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["--fleet=https://fleet.example:8443", "observe"])),
+            FleetDispatch::FleetCli
+        );
+        assert_eq!(classify_fleet_dispatch(&s(&["audit"])), FleetDispatch::FleetCli);
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["audit", "--fleet", "https://fleet.example:8443"])),
+            FleetDispatch::FleetCli
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["--fleet", "localhost", "overview"])),
+            FleetDispatch::FleetCli
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["audit", "--addr", "127.0.0.1:7443"])),
+            FleetDispatch::TopLevel(0)
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["audit", "-c", "local"])),
+            FleetDispatch::TopLevel(0)
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["audit", "--context", "local"])),
+            FleetDispatch::TopLevel(0)
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["audit", "--context=local"])),
+            FleetDispatch::TopLevel(0)
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["audit", "--dir=foo"])),
+            FleetDispatch::TopLevel(0)
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["audit", "--dir", "foo"])),
+            FleetDispatch::TopLevel(0)
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["cluster", "upgrade", "prod", "v0.4.0"])),
+            FleetDispatch::TopLevel(0)
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["--json", "cluster", "ls"])),
+            FleetDispatch::TopLevel(1)
+        );
+        assert_eq!(
+            classify_fleet_dispatch(&s(&["--fleet", "https://example.invalid", "cluster", "ls"])),
+            FleetDispatch::TopLevel(2)
+        );
+        // Leading flags before top-level subcommands must reorder and reach the handler.
+        assert_eq!(run_fleet(&s(&["--json", "cluster", "ls"])).unwrap(), 0);
+        assert!(run_fleet(&s(&["--fleet", "not-a-url", "cluster", "ls"])).is_err());
+        // `audit --context=missing` and `kubeconfig --context=missing` / `--socket=/nonexistent`
+        // must parse the `=` form and fail with context/socket lookup instead of falling back.
+        let err = run_fleet(&s(&["audit", "--context=nonexistent-cluster-ctx-xyz"]))
+            .expect_err("missing --context= value must fail with context lookup error");
+        assert!(err.contains("nonexistent-cluster-ctx-xyz"), "{err}");
+        let kc_err = run_fleet(&s(&["kubeconfig", "--context=nonexistent-cluster-ctx-xyz"]))
+            .expect_err("kubeconfig --context=missing must fail");
+        assert!(kc_err.contains("nonexistent-cluster-ctx-xyz"), "{kc_err}");
+        assert!(run_fleet(&s(&["kubeconfig", "--socket=/nonexistent/kiri-test.sock"])).is_err());
+        // Combining explicit --fleet with --context/--cluster must fail explicitly instead of silently ignoring one.
+        let conflict = run_fleet(&s(&["status", "--fleet", "-c", "prod"]))
+            .expect_err("--fleet with -c must conflict");
+        assert!(conflict.contains("cannot combine --fleet"), "{conflict}");
+        let audit_conflict = run_fleet(&s(&["audit", "--fleet", "-c", "prod"]))
+            .expect_err("audit --fleet with -c must conflict");
+        assert!(audit_conflict.contains("cannot combine --fleet"), "{audit_conflict}");
+    }
 
     #[test]
     fn emit_response_returns_err_on_server_error() {
