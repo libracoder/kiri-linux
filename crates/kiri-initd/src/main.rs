@@ -55,10 +55,37 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const OS_VERSION_PATH: &str = "/etc/kiri/os-version";
+const OS_RELEASE_PATH: &str = "/etc/os-release";
 const DEFAULT_OS_VERSION: &str = "Kiri Linux 0.2.0";
 
 fn now_epoch_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Parses `PRETTY_NAME` from `/etc/os-release` so `--host` mode reports the underlying Linux
+/// distribution (for example `Ubuntu 24.04.1 LTS (host)`) instead of a Kiri OS image string.
+fn parse_os_release_pretty_name(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(val) = trimmed.strip_prefix("PRETTY_NAME=") else {
+            continue;
+        };
+        let unquoted = val
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| val.trim().strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(val.trim())
+            .trim();
+        if !unquoted.is_empty() {
+            return Some(format!("{unquoted} (host)"));
+        }
+    }
+    None
+}
+
+fn resolve_host_os_version(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().and_then(|raw| parse_os_release_pretty_name(&raw))
 }
 
 /// Reads the running OS version baked into the booted initramfs/rootfs (`/etc/kiri/os-version`),
@@ -93,6 +120,8 @@ pub struct NodeEngine {
     pub store_root: PathBuf,
     pub state_dir: Option<PathBuf>,
     pub state_disk_mounted: bool,
+    pub host_mode: bool,
+    pub host_mesh_port: Option<u16>,
     pub execute_workloads: bool,
     pub containers: ContainerManager,
     pub k3s: K3sManager,
@@ -126,6 +155,8 @@ impl NodeEngine {
             store_root,
             state_dir: None,
             state_disk_mounted: false,
+            host_mode: false,
+            host_mesh_port: None,
             execute_workloads: false,
             containers,
             k3s,
@@ -137,6 +168,42 @@ impl NodeEngine {
         }
     }
 
+    fn effective_mesh_port(&self, fallback: u16) -> u16 {
+        if self.host_mode {
+            self.host_mesh_port.unwrap_or(fallback)
+        } else {
+            fallback
+        }
+    }
+
+    /// Normalizes a desired config in `--host` mode so host OS image, Fleet enrollment
+    /// (`[fleet]` controller/CA/token/labels/endpoint), and host `mesh_port` (e.g. `51821`)
+    /// are never wiped out when an operator or Fleet Console pushes a partial config without
+    /// `[fleet]` or with default `mesh_port = 51820`.
+    fn normalize_host_desired(&self, desired: &mut NodeConfig) {
+        if !self.host_mode {
+            return;
+        }
+        desired.node.image = self.config.node.image.clone();
+        if desired.fleet.controller.is_none() {
+            desired.fleet = self.config.fleet.clone();
+        } else {
+            if desired.fleet.ca_fingerprint.is_none() {
+                desired.fleet.ca_fingerprint = self.config.fleet.ca_fingerprint.clone();
+            }
+            if desired.fleet.join_token.is_none() {
+                desired.fleet.join_token = self.config.fleet.join_token.clone();
+            }
+            if desired.fleet.endpoint.is_none() {
+                desired.fleet.endpoint = self.config.fleet.endpoint.clone();
+            }
+            if desired.fleet.labels.is_empty() && !self.config.fleet.labels.is_empty() {
+                desired.fleet.labels = self.config.fleet.labels.clone();
+            }
+        }
+        desired.fleet.mesh_port = self.effective_mesh_port(desired.fleet.mesh_port);
+    }
+
     pub fn with_runtime(mut self, store_root: PathBuf, state_dir: Option<PathBuf>, boot_dir: PathBuf, disk_mounted: bool, execute: bool) -> Self {
         self.store_root = store_root.clone();
         self.state_dir = state_dir;
@@ -144,35 +211,47 @@ impl NodeEngine {
         self.execute_workloads = execute;
         self.containers = ContainerManager::new(store_root.clone());
         self.k3s = K3sManager::new(store_root, self.config.node.hostname.clone());
-        // Load persistent A/B boot metadata, evaluate trial-boot watchdog, and mount active read-only slot.
-        let booted_os = resolve_booted_os_version(&self.os_version_path);
-        let default_img = booted_os
-            .as_deref()
-            .or_else(|| {
-                let img = self.config.node.image.trim();
-                if img.is_empty() { None } else { Some(img) }
-            })
-            .unwrap_or(DEFAULT_OS_VERSION);
-        let mut ab = AbManager::load_or_init(boot_dir, default_img);
-        let rolled_back = ab.on_boot();
-        self.active_slot = ab.active_slot();
-        if let Some(os_ver) = booted_os {
-            self.config.node.image = os_ver;
-        } else if !ab.active_image().is_empty() {
-            self.config.node.image = ab.active_image().to_string();
-        }
-        if ab.is_trial() {
-            let staged = ab.active_image().to_string();
-            let timeout = self.config.node.rollback_timeout_secs;
-            self.arm_trial(staged, timeout);
-        } else {
+        self.k3s.host_mode = self.host_mode;
+        if self.host_mode {
+            // In `--host` mode (existing Linux distro), OS lifecycle and A/B trials are not managed
+            // by kiri-initd; always report the live host distro from `/etc/os-release`.
+            if let Some(os_ver) = resolve_host_os_version(Path::new(OS_RELEASE_PATH)) {
+                self.config.node.image = os_ver;
+            }
             self.boot_state = BootState::Committed;
             self.trial_deadline = None;
+            self.ab = None;
+        } else {
+            // Load persistent A/B boot metadata, evaluate trial-boot watchdog, and mount active read-only slot.
+            let booted_os = resolve_booted_os_version(&self.os_version_path);
+            let default_img = booted_os
+                .as_deref()
+                .or_else(|| {
+                    let img = self.config.node.image.trim();
+                    if img.is_empty() { None } else { Some(img) }
+                })
+                .unwrap_or(DEFAULT_OS_VERSION);
+            let mut ab = AbManager::load_or_init(boot_dir, default_img);
+            let rolled_back = ab.on_boot();
+            self.active_slot = ab.active_slot();
+            if let Some(os_ver) = booted_os {
+                self.config.node.image = os_ver;
+            } else if !ab.active_image().is_empty() {
+                self.config.node.image = ab.active_image().to_string();
+            }
+            if ab.is_trial() {
+                let staged = ab.active_image().to_string();
+                let timeout = self.config.node.rollback_timeout_secs;
+                self.arm_trial(staged, timeout);
+            } else {
+                self.boot_state = BootState::Committed;
+                self.trial_deadline = None;
+            }
+            if rolled_back {
+                self.append_audit(&format!("AB_BOOT_ROLLBACK slot={:?} image={:?}", self.active_slot, self.config.node.image));
+            }
+            self.ab = Some(ab);
         }
-        if rolled_back {
-            self.append_audit(&format!("AB_BOOT_ROLLBACK slot={:?} image={:?}", self.active_slot, self.config.node.image));
-        }
-        self.ab = Some(ab);
         // Mark workloads configured immediately; actual pulls/starts run asynchronously after listeners bind.
         self.containers.set_registries(&self.config.workloads.registries);
         self.containers.reconcile(&self.config.workloads.containers, false);
@@ -185,10 +264,19 @@ impl NodeEngine {
         self
     }
 
-    /// Returns the running OS image string, preferring `/etc/kiri/os-version` (trimmed),
-    /// then compile-time `KIRI_OS_VERSION`, then the active node config image, and finally
-    /// `DEFAULT_OS_VERSION`.
+    /// Returns the running OS image string. In `--host` mode, reads `/etc/os-release` live so
+    /// host distro upgrades are always reflected; otherwise prefers `/etc/kiri/os-version`,
+    /// then compile-time `KIRI_OS_VERSION`, then node config, and finally `DEFAULT_OS_VERSION`.
     pub fn active_image(&self) -> String {
+        if self.host_mode {
+            if let Some(host_os) = resolve_host_os_version(Path::new(OS_RELEASE_PATH)) {
+                return host_os;
+            }
+            if !self.config.node.image.trim().is_empty() && self.config.node.image.trim() != "host-linux" {
+                return self.config.node.image.clone();
+            }
+            return "Linux (host)".to_string();
+        }
         if let Some(os_ver) = resolve_booted_os_version(&self.os_version_path) {
             return os_ver;
         }
@@ -307,10 +395,11 @@ impl NodeEngine {
             self.config = prev;
             self.persist_config();
             if fw_changed && self.execute_workloads {
-                match firewall::apply_host_firewall(
+                match firewall::apply_host_firewall_for_iface(
                     &self.config.network.firewall,
-                    self.config.fleet.mesh_port,
+                    self.effective_mesh_port(self.config.fleet.mesh_port),
                     firewall::DEFAULT_MTLS_CONTROL_PORT,
+                    fleet::mesh_wg_iface(self.host_mode),
                 ) {
                     Ok(backend) => eprintln!("watchdog: reverted host firewall via {}", backend.as_str()),
                     Err(e) => eprintln!("watchdog: failed to revert host firewall: {e}"),
@@ -368,6 +457,7 @@ impl NodeEngine {
                 if let Err(e) = desired.restore_redacted_secrets(&self.config) {
                     return Response::Error { message: e.to_string() };
                 }
+                self.normalize_host_desired(&mut desired);
                 match desired.validate() {
                     Ok(()) => Response::Diff(self.config.diff(&desired)),
                     Err(e) => Response::Error { message: e.to_string() },
@@ -377,17 +467,22 @@ impl NodeEngine {
                 if let Err(e) = desired.restore_redacted_secrets(&self.config) {
                     return Response::Error { message: e.to_string() };
                 }
+                self.normalize_host_desired(&mut desired);
                 if let Err(e) = desired.validate() {
                     return Response::Error { message: e.to_string() };
                 }
-                let diff = self.config.diff(&desired);
+                let mut diff = self.config.diff(&desired);
+                if self.host_mode {
+                    diff.reboot_required = false;
+                }
                 if !dry_run && !diff.is_empty() {
                     let fw_changed = self.config.network.firewall != desired.network.firewall;
                     if fw_changed && self.execute_workloads {
-                        match firewall::apply_host_firewall(
+                        match firewall::apply_host_firewall_for_iface(
                             &desired.network.firewall,
-                            desired.fleet.mesh_port,
+                            self.effective_mesh_port(desired.fleet.mesh_port),
                             firewall::DEFAULT_MTLS_CONTROL_PORT,
+                            fleet::mesh_wg_iface(self.host_mode),
                         ) {
                             Ok(backend) => {
                                 self.append_audit(&format!(
@@ -427,6 +522,7 @@ impl NodeEngine {
                     }
                     self.containers.set_registries(&self.config.workloads.registries);
                     self.containers.reconcile(&self.config.workloads.containers, self.execute_workloads);
+                    self.k3s.host_mode = self.host_mode;
                     self.k3s.reconcile_runtime_and_k3s(
                         &self.config.workloads.runtime,
                         &self.config.workloads.kubernetes,
@@ -454,6 +550,11 @@ impl NodeEngine {
                 Response::Confirmed { active_slot: self.active_slot }
             }
             Request::StageUpgrade { oci_ref } => {
+                if self.host_mode {
+                    return Response::Error {
+                        message: "A/B OS upgrade staging is not supported in --host mode; manage OS updates with the host package manager".into(),
+                    };
+                }
                 let target_slot = if let Some(ab) = self.ab.as_mut() {
                     match ab.stage_upgrade(&oci_ref, None) {
                         Ok((slot, sha)) => {
@@ -597,6 +698,11 @@ impl NodeEngine {
                 }
             }
             Request::Reboot => {
+                if self.host_mode {
+                    return Response::Error {
+                        message: "remote reboot via kiri-initd is disabled in in-place Linux host mode; reboot the server via systemctl reboot".into(),
+                    };
+                }
                 self.append_audit(&format!("REBOOT cn={client_cn:?}"));
                 AbManager::trigger_reboot();
                 Response::Rebooting
@@ -676,16 +782,31 @@ fn main() {
 
     let is_pid1 = std::process::id() == 1;
     let mut args = std::env::args().skip(1);
+    let mut host_mode = false;
+    let mut explicit_config = false;
+    let mut explicit_listen = false;
+    let mut explicit_pki = false;
+    let mut explicit_state_dir: Option<PathBuf> = None;
     let mut config_path = if is_pid1 { PathBuf::from("/etc/kiri/node.toml") } else { PathBuf::from("examples/edge-node.toml") };
     let mut socket_path: Option<PathBuf> = None;
     let mut listen_addr: Option<String> = if is_pid1 { Some("0.0.0.0:7443".to_string()) } else { None };
     let mut pki_dir: Option<PathBuf> = if is_pid1 { Some(PathBuf::from("/etc/kiri/pki")) } else { None };
-    let state_dir: Option<PathBuf> = if state_disk_mounted { Some(PathBuf::from("/var/lib/kiri/state")) } else { None };
     let mut launch_install_ui = false;
     let mut install_dry_run = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--host" => {
+                host_mode = true;
+            }
+            "--state-dir" => {
+                if let Some(p) = args.next() {
+                    explicit_state_dir = Some(PathBuf::from(p));
+                } else {
+                    eprintln!("--state-dir requires a path");
+                    std::process::exit(2);
+                }
+            }
             "--install-ui" => {
                 launch_install_ui = true;
             }
@@ -696,25 +817,82 @@ fn main() {
             "--config" => {
                 if let Some(p) = args.next() {
                     config_path = PathBuf::from(p);
+                    explicit_config = true;
+                } else {
+                    eprintln!("--config requires a path");
+                    std::process::exit(2);
                 }
             }
             "--socket" => {
                 if let Some(p) = args.next() {
                     socket_path = Some(PathBuf::from(p));
+                } else {
+                    eprintln!("--socket requires a path");
+                    std::process::exit(2);
                 }
             }
             "--listen" => {
-                listen_addr = args.next();
+                if let Some(a) = args.next() {
+                    listen_addr = Some(a);
+                    explicit_listen = true;
+                } else {
+                    eprintln!("--listen requires an address");
+                    std::process::exit(2);
+                }
             }
             "--pki-dir" => {
                 if let Some(p) = args.next() {
                     pki_dir = Some(PathBuf::from(p));
+                    explicit_pki = true;
+                } else {
+                    eprintln!("--pki-dir requires a path");
+                    std::process::exit(2);
                 }
+            }
+            "-h" | "--help" => {
+                println!(
+                    "usage: kiri-initd [--host] [--config <path>] [--state-dir <dir>] [--listen <addr>] [--pki-dir <dir>] [--socket <path>]"
+                );
+                return;
             }
             other => {
                 eprintln!("unknown argument: {other}");
                 std::process::exit(2);
             }
+        }
+    }
+
+    let persistent_state = state_disk_mounted || host_mode;
+    let store_root = if let Some(ref dir) = explicit_state_dir {
+        dir.clone()
+    } else if persistent_state {
+        PathBuf::from("/var/lib/kiri")
+    } else {
+        PathBuf::from("/tmp/kiri")
+    };
+    let state_dir: Option<PathBuf> = if persistent_state {
+        Some(store_root.join("state"))
+    } else {
+        None
+    };
+    if host_mode {
+        if !explicit_config {
+            config_path = PathBuf::from("/etc/kiri/node.toml");
+        }
+        if !explicit_listen {
+            listen_addr = Some("0.0.0.0:7443".to_string());
+        }
+        if !explicit_pki {
+            pki_dir = Some(store_root.join("pki"));
+        }
+        let _ = fs::create_dir_all(&store_root);
+        let _ = fs::create_dir_all(store_root.join("state"));
+        let _ = fs::create_dir_all(store_root.join("pki"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(store_root.join("state"), fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(store_root.join("pki"), fs::Permissions::from_mode(0o700));
         }
     }
 
@@ -772,13 +950,34 @@ fn main() {
         let params = fleet::parse_cmdline_params(&cmdline);
         apply_cmdline_workload_overrides(&mut cfg, &params);
     }
-    pid1::apply_network_and_hostname(&cfg);
+    if is_pid1 {
+        pid1::apply_network_and_hostname(&cfg);
+    }
+    if host_mode && (cfg.node.image.trim().is_empty() || cfg.node.image.trim() == "host-linux") {
+        cfg.node.image = resolve_host_os_version(Path::new(OS_RELEASE_PATH))
+            .unwrap_or_else(|| "Linux (host)".to_string());
+    }
+    if host_mode
+        && persisted_cfg.is_some()
+        && let Ok(raw) = fs::read_to_string(&config_path)
+        && let Ok(boot_cfg) = NodeConfig::parse_toml(&raw)
+    {
+        // On an in-place Linux host there is no `/proc/cmdline` fallback for `[fleet]`;
+        // restore missing enrollment fields and non-default host mesh_port from `/etc/kiri/node.toml`.
+        restore_host_fleet_from_bootstrap(&mut cfg, &boot_cfg);
+    }
 
     let fleet_boot = fleet::detect_bootstrap(&cfg);
 
     let hostname = cfg.node.hostname.clone();
-    let store_root = if state_disk_mounted { PathBuf::from("/var/lib/kiri") } else { PathBuf::from("/tmp/kiri") };
     let mut engine_inner = NodeEngine::new(cfg);
+    engine_inner.host_mode = host_mode;
+    if host_mode {
+        engine_inner.host_mesh_port = fleet_boot
+            .as_ref()
+            .map(|b| b.mesh_port)
+            .or(Some(engine_inner.config.fleet.mesh_port));
+    }
     if let Some(dir) = &state_dir
         && let Ok(rev_str) = fs::read_to_string(dir.join("revision"))
         && let Ok(rev) = rev_str.trim().parse::<u64>()
@@ -788,14 +987,37 @@ fn main() {
     let boot_mounted = fs::read_to_string("/proc/mounts")
         .map(|m| m.lines().any(|l| l.split_whitespace().nth(1) == Some("/boot/kiri")))
         .unwrap_or(false);
-    let boot_dir = if boot_mounted || (!is_pid1 && std::path::Path::new("/boot/kiri").is_dir()) {
+    let boot_dir = if !host_mode
+        && (boot_mounted || (!is_pid1 && std::path::Path::new("/boot/kiri").is_dir()))
+    {
         PathBuf::from("/boot/kiri")
     } else {
         store_root.join("boot")
     };
-    engine_inner = engine_inner.with_runtime(store_root.clone(), state_dir, boot_dir, state_disk_mounted, is_pid1);
+    engine_inner = engine_inner.with_runtime(
+        store_root.clone(),
+        state_dir,
+        boot_dir,
+        persistent_state,
+        is_pid1 || host_mode,
+    );
     let active_slot = engine_inner.active_slot;
     engine_inner.persist_config();
+    if host_mode {
+        if engine_inner.config.network.firewall.enabled
+            && let Err(e) = firewall::apply_host_firewall_for_iface(
+                &engine_inner.config.network.firewall,
+                engine_inner.effective_mesh_port(engine_inner.config.fleet.mesh_port),
+                firewall::DEFAULT_MTLS_CONTROL_PORT,
+                fleet::mesh_wg_iface(true),
+            )
+        {
+            eprintln!("kiri-initd: failed to re-apply host firewall on startup: {e}");
+        }
+        if !engine_inner.config.storage.disks.is_empty() {
+            storage::reconcile_extra_disks(&engine_inner.config.storage);
+        }
+    }
 
     let live_tls = if listen_addr.is_some() {
         let seed_dir = pki_dir.clone().unwrap_or_else(|| {
@@ -803,14 +1025,14 @@ fn main() {
             std::process::exit(2);
         });
         let persisted_pki = store_root.join("pki");
-        let active_pki_dir = if state_disk_mounted && persisted_pki.join("node.crt").exists() && persisted_pki.join("ca.crt").exists() {
+        let active_pki_dir = if persistent_state && persisted_pki.join("node.crt").exists() && persisted_pki.join("ca.crt").exists() {
             persisted_pki.clone()
         } else {
             seed_dir.clone()
         };
-        let persist_target = if state_disk_mounted {
+        let persist_target = if persistent_state {
             // Seed persistent PKI directory on state disk (with fsync) so online cert rotations survive reboot.
-            if !persisted_pki.join("ca.crt").exists() && fs::create_dir_all(&persisted_pki).is_ok() {
+            if active_pki_dir != persisted_pki && !persisted_pki.join("ca.crt").exists() && fs::create_dir_all(&persisted_pki).is_ok() {
                 for f in ["ca.crt", "node.crt", "node.key"] {
                     let src = seed_dir.join(f);
                     if let Ok(bytes) = fs::read(&src) {
@@ -916,88 +1138,94 @@ fn main() {
         fleet::spawn_agent(boot, Arc::clone(&engine), Arc::clone(&fleet_hud));
     }
 
-    // Background boot worker + supervisor: syncs SNTP clock, starts workloads, then supervises every 2s.
-    if is_pid1 {
+    // Background boot worker + supervisor: starts workloads, then supervises every 2s.
+    // On Kiri OS (PID 1) also runs SNTP sync and the /dev/tty0 DCUI; on existing Linux
+    // hosts (`--host`), leaves host networking, NTP, and console untouched.
+    if is_pid1 || host_mode {
         services::spawn_dropin_services(dropin_ctx);
         let dcui_modal = Arc::new(Mutex::new(console::DcuiModal::None));
-        #[cfg(target_os = "linux")]
-        {
-            let eng_act = Arc::clone(&engine);
-            let eng_draw = Arc::clone(&engine);
-            let hud_draw = Arc::clone(&fleet_hud);
-            console::spawn_dcui_input_loop(
-                Arc::clone(&dcui_modal),
-                move |action| match action {
-                    console::DcuiAction::None => {}
-                    console::DcuiAction::ApplyNetwork {
-                        interface,
-                        dhcp,
-                        cidr,
-                        gateway,
-                    } => {
-                        let cfg = {
-                            let mut guard = eng_act.lock().unwrap();
-                            let iface = if interface.trim().is_empty() {
-                                "eth0".to_string()
-                            } else {
-                                interface.trim().to_string()
+        if is_pid1 {
+            #[cfg(target_os = "linux")]
+            {
+                let eng_act = Arc::clone(&engine);
+                let eng_draw = Arc::clone(&engine);
+                let hud_draw = Arc::clone(&fleet_hud);
+                console::spawn_dcui_input_loop(
+                    Arc::clone(&dcui_modal),
+                    move |action| match action {
+                        console::DcuiAction::None => {}
+                        console::DcuiAction::ApplyNetwork {
+                            interface,
+                            dhcp,
+                            cidr,
+                            gateway,
+                        } => {
+                            let cfg = {
+                                let mut guard = eng_act.lock().unwrap();
+                                let iface = if interface.trim().is_empty() {
+                                    "eth0".to_string()
+                                } else {
+                                    interface.trim().to_string()
+                                };
+                                guard.config.network.interfaces.insert(
+                                    iface,
+                                    kiri_node_config::InterfaceConfig {
+                                        dhcp,
+                                        addresses: if dhcp || cidr.trim().is_empty() {
+                                            vec![]
+                                        } else {
+                                            vec![cidr.trim().to_string()]
+                                        },
+                                        gateway: if dhcp || gateway.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(gateway.trim().to_string())
+                                        },
+                                    },
+                                );
+                                guard.revision += 1;
+                                guard.persist_config();
+                                guard.config.clone()
                             };
-                            guard.config.network.interfaces.insert(
-                                iface,
-                                kiri_node_config::InterfaceConfig {
-                                    dhcp,
-                                    addresses: if dhcp || cidr.trim().is_empty() {
-                                        vec![]
-                                    } else {
-                                        vec![cidr.trim().to_string()]
-                                    },
-                                    gateway: if dhcp || gateway.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(gateway.trim().to_string())
-                                    },
-                                },
-                            );
-                            guard.revision += 1;
-                            guard.persist_config();
-                            guard.config.clone()
-                        };
-                        pid1::apply_network_and_hostname(&cfg);
-                    }
-                    console::DcuiAction::Reboot => {
-                        // SAFETY: PID 1 flushes filesystems and requests kernel restart.
-                        unsafe {
-                            libc::sync();
-                            libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+                            pid1::apply_network_and_hostname(&cfg);
                         }
-                    }
-                    console::DcuiAction::Shutdown => {
-                        // SAFETY: PID 1 flushes filesystems and requests ACPI power off.
-                        unsafe {
-                            libc::sync();
-                            libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+                        console::DcuiAction::Reboot => {
+                            // SAFETY: PID 1 flushes filesystems and requests kernel restart.
+                            unsafe {
+                                libc::sync();
+                                libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+                            }
                         }
-                    }
-                },
-                move |modal_snap| {
-                    let status = eng_draw.lock().unwrap().status();
-                    let fl = hud_draw.lock().unwrap().clone();
-                    console::draw_tty0_with_modal(&status, fl.as_ref(), modal_snap);
-                },
-            );
+                        console::DcuiAction::Shutdown => {
+                            // SAFETY: PID 1 flushes filesystems and requests ACPI power off.
+                            unsafe {
+                                libc::sync();
+                                libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+                            }
+                        }
+                    },
+                    move |modal_snap| {
+                        let status = eng_draw.lock().unwrap().status();
+                        let fl = hud_draw.lock().unwrap().clone();
+                        console::draw_tty0_with_modal(&status, fl.as_ref(), modal_snap);
+                    },
+                );
+            }
         }
 
         let sup = Arc::clone(&engine);
         let hud_ref = Arc::clone(&fleet_hud);
         let modal_ref = Arc::clone(&dcui_modal);
         std::thread::spawn(move || {
-            {
-                let status = sup.lock().unwrap().status();
-                let fl_snapshot = hud_ref.lock().unwrap().clone();
-                let modal_snapshot = modal_ref.lock().unwrap().clone();
-                console::draw_tty0_with_modal(&status, fl_snapshot.as_ref(), &modal_snapshot);
+            if is_pid1 {
+                {
+                    let status = sup.lock().unwrap().status();
+                    let fl_snapshot = hud_ref.lock().unwrap().clone();
+                    let modal_snapshot = modal_ref.lock().unwrap().clone();
+                    console::draw_tty0_with_modal(&status, fl_snapshot.as_ref(), &modal_snapshot);
+                }
+                pid1::sync_clock_sntp();
             }
-            pid1::sync_clock_sntp();
             let (k8s_spec, k8s_store, exec) = {
                 let mut guard = sup.lock().unwrap();
                 let desired = guard.config.workloads.containers.clone();
@@ -1043,9 +1271,11 @@ fn main() {
                     guard.k3s.supervise(exec);
                     guard.status()
                 };
-                let fl_snapshot = hud_ref.lock().unwrap().clone();
-                let modal_snapshot = modal_ref.lock().unwrap().clone();
-                console::draw_tty0_with_modal(&status, fl_snapshot.as_ref(), &modal_snapshot);
+                if is_pid1 {
+                    let fl_snapshot = hud_ref.lock().unwrap().clone();
+                    let modal_snapshot = modal_ref.lock().unwrap().clone();
+                    console::draw_tty0_with_modal(&status, fl_snapshot.as_ref(), &modal_snapshot);
+                }
             }
         });
     }
@@ -1093,6 +1323,30 @@ fn main() {
 
 fn truthy_param(params: &std::collections::BTreeMap<String, String>, key: &str) -> bool {
     params.get(key).is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Restores missing `[fleet]` enrollment fields and non-default host `mesh_port` from the
+/// bootstrap `/etc/kiri/node.toml` when `--host` mode reloads a persisted `state/node.toml`.
+fn restore_host_fleet_from_bootstrap(cfg: &mut NodeConfig, boot_cfg: &NodeConfig) {
+    if cfg.fleet.controller.is_none() && boot_cfg.fleet.controller.is_some() {
+        cfg.fleet = boot_cfg.fleet.clone();
+        return;
+    }
+    if cfg.fleet.ca_fingerprint.is_none() {
+        cfg.fleet.ca_fingerprint = boot_cfg.fleet.ca_fingerprint.clone();
+    }
+    if cfg.fleet.join_token.is_none() {
+        cfg.fleet.join_token = boot_cfg.fleet.join_token.clone();
+    }
+    if cfg.fleet.endpoint.is_none() {
+        cfg.fleet.endpoint = boot_cfg.fleet.endpoint.clone();
+    }
+    if cfg.fleet.labels.is_empty() && !boot_cfg.fleet.labels.is_empty() {
+        cfg.fleet.labels = boot_cfg.fleet.labels.clone();
+    }
+    if cfg.fleet.mesh_port == 51820 && boot_cfg.fleet.mesh_port != 0 && boot_cfg.fleet.mesh_port != 51820 {
+        cfg.fleet.mesh_port = boot_cfg.fleet.mesh_port;
+    }
 }
 
 /// Applies first-boot workload overrides from `/proc/cmdline` (`kiri.k8s=1`, `kiri.runtime=...`,
@@ -1413,5 +1667,88 @@ image = "nginx:alpine"
         assert!(engine.check_watchdog(deadline + 1), "watchdog must roll back unconfirmed firewall change");
         assert!(!engine.config.network.firewall.enabled);
         assert!(engine.config.network.firewall.ingress.is_empty());
+    }
+
+    #[test]
+    fn parse_os_release_pretty_name_formats_host_distro_and_skips_missing() {
+        let ubuntu = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n";
+        assert_eq!(
+            parse_os_release_pretty_name(ubuntu).as_deref(),
+            Some("Ubuntu 24.04.1 LTS (host)")
+        );
+        let debian = "PRETTY_NAME='Debian GNU/Linux 12 (bookworm)'\n";
+        assert_eq!(
+            parse_os_release_pretty_name(debian).as_deref(),
+            Some("Debian GNU/Linux 12 (bookworm) (host)")
+        );
+        assert_eq!(parse_os_release_pretty_name("NAME=Minimal\n"), None);
+
+        // Host mode rejects remote reboot and A/B upgrade staging, ignores node.image diffs
+        // (so host distro PRETTY_NAME vs "host-linux" never arms an unconfirmed OS trial),
+        // preserves [fleet] enrollment + host mesh_port across ApplyConfig and persisted reload,
+        // and translates k3s flannel_iface "wg0" -> "kiri-wg0".
+        let mut base = sample_cfg();
+        base.fleet.controller = Some("https://fleet.example:8443".into());
+        base.fleet.ca_fingerprint = Some("a".repeat(64));
+        base.fleet.join_token = Some("kjt_host_tok".into());
+        base.fleet.mesh_port = 51821;
+        let state_dir = std::env::temp_dir().join(format!("kiri-host-persist-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state_dir);
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let mut engine = NodeEngine::new(base.clone());
+        engine.host_mode = true;
+        engine.host_mesh_port = Some(51821);
+        engine.state_dir = Some(state_dir.clone());
+        assert!(matches!(engine.handle(Request::Reboot), Response::Error { .. }));
+        assert!(matches!(
+            engine.handle(Request::StageUpgrade { oci_ref: "ghcr.io/kiri/os:v2".into() }),
+            Response::Error { .. }
+        ));
+
+        // Apply a partial config with NO [fleet] section and default mesh_port=51820.
+        let mut desired = sample_cfg();
+        desired.node.image = "host-linux".into();
+        desired.network.firewall.enabled = true;
+        desired.workloads.kubernetes.enabled = true;
+        desired.workloads.kubernetes.role = Some("server".into());
+        desired.workloads.kubernetes.flannel_iface = Some("wg0".into());
+        let resp = engine.handle(Request::ApplyConfig { desired, dry_run: false });
+        match resp {
+            Response::Applied { diff, .. } => {
+                assert!(!diff.reboot_required, "host mode must never mark node.image diff as reboot_required");
+                assert!(diff.rollback_armed, "firewall change still arms confirmable transaction");
+            }
+            other => panic!("expected Applied, got {other:?}"),
+        }
+        assert_eq!(engine.k3s.flannel_iface.as_deref(), Some("kiri-wg0"));
+
+        // Reload persisted state/node.toml as a restart would: [fleet] and mesh_port=51821 must survive.
+        let persisted_raw = fs::read_to_string(state_dir.join("node.toml")).expect("persisted node.toml");
+        let reloaded = NodeConfig::parse_toml(&persisted_raw).expect("parse persisted node.toml");
+        assert_eq!(reloaded.fleet.controller.as_deref(), Some("https://fleet.example:8443"));
+        assert_eq!(reloaded.fleet.ca_fingerprint.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(reloaded.fleet.join_token.as_deref(), Some("kjt_host_tok"));
+        assert_eq!(reloaded.fleet.mesh_port, 51821);
+        let boot = fleet::detect_bootstrap_from("", &reloaded).expect("fleet bootstrap survives restart");
+        assert_eq!(boot.mesh_port, 51821);
+
+        // Even if a pre-existing persisted file lacked [fleet] or had 51820, bootstrap fallback restores it.
+        let mut legacy = sample_cfg();
+        restore_host_fleet_from_bootstrap(&mut legacy, &base);
+        assert_eq!(legacy.fleet.controller.as_deref(), Some("https://fleet.example:8443"));
+        assert_eq!(legacy.fleet.mesh_port, 51821);
+        let _ = fs::remove_dir_all(&state_dir);
+
+        let nft_host = firewall::render_nft_ruleset_for_iface(
+            &engine.config.network.firewall,
+            51821,
+            firewall::DEFAULT_MTLS_CONTROL_PORT,
+            "kiri-wg0",
+        )
+        .unwrap();
+        assert!(nft_host.contains("iifname \"kiri-wg0\""));
+        assert!(!nft_host.contains("iifname \"wg0\""));
+        assert!(nft_host.contains("udp dport 51821"));
     }
 }

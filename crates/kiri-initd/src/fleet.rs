@@ -46,6 +46,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const WG_IFACE: &str = "wg0";
+/// Dedicated WireGuard interface name used in `--host` mode so Kiri never hijacks an admin's
+/// existing `wg0` (`wg-quick`) VPN on an Ubuntu/Debian/Rocky server.
+const HOST_WG_IFACE: &str = "kiri-wg0";
+
+pub(crate) fn mesh_wg_iface(host_mode: bool) -> &'static str {
+    if host_mode { HOST_WG_IFACE } else { WG_IFACE }
+}
 /// Where the boot partition (`KIRI_BOOT`) is mounted.
 const BOOT_MOUNT: &str = "/boot/kiri";
 /// Release bundles larger than this are refused while downloading.
@@ -919,7 +926,7 @@ pub fn spawn_agent(
             guard.config.node.hostname = h.clone();
             guard.persist_config();
             #[cfg(target_os = "linux")]
-            {
+            if std::process::id() == 1 {
                 let _ = std::fs::write("/proc/sys/kernel/hostname", format!("{h}\n"));
             }
             h.clone()
@@ -927,10 +934,11 @@ pub fn spawn_agent(
             engine.lock().unwrap().config.node.hostname.clone()
         };
 
-        // Ensure unique /etc/machine-id (32 hex chars) and /etc/hosts so k3s/kubelet/containerd
+        // Only on Kiri OS (PID 1): ensure unique /etc/machine-id and /etc/hosts so k3s/kubelet
         // identify each Kiri Machine uniquely even when booted from an identical zero-PKI image.
+        // Never overwrite /etc/machine-id or /etc/hosts on an existing Linux host (`--host`).
         #[cfg(target_os = "linux")]
-        {
+        if std::process::id() == 1 {
             let mid = &sha256_hex(identity.machine_id.as_bytes())[..32];
             let _ = std::fs::create_dir_all("/etc");
             let _ = std::fs::write("/etc/machine-id", format!("{mid}\n"));
@@ -940,6 +948,7 @@ pub fn spawn_agent(
             );
         }
         let _ = active_hostname;
+        let wg_iface = mesh_wg_iface(engine.lock().unwrap().host_mode);
 
         {
             let mut h = hud.lock().unwrap();
@@ -1034,12 +1043,12 @@ pub fn spawn_agent(
             let _ = fs::remove_file(&flashed_marker);
         }
 
-        // If already joined from a prior boot, bring wg0 up right away before first sync.
+        // If already joined from a prior boot, bring mesh WireGuard interface up right away.
         if let Some(ip_str) = &last_mesh_ip
             && let Ok(ip) = ip_str.parse::<Ipv4Addr>()
         {
             let _ = netlink::configure_wireguard_mesh(
-                WG_IFACE,
+                wg_iface,
                 &identity.wg_private_key,
                 boot.mesh_port,
                 ip,
@@ -1116,15 +1125,15 @@ pub fn spawn_agent(
 
                         if let Ok(ip) = resp.mesh_ip.parse::<Ipv4Addr>() {
                             match netlink::configure_wireguard_mesh(
-                                WG_IFACE,
+                                wg_iface,
                                 &identity.wg_private_key,
                                 boot.mesh_port,
                                 ip,
                                 resp.mesh_prefix,
                                 &[],
                             ) {
-                                Ok(()) => eprintln!("fleet: wg0 up at {ip}/{} (port {})", resp.mesh_prefix, boot.mesh_port),
-                                Err(e) => eprintln!("fleet: wg0 setup warning: {e}"),
+                                Ok(()) => eprintln!("fleet: {wg_iface} up at {ip}/{} (port {})", resp.mesh_prefix, boot.mesh_port),
+                                Err(e) => eprintln!("fleet: {wg_iface} setup warning: {e}"),
                             }
                         }
 
@@ -1179,7 +1188,7 @@ pub fn spawn_agent(
                 }
                 (st, rb, kc, logs, snaps, obs_cfg)
             };
-            let (wg_rx_bytes, wg_tx_bytes) = read_wg_traffic();
+            let (wg_rx_bytes, wg_tx_bytes) = read_wg_traffic(wg_iface);
             let wg_peers = last_peers.as_ref().map_or(0, Vec::len);
             let containers = read_kiri_cri_containers(&store_root);
 
@@ -1244,12 +1253,12 @@ pub fn spawn_agent(
             {
                 Ok((_, Ok((resp, pending)))) => {
                     if resp.revoked {
-                        eprintln!("fleet: machine revoked by controller; stripping all wg0 peers");
+                        eprintln!("fleet: machine revoked by controller; stripping all {wg_iface} peers");
                         if let Some(ip_str) = &last_mesh_ip
                             && let Ok(ip) = ip_str.parse::<Ipv4Addr>()
                         {
                             let _ = netlink::configure_wireguard_mesh(
-                                WG_IFACE,
+                                wg_iface,
                                 &identity.wg_private_key,
                                 boot.mesh_port,
                                 ip,
@@ -1295,7 +1304,7 @@ pub fn spawn_agent(
                     {
                         let wg_peers = peers_to_wg_configs(&resp.peers);
                         match netlink::configure_wireguard_mesh(
-                            WG_IFACE,
+                            wg_iface,
                             &identity.wg_private_key,
                             boot.mesh_port,
                             ip,
@@ -1304,7 +1313,7 @@ pub fn spawn_agent(
                         ) {
                             Ok(()) => {
                                 eprintln!(
-                                    "fleet: wg0 synced at {ip}/{} ({} peer(s))",
+                                    "fleet: {wg_iface} synced at {ip}/{} ({} peer(s))",
                                     resp.mesh_prefix,
                                     wg_peers.len()
                                 );
@@ -1312,7 +1321,7 @@ pub fn spawn_agent(
                                 last_mesh_ip = Some(resp.mesh_ip.clone());
                                 last_peers = Some(resp.peers.clone());
                             }
-                            Err(e) => eprintln!("fleet: wg0 peer sync error: {e}"),
+                            Err(e) => eprintln!("fleet: {wg_iface} peer sync error: {e}"),
                         }
                     }
 
@@ -2762,19 +2771,25 @@ fn flash_release_bundle(
     artifact: &ReleaseArtifact,
     target_img: &str,
 ) -> Result<Slot, String> {
-    let (boot_dir, current, cfg_keys, require_signed) = {
+    let (host_mode, boot_dir, current, cfg_keys, require_signed) = {
         let guard = engine.lock().unwrap();
         let (bd, slot) = match guard.ab.as_ref() {
             Some(ab) => (ab.boot_dir().to_path_buf(), ab.active_slot()),
             None => (PathBuf::from(BOOT_MOUNT), guard.active_slot),
         };
         (
+            guard.host_mode,
             bd,
             slot,
             guard.config.security.release_signing_keys.clone(),
             guard.config.security.require_signed_releases,
         )
     };
+    if host_mode {
+        return Err(
+            "A/B OS release upgrades are not supported on in-place Linux hosts (update kiri-initd and host OS packages directly)".into(),
+        );
+    }
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let trusted_keys = collect_trusted_release_keys(&cfg_keys, Some(Path::new(RELEASE_KEYS_FILE)), &cmdline)?;
     let target = current.other();
@@ -3000,12 +3015,12 @@ fn current_lan_ip(boot: &FleetBootstrap) -> Option<String> {
     }
 }
 
-fn read_wg_traffic() -> (u64, u64) {
-    let rx = fs::read_to_string(format!("/sys/class/net/{WG_IFACE}/statistics/rx_bytes"))
+fn read_wg_traffic(iface: &str) -> (u64, u64) {
+    let rx = fs::read_to_string(format!("/sys/class/net/{iface}/statistics/rx_bytes"))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    let tx = fs::read_to_string(format!("/sys/class/net/{WG_IFACE}/statistics/tx_bytes"))
+    let tx = fs::read_to_string(format!("/sys/class/net/{iface}/statistics/tx_bytes"))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
