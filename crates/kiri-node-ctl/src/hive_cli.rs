@@ -27,25 +27,25 @@ const MAX_LOCAL_FILE_BYTES: u64 = 1024 * 1024;
 /// Maximum secret payload size read from file or stdin (64 KiB, matching server cap).
 const MAX_SECRET_BYTES: usize = 64 * 1024;
 
-fn print_usage() {
+fn print_usage(bin: &str) {
     println!(
         "Kiri Hive commands (Compose-first declarative orchestration):
-  kirictl hive migrate -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--write <out.yml>] [--json]
-  kirictl hive plan    -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--json]
-  kirictl hive deploy  -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--expected-revision <r>] [--idempotency-key <k>] [--json]
-  kirictl hive ls [--json]
-  kirictl hive ps <hive> [--json]
-  kirictl hive scale <hive> <service>=<replicas> [--idempotency-key <k>] [--json]
-  kirictl hive rollback <hive> [--to <rev>] [--idempotency-key <k>] [--json]
-  kirictl hive rm <hive> [--idempotency-key <k>] [--json]
-  kirictl hive nodes [--json]
-  kirictl hive cordon <machine-id> [--json]
-  kirictl hive uncordon <machine-id> [--json]
-  kirictl hive fence <machine-id> [--json]
-  kirictl hive routes [--json]
-  kirictl hive secret ls [--json]
-  kirictl hive secret set <name> (--from-file <path> | --from-stdin) [--json]
-  kirictl hive secret rm <name> [--json]
+  {bin} hive migrate -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--write <out.yml>] [--json]
+  {bin} hive plan    -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--json]
+  {bin} hive deploy  -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--expected-revision <r>] [--idempotency-key <k>] [--json]
+  {bin} hive ls [--json]
+  {bin} hive ps <hive> [--json]
+  {bin} hive scale <hive> <service>=<replicas> [--idempotency-key <k>] [--json]
+  {bin} hive rollback <hive> [--to <rev>] [--idempotency-key <k>] [--json]
+  {bin} hive rm <hive> [--idempotency-key <k>] [--json]
+  {bin} hive nodes [--json]
+  {bin} hive cordon <machine-id> [--json]
+  {bin} hive uncordon <machine-id> [--json]
+  {bin} hive fence <machine-id> [--json]
+  {bin} hive routes [--json]
+  {bin} hive secret ls [--json]
+  {bin} hive secret set <name> (--from-file <path> | --from-stdin) [--json]
+  {bin} hive secret rm <name> [--json]
 
 Fleet connection flags (override ~/.kiri/config.toml and KIRI_FLEET/KIRI_CA_FP/KIRI_ADMIN_TOKEN):
   --fleet <https://host:8443> --ca-fp <sha256> --token <key>"
@@ -376,7 +376,7 @@ fn load_compose_and_env(
     Ok((compose_yaml, env))
 }
 
-fn print_diagnostics_and_hints(diags: &[Diagnostic], candidate_rows: &[Value]) {
+fn print_diagnostics_and_hints(bin: &str, diags: &[Diagnostic], candidate_rows: &[Value]) {
     for d in diags {
         let tag = match d.severity {
             DiagnosticSeverity::Error => "ERROR",
@@ -398,12 +398,12 @@ fn print_diagnostics_and_hints(diags: &[Diagnostic], candidate_rows: &[Value]) {
             let svc = row.get("service").and_then(Value::as_str).unwrap_or("-");
             let env_k = row.get("env_key").and_then(Value::as_str).unwrap_or("-");
             println!("  - {target_id} ({svc}.environment.{env_k})");
-            println!("    upload: kirictl hive secret set {target_id} --from-stdin");
+            println!("    upload: {bin} hive secret set {target_id} --from-stdin");
         }
     }
 }
 
-fn run_migrate(args: &[String]) -> Result<(), String> {
+fn run_migrate(bin: &str, args: &[String]) -> Result<(), String> {
     let cfg = parse_compose_args(args, true, false)?;
     let (compose_yaml, env) = load_compose_and_env(&cfg)?;
     let opts = TranslateOptions {
@@ -468,7 +468,7 @@ fn run_migrate(args: &[String]) -> Result<(), String> {
         } else {
             println!("Compose file is not yet deployable to Kiri Hive:");
         }
-        print_diagnostics_and_hints(&report.diagnostics, &candidate_rows);
+        print_diagnostics_and_hints(bin, &report.diagnostics, &candidate_rows);
     }
 
     if !deployable {
@@ -491,7 +491,7 @@ fn run_migrate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_plan(args: &[String]) -> Result<(), String> {
+fn run_plan(bin: &str, args: &[String]) -> Result<(), String> {
     let cfg = parse_compose_args(args, false, false)?;
     let (compose_yaml, env) = load_compose_and_env(&cfg)?;
     let client = cfg.conn.build_client()?;
@@ -549,7 +549,7 @@ fn run_plan(args: &[String]) -> Result<(), String> {
         .cloned()
         .unwrap_or_default();
     if !diags.is_empty() || !candidates.is_empty() {
-        print_diagnostics_and_hints(&diags, &candidates);
+        print_diagnostics_and_hints(bin, &diags, &candidates);
     }
     if !deployable {
         return Err("hive plan reported blocking diagnostics".into());
@@ -557,7 +557,7 @@ fn run_plan(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_deploy(args: &[String]) -> Result<(), String> {
+fn run_deploy(bin: &str, args: &[String]) -> Result<(), String> {
     let cfg = parse_compose_args(args, false, true)?;
     let (compose_yaml, env) = load_compose_and_env(&cfg)?;
     let client = cfg.conn.build_client()?;
@@ -604,7 +604,7 @@ fn run_deploy(args: &[String]) -> Result<(), String> {
         .cloned()
         .unwrap_or_default();
     if !diags.is_empty() || !candidates.is_empty() {
-        print_diagnostics_and_hints(&diags, &candidates);
+        print_diagnostics_and_hints(bin, &diags, &candidates);
     }
     Ok(())
 }
@@ -676,8 +676,9 @@ fn parse_simple_args(
     })
 }
 
-fn run_ls(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(args, 0, false, false, "usage: kirictl hive ls [--json]")?;
+fn run_ls(bin: &str, args: &[String]) -> Result<(), String> {
+    let usage = format!("usage: {bin} hive ls [--json]");
+    let parsed = parse_simple_args(args, 0, false, false, &usage)?;
     let client = parsed.conn.build_client()?;
     let reply = client.call("GET", "hives", None)?;
     if parsed.json_out {
@@ -739,14 +740,9 @@ fn run_ls(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_ps(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(
-        args,
-        1,
-        false,
-        false,
-        "usage: kirictl hive ps <hive> [--json]",
-    )?;
+fn run_ps(bin: &str, args: &[String]) -> Result<(), String> {
+    let usage = format!("usage: {bin} hive ps <hive> [--json]");
+    let parsed = parse_simple_args(args, 1, false, false, &usage)?;
     let name = &parsed.pos[0];
     let client = parsed.conn.build_client()?;
     let reply = client.call("GET", &format!("hives/{}", encode_segment(name)), None)?;
@@ -817,14 +813,11 @@ fn run_ps(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_scale(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(
-        args,
-        2,
-        true,
-        false,
-        "usage: kirictl hive scale <hive> <service>=<replicas> [--idempotency-key <k>] [--json]",
-    )?;
+fn run_scale(bin: &str, args: &[String]) -> Result<(), String> {
+    let usage = format!(
+        "usage: {bin} hive scale <hive> <service>=<replicas> [--idempotency-key <k>] [--json]"
+    );
+    let parsed = parse_simple_args(args, 2, true, false, &usage)?;
     let hive = &parsed.pos[0];
     let (service, replicas_raw) = parsed.pos[1]
         .split_once('=')
@@ -852,14 +845,11 @@ fn run_scale(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_rollback(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(
-        args,
-        1,
-        true,
-        true,
-        "usage: kirictl hive rollback <hive> [--to <rev>] [--idempotency-key <k>] [--json]",
-    )?;
+fn run_rollback(bin: &str, args: &[String]) -> Result<(), String> {
+    let usage = format!(
+        "usage: {bin} hive rollback <hive> [--to <rev>] [--idempotency-key <k>] [--json]"
+    );
+    let parsed = parse_simple_args(args, 1, true, true, &usage)?;
     let hive = &parsed.pos[0];
     let client = parsed.conn.build_client()?;
     let payload = serde_json::to_vec(&json!({
@@ -880,14 +870,9 @@ fn run_rollback(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_rm(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(
-        args,
-        1,
-        true,
-        false,
-        "usage: kirictl hive rm <hive> [--idempotency-key <k>] [--json]",
-    )?;
+fn run_rm(bin: &str, args: &[String]) -> Result<(), String> {
+    let usage = format!("usage: {bin} hive rm <hive> [--idempotency-key <k>] [--json]");
+    let parsed = parse_simple_args(args, 1, true, false, &usage)?;
     let hive = &parsed.pos[0];
     let client = parsed.conn.build_client()?;
     let path = match parsed.idempotency_key {
@@ -907,8 +892,9 @@ fn run_rm(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_nodes(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(args, 0, false, false, "usage: kirictl hive nodes [--json]")?;
+fn run_nodes(bin: &str, args: &[String]) -> Result<(), String> {
+    let usage = format!("usage: {bin} hive nodes [--json]");
+    let parsed = parse_simple_args(args, 0, false, false, &usage)?;
     let client = parsed.conn.build_client()?;
     let reply = client.call("GET", "hive-nodes", None)?;
     if parsed.json_out {
@@ -971,8 +957,8 @@ fn run_nodes(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_node_action(action: &str, args: &[String]) -> Result<(), String> {
-    let usage = format!("usage: kirictl hive {action} <machine-id> [--json]");
+fn run_node_action(bin: &str, action: &str, args: &[String]) -> Result<(), String> {
+    let usage = format!("usage: {bin} hive {action} <machine-id> [--json]");
     let parsed = parse_simple_args(args, 1, false, false, &usage)?;
     let machine_id = &parsed.pos[0];
     let client = parsed.conn.build_client()?;
@@ -989,14 +975,9 @@ fn run_node_action(action: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_routes(args: &[String]) -> Result<(), String> {
-    let parsed = parse_simple_args(
-        args,
-        0,
-        false,
-        false,
-        "usage: kirictl hive routes [--json]",
-    )?;
+fn run_routes(bin: &str, args: &[String]) -> Result<(), String> {
+    let usage = format!("usage: {bin} hive routes [--json]");
+    let parsed = parse_simple_args(args, 0, false, false, &usage)?;
     let client = parsed.conn.build_client()?;
     let reply = client.call("GET", "hive-routes", None)?;
     if parsed.json_out {
@@ -1056,25 +1037,20 @@ fn run_routes(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_secret(args: &[String]) -> Result<(), String> {
+fn run_secret(bin: &str, args: &[String]) -> Result<(), String> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         println!(
             "Secret commands (encrypted AES-256-GCM at rest on kiri-fleetd):\n  \
-             kirictl hive secret ls [--json]\n  \
-             kirictl hive secret set <name> (--from-file <path> | --from-stdin) [--json]\n  \
-             kirictl hive secret rm <name> [--json]"
+             {bin} hive secret ls [--json]\n  \
+             {bin} hive secret set <name> (--from-file <path> | --from-stdin) [--json]\n  \
+             {bin} hive secret rm <name> [--json]"
         );
         return Ok(());
     }
     match args[0].as_str() {
         "ls" | "list" => {
-            let parsed = parse_simple_args(
-                &args[1..],
-                0,
-                false,
-                false,
-                "usage: kirictl hive secret ls [--json]",
-            )?;
+            let usage = format!("usage: {bin} hive secret ls [--json]");
+            let parsed = parse_simple_args(&args[1..], 0, false, false, &usage)?;
             let client = parsed.conn.build_client()?;
             let reply = client.call("GET", "secrets", None)?;
             if parsed.json_out {
@@ -1147,9 +1123,9 @@ fn run_secret(args: &[String]) -> Result<(), String> {
                     other => return Err(format!("unknown or unexpected argument '{other}'")),
                 }
             }
-            let name = name.ok_or(
-                "usage: kirictl hive secret set <name> (--from-file <path> | --from-stdin)",
-            )?;
+            let name = name.ok_or_else(|| {
+                format!("usage: {bin} hive secret set <name> (--from-file <path> | --from-stdin)")
+            })?;
             let bytes = match (from_file, from_stdin) {
                 (Some(_), true) => {
                     return Err("pass either --from-file or --from-stdin, not both".into());
@@ -1209,13 +1185,8 @@ fn run_secret(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "rm" | "delete" => {
-            let parsed = parse_simple_args(
-                &args[1..],
-                1,
-                false,
-                false,
-                "usage: kirictl hive secret rm <name> [--json]",
-            )?;
+            let usage = format!("usage: {bin} hive secret rm <name> [--json]");
+            let parsed = parse_simple_args(&args[1..], 1, false, false, &usage)?;
             let name = &parsed.pos[0];
             let client = parsed.conn.build_client()?;
             let reply =
@@ -1228,35 +1199,47 @@ fn run_secret(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "unknown `kirictl hive secret` subcommand '{other}' (expected ls|set|rm)"
+            "unknown `{bin} hive secret` subcommand '{other}' (expected ls|set|rm)"
         )),
     }
 }
 
 /// Dispatches `kirictl hive <subcommand> ...`.
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
+    run_with_bin("kirictl", args)
+}
+
+pub(crate) fn run_with_bin(bin: &str, args: &[String]) -> Result<(), String> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        print_usage();
+        print_usage(bin);
         return Ok(());
     }
-    match args[0].as_str() {
-        "migrate" => run_migrate(&args[1..]),
-        "plan" => run_plan(&args[1..]),
-        "deploy" => run_deploy(&args[1..]),
-        "ls" | "list" => run_ls(&args[1..]),
-        "ps" | "inspect" | "status" => run_ps(&args[1..]),
-        "scale" => run_scale(&args[1..]),
-        "rollback" => run_rollback(&args[1..]),
-        "rm" | "remove" | "delete" => run_rm(&args[1..]),
-        "nodes" => run_nodes(&args[1..]),
-        "cordon" => run_node_action("cordon", &args[1..]),
-        "uncordon" => run_node_action("uncordon", &args[1..]),
-        "fence" => run_node_action("fence", &args[1..]),
-        "routes" => run_routes(&args[1..]),
-        "secret" | "secrets" => run_secret(&args[1..]),
+    let res = match args[0].as_str() {
+        "migrate" => run_migrate(bin, &args[1..]),
+        "plan" => run_plan(bin, &args[1..]),
+        "deploy" => run_deploy(bin, &args[1..]),
+        "ls" | "list" => run_ls(bin, &args[1..]),
+        "ps" | "inspect" | "status" => run_ps(bin, &args[1..]),
+        "scale" => run_scale(bin, &args[1..]),
+        "rollback" => run_rollback(bin, &args[1..]),
+        "rm" | "remove" | "delete" => run_rm(bin, &args[1..]),
+        "nodes" => run_nodes(bin, &args[1..]),
+        "cordon" => run_node_action(bin, "cordon", &args[1..]),
+        "uncordon" => run_node_action(bin, "uncordon", &args[1..]),
+        "fence" => run_node_action(bin, "fence", &args[1..]),
+        "routes" => run_routes(bin, &args[1..]),
+        "secret" | "secrets" => run_secret(bin, &args[1..]),
         other => Err(format!(
-            "unknown `kirictl hive` subcommand '{other}' (run `kirictl hive --help`)"
+            "unknown `{bin} hive` subcommand '{other}' (run `{bin} hive --help`)"
         )),
+    };
+    if bin != "kirictl" {
+        res.map_err(|e| {
+            e.replace("kirictl fleet ", &format!("{bin} fleet "))
+                .replace("kirictl hive ", &format!("{bin} hive "))
+        })
+    } else {
+        res
     }
 }
 

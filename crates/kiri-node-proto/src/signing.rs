@@ -103,29 +103,8 @@ impl ReleaseKeyPair {
 
     /// Writes the private key to `path` with mode `0600` on Unix.
     pub fn write_private_file(&self, path: &Path) -> Result<(), SigningError> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let pem = self.to_private_pem();
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)?;
-            file.write_all(pem.as_bytes())?;
-            file.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::write(path, pem.as_bytes())?;
-        }
+        crate::fs_private::write_private_file(path, pem.as_bytes())?;
         Ok(())
     }
 

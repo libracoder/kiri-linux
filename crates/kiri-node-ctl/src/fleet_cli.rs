@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -61,12 +62,12 @@ struct SettingsFile<'a> {
     active_cluster: Option<&'a str>,
 }
 
-/// Where the settings file lives: `KIRI_CONFIG`, else `$HOME/.kiri/config.toml`.
+/// Where the settings file lives: `KIRI_CONFIG`, else `$HOME/.kiri/config.toml` (or `%USERPROFILE%\.kiri\config.toml` on Windows).
 pub fn config_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     if let Some(p) = env("KIRI_CONFIG").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(p));
     }
-    env("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".kiri").join("config.toml"))
+    crate::home_dir_from_env(env).map(|h| h.join(".kiri").join("config.toml"))
 }
 
 fn toml_str(table: &toml::Table, key: &str) -> Option<String> {
@@ -142,6 +143,7 @@ pub fn save_settings_file(path: &Path, s: &KiriSettings) -> Result<(), String> {
         && !parent.exists()
     {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        #[cfg(unix)]
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     write_private(path, render_settings(s).as_bytes())
@@ -203,7 +205,8 @@ pub fn run_login(args: &[String]) -> Result<(), String> {
     let env = |k: &str| std::env::var(k).ok();
     let path = match a.value("--out").or_else(|| a.value("-o")) {
         Some(p) => PathBuf::from(p),
-        None => config_path(&env).ok_or("cannot find a settings path: set HOME or KIRI_CONFIG, or pass --out")?,
+        None => config_path(&env)
+            .ok_or("cannot find a settings path: set HOME/USERPROFILE or KIRI_CONFIG, or pass --out")?,
     };
     let mut s = load_settings_file(&path)?;
     let fleet = a
@@ -223,20 +226,37 @@ pub fn run_login(args: &[String]) -> Result<(), String> {
     s.ca_fp = Some(validate_ca_fp(ca_fp)?);
     s.admin_token = Some(token.trim().to_string());
     save_settings_file(&path, &s)?;
+    #[cfg(unix)]
     println!("Logged in to {fleet} (saved to {}, mode 0600)", path.display());
+    #[cfg(not(unix))]
+    println!("Logged in to {fleet} (saved to {})", path.display());
     Ok(())
 }
 
 /// `kirictl logout`
-pub fn run_logout() -> Result<(), String> {
+pub fn run_logout(args: &[String]) -> Result<(), String> {
     let env = |k: &str| std::env::var(k).ok();
-    let Some(path) = config_path(&env) else {
+    run_logout_with_env(args, &env)
+}
+
+fn run_logout_with_env(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
+        println!("Usage: kirictl logout");
+        return Ok(());
+    }
+    if let Some(bad) = args.first() {
+        let arg = bad.split('=').next().unwrap_or(bad.as_str());
+        return Err(format!("unknown argument '{arg}' for logout"));
+    }
+    let Some(path) = config_path(env) else {
         println!("Not logged in.");
         return Ok(());
     };
     let mut s = load_settings_file(&path)?;
-    let was = s.fleet_url.take().is_some() || s.admin_token.take().is_some();
-    s.ca_fp = None;
+    let had_url = s.fleet_url.take().is_some();
+    let had_token = s.admin_token.take().is_some();
+    let had_ca = s.ca_fp.take().is_some();
+    let was = had_url || had_token || had_ca;
     save_settings_file(&path, &s)?;
     if was {
         println!("Logged out (cleared Fleet credentials from {}).", path.display());
@@ -301,7 +321,7 @@ pub fn run_whoami(args: &[String]) -> Result<(), String> {
 /// `kirictl use [<cluster> | --none]`
 pub fn run_use(args: &[String]) -> Result<(), String> {
     let env = |k: &str| std::env::var(k).ok();
-    let path = config_path(&env).ok_or("cannot find a settings path: set HOME or KIRI_CONFIG")?;
+    let path = config_path(&env).ok_or("cannot find a settings path: set HOME/USERPROFILE or KIRI_CONFIG")?;
     let mut s = load_settings_file(&path)?;
 
     if args.is_empty() {
@@ -1131,22 +1151,31 @@ struct FleetArgs {
 
 impl FleetArgs {
     fn parse(args: &[String]) -> Result<Self, String> {
+        Self::parse_with(args, false)
+    }
+
+    fn parse_with(args: &[String], allow_cluster: bool) -> Result<Self, String> {
         let mut out = Self::default();
         let mut i = 0;
         while i < args.len() {
             let a = args[i].as_str();
-            if let Some((k, v)) = a.split_once('=').filter(|(k, _)| VALUE_FLAGS.contains(k)) {
+            let is_cluster_flag = |k: &str| allow_cluster && matches!(k, "-c" | "--cluster");
+            if let Some((k, v)) = a
+                .split_once('=')
+                .filter(|(k, _)| VALUE_FLAGS.contains(k) || is_cluster_flag(k))
+            {
                 out.values.insert(k.to_string(), v.to_string());
                 i += 1;
-            } else if VALUE_FLAGS.contains(&a) {
+            } else if VALUE_FLAGS.contains(&a) || is_cluster_flag(a) {
                 let v = args.get(i + 1).ok_or_else(|| format!("{a} needs a value"))?;
                 out.values.insert(a.to_string(), v.clone());
                 i += 2;
             } else if BOOL_FLAGS.contains(&a) {
                 out.bools.insert(a.to_string());
                 i += 1;
-            } else if a.starts_with("--") {
-                return Err(format!("unknown flag '{a}' (see `kirictl fleet help`)"));
+            } else if a.starts_with("--") || a == "-c" || a.starts_with("-c=") {
+                let flag = a.split('=').next().unwrap_or(a);
+                return Err(format!("unknown flag '{flag}' (see `kirictl fleet help`)"));
             } else {
                 out.pos.push(a.to_string());
                 i += 1;
@@ -1181,20 +1210,29 @@ fn print_json_body(reply: &HttpReply) -> Result<(), String> {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_mode(path, bytes, 0o600)
+    kiri_node_proto::fs_private::write_private_file(path, bytes)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
 fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
+    if mode == 0o600 {
+        return write_private(path, bytes);
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut f = opts
         .open(path)
         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     f.write_all(bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    #[cfg(unix)]
     // `mode` applies only on create; force it for existing files too.
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| format!("failed to chmod {}: {e}", path.display()))
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("failed to chmod {}: {e}", path.display()))?;
+    Ok(())
 }
 
 pub fn fleet_usage() -> &'static str {
@@ -1372,7 +1410,7 @@ fn build_observe_audit_path(a: &FleetArgs) -> Result<String, String> {
 
 /// Runs `kirictl fleet <args...>`.
 pub fn run(args: &[String]) -> Result<(), String> {
-    let a = FleetArgs::parse(args)?;
+    let a = FleetArgs::parse_with(args, true)?;
     let pos: Vec<&str> = a.pos.iter().map(String::as_str).collect();
     let json = a.flag("--json");
     let env = |k: &str| std::env::var(k).ok();
@@ -1387,6 +1425,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if a.flag("--help") || a.flag("-h") || pos.is_empty() || pos[0] == "help" {
         println!("{}", fleet_usage());
         return Ok(());
+    }
+
+    if (a.value("--cluster").is_some() || a.value("-c").is_some()) && pos.as_slice() != ["machines"] {
+        let flag = if a.value("--cluster").is_some() { "--cluster" } else { "-c" };
+        return Err(format!("unknown flag '{flag}' (see `kirictl fleet help`)"));
     }
 
     // Context commands work without a reachable fleet.
@@ -1468,6 +1511,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         ["machines"] => {
             let r = client.get("machines")?;
+            let cluster_filter = a.value("--cluster").or_else(|| a.value("-c"));
+            if let Some(cf) = cluster_filter {
+                let mut ms: Vec<KiriMachine> = r.json()?;
+                ms.retain(|m| m.cluster.as_deref() == Some(cf));
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&ms)
+                            .map_err(|e| format!("serialize machines: {e}"))?
+                    );
+                    return Ok(());
+                }
+                print!("{}", machines_table(&ms));
+                return Ok(());
+            }
             if json {
                 return print_json_body(&r);
             }
@@ -2108,7 +2166,8 @@ fn export_to_dir(dir: &Path, e: &ExportKiriConfigResponse) -> Result<Vec<PathBuf
 fn context_set(a: &FleetArgs, env: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
     let path = match a.value("--out") {
         Some(p) => PathBuf::from(p),
-        None => config_path(env).ok_or("cannot find a settings path: set HOME or KIRI_CONFIG, or pass --out")?,
+        None => config_path(env)
+            .ok_or("cannot find a settings path: set HOME/USERPROFILE or KIRI_CONFIG, or pass --out")?,
     };
     let mut s = load_settings_file(&path)?;
     let fleet = a.value("--fleet").ok_or("context set needs --fleet https://host:port")?;
@@ -2117,7 +2176,10 @@ fn context_set(a: &FleetArgs, env: &dyn Fn(&str) -> Option<String>) -> Result<()
     s.ca_fp = Some(validate_ca_fp(a.value("--ca-fp").ok_or("context set needs --ca-fp <sha256>")?)?);
     s.admin_token = Some(a.value("--admin-token").ok_or("context set needs --admin-token <tok>")?.trim().to_string());
     save_settings_file(&path, &s)?;
+    #[cfg(unix)]
     println!("Saved fleet context to {} (mode 0600)", path.display());
+    #[cfg(not(unix))]
+    println!("Saved fleet context to {}", path.display());
     Ok(())
 }
 
@@ -2187,6 +2249,11 @@ mod tests {
         assert_eq!(config_path(&e), Some(PathBuf::from("/x/c.toml")));
         let e = env_of(&[("HOME", "/home/u")]);
         assert_eq!(config_path(&e), Some(PathBuf::from("/home/u/.kiri/config.toml")));
+        let e = env_of(&[("USERPROFILE", "C:/Users/u")]);
+        assert_eq!(
+            config_path(&e),
+            Some(PathBuf::from("C:/Users/u").join(".kiri").join("config.toml"))
+        );
         assert_eq!(config_path(&env_of(&[])), None);
     }
 
@@ -2204,6 +2271,7 @@ mod tests {
             active_cluster: Some("prod".into()),
         };
         save_settings_file(&p, &s).unwrap();
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(load_settings_file(&p).unwrap(), s);
         assert_eq!(load_settings_file(&d.join("missing.toml")).unwrap(), KiriSettings::default());
@@ -2214,6 +2282,45 @@ mod tests {
     fn settings_relative_pki_dir_resolves_against_file_dir() {
         let s = parse_settings("pki_dir = \"pki\"\n", Some(Path::new("/cfg"))).unwrap();
         assert_eq!(s.pki_dir, Some(PathBuf::from("/cfg/pki")));
+    }
+
+    #[test]
+    fn settings_roundtrip_escapes_windows_backslash_paths() {
+        let s = KiriSettings {
+            addr: Some("127.0.0.1:7443".into()),
+            pki_dir: Some(PathBuf::from(r"C:\Users\Alice\.kiri\clusters\prod\pki")),
+            role: Some("admin".into()),
+            ..KiriSettings::default()
+        };
+        let rendered = render_settings(&s);
+        let parsed = parse_settings(&rendered, None).expect("valid TOML for Windows paths");
+        assert_eq!(parsed, s);
+    }
+
+    #[test]
+    fn logout_clears_all_credentials_and_help_is_readonly() {
+        let d = tmpdir("logout-clear");
+        let p = d.join("config.toml");
+        let p_str = p.to_string_lossy().into_owned();
+        let s = KiriSettings {
+            fleet_url: Some("https://fleet.lan:8443".into()),
+            ca_fp: Some(FP.into()),
+            admin_token: Some("kfa_secret".into()),
+            ..KiriSettings::default()
+        };
+        save_settings_file(&p, &s).unwrap();
+        let env = |k: &str| (k == "KIRI_CONFIG").then(|| p_str.clone());
+        // Verify --help leaves credentials untouched.
+        assert!(run_logout_with_env(&["--help".into()], &env).is_ok());
+        assert_eq!(load_settings_file(&p).unwrap().admin_token.as_deref(), Some("kfa_secret"));
+
+        // Exercise the real logout path: all three credential fields must be cleared.
+        assert!(run_logout_with_env(&[], &env).is_ok());
+        let after = load_settings_file(&p).unwrap();
+        assert_eq!(after.fleet_url, None);
+        assert_eq!(after.ca_fp, None);
+        assert_eq!(after.admin_token, None);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -2578,6 +2685,7 @@ mod tests {
         let files = export_to_dir(&out, &e).unwrap();
         assert_eq!(files.len(), 4);
         assert_eq!(fs::read_to_string(out.join("client.key")).unwrap(), "KEY");
+        #[cfg(unix)]
         assert_eq!(fs::metadata(out.join("client.key")).unwrap().permissions().mode() & 0o777, 0o600);
         let s = load_settings_file(&out.join("kiri-config.toml")).unwrap();
         assert_eq!(s.addr.as_deref(), Some("100.88.0.10:7443"));
@@ -2856,5 +2964,37 @@ mod tests {
         assert!(audit_lines[1].contains("security"));
         assert!(audit_lines[1].contains("edge-1"));
         assert!(audit_lines[1].ends_with("blocked kernel module load"));
+    }
+
+    #[test]
+    fn fleet_rejects_cluster_flag_outside_machines() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        for cmd in [
+            &["cluster", "remove", "--cluster", "prod", "km-1"][..],
+            &["cluster", "remove", "wk1", "--cluster=prod", "--fleet=https://127.0.0.1:1"][..],
+            &["cluster", "join", "--cluster", "prod"][..],
+            &["cluster", "backup", "--cluster", "prod"][..],
+            &["approve", "--cluster", "prod"][..],
+            &["audit", "-c", "prod"][..],
+        ] {
+            let err = run(&s(cmd)).expect_err("non-machines command must reject --cluster / -c");
+            assert!(err.contains("unknown flag"), "{cmd:?} -> {err}");
+        }
+        // Standalone entrypoints (`login`, `whoami`, `logout`) must also reject `--cluster` and `-c`.
+        for args_slice in [
+            &["--cluster", "prod"][..],
+            &["--cluster=prod"][..],
+            &["-c", "prod"][..],
+            &["-c=prod"][..],
+        ] {
+            assert!(run_whoami(&s(args_slice)).unwrap_err().contains("unknown flag"));
+            assert!(run_login(&s(args_slice)).unwrap_err().contains("unknown flag"));
+            assert!(run_logout(&s(args_slice)).unwrap_err().contains("unknown argument"));
+        }
+        // Unknown `--flag=SECRET` in FleetArgs::parse must never echo the secret value.
+        let err = FleetArgs::parse(&s(&["overview", "--bogus=SECRETVAL"]))
+            .expect_err("unknown flag must fail");
+        assert!(err.contains("--bogus"), "{err}");
+        assert!(!err.contains("SECRETVAL"), "{err}");
     }
 }

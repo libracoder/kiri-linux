@@ -5,9 +5,7 @@ use crate::{Target, fleet_cli, send};
 use kiri_node_config::NodeConfig;
 use kiri_node_proto::fleet::sha256_hex;
 use kiri_node_proto::{ClientRole, Request, Response, tls};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,8 +40,9 @@ Kubernetes commands (bootstrap Kubernetes directly on Kiri Linux):
 
 /// Resolves `~/.kiri/clusters/<name>` for `kirictl init` cluster kits.
 pub fn init_cluster_dir(name: &str) -> Result<PathBuf, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME is not set; pass --out-dir <path>".to_string())?;
-    Ok(PathBuf::from(home).join(".kiri").join("clusters").join(name))
+    let home = crate::user_home_dir()
+        .ok_or_else(|| "HOME/USERPROFILE is not set; pass --out-dir <path>".to_string())?;
+    Ok(home.join(".kiri").join("clusters").join(name))
 }
 
 /// Generates a zero-Fleet direct multi-node Kubernetes kit (`kirictl init <name> --ip <node1-ip>`):
@@ -115,11 +114,13 @@ pub fn run_init(args: &[String]) -> Result<(), String> {
     let k3s_token = format!("k3t_{}", &sha256_hex(bundle.ca_key_pem.as_bytes())[..32]);
 
     let kiri_config = format!(
-        "# Direct mTLS client config for cluster '{name}' (Node 1: {ip}:7443)\n\
-         addr = \"{ip}:7443\"\n\
-         pki_dir = \"{}\"\n\
-         role = \"admin\"\n",
-        pki_dir.display()
+        "# Direct mTLS client config for cluster '{name}' (Node 1: {ip}:7443)\n{}",
+        fleet_cli::render_settings(&fleet_cli::KiriSettings {
+            addr: Some(format!("{ip}:7443")),
+            pki_dir: Some(pki_dir.clone()),
+            role: Some("admin".to_string()),
+            ..fleet_cli::KiriSettings::default()
+        })
     );
     write_secret_file(&dir.join("kiri-config.toml"), &kiri_config)?;
 
@@ -330,17 +331,7 @@ fn rewrite_loopback_kubeconfig(yaml: &str, remote_host: Option<&str>) -> String 
 }
 
 fn write_secret_file(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    f.write_all(content.as_bytes())
+    kiri_node_proto::fs_private::write_private_file(path, content.as_bytes())
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
@@ -375,24 +366,69 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 init_kit = Some(args[i + 1].clone());
                 i += 2;
             }
+            s if s.starts_with("--context=") => {
+                init_kit = Some(s["--context=".len()..].to_string());
+                i += 1;
+            }
+            "--cluster" if i + 1 < args.len() => {
+                if matches!(sub, "start" | "up") {
+                    opts.cluster = Some(args[i + 1].clone());
+                } else {
+                    init_kit = Some(args[i + 1].clone());
+                }
+                i += 2;
+            }
+            s if s.starts_with("--cluster=") => {
+                let val = s["--cluster=".len()..].to_string();
+                if matches!(sub, "start" | "up") {
+                    opts.cluster = Some(val);
+                } else {
+                    init_kit = Some(val);
+                }
+                i += 1;
+            }
             "--socket" if i + 1 < args.len() => {
                 socket = args[i + 1].clone();
                 socket_given = true;
                 i += 2;
             }
+            s if s.starts_with("--socket=") => {
+                socket = s["--socket=".len()..].to_string();
+                socket_given = true;
+                i += 1;
+            }
             "--addr" if i + 1 < args.len() => {
                 addr = Some(args[i + 1].clone());
                 i += 2;
             }
+            s if s.starts_with("--addr=") => {
+                addr = Some(s["--addr=".len()..].to_string());
+                i += 1;
+            }
             "--pki-dir" | "--dir" if i + 1 < args.len() => {
                 pki_dir = PathBuf::from(&args[i + 1]);
                 i += 2;
+            }
+            s if s.starts_with("--pki-dir=") => {
+                pki_dir = PathBuf::from(&s["--pki-dir=".len()..]);
+                i += 1;
+            }
+            s if s.starts_with("--dir=") => {
+                pki_dir = PathBuf::from(&s["--dir=".len()..]);
+                i += 1;
             }
             "--role" if i + 1 < args.len() => {
                 let parsed = ClientRole::parse(&args[i + 1])
                     .ok_or_else(|| format!("invalid --role '{}' (expected viewer|operator|break-glass|admin)", args[i + 1]))?;
                 role = Some(parsed);
                 i += 2;
+            }
+            s if s.starts_with("--role=") => {
+                let val = &s["--role=".len()..];
+                let parsed = ClientRole::parse(val)
+                    .ok_or_else(|| format!("invalid --role '{val}' (expected viewer|operator|break-glass|admin)"))?;
+                role = Some(parsed);
+                i += 1;
             }
             "--runtime" if i + 1 < args.len() => {
                 opts.runtime = args[i + 1].clone();
@@ -449,10 +485,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--dry-run" => {
                 opts.dry_run = true;
                 i += 1;
-            }
-            "--cluster" if i + 1 < args.len() => {
-                opts.cluster = Some(args[i + 1].clone());
-                i += 2;
             }
             "--control-plane" | "--cp" if i + 1 < args.len() => {
                 opts.control_plane = Some(args[i + 1].clone());
@@ -784,5 +816,19 @@ image = "Kiri Linux 0.2.0"
         assert_eq!(wk.workloads.kubernetes.token, cp.workloads.kubernetes.token);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn k8s_cluster_flag_routes_start_to_fleet_and_kubeconfig_to_context() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let start_space = run(&s(&["start", "--cluster", "prod"]))
+            .expect_err("k8s start --cluster without --control-plane must require --control-plane");
+        assert!(start_space.contains("--control-plane"), "{start_space}");
+        let start_eq = run(&s(&["start", "--cluster=prod"]))
+            .expect_err("k8s start --cluster= without --control-plane must require --control-plane");
+        assert!(start_eq.contains("--control-plane"), "{start_eq}");
+        let kc_err = run(&s(&["kubeconfig", "--cluster=nonexistent-cluster-ctx-xyz"]))
+            .expect_err("k8s kubeconfig --cluster=missing must look up context");
+        assert!(kc_err.contains("nonexistent-cluster-ctx-xyz"), "{kc_err}");
     }
 }
