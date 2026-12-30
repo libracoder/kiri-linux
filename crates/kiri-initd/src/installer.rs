@@ -1319,7 +1319,7 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
         push_progress_shared(shared, 90, "[bios] Installed Legacy BIOS GRUB (i386-pc) to MBR + BIOS_BOOT");
     }
 
-    let forward_cfg = "search --no-floppy --set=root --file /boot/grub/grub.cfg\nconfigfile /boot/grub/grub.cfg\n";
+    let forward_cfg = "search --no-floppy --set=root --label KIRI_BOOT\nconfigfile ($root)/boot/grub/grub.cfg\n";
     std::fs::write(format!("{mnt_boot}/boot/grub/grub.cfg"), &grub_cfg)
         .map_err(|e| format!("write grub.cfg: {e}"))?;
     std::fs::write(format!("{mnt_boot}/grub/grub.cfg"), forward_cfg)

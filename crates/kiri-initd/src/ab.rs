@@ -1257,8 +1257,7 @@ mod installer {
         if efi_src.is_dir() {
             copy_flat_dir(&efi_src, &dest_boot_dir.join("EFI/BOOT"), &mut copied, "EFI/BOOT")?;
         }
-        let bios_src = source_boot_dir.join(BIOS_GRUB_DIR);
-        copy_bios_grub_files(&bios_src, &dest_boot_dir.join(BIOS_GRUB_DIR), &mut copied)?;
+        copy_bios_grub_files(source_boot_dir, &dest_boot_dir.join(BIOS_GRUB_DIR), &mut copied)?;
         if !dest_boot_dir.join("EFI/BOOT").read_dir().is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().to_ascii_uppercase().ends_with(".EFI")))) {
             eprintln!("ab: install: no EFI/BOOT/*.EFI loader in {}; UEFI firmware will not find a boot loader", source_boot_dir.display());
         }
@@ -1271,14 +1270,36 @@ mod installer {
         KERNEL_FILES.iter().any(|k| non_empty_file(&dir.join(k))) && non_empty_file(&dir.join(INITRAMFS_FILE))
     }
 
-    /// Copies only `boot.img` and `core.img` (never `eltorito.img`) when present under `from`.
-    fn copy_bios_grub_files(from: &Path, to: &Path, copied: &mut Vec<String>) -> Result<(), String> {
+    /// Copies only `boot.img` and `core.img` (never `eltorito.img`) when present under `source_boot_dir`
+    /// (checking Rock Ridge `boot/grub/i386-pc` and ISO 9660 fallback paths).
+    fn copy_bios_grub_files(source_boot_dir: &Path, to: &Path, copied: &mut Vec<String>) -> Result<(), String> {
         let mut created = false;
-        for name in ["boot.img", "core.img"] {
-            let src = from.join(name);
-            if !fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file()) {
+        let pairs: [(&str, [&str; 3]); 2] = [
+            (
+                "boot.img",
+                [
+                    "boot/grub/i386-pc/boot.img",
+                    "boot/grub/i386_pc/boot.img",
+                    "BOOT/GRUB/I386_PC/BOOT.IMG",
+                ],
+            ),
+            (
+                "core.img",
+                [
+                    "boot/grub/i386-pc/core.img",
+                    "boot/grub/i386_pc/core.img",
+                    "BOOT/GRUB/I386_PC/CORE.IMG",
+                ],
+            ),
+        ];
+        for (name, rels) in pairs {
+            let Some(src) = rels
+                .iter()
+                .map(|r| source_boot_dir.join(r))
+                .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+            else {
                 continue;
-            }
+            };
             if !created {
                 fs::create_dir_all(to).map_err(|e| format!("create {}: {e}", to.display()))?;
                 created = true;
@@ -1432,8 +1453,7 @@ mod installer {
                 if efi_src.is_dir() {
                     copy_flat_dir(&efi_src, &dest.join("EFI/BOOT"), &mut files, "EFI/BOOT")?;
                 }
-                let bios_src = opts.source_boot_dir.join(BIOS_GRUB_DIR);
-                copy_bios_grub_files(&bios_src, &dest.join(BIOS_GRUB_DIR), &mut files)?;
+                copy_bios_grub_files(&opts.source_boot_dir, &dest.join(BIOS_GRUB_DIR), &mut files)?;
                 write_grub_slot_config(dest, Slot::A, Slot::B, &opts.cmdline)?;
                 files
             } else {
@@ -1452,6 +1472,22 @@ mod installer {
         eprintln!("ab: install: done. {} is ready; remove the install media and reboot", opts.target);
         Ok(InstallReport { target: opts.target.clone(), partitions: parts, boot_files })
     }
+}
+
+/// Returns true only when `path` begins with an ext2/3/4 superblock (`0xEF53` at offset 1080).
+/// Used to skip unformatted `KIRI_ROOT_A`/`KIRI_ROOT_B` partitions created by the interactive
+/// installer without triggering a kernel `EXT4-fs: VFS: Can't find ext4 filesystem` error.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn has_ext4_superblock(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 2048];
+    if f.read_exact(&mut buf).is_err() {
+        return false;
+    }
+    buf[1024 + 56] == 0x53 && buf[1024 + 57] == 0xEF
 }
 
 #[cfg(target_os = "linux")]
@@ -1545,7 +1581,7 @@ mod platform {
     /// `Ok(true)` once `etc/kiri-release` is readable from the mounted slot, `Ok(false)` when there
     /// is nothing to do.
     pub fn mount_root_slot(dev: &str, target: &str) -> Result<bool, String> {
-        if !is_pid1() || !Path::new(dev).exists() {
+        if !is_pid1() || !Path::new(dev).exists() || !super::has_ext4_superblock(Path::new(dev)) {
             return Ok(false);
         }
         fs::create_dir_all(target).map_err(|e| format!("create {target}: {e}"))?;
@@ -1833,6 +1869,29 @@ mod tests {
         assert_eq!(mgr.meta().committed_slot, Slot::A);
         let reloaded: BootMeta = serde_json::from_slice(&fs::read(dir.join(BOOT_JSON)).unwrap()).unwrap();
         assert_eq!(&reloaded, mgr.meta());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ext4_superblock_check_skips_unformatted_root_slots() {
+        let dir = fresh_dir("ext4-sb");
+        fs::create_dir_all(&dir).unwrap();
+
+        let empty = dir.join("unformatted.img");
+        fs::write(&empty, vec![0u8; 4096]).unwrap();
+        assert!(!has_ext4_superblock(&empty));
+
+        let short = dir.join("short.img");
+        fs::write(&short, b"too short").unwrap();
+        assert!(!has_ext4_superblock(&short));
+
+        let mut ext4 = vec![0u8; 4096];
+        ext4[1024 + 56] = 0x53;
+        ext4[1024 + 57] = 0xEF;
+        let formatted = dir.join("ext4.img");
+        fs::write(&formatted, &ext4).unwrap();
+        assert!(has_ext4_superblock(&formatted));
+
         let _ = fs::remove_dir_all(dir);
     }
 

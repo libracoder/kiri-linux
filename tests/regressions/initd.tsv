@@ -1,6 +1,7 @@
 # Node PID 1 (kiri-initd) A/B upgrades, eBPF, seccomp, services, OCI, firewall, verity, and VM runtime regression checks (sorted by check name).
 # Format: crates/kiri-initd/.../<file>.rs::<test_fn><tab><#PR|commit><tab>what broke
 crates/kiri-initd/src/ab.rs::bios_grub_loader_validates_fail_closed_before_disk_wipe	#28	disk installer must fail closed on missing, partial, unreadable, or corrupt BIOS GRUB payloads before wiping the target disk
+crates/kiri-initd/src/ab.rs::ext4_superblock_check_skips_unformatted_root_slots	#28	mount_root_slot attempted ext4 mount on unformatted KIRI_ROOT_A created by the interactive installer, logging kernel VFS errors on boot
 crates/kiri-initd/src/ab.rs::gpt_layout_round_trips_on_a_file_backed_disk	#28	disk installer GPT layout omitted BIOS_BOOT and MBR GRUB i386-pc installation, leaving installed disks unbootable on SeaBIOS hosts
 crates/kiri-initd/src/ab.rs::install_bundle_rejects_path_traversal_absolute_and_nested_entries	32a7438	A/B upgrade bundle unpacker must reject path traversal, absolute paths, and nested entries
 crates/kiri-initd/src/ab.rs::install_bundle_rejects_symlinks_and_missing_kernel	32a7438	A/B upgrade bundle unpacker must reject symlink entries and bundles missing a kernel image
