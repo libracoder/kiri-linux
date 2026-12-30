@@ -257,6 +257,10 @@ pub struct SecureBootChain {
     pub extra_efi: BTreeMap<String, Vec<u8>>,
     pub vmlinuz: Vec<u8>,
     pub modules: Vec<(String, Vec<u8>)>,
+    pub kernel_package: String,
+    pub kernel_version: String,
+    pub shim_version: String,
+    pub grub_version: String,
 }
 
 // ---------------------------------------------------------------- OpenPGP v4 RSA verification
@@ -879,6 +883,21 @@ fn deb_pkg_provenance(
     Ok((filename.clone(), sha256))
 }
 
+fn deb_pkg_version(
+    pkgs: &BTreeMap<String, BTreeMap<String, String>>,
+    pkg_name: &str,
+) -> BuildResult<String> {
+    let st = pkgs
+        .get(pkg_name)
+        .ok_or_else(|| BuildError::msg(format!("Debian package '{pkg_name}' not found")))?;
+    let version = st
+        .get("Version")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BuildError::msg(format!("Debian package '{pkg_name}' missing Version")))?;
+    Ok(version.to_string())
+}
+
 fn resolve_concrete_kernel_pkg(
     pkgs: &BTreeMap<String, BTreeMap<String, String>>,
     arch: &ArchSpec,
@@ -1290,11 +1309,19 @@ pub fn ensure_secure_boot_chain(
         fs::read(&mm_p).map_err(|e| BuildError::io("read mm efi", e))?,
     );
 
+    let kernel_version = deb_pkg_version(&pkgs, &concrete)?;
+    let shim_version = deb_pkg_version(&pkgs, "shim-signed")?;
+    let grub_version = deb_pkg_version(&pkgs, arch.grub_pkg)?;
+
     Ok(SecureBootChain {
         boot_efi: fs::read(&shim_p).map_err(|e| BuildError::io("read shim efi", e))?,
         extra_efi,
         vmlinuz,
         modules,
+        kernel_package: concrete,
+        kernel_version,
+        shim_version,
+        grub_version,
     })
 }
 

@@ -695,6 +695,8 @@ pub fn resolve_so_closure(
 pub struct VmRuntimeBundle {
     pub files: Vec<FsEntry>,
     pub bundled_gpu_firmware: Vec<String>,
+    pub qemu_version: Option<String>,
+    pub firmware_version: Option<String>,
 }
 
 /// Resolve and extract Alpine QEMU/KVM, `qemu-img`, UEFI firmware (OVMF / AAVMF + symlink),
@@ -725,15 +727,17 @@ pub fn vm_files_with_meta(
 
     let emulator = format!("qemu-system-{arch}");
     let mut packages = vec![emulator.clone(), "qemu-img".to_string()];
-    let firmware = if arch == "x86_64" {
+    let (fw_pkg, firmware) = if arch == "x86_64" {
         packages.push("ovmf".to_string());
-        "usr/share/OVMF/OVMF_CODE.fd"
+        ("ovmf", "usr/share/OVMF/OVMF_CODE.fd")
     } else {
         packages.push("aavmf".to_string());
         packages.push("qemu-hw-display-virtio-gpu".to_string());
         packages.push("qemu-hw-display-virtio-gpu-pci".to_string());
-        "usr/share/AAVMF/QEMU_EFI.fd"
+        ("aavmf", "usr/share/AAVMF/QEMU_EFI.fd")
     };
+    let qemu_version = merged.get(&emulator).map(|r| r.version.clone());
+    let firmware_version = merged.get(fw_pkg).map(|r| r.version.clone());
     let requested_gpu_fw: Vec<&'static str> = if with_gpu_drivers {
         gpu_firmware_for_arch(arch)
     } else {
@@ -818,6 +822,8 @@ pub fn vm_files_with_meta(
     Ok(VmRuntimeBundle {
         files: files.into_values().collect(),
         bundled_gpu_firmware,
+        qemu_version,
+        firmware_version,
     })
 }
 
