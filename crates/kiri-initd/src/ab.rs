@@ -248,33 +248,37 @@ impl AbManager {
     }
 
     /// Validates whether a raw rootfs write for `slot` has a positively discovered target device.
-    /// Under PID 1 (`is_pid1 == true`), a missing `ROOT_*` / `KIRI_ROOT_*` partition fails closed
-    /// so we never write raw image bytes to a guessed partition number. Outside PID 1 (unit tests
-    /// and local dev hosts), returns `Ok(None)` so metadata staging tests still run without root.
+    /// Outside PID 1 (`is_pid1 == false`), ALWAYS returns `Ok(None)` so unit tests and non-PID-1
+    /// callers can never overwrite a physical root partition even if `KIRI_ROOT_*` labels exist on
+    /// the host. Under PID 1 (`is_pid1 == true`), a missing `ROOT_*` / `KIRI_ROOT_*` partition
+    /// fails closed so we never write raw image bytes to a guessed partition number.
     fn resolve_slot_device_for_write(
         discovered: Option<String>,
         is_pid1: bool,
         slot: Slot,
     ) -> Result<Option<String>, String> {
+        if !is_pid1 {
+            return Ok(None);
+        }
         match discovered {
             Some(dev) => Ok(Some(dev)),
-            None if is_pid1 => {
+            None => {
                 let letter = slot_letter(slot).to_ascii_uppercase();
                 Err(format!(
                     "cannot write root image for slot {letter}: no ROOT_{letter} or KIRI_ROOT_{letter} GPT partition found"
                 ))
             }
-            None => Ok(None),
         }
     }
 
     /// Stages a new root image in the standby slot and starts a trial boot on it.
     ///
     /// With `rootfs_image_bytes`, the image is written to the standby partition on Linux only when
-    /// a matching `ROOT_*` / `KIRI_ROOT_*` GPT partition is positively discovered; under PID 1 a
-    /// missing partition returns an error rather than writing to a guessed partition number.
-    /// Without bytes, only the metadata changes and the digest covers the staged descriptor
-    /// `kiri-slot:{slot}:{oci_ref}`. Returns the target slot and the SHA-256 in hex.
+    /// running as PID 1 and a matching `ROOT_*` / `KIRI_ROOT_*` GPT partition is positively
+    /// discovered; under PID 1 a missing partition returns an error rather than writing to a
+    /// guessed partition number. Outside PID 1, only metadata is staged. Without bytes, only the
+    /// metadata changes and the digest covers the staged descriptor `kiri-slot:{slot}:{oci_ref}`.
+    /// Returns the target slot and the SHA-256 in hex.
     pub fn stage_upgrade(&mut self, oci_ref: &str, rootfs_image_bytes: Option<&[u8]>) -> Result<(Slot, String), String> {
         let target = self.meta.active_slot.other();
         let (sha256, bytes_len) = match rootfs_image_bytes {
@@ -284,16 +288,13 @@ impl AbManager {
 
         if let Some(bytes) = rootfs_image_bytes {
             let is_pid1 = platform::is_pid1();
-            if let Some(dev) = Self::resolve_slot_device_for_write(Self::resolve_slot_device(target), is_pid1, target)? {
+            let discovered = if is_pid1 { Self::resolve_slot_device(target) } else { None };
+            if let Some(dev) = Self::resolve_slot_device_for_write(discovered, is_pid1, target)? {
                 if Path::new(&dev).exists() {
                     platform::write_slot_device(&dev, bytes)?;
-                } else if is_pid1 {
-                    return Err(format!("discovered root slot device {dev} does not exist"));
                 } else {
-                    eprintln!("ab: {dev} not present, staging metadata only");
+                    return Err(format!("discovered root slot device {dev} does not exist"));
                 }
-            } else {
-                eprintln!("ab: no ROOT_* GPT partition discovered (non-PID-1), staging metadata only");
             }
         }
 
@@ -1574,9 +1575,12 @@ mod platform {
         let _ = unsafe { libc::umount2(c_tgt.as_ptr(), libc::MNT_DETACH) };
     }
 
-    /// Writes `bytes` to the start of the block device `dev` and syncs it. Refuses an image larger
-    /// than the device so a write can never run past the end of the partition.
+    /// Writes `bytes` to the start of the block device `dev` and syncs it (PID 1 only). Refuses an
+    /// image larger than the device so a write can never run past the end of the partition.
     pub fn write_slot_device(dev: &str, bytes: &[u8]) -> Result<(), String> {
+        if !is_pid1() {
+            return Ok(());
+        }
         let mut file = OpenOptions::new().write(true).open(dev).map_err(|e| format!("open {dev}: {e}"))?;
         let capacity = file.seek(SeekFrom::End(0)).map_err(|e| format!("size {dev}: {e}"))?;
         if bytes.len() as u64 > capacity {
@@ -1841,10 +1845,15 @@ mod tests {
         let err_a = AbManager::resolve_slot_device_for_write(None, true, Slot::A).unwrap_err();
         assert!(err_a.contains("ROOT_A") && err_a.contains("KIRI_ROOT_A"), "{err_a}");
 
-        // Outside PID 1, returns Ok(None) (never a guessed /dev/vda2 or /dev/vda3 path).
+        // Outside PID 1, ALWAYS returns Ok(None) even when a host partition was discovered, so
+        // unit tests running on a Linux host can never overwrite a physical root slot.
         assert_eq!(AbManager::resolve_slot_device_for_write(None, false, Slot::B).unwrap(), None);
+        assert_eq!(
+            AbManager::resolve_slot_device_for_write(Some("/dev/vda4".into()), false, Slot::B).unwrap(),
+            None
+        );
 
-        // When positively discovered by GPT label, passes the exact device through.
+        // Under PID 1 with a positively discovered GPT label, passes the exact device through.
         assert_eq!(
             AbManager::resolve_slot_device_for_write(Some("/dev/vda4".into()), true, Slot::B).unwrap(),
             Some("/dev/vda4".into())
