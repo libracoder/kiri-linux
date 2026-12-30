@@ -165,7 +165,7 @@ pub(crate) struct StoredMachine {
     pub(crate) node_cert_rotated_at: Option<u64>,
     /// Strictly operator-assigned labels (from operator-created join tokens). Never mutated by
     /// machine self-reported join labels or telemetry ingest, and used as the sole authoritative
-    /// label source for Kiri Stacks placement constraints and secret routing.
+    /// label source for Kiri Hive placement constraints and secret routing.
     #[serde(default)]
     pub(crate) operator_labels: BTreeMap<String, String>,
 }
@@ -362,8 +362,8 @@ pub struct FleetStore {
     releases_dir: Option<PathBuf>,
     pub(crate) rng: SystemRandom,
     state: Mutex<FleetStateData>,
-    stacks_rev: AtomicU64,
-    stacks_state: Mutex<crate::stacks::StacksRuntimeState>,
+    hive_rev: AtomicU64,
+    hive_state: Mutex<crate::hive::HiveRuntimeState>,
 }
 
 impl fmt::Debug for FleetStore {
@@ -543,13 +543,13 @@ impl FleetStore {
             },
         ));
 
-        let (initial_stacks_rev, stacks_data) =
-            match db.load_stacks_with_rev().map_err(FleetStoreError::Db)? {
+        let (initial_hive_rev, hive_data) =
+            match db.load_hive_with_rev().map_err(FleetStoreError::Db)? {
                 Some((rev, raw)) => (
                     rev,
-                    serde_json::from_str::<crate::stacks::StacksRuntimeState>(&raw)?,
+                    serde_json::from_str::<crate::hive::HiveRuntimeState>(&raw)?,
                 ),
-                None => (0, crate::stacks::StacksRuntimeState::default()),
+                None => (0, crate::hive::HiveRuntimeState::default()),
             };
 
         let store = Arc::new_cyclic(|this| Self {
@@ -573,8 +573,8 @@ impl FleetStore {
             releases_dir: cfg.releases_dir,
             rng,
             state: Mutex::new(state_data),
-            stacks_rev: AtomicU64::new(initial_stacks_rev),
-            stacks_state: Mutex::new(stacks_data),
+            hive_rev: AtomicU64::new(initial_hive_rev),
+            hive_state: Mutex::new(hive_data),
         });
 
         // Commit initial (or migrated legacy JSON / renamed) state immediately.
@@ -582,10 +582,10 @@ impl FleetStore {
             let guard = store.state.lock().unwrap_or_else(PoisonError::into_inner);
             store.persist_locked(&guard)?;
         }
-        // Bump manager epoch atomically via CAS on `stacks_snapshot` and propagate any DB error
+        // Bump manager epoch atomically via CAS on `hive_snapshot` and propagate any DB error
         // so a restarting controller never runs with a stale epoch after a failed write.
         store
-            .update_stacks_cas(|s| Ok((s.bump_epoch_on_restart(), ())))
+            .update_hive_cas(|s| Ok((s.bump_epoch_on_restart(), ())))
             .map_err(|(_, msg)| FleetStoreError::Db(msg))?;
 
         Ok(FleetStartupInfo {
@@ -1029,80 +1029,80 @@ impl FleetStore {
         }
     }
 
-    pub(crate) fn lock_stacks(
+    pub(crate) fn lock_hives(
         &self,
-    ) -> std::sync::MutexGuard<'_, crate::stacks::StacksRuntimeState> {
+    ) -> std::sync::MutexGuard<'_, crate::hive::HiveRuntimeState> {
         let mut guard = self
-            .stacks_state
+            .hive_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.db.is_postgres() {
-            self.sync_stacks_from_db_if_stale(&mut guard);
+            self.sync_hive_from_db_if_stale(&mut guard);
         }
         guard
     }
 
-    fn sync_stacks_from_db_if_stale(&self, stacks: &mut crate::stacks::StacksRuntimeState) {
-        let local = self.stacks_rev.load(Ordering::Acquire);
-        if let Ok(remote_rev) = self.db.current_stacks_rev()
+    fn sync_hive_from_db_if_stale(&self, hive: &mut crate::hive::HiveRuntimeState) {
+        let local = self.hive_rev.load(Ordering::Acquire);
+        if let Ok(remote_rev) = self.db.current_hive_rev()
             && remote_rev > local
-            && let Ok(Some((loaded_rev, raw))) = self.db.load_stacks_with_rev()
-            && let Ok(fresh) = serde_json::from_str::<crate::stacks::StacksRuntimeState>(&raw)
+            && let Ok(Some((loaded_rev, raw))) = self.db.load_hive_with_rev()
+            && let Ok(fresh) = serde_json::from_str::<crate::hive::HiveRuntimeState>(&raw)
         {
-            *stacks = fresh;
-            self.stacks_rev.store(loaded_rev, Ordering::Release);
+            *hive = fresh;
+            self.hive_rev.store(loaded_rev, Ordering::Release);
         }
     }
 
-    fn force_sync_stacks_from_db_locked(&self, stacks: &mut crate::stacks::StacksRuntimeState) {
-        if let Ok(Some((loaded_rev, raw))) = self.db.load_stacks_with_rev()
-            && let Ok(fresh) = serde_json::from_str::<crate::stacks::StacksRuntimeState>(&raw)
+    fn force_sync_hive_from_db_locked(&self, hive: &mut crate::hive::HiveRuntimeState) {
+        if let Ok(Some((loaded_rev, raw))) = self.db.load_hive_with_rev()
+            && let Ok(fresh) = serde_json::from_str::<crate::hive::HiveRuntimeState>(&raw)
         {
-            *stacks = fresh;
-            self.stacks_rev.store(loaded_rev, Ordering::Release);
+            *hive = fresh;
+            self.hive_rev.store(loaded_rev, Ordering::Release);
         }
     }
 
-    /// Executes a transactional read-modify-write against `stacks_snapshot` using compare-and-swap
-    /// on `stacks_snapshot.rev`. Completely isolated from `fleet_snapshot`, so ordinary Fleet
-    /// mutations and concurrent Stacks writes across PostgreSQL HA replicas never overwrite each
+    /// Executes a transactional read-modify-write against `hive_snapshot` using compare-and-swap
+    /// on `hive_snapshot.rev`. Completely isolated from `fleet_snapshot`, so ordinary Fleet
+    /// mutations and concurrent Hive writes across PostgreSQL HA replicas never overwrite each
     /// other. Returns HTTP 409 Conflict if retries are exhausted.
-    pub(crate) fn update_stacks_cas<T>(
+    pub(crate) fn update_hive_cas<T>(
         &self,
-        mut f: impl FnMut(&mut crate::stacks::StacksRuntimeState) -> Result<(bool, T), (u16, String)>,
+        mut f: impl FnMut(&mut crate::hive::HiveRuntimeState) -> Result<(bool, T), (u16, String)>,
     ) -> Result<T, (u16, String)> {
-        self.update_stacks_cas_audited(|stacks| {
-            let (changed, val) = f(stacks)?;
+        self.update_hive_cas_audited(|hives| {
+            let (changed, val) = f(hives)?;
             Ok((changed, None, val))
         })
     }
 
-    /// Executes a transactional read-modify-write against `stacks_snapshot` and atomically commits
+    /// Executes a transactional read-modify-write against `hive_snapshot` and atomically commits
     /// an optional [`AuditEvent`] into `audit_events` inside the exact same DB transaction.
-    pub(crate) fn update_stacks_cas_audited<T>(
+    pub(crate) fn update_hive_cas_audited<T>(
         &self,
         mut f: impl FnMut(
-            &mut crate::stacks::StacksRuntimeState,
+            &mut crate::hive::HiveRuntimeState,
         ) -> Result<(bool, Option<AuditEvent>, T), (u16, String)>,
     ) -> Result<T, (u16, String)> {
         const MAX_CAS_RETRIES: usize = 16;
         for attempt in 0..MAX_CAS_RETRIES {
-            let mut guard = self.lock_stacks();
-            let expected_rev = self.stacks_rev.load(Ordering::Acquire);
+            let mut guard = self.lock_hives();
+            let expected_rev = self.hive_rev.load(Ordering::Acquire);
             let mut next = guard.clone();
             let (changed, audit_ev, val) = f(&mut next)?;
             if !changed {
                 return Ok(val);
             }
             let payload_json = serde_json::to_string(&next)
-                .map_err(|e| (500, format!("failed to serialize stacks state: {e}")))?;
+                .map_err(|e| (500, format!("failed to serialize hives state: {e}")))?;
             match self
                 .db
-                .save_stacks_cas(expected_rev, &payload_json, audit_ev.as_ref())
+                .save_hive_cas(expected_rev, &payload_json, audit_ev.as_ref())
             {
                 Ok(new_rev) => {
                     *guard = next;
-                    self.stacks_rev.store(new_rev, Ordering::Release);
+                    self.hive_rev.store(new_rev, Ordering::Release);
                     drop(guard);
                     if let Some(ev) = audit_ev {
                         if let Ok(line) = serde_json::to_string(&ev) {
@@ -1119,19 +1119,19 @@ impl FleetStore {
                 }
                 Err(msg) if msg.contains(crate::db::PG_CAS_CONFLICT) => {
                     if attempt + 1 < MAX_CAS_RETRIES {
-                        self.force_sync_stacks_from_db_locked(&mut guard);
+                        self.force_sync_hive_from_db_locked(&mut guard);
                         drop(guard);
                         std::thread::yield_now();
                     }
                 }
                 Err(err) => {
-                    return Err((500, format!("failed to persist stacks state: {err}")));
+                    return Err((500, format!("failed to persist hives state: {err}")));
                 }
             }
         }
         Err((
             409,
-            "concurrent stacks state update conflict; retry request".to_owned(),
+            "concurrent hives state update conflict; retry request".to_owned(),
         ))
     }
 
@@ -1716,7 +1716,7 @@ impl FleetStore {
 
         // Operator-assigned join-token labels always override machine-supplied labels.
         // Keep `operator_labels` strictly separate so self-reported join labels or telemetry
-        // can never influence Kiri Stacks placement constraints or secret routing.
+        // can never influence Kiri Hive placement constraints or secret routing.
         let operator_labels = token_labels.clone();
         let mut merged_labels = req.labels;
         for (k, v) in token_labels {
@@ -1870,7 +1870,7 @@ impl FleetStore {
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
         drop(data);
         if approved {
-            self.update_stacks_cas(|s| Ok((s.clear_revoked(&req.machine_id), ())))?;
+            self.update_hive_cas(|s| Ok((s.clear_revoked(&req.machine_id), ())))?;
         }
 
         Ok(MachineJoinResponse {
@@ -2500,7 +2500,7 @@ impl FleetStore {
         self.persist_locked(&data)
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
         drop(data);
-        self.update_stacks_cas(|s| Ok((s.clear_revoked(id), ())))?;
+        self.update_hive_cas(|s| Ok((s.clear_revoked(id), ())))?;
         Ok(machine)
     }
 
@@ -2578,10 +2578,10 @@ impl FleetStore {
         self.persist_locked(&data)
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
         drop(data);
-        // Atomically record a Stacks revocation tombstone (`revoked_nodes`) and fence any
+        // Atomically record a Hive revocation tombstone (`revoked_nodes`) and fence any
         // existing node state so in-flight worker syncs on any replica cannot race and commit
         // `approved=true` after revocation.
-        self.update_stacks_cas(|s| {
+        self.update_hive_cas(|s| {
             let changed = s.revoke_machine(id);
             Ok((changed, ()))
         })?;
@@ -6460,12 +6460,12 @@ dhcp = true
         struct MockPgShared {
             pki: Option<(String, String, String)>,
             snapshot: Option<(u64, String)>,
-            stacks_snapshot: Option<(u64, String)>,
+            hive_snapshot: Option<(u64, String)>,
         }
         let shared = Arc::new(Mutex::new(MockPgShared {
             pki: None,
             snapshot: None,
-            stacks_snapshot: None,
+            hive_snapshot: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -6596,28 +6596,28 @@ dhcp = true
                                         {
                                             let s = r.to_string();
                                             write_row(&mut sock, &[Some(s.as_str())]);
-                                        } else if last_sql.contains("COALESCE((SELECT rev FROM stacks_snapshot") {
-                                            let r = db.stacks_snapshot.as_ref().map_or(0, |(r, _)| *r);
+                                        } else if last_sql.contains("COALESCE((SELECT rev FROM hive_snapshot") {
+                                            let r = db.hive_snapshot.as_ref().map_or(0, |(r, _)| *r);
                                             let s = r.to_string();
                                             write_row(&mut sock, &[Some(s.as_str())]);
-                                        } else if last_sql.contains("INSERT INTO stacks_snapshot") {
+                                        } else if last_sql.contains("INSERT INTO hive_snapshot") {
                                             let nr = last_params
                                                 .first()
                                                 .and_then(|v| v.as_deref())
                                                 .and_then(|s| s.parse::<u64>().ok())
                                                 .unwrap_or(1);
                                             if let Some(json) = last_params.get(2).cloned().flatten() {
-                                                db.stacks_snapshot = Some((nr, json));
+                                                db.hive_snapshot = Some((nr, json));
                                             }
                                             let s = nr.to_string();
                                             write_row(&mut sock, &[Some(s.as_str())]);
-                                        } else if last_sql.contains("SELECT rev::text, payload_json FROM stacks_snapshot") {
-                                            if let Some((r, ref j)) = db.stacks_snapshot {
+                                        } else if last_sql.contains("SELECT rev::text, payload_json FROM hive_snapshot") {
+                                            if let Some((r, ref j)) = db.hive_snapshot {
                                                 let s = r.to_string();
                                                 write_row(&mut sock, &[Some(s.as_str()), Some(j.as_str())]);
                                             }
-                                        } else if last_sql.contains("SELECT rev::text FROM stacks_snapshot")
-                                            && let Some((r, _)) = db.stacks_snapshot
+                                        } else if last_sql.contains("SELECT rev::text FROM hive_snapshot")
+                                            && let Some((r, _)) = db.hive_snapshot
                                         {
                                             let s = r.to_string();
                                             write_row(&mut sock, &[Some(s.as_str())]);
@@ -6780,12 +6780,12 @@ dhcp = true
             .expect("replica A must authenticate user created on replica B");
         assert_eq!(principal.name, "sre-b");
 
-        // Stacks HA isolation + cross-replica CAS + revocation tombstone:
-        // Replica A writes a Stacks secret while Replica B writes an ordinary Fleet token and
-        // a second Stacks secret; both secrets and the Fleet token survive without lost writes.
+        // Hive HA isolation + cross-replica CAS + revocation tombstone:
+        // Replica A writes a Hive secret while Replica B writes an ordinary Fleet token and
+        // a second Hive secret; both secrets and the Fleet token survive without lost writes.
         rep_a
             .store
-            .stacks_put_secret("admin", "pg_ha_a", b"secret-a")
+            .hive_put_secret("admin", "pg_ha_a", b"secret-a")
             .expect("put secret A on replica A");
         let _tok_b = rep_b
             .store
@@ -6802,25 +6802,25 @@ dhcp = true
             .expect("create token on B");
         rep_b
             .store
-            .stacks_put_secret("admin", "pg_ha_b", b"secret-b")
+            .hive_put_secret("admin", "pg_ha_b", b"secret-b")
             .expect("put secret B on replica B");
         let secrets_a: Vec<String> = rep_a
             .store
-            .stacks_list_secrets(true)
+            .hive_list_secrets(true)
             .into_iter()
             .map(|s| s.name)
             .collect();
         let secrets_b: Vec<String> = rep_b
             .store
-            .stacks_list_secrets(true)
+            .hive_list_secrets(true)
             .into_iter()
             .map(|s| s.name)
             .collect();
         assert_eq!(secrets_a, vec!["pg_ha_a", "pg_ha_b"]);
         assert_eq!(secrets_b, vec!["pg_ha_a", "pg_ha_b"]);
 
-        // Revoking a machine on Replica B before its first Stacks sync must record a durable
-        // tombstone in `stacks_snapshot` so Replica A cannot race and persist `approved=true`.
+        // Revoking a machine on Replica B before its first Hive sync must record a durable
+        // tombstone in `hive_snapshot` so Replica A cannot race and persist `approved=true`.
         let rev_id = "km-pg-revoked-before-sync";
         rep_a
             .store
@@ -6835,17 +6835,17 @@ dhcp = true
                 None,
             )
             .unwrap();
-        // Force Replica A's cached stacks_rev behind so it hits CAS conflict against Replica B.
+        // Force Replica A's cached hive_rev behind so it hits CAS conflict against Replica B.
         rep_b
             .store
             .revoke_machine(rev_id, "admin")
             .expect("revoke on replica B");
         let sync_err = rep_a
             .store
-            .stacks_worker_sync(
+            .hive_worker_sync(
                 rev_id,
-                crate::stacks::WorkerSyncRequest {
-                    heartbeat: Some(crate::stacks::WorkerHeartbeat {
+                crate::hive::WorkerSyncRequest {
+                    heartbeat: Some(crate::hive::WorkerHeartbeat {
                         machine_id: rev_id.to_owned(),
                         healthy: true,
                         arch: "amd64".to_owned(),
@@ -6864,7 +6864,7 @@ dhcp = true
         assert!(
             rep_b
                 .store
-                .stacks_nodes()
+                .hive_nodes()
                 .into_iter()
                 .all(|n| n.machine_id != rev_id || !n.approved),
             "revoked machine must never be persisted as approved across replicas"
@@ -6881,10 +6881,10 @@ dhcp = true
     }
 
     #[test]
-    fn stacks_cas_returns_409_when_retries_exhausted() {
+    fn hive_cas_returns_409_when_retries_exhausted() {
         let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("kiri-stacks-cas-409-{}-{seq}", std::process::id()));
+            std::env::temp_dir().join(format!("kiri-hive-cas-409-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = FleetStore::open(FleetStoreConfig {
             data_dir: dir.clone(),
@@ -6901,10 +6901,10 @@ dhcp = true
 
         // Every closure invocation bumps the underlying DB rev directly so CAS always conflicts.
         let err = store
-            .update_stacks_cas(|s| {
-                let cur = store.db().current_stacks_rev().unwrap();
+            .update_hive_cas(|s| {
+                let cur = store.db().current_hive_rev().unwrap();
                 let payload = serde_json::to_string(s).unwrap();
-                let _ = store.db().save_stacks_cas(cur, &payload, None).unwrap();
+                let _ = store.db().save_hive_cas(cur, &payload, None).unwrap();
                 Ok((true, ()))
             })
             .unwrap_err();

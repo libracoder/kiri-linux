@@ -4,9 +4,9 @@
   <img src="assets/kiri-linux-logo.svg" alt="Kiri Linux" width="84">
 </p>
 
-<h1>Kiri Linux: immutable Linux for containers, Stacks, Kubernetes, and KVM VMs</h1>
+<h1>Kiri Linux: immutable Linux for containers, Hive, Kubernetes, and KVM VMs</h1>
 
-<p>Most servers run a full general-purpose distro with SSH, a package manager, and systemd to patch and babysit. Kiri Linux is a tiny, immutable OS written in Rust with a free self-hosted Fleet Console. Run plain containers, Compose-native Kiri Stacks, HA Kubernetes, and KVM VMs side by side over an encrypted mTLS API, with atomic A/B upgrades and a 90-second automatic rollback watchdog.</p>
+<p>Most servers run a full general-purpose distro with SSH, a package manager, and systemd to patch and babysit. Kiri Linux is a tiny, immutable OS written in Rust with a free self-hosted Fleet Console. Run plain containers, Compose-native Kiri Hive, HA Kubernetes, and KVM VMs side by side over an encrypted mTLS API, with atomic A/B upgrades and a 90-second automatic rollback watchdog.</p>
 
 <p align="center">
   <a href="https://github.com/libracoder/kiri-linux/releases/tag/v0.4.0-alpha.1"><img src="https://img.shields.io/github/v/release/libracoder/kiri-linux?include_prereleases&style=for-the-badge&label=release&color=0D6EFD" alt="Release v0.4.0-alpha.1"></a>
@@ -40,7 +40,7 @@ Most server operating systems force a trade-off: run a mutable Linux distro with
 - **Managed over encrypted mTLS:** Every host serves a mutual-TLS API on `:7443` with role-based client certificates (`viewer`, `operator`, `break-glass`, `admin`). Emergency debugging uses audited, reason-logged `kirictl exec --reason "..."` sessions.
 - **Atomic A/B upgrades with automatic rollback:** New versions flash to the inactive slot (`KIRI_BOOT`) and verify SHA-256 and optional Ed25519 signatures before reboot. A 90-second watchdog rolls back bad OS upgrades, network changes, or firewall rules automatically.
 - **Pure-text console & bare-metal installer:** Boot the UEFI Secure Boot ISO on bare metal, VirtualBox, or QEMU, install from the `/dev/tty0` ANSI TUI or the LAN Web Installer (`http://<ip>:8080`), and adjust networking (`F2`) or power (`F12`) directly from the console.
-- **Kiri Stacks (Compose-native multi-node orchestrator):** Deploy standard `compose.yaml` / Docker Swarm stacks across your fleet with deterministic placement, rolling updates, automatic rollback, encrypted write-only secrets mounted strictly in tmpfs (`0400`), static CDI GPU discovery, and an optional built-in L7 HTTP edge proxy (`kiri-edge`, `kiri.edge=1`). Manage stacks from `kirictl stack` or the Fleet Console **Stacks** view (`#stacks`).
+- **Kiri Hive (Compose-native multi-node orchestrator):** Deploy standard `compose.yaml` / Docker Swarm stacks across your fleet with deterministic placement, rolling updates, automatic rollback, encrypted write-only secrets mounted strictly in tmpfs (`0400`), static CDI GPU discovery, and an optional built-in L7 HTTP edge proxy (`kiri-edge`, `kiri.edge=1`). Manage hives from `kirictl hive` or the Fleet Console **Hive** view (`#hive`).
 - **Built-in Fleet Console & Controller (`kiri-fleetd`):** Start with one server, or connect a fleet to a self-hosted controller backed by crash-safe SQLite WAL or active-active PostgreSQL HA, with an embedded React + TypeScript + Vite Fleet Console (`--web-dir` override, `?demo=1` offline preview), OIDC/JWKS SSO, automatic ACME / Let's Encrypt TLS, PXE / iPXE `--netboot`, 6-character pairing codes, encrypted `wg0` full mesh, Team RBAC, declarative config diff/push, zero-SSH live node logs, live Cockpit hardware telemetry (NICs, NVMe/SMART, thermals, watts, RTT, 30-day health & disk history), etcd snapshots, canary A/B rollouts, and **Kiri Observe & Runtime Security** (pure-Rust eBPF `cgroup_skb` flow telemetry, Falco-class runtime threat detection and optional enforcement, and Linux GPU metrics).
 
 ---

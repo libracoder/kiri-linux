@@ -1,0 +1,16 @@
+[package]
+name = "kiri-hive-core"
+description = "Deterministic scheduling, reconciliation, and rollout state machine for Kiri Hive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kiri-hive-proto = { path = "../kiri-hive-proto" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

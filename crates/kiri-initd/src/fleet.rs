@@ -18,7 +18,7 @@ use crate::netlink::{self, WgPeerConfig};
 use crate::observe::ObserveCollector;
 #[cfg(target_os = "linux")]
 use crate::console;
-use crate::stacks_runtime::StacksAgent;
+use crate::hive_runtime::HiveAgent;
 use crate::{NodeEngine, k3s, x25519};
 use kiri_node_config::NodeConfig;
 use crate::ab;
@@ -684,19 +684,19 @@ fn pinned_post_json_with<Req: Serialize, Resp: DeserializeOwned>(
     }
 }
 
-/// One `POST /v1/stacks/worker/sync`. The answer carries secrets, so unlike
+/// One `POST /v1/hive/worker/sync`. The answer carries secrets, so unlike
 /// [`pinned_post_json`] no error here quotes the body of a successful answer.
-pub(crate) fn post_stacks_sync(
+pub(crate) fn post_hive_sync(
     boot: &FleetBootstrap,
     machine_id: &str,
     machine_token: &str,
-    request: &kiri_initd::stacks_worker::WorkerSyncRequest,
-) -> Result<kiri_initd::stacks_worker::WorkerSyncResponse, String> {
+    request: &kiri_initd::hive_worker::WorkerSyncRequest,
+) -> Result<kiri_initd::hive_worker::WorkerSyncResponse, String> {
     let bearer = format!("Bearer {machine_token}");
     let (status, mut body) = pinned_exchange(
         &boot.controller_url,
         &boot.ca_fingerprint,
-        "/v1/stacks/worker/sync",
+        "/v1/hive/worker/sync",
         &[("Authorization", &bearer), ("X-Kiri-Machine-Id", machine_id)],
         request,
     )?;
@@ -708,14 +708,14 @@ pub(crate) fn post_stacks_sync(
             .collect();
         Err(format!("HTTP {status}: {message}"))
     } else {
-        parse_stacks_answer(&body)
+        parse_hive_answer(&body)
     };
     body.fill(0);
     std::hint::black_box(&mut body);
     result
 }
 
-fn parse_stacks_answer(body: &[u8]) -> Result<kiri_initd::stacks_worker::WorkerSyncResponse, String> {
+fn parse_hive_answer(body: &[u8]) -> Result<kiri_initd::hive_worker::WorkerSyncResponse, String> {
     // serde_json quotes input in some messages ("invalid type: string ..."), so only say where.
     serde_json::from_slice(body)
         .map_err(|e| format!("unreadable sync answer at line {} column {}", e.line(), e.column()))
@@ -1020,7 +1020,7 @@ pub fn spawn_agent(
             read_boot_id(),
         );
         let mut last_cockpit_push: Option<Instant> = None;
-        let stacks = StacksAgent::new(&boot, &identity.machine_id, Arc::clone(&engine), &store_root);
+        let hives = HiveAgent::new(&boot, &identity.machine_id, Arc::clone(&engine), &store_root);
 
         // A bundle flashed before the last reboot that came back rolled back is not retried
         // automatically, or a broken release would flash and reboot the node forever.
@@ -1258,7 +1258,7 @@ pub fn spawn_agent(
                             );
                         }
                         last_peers = Some(Vec::new());
-                        stacks.revoke();
+                        hives.revoke();
                         if let Some(h) = hud.lock().unwrap().as_mut() {
                             h.revoked = true;
                             h.approved = false;
@@ -1316,9 +1316,9 @@ pub fn spawn_agent(
                         }
                     }
 
-                    // Kiri Stacks: feed approval, token, and WireGuard IP to the dedicated
+                    // Kiri Hive: feed approval, token, and WireGuard IP to the dedicated
                     // background sync thread so slow config/upgrade steps never starve leases.
-                    stacks.update_credentials(
+                    hives.update_credentials(
                         resp.approved,
                         machine_token.as_deref(),
                         last_mesh_ip.as_deref(),
@@ -3141,13 +3141,13 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_stacks_answers_do_not_quote_secrets() {
+    fn unreadable_hive_answers_do_not_quote_secrets() {
         for body in [
             r#"{"epoch":"hunter2hunter2","directives":[]}"#,
             r#"{"epoch":1,"directives":[{"kind":"hunter2hunter2"}]}"#,
             r#"{"epoch":1,"directives":[{"kind":"dispatch-task","secrets_b64":{"a":"hunter2hunter2""#,
         ] {
-            let err = parse_stacks_answer(body.as_bytes()).unwrap_err();
+            let err = parse_hive_answer(body.as_bytes()).unwrap_err();
             assert!(!err.contains("hunter2"), "{err}");
         }
     }

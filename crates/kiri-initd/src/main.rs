@@ -31,7 +31,7 @@ mod pid1;
 mod seccomp;
 mod services;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-mod stacks_runtime;
+mod hive_runtime;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod storage;
 mod telemetry;

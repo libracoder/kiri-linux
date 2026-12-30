@@ -1,7 +1,7 @@
-import { looksSecret } from "../../lib/stacks";
-import type { ComposeInput, Diagnostic, DomainSpec, GpuRequirement, SecretCandidate, ServiceSpec, StackSpec, VolumeMount } from "../types";
+import { looksSecret } from "../../lib/hive";
+import type { ComposeInput, Diagnostic, DomainSpec, GpuRequirement, SecretCandidate, ServiceSpec, HiveSpec, VolumeMount } from "../types";
 
-/* A small stand-in for kiri-stacks-compose, so the sample fleet can read a Compose file. It knows the everyday keys and says so about the rest. */
+/* A small stand-in for kiri-hive-compose, so the sample fleet can read a Compose file. It knows the everyday keys and says so about the rest. */
 
 type Yaml = string | null | Yaml[] | { [k: string]: Yaml };
 type Dict = { [k: string]: Yaml };
@@ -85,8 +85,8 @@ function value(s: string, line: number): Yaml {
   return Object.fromEntries(parts.map((p) => { const i = p.indexOf(":"); if (i < 0) throw new Error(`line ${line}: expected "key: value"`); return [scalar(p.slice(0, i).trim()) as string, value(p.slice(i + 1).trim(), line)]; }));
 }
 
-/* ---- Compose to a stack spec ---- */
-export interface Report { spec: StackSpec | null; diagnostics: Diagnostic[]; secret_candidates: SecretCandidate[] }
+/* ---- Compose to a hive spec ---- */
+export interface Report { spec: HiveSpec | null; diagnostics: Diagnostic[]; secret_candidates: SecretCandidate[] }
 export const deployable = (r: Report): boolean => r.spec !== null && !r.diagnostics.some((d) => d.severity === "error");
 export const NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 const suggest = (key: string): string => key.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 63) || "app_secret";
@@ -112,13 +112,13 @@ export function translate(input: ComposeInput): Report {
     if (def === undefined) say("warning", path, "unset_variable", `variable ${k} is not set, so it is read as empty`, `Add ${k}=value to the .env box.`);
     return def ?? "";
   });
-  const raw = input.stack_name?.trim() || fill(text(root.name), "name"), name = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63);
-  if (!name) say("error", "name", "missing_stack_name", "the stack has no name", "Add `name:` to the file or fill in the stack name.");
-  else if (name !== raw) say("info", "name", "stack_name_normalized", `stack name "${raw}" was normalized to "${name}"`);
-  if (root.networks !== undefined) say("info", "networks", "networks_automatic", "Kiri Stacks automatically attaches all services in a stack to the Fleet mesh with private service DNS", "Custom top-level `networks:` definitions are not required in Phase 1.");
+  const raw = input.hive_name?.trim() || fill(text(root.name), "name"), name = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63);
+  if (!name) say("error", "name", "missing_hive_name", "the hive has no name", "Add `name:` to the file or fill in the hive name.");
+  else if (name !== raw) say("info", "name", "hive_name_normalized", `hive name "${raw}" was normalized to "${name}"`);
+  if (root.networks !== undefined) say("info", "networks", "networks_automatic", "Kiri Hive automatically attaches all services in a hive to the Fleet mesh with private service DNS", "Custom top-level `networks:` definitions are not required in Phase 1.");
   for (const k of Object.keys(root)) if (!["name", "services", "volumes", "secrets", "networks", "version"].includes(k) && !k.startsWith("x-")) say("error", k, "unsupported_key", `top-level key "${k}" is not supported`, "Remove this key.");
 
-  const volumes = isDict(root.volumes) ? Object.keys(root.volumes) : [], secrets = isDict(root.secrets) ? Object.keys(root.secrets) : [], services: StackSpec["services"] = {};
+  const volumes = isDict(root.volumes) ? Object.keys(root.volumes) : [], secrets = isDict(root.secrets) ? Object.keys(root.secrets) : [], services: HiveSpec["services"] = {};
   for (const [n, s] of Object.entries(root.services)) {
     const at = `services.${n}`;
     if (!isDict(s)) { say("error", at, "invalid_service", "service must be a mapping", "Give the service at least an `image:`."); continue; }
@@ -126,11 +126,11 @@ export function translate(input: ComposeInput): Report {
     const needs = list(s.profiles).map(text);
     if (needs.length && !needs.some((p) => input.profiles?.includes(p) || input.profiles?.includes("*"))) { say("info", at, "profile_inactive", `left out because none of its profiles is active: ${needs.join(", ")}`); continue; }
     const out = service(fill(text(s.image), `${at}.image`)), xk = isDict(s["x-kiri"]) ? s["x-kiri"] : {}, dep = isDict(s.deploy) ? s.deploy : {};
-    if (s.build !== undefined) say("error", `${at}.build`, "unsupported_build", "`build:` cannot run during multi-node stack deploy", "Build and push the image to a registry first, then name it with `image:`.");
+    if (s.build !== undefined) say("error", `${at}.build`, "unsupported_build", "`build:` cannot run during multi-node hive deploy", "Build and push the image to a registry first, then name it with `image:`.");
     else if (!out.image) say("error", `${at}.image`, "missing_image", "service has no image", "Add `image:`.");
-    if (s.privileged === "true") say("error", `${at}.privileged`, "unsupported_privileged", "privileged containers are not allowed in Kiri Stacks", "Remove `privileged` or set `privileged: false`.");
+    if (s.privileged === "true") say("error", `${at}.privileged`, "unsupported_privileged", "privileged containers are not allowed in Kiri Hive", "Remove `privileged` or set `privileged: false`.");
     if (s.depends_on !== undefined) say("info", `${at}.depends_on`, "depends_on_info", "`depends_on` startup ordering is not enforced across distributed nodes", "Configure readiness `healthcheck:` probes and retry connections on startup.");
-    if (s.networks !== undefined) say("info", `${at}.networks`, "networks_automatic", "all services in the stack share Fleet mesh DNS automatically");
+    if (s.networks !== undefined) say("info", `${at}.networks`, "networks_automatic", "all services in the hive share Fleet mesh DNS automatically");
     out.command = typeof s.command === "string" ? s.command.split(/\s+/) : list(s.command).map(text);
 
     const pairs: [string, string][] = isDict(s.environment) ? Object.entries(s.environment).map(([k, v]) => [k, text(v)]) : list(s.environment).map((e) => { const x = text(e), i = x.indexOf("="); return i < 0 ? [x, env[x] ?? ""] : [x.slice(0, i), x.slice(i + 1)]; });
@@ -140,7 +140,7 @@ export function translate(input: ComposeInput): Report {
       if (!looksSecret(k, val)) continue;
       const suggested_secret = suggest(k);
       secret_candidates.push({ service: n, env_key: k, suggested_secret });
-      say("warning", path, "plaintext_secret_env", `environment variable "${k}" looks like a plaintext credential`, `Migrate it to a Kiri secret (\`kirictl stack secret set ${suggested_secret} --from-stdin\`) and mount it via \`secrets: [${suggested_secret}]\`.`);
+      say("warning", path, "plaintext_secret_env", `environment variable "${k}" looks like a plaintext credential`, `Migrate it to a Kiri secret (\`kirictl hive secret set ${suggested_secret} --from-stdin\`) and mount it via \`secrets: [${suggested_secret}]\`.`);
     }
     list(s.ports).forEach((p, i) => {
       const inside = Number((isDict(p) ? text(p.target) : fill(text(p), `${at}.ports[${i}]`)).split(":").pop()!.split("/")[0]);
@@ -151,7 +151,7 @@ export function translate(input: ComposeInput): Report {
     for (const p of list(s.expose)) { const v = num(p); if (v && !out.expose.includes(v)) out.expose.push(v); }
     list(s.volumes).forEach((v, i) => {
       const path = `${at}.volumes[${i}]`, [source = "", target = "", mode = ""] = isDict(v) ? [text(v.source), text(v.target), v.read_only === "true" ? "ro" : ""] : text(v).split(":");
-      if (/^[./~]/.test(source)) { say("error", path, "bind_mount_unsupported", `host bind mount "${source}" is not portable across multi-node stacks`, "Declare a named persistent volume under top-level `volumes:` or bake read-only files into the container image."); return; }
+      if (/^[./~]/.test(source)) { say("error", path, "bind_mount_unsupported", `host bind mount "${source}" is not portable across multi-node hives`, "Declare a named persistent volume under top-level `volumes:` or bake read-only files into the container image."); return; }
       if (!volumes.includes(source)) { say("error", path, "undeclared_volume", `volume "${source}" is not declared under top-level \`volumes:\``, `Add \`${source}: {}\` under \`volumes:\`.`); return; }
       out.volumes.push({ volume: source, target, read_only: mode === "ro" } satisfies VolumeMount);
     });
@@ -189,7 +189,7 @@ export function translate(input: ComposeInput): Report {
 }
 
 /** The normalized file, written the way render_compose_yaml writes it. */
-export function render(spec: StackSpec): string {
+export function render(spec: HiveSpec): string {
   const o: string[] = [`name: ${JSON.stringify(spec.name)}`, "services:"], q = (s: string): string => JSON.stringify(s.replace(/\$/g, "$$$$"));
   const items = (key: string, a: string[]): void => { if (a.length) o.push(`    ${key}:`, ...a.map((x) => `      - ${x}`)); };
   for (const [n, s] of Object.entries(spec.services)) {

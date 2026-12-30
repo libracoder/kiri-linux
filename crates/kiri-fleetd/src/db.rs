@@ -26,12 +26,12 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: &str = "3";
-/// Error marker returned by [`FleetDb::save_stacks_cas`] when another PostgreSQL replica
-/// committed a newer `stacks_snapshot.rev` before this transaction acquired the lock.
+/// Error marker returned by [`FleetDb::save_hive_cas`] when another PostgreSQL replica
+/// committed a newer `hive_snapshot.rev` before this transaction acquired the lock.
 pub(crate) const PG_CAS_CONFLICT: &str = "pg_cas_conflict";
 
 const PG_FLEET_LOCK_KEY: &str = "75474931";
-const PG_STACKS_LOCK_KEY: &str = "75474932";
+const PG_HIVE_LOCK_KEY: &str = "75474932";
 const MAX_FLOWS_PER_SYNC: usize = 256;
 const MAX_OBSERVE_METRICS_ROWS: usize = 20_000;
 const MAX_OBSERVE_FLOWS_ROWS: usize = 50_000;
@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS fleet_snapshot (
     payload_json TEXT NOT NULL
 );
 ALTER TABLE fleet_snapshot ADD COLUMN IF NOT EXISTS rev BIGINT NOT NULL DEFAULT 0;
-CREATE TABLE IF NOT EXISTS stacks_snapshot (
+CREATE TABLE IF NOT EXISTS hive_snapshot (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     rev BIGINT NOT NULL DEFAULT 0,
     updated_epoch_secs BIGINT NOT NULL,
@@ -379,7 +379,7 @@ impl FleetDb {
                  updated_epoch_secs INTEGER NOT NULL,
                  payload_json TEXT NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS stacks_snapshot (
+             CREATE TABLE IF NOT EXISTS hive_snapshot (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  rev INTEGER NOT NULL DEFAULT 0,
                  updated_epoch_secs INTEGER NOT NULL,
@@ -908,31 +908,31 @@ impl FleetDb {
         }
     }
 
-    /// Loads the persisted Kiri Stacks snapshot and monotonic revision (`stacks_snapshot`),
-    /// completely isolated from `fleet_snapshot` so Fleet and Stacks writes never overwrite each other.
-    pub(crate) fn load_stacks_with_rev(&self) -> Result<Option<(u64, String)>, String> {
+    /// Loads the persisted Kiri Hive snapshot and monotonic revision (`hive_snapshot`),
+    /// completely isolated from `fleet_snapshot` so Fleet and Hive writes never overwrite each other.
+    pub(crate) fn load_hive_with_rev(&self) -> Result<Option<(u64, String)>, String> {
         match &self.backend {
             DbBackend::Sqlite { conn, .. } => {
                 let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
                 conn.query_row(
-                    "SELECT rev, payload_json FROM stacks_snapshot WHERE id = 1",
+                    "SELECT rev, payload_json FROM hive_snapshot WHERE id = 1",
                     [],
                     |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, String>(1)?)),
                 )
                 .optional()
-                .map_err(|e| format!("load sqlite stacks_snapshot: {e}"))
+                .map_err(|e| format!("load sqlite hive_snapshot: {e}"))
             }
             DbBackend::Postgres { client, .. } => {
                 let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
                 let rows = client.query(
-                    "SELECT rev::text, payload_json FROM stacks_snapshot WHERE id = 1",
+                    "SELECT rev::text, payload_json FROM hive_snapshot WHERE id = 1",
                     &[],
                 )?;
                 let Some(row) = rows.into_iter().next() else {
                     return Ok(None);
                 };
                 if row.len() < 2 {
-                    return Err("malformed postgres stacks_snapshot row".to_owned());
+                    return Err("malformed postgres hive_snapshot row".to_owned());
                 }
                 let rev = row[0]
                     .as_deref()
@@ -945,23 +945,23 @@ impl FleetDb {
         }
     }
 
-    /// Returns the latest committed `stacks_snapshot.rev` (`0` if never written).
-    pub(crate) fn current_stacks_rev(&self) -> Result<u64, String> {
+    /// Returns the latest committed `hive_snapshot.rev` (`0` if never written).
+    pub(crate) fn current_hive_rev(&self) -> Result<u64, String> {
         match &self.backend {
             DbBackend::Sqlite { conn, .. } => {
                 let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
                 let rev: Option<i64> = conn
-                    .query_row("SELECT rev FROM stacks_snapshot WHERE id = 1", [], |r| {
+                    .query_row("SELECT rev FROM hive_snapshot WHERE id = 1", [], |r| {
                         r.get(0)
                     })
                     .optional()
-                    .map_err(|e| format!("read sqlite stacks_snapshot rev: {e}"))?;
+                    .map_err(|e| format!("read sqlite hive_snapshot rev: {e}"))?;
                 Ok(rev.unwrap_or(0).max(0) as u64)
             }
             DbBackend::Postgres { client, .. } => {
                 let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
                 let rows =
-                    client.query("SELECT rev::text FROM stacks_snapshot WHERE id = 1", &[])?;
+                    client.query("SELECT rev::text FROM hive_snapshot WHERE id = 1", &[])?;
                 let rev = rows
                     .into_iter()
                     .next()
@@ -975,11 +975,11 @@ impl FleetDb {
         }
     }
 
-    /// Saves `stacks_snapshot` atomically with compare-and-swap (`rev == expected_rev`) on both
-    /// SQLite WAL and PostgreSQL HA (using `pg_advisory_xact_lock(PG_STACKS_LOCK_KEY)`). When an
+    /// Saves `hive_snapshot` atomically with compare-and-swap (`rev == expected_rev`) on both
+    /// SQLite WAL and PostgreSQL HA (using `pg_advisory_xact_lock(PG_HIVE_LOCK_KEY)`). When an
     /// `AuditEvent` is supplied, the audit row commits in the exact same database transaction so
-    /// an audit write failure rolls back the Stacks state change cleanly.
-    pub(crate) fn save_stacks_cas(
+    /// an audit write failure rolls back the Hive state change cleanly.
+    pub(crate) fn save_hive_cas(
         &self,
         expected_rev: u64,
         payload_json: &str,
@@ -994,20 +994,20 @@ impl FleetDb {
                 let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|e| format!("begin sqlite stacks tx: {e}"))?;
+                    .map_err(|e| format!("begin sqlite hive tx: {e}"))?;
                 let cur_rev: i64 = tx
                     .query_row(
-                        "SELECT COALESCE((SELECT rev FROM stacks_snapshot WHERE id = 1), 0)",
+                        "SELECT COALESCE((SELECT rev FROM hive_snapshot WHERE id = 1), 0)",
                         [],
                         |r| r.get(0),
                     )
-                    .map_err(|e| format!("read sqlite stacks rev: {e}"))?;
+                    .map_err(|e| format!("read sqlite hive rev: {e}"))?;
                 if cur_rev.max(0) as u64 != expected_rev {
                     return Err(PG_CAS_CONFLICT.to_owned());
                 }
                 let next_rev = (expected_rev + 1) as i64;
                 tx.execute(
-                    "INSERT INTO stacks_snapshot (id, rev, updated_epoch_secs, payload_json)
+                    "INSERT INTO hive_snapshot (id, rev, updated_epoch_secs, payload_json)
                      VALUES (1, ?1, ?2, ?3)
                      ON CONFLICT(id) DO UPDATE SET
                        rev = excluded.rev,
@@ -1015,12 +1015,12 @@ impl FleetDb {
                        payload_json = excluded.payload_json",
                     params![next_rev, now, payload_json],
                 )
-                .map_err(|e| format!("upsert sqlite stacks_snapshot: {e}"))?;
+                .map_err(|e| format!("upsert sqlite hive_snapshot: {e}"))?;
                 if let Some(ev) = audit {
                     Self::insert_audit_sqlite(&tx, ev)?;
                 }
                 tx.commit()
-                    .map_err(|e| format!("commit sqlite stacks tx: {e}"))?;
+                    .map_err(|e| format!("commit sqlite hive tx: {e}"))?;
                 Ok(next_rev as u64)
             }
             DbBackend::Postgres { client, .. } => {
@@ -1030,10 +1030,10 @@ impl FleetDb {
                 client.transaction(|tx| {
                     tx.execute(
                         "SELECT pg_advisory_xact_lock($1::bigint)",
-                        &[Some(PG_STACKS_LOCK_KEY)],
+                        &[Some(PG_HIVE_LOCK_KEY)],
                     )?;
                     let cur_rows = tx.query(
-                        "SELECT COALESCE((SELECT rev FROM stacks_snapshot WHERE id = 1), 0)::text",
+                        "SELECT COALESCE((SELECT rev FROM hive_snapshot WHERE id = 1), 0)::text",
                         &[],
                     )?;
                     let cur_rev = cur_rows
@@ -1048,7 +1048,7 @@ impl FleetDb {
                         return Err(PG_CAS_CONFLICT.to_owned());
                     }
                     let rev_rows = tx.query(
-                        "INSERT INTO stacks_snapshot (id, rev, updated_epoch_secs, payload_json)
+                        "INSERT INTO hive_snapshot (id, rev, updated_epoch_secs, payload_json)
                          VALUES (1, $1::bigint, $2::bigint, $3)
                          ON CONFLICT (id) DO UPDATE SET
                            rev = EXCLUDED.rev,
