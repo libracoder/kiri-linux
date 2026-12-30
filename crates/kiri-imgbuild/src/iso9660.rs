@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::bios::patch_eltorito_boot_info_table;
 use crate::fat32::build_fat16_efi_img;
 use crate::gpt::MIB;
 use crate::{BuildError, BuildResult, create_unique_sibling, log};
@@ -139,7 +140,7 @@ menuentry "Boot Kiri Linux Live (RAM Mode, No Disk Wipe)" --id kiri-live {{
     )
 }
 
-/// Options for building a UEFI bootable El Torito ISO 9660 image.
+/// Options for building a UEFI (and optionally hybrid Legacy BIOS) El Torito ISO 9660 image.
 #[derive(Debug)]
 pub struct IsoOptions<'a> {
     pub out_dir: &'a Path,
@@ -154,6 +155,10 @@ pub struct IsoOptions<'a> {
     pub extra_efi_files: Option<&'a BTreeMap<String, Vec<u8>>>,
     pub extra_iso_files: Option<&'a BTreeMap<String, PathBuf>>,
     pub custom_grub_cfg: Option<&'a [u8]>,
+    /// Optional GRUB `i386-pc-eltorito` image for dual Legacy BIOS + UEFI boot on `x86_64`.
+    pub bios_eltorito: Option<&'a [u8]>,
+    /// Optional extra in-memory files added to the ISO filesystem (e.g. `boot/grub/i386-pc/*`).
+    pub extra_inline_files: Option<&'a BTreeMap<String, Vec<u8>>>,
 }
 
 struct IsoNode {
@@ -185,8 +190,11 @@ pub fn build_iso_image(opts: &IsoOptions<'_>) -> BuildResult<PathBuf> {
         Some(b) => b.to_vec(),
         None => render_iso_grub_cfg(opts.cmdline_extra, opts.base_cmdline, opts.arm64).into_bytes(),
     };
+    // Search exclusively for `/efiboot.img` (which exists only on the ISO root, never on an
+    // installed disk) so booting the live ISO with an existing Kiri disk attached always loads
+    // the ISO's grub.cfg instead of the disk's.
     let efi_forward_cfg = b"insmod iso9660\n\
-        search --no-floppy --set=root --file /kiri/slot-a/vmlinuz\n\
+        search --no-floppy --set=root --file /efiboot.img\n\
         configfile /boot/grub/grub.cfg\n"
         .to_vec();
 
@@ -220,7 +228,18 @@ pub fn build_iso_image(opts: &IsoOptions<'_>) -> BuildResult<PathBuf> {
         opts.initramfs_gz.to_vec(),
     );
     iso_files.insert("efiboot.img".to_string(), efiboot_img.clone());
+    if let Some(bios_img) = opts.bios_eltorito {
+        iso_files.insert(
+            "boot/grub/i386-pc/eltorito.img".to_string(),
+            bios_img.to_vec(),
+        );
+    }
     if let Some(extra) = opts.extra_efi_files {
+        for (rel, data) in extra {
+            iso_files.insert(rel.clone(), data.clone());
+        }
+    }
+    if let Some(extra) = opts.extra_inline_files {
         for (rel, data) in extra {
             iso_files.insert(rel.clone(), data.clone());
         }
@@ -344,6 +363,22 @@ pub fn build_iso_image(opts: &IsoOptions<'_>) -> BuildResult<PathBuf> {
     }
     let total_blocks = next_lba;
 
+    // Locate optional BIOS El Torito image and patch its 56-byte Boot Info Table in place.
+    let bios_eltorito_idx: Option<usize> = if opts.bios_eltorito.is_some() {
+        let mut cur = Some(0usize);
+        for part in ["boot", "grub", "i386-pc", "eltorito.img"] {
+            cur = cur.and_then(|idx| nodes[idx].children.get(part).copied());
+        }
+        let idx = cur.ok_or_else(|| {
+            BuildError::msg("missing boot/grub/i386-pc/eltorito.img in ISO tree")
+        })?;
+        let patched = patch_eltorito_boot_info_table(&nodes[idx].data, 16, nodes[idx].lba)?;
+        nodes[idx].data = patched;
+        Some(idx)
+    } else {
+        None
+    };
+
     // Rock Ridge SUSP extensions (SP + ER on root '.', PX + NM on entries)
     let rr_sp: [u8; 7] = [b'S', b'P', 7, 1, 0xBE, 0xEF, 0];
     let rr_er_id = b"RRIP_1991A";
@@ -451,33 +486,83 @@ pub fn build_iso_image(opts: &IsoOptions<'_>) -> BuildResult<PathBuf> {
         .get("efiboot.img")
         .ok_or_else(|| BuildError::msg("missing efiboot.img in ISO root"))?;
     let mut cat = vec![0u8; ISO_BLK];
-    let mut val = [0u8; 32];
-    val[0] = 0x01;
-    val[1] = 0xEF; // UEFI
-    val[4..28].copy_from_slice(&pad_ascii(b"KIRI LINUX UEFI", 24, 0));
-    val[30] = 0x55;
-    val[31] = 0xAA;
-    let mut sum: u16 = 0;
-    for chunk in val.as_chunks::<2>().0 {
-        sum = sum.wrapping_add(u16::from_le_bytes(*chunk));
+    let efi_sector_count = u16::try_from(efiboot_img.len() / 512)
+        .map_err(|_| BuildError::msg("efiboot.img sector count exceeds u16"))?;
+
+    if let Some(bios_idx) = bios_eltorito_idx {
+        // Dual-platform hybrid catalog:
+        //   Entry 0: Validation Entry (Platform 0x00 = x86 BIOS)
+        //   Entry 1: Initial/Default Entry -> GRUB i386-pc eltorito.img (4 x 512B = cdboot.img)
+        //   Entry 2: Final Section Header (0x91, Platform 0xEF = UEFI, 1 entry)
+        //   Entry 3: Section Entry -> efiboot.img (FAT16 ESP)
+        let mut val = [0u8; 32];
+        val[0] = 0x01;
+        val[1] = 0x00; // x86 BIOS
+        val[4..28].copy_from_slice(&pad_ascii(b"KIRI LINUX BIOS+UEFI", 24, 0));
+        val[30] = 0x55;
+        val[31] = 0xAA;
+        let mut sum: u16 = 0;
+        for chunk in val.as_chunks::<2>().0 {
+            sum = sum.wrapping_add(u16::from_le_bytes(*chunk));
+        }
+        let csum = 0u16.wrapping_sub(sum);
+        val[28..30].copy_from_slice(&csum.to_le_bytes());
+        cat[0..32].copy_from_slice(&val);
+
+        let mut bios_ent = [0u8; 32];
+        bios_ent[0] = 0x88; // Bootable
+        bios_ent[1] = 0x00; // No Emulation
+        bios_ent[6..8].copy_from_slice(&4u16.to_le_bytes()); // 4 * 512B = 2048B cdboot.img
+        bios_ent[8..12].copy_from_slice(&nodes[bios_idx].lba.to_le_bytes());
+        cat[32..64].copy_from_slice(&bios_ent);
+
+        let mut sec_hdr = [0u8; 32];
+        sec_hdr[0] = 0x91; // Final Section Header
+        sec_hdr[1] = 0xEF; // UEFI
+        sec_hdr[2..4].copy_from_slice(&1u16.to_le_bytes()); // 1 section entry follows
+        sec_hdr[4..32].copy_from_slice(&pad_ascii(b"KIRI LINUX UEFI", 28, 0));
+        cat[64..96].copy_from_slice(&sec_hdr);
+
+        let mut uefi_ent = [0u8; 32];
+        uefi_ent[0] = 0x88; // Bootable
+        uefi_ent[1] = 0x00; // No Emulation
+        uefi_ent[6..8].copy_from_slice(&efi_sector_count.to_le_bytes());
+        uefi_ent[8..12].copy_from_slice(&nodes[efiboot_idx].lba.to_le_bytes());
+        cat[96..128].copy_from_slice(&uefi_ent);
+
+        log(&format!(
+            "building hybrid BIOS+UEFI El Torito ISO {} ({} MiB)",
+            opts.iso_name,
+            (u64::from(total_blocks) * (ISO_BLK as u64)) / MIB
+        ));
+    } else {
+        let mut val = [0u8; 32];
+        val[0] = 0x01;
+        val[1] = 0xEF; // UEFI
+        val[4..28].copy_from_slice(&pad_ascii(b"KIRI LINUX UEFI", 24, 0));
+        val[30] = 0x55;
+        val[31] = 0xAA;
+        let mut sum: u16 = 0;
+        for chunk in val.as_chunks::<2>().0 {
+            sum = sum.wrapping_add(u16::from_le_bytes(*chunk));
+        }
+        let csum = 0u16.wrapping_sub(sum);
+        val[28..30].copy_from_slice(&csum.to_le_bytes());
+        cat[0..32].copy_from_slice(&val);
+
+        let mut ent = [0u8; 32];
+        ent[0] = 0x88; // Bootable
+        ent[1] = 0x00; // No Emulation
+        ent[6..8].copy_from_slice(&efi_sector_count.to_le_bytes());
+        ent[8..12].copy_from_slice(&nodes[efiboot_idx].lba.to_le_bytes());
+        cat[32..64].copy_from_slice(&ent);
+
+        log(&format!(
+            "building UEFI El Torito ISO {} ({} MiB)",
+            opts.iso_name,
+            (u64::from(total_blocks) * (ISO_BLK as u64)) / MIB
+        ));
     }
-    let csum = 0u16.wrapping_sub(sum);
-    val[28..30].copy_from_slice(&csum.to_le_bytes());
-    cat[0..32].copy_from_slice(&val);
-
-    let mut ent = [0u8; 32];
-    ent[0] = 0x88; // Bootable
-    ent[1] = 0x00; // No Emulation
-    let sector_count = (efiboot_img.len() / 512) as u16;
-    ent[6..8].copy_from_slice(&sector_count.to_le_bytes());
-    ent[8..12].copy_from_slice(&nodes[efiboot_idx].lba.to_le_bytes());
-    cat[32..64].copy_from_slice(&ent);
-
-    log(&format!(
-        "building UEFI El Torito ISO {} ({} MiB)",
-        opts.iso_name,
-        (u64::from(total_blocks) * (ISO_BLK as u64)) / MIB
-    ));
 
     let (partial, mut f) = create_unique_sibling(&iso_path, false)?;
     let write_res: BuildResult<()> = (|| {
@@ -562,6 +647,8 @@ mod tests {
             extra_efi_files: None,
             extra_iso_files: None,
             custom_grub_cfg: None,
+            bios_eltorito: None,
+            extra_inline_files: None,
         })
         .unwrap();
 
@@ -618,6 +705,8 @@ mod tests {
             extra_efi_files: None,
             extra_iso_files: Some(&extra),
             custom_grub_cfg: None,
+            bios_eltorito: None,
+            extra_inline_files: None,
         })
         .unwrap();
 
@@ -636,5 +725,92 @@ mod tests {
         let cfg = render_iso_grub_cfg("", DEFAULT_BASE_CMDLINE, false);
         assert!(cfg.contains("\n    linux /kiri/slot-a/vmlinuz "));
         assert!(cfg.contains("\n    initrd /kiri/slot-a/initramfs.cpio.gz"));
+    }
+
+    #[test]
+    fn iso9660_hybrid_bios_and_uefi_el_torito_catalog_and_boot_info_table() {
+        let tmp = TempDirGuard::new("kiri-iso-hybrid-").unwrap();
+        let mut raw_eltorito = vec![0u8; 4096];
+        raw_eltorito[0..5].copy_from_slice(&[0xE8, 0x00, 0x00, 0xEB, 0x3B]);
+        for (i, b) in raw_eltorito[64..].iter_mut().enumerate() {
+            *b = ((i * 13 + 5) & 0xFF) as u8;
+        }
+        let mut inline_files = BTreeMap::new();
+        inline_files.insert("boot/grub/i386-pc/boot.img".to_string(), vec![0xEB; 512]);
+        inline_files.insert("boot/grub/i386-pc/core.img".to_string(), vec![0x90; 2048]);
+
+        let iso_path = build_iso_image(&IsoOptions {
+            out_dir: tmp.path(),
+            cmdline_extra: "",
+            grub_efi: b"MZ-grub-efi",
+            vmlinuz: b"MZ-vmlinuz",
+            initramfs_gz: b"\x1f\x8b-initramfs",
+            efi_name: "BOOTX64.EFI",
+            iso_name: "hybrid.iso",
+            base_cmdline: DEFAULT_BASE_CMDLINE,
+            arm64: false,
+            extra_efi_files: None,
+            extra_iso_files: None,
+            custom_grub_cfg: None,
+            bios_eltorito: Some(&raw_eltorito),
+            extra_inline_files: Some(&inline_files),
+        })
+        .unwrap();
+
+        let bytes = fs::read(&iso_path).unwrap();
+        let cat = &bytes[19 * ISO_BLK..20 * ISO_BLK];
+
+        // Entry 0: Validation Entry with Platform 0x00 (x86 BIOS) and valid checksum
+        assert_eq!(cat[0], 0x01);
+        assert_eq!(cat[1], 0x00);
+        assert_eq!(&cat[30..32], &[0x55, 0xAA]);
+        let mut sum: u16 = 0;
+        for chunk in cat[0..32].as_chunks::<2>().0 {
+            sum = sum.wrapping_add(u16::from_le_bytes(*chunk));
+        }
+        assert_eq!(sum, 0);
+
+        // Entry 1: Initial/Default BIOS entry (bootable, no-emulation, 4 sectors)
+        assert_eq!(cat[32], 0x88);
+        assert_eq!(cat[33], 0x00);
+        assert_eq!(u16::from_le_bytes(cat[38..40].try_into().unwrap()), 4);
+        let bios_lba = u32::from_le_bytes(cat[40..44].try_into().unwrap());
+        assert!(bios_lba >= 20);
+
+        // Entry 2: Final Section Header (0x91, Platform 0xEF = UEFI, 1 entry)
+        assert_eq!(cat[64], 0x91);
+        assert_eq!(cat[65], 0xEF);
+        assert_eq!(u16::from_le_bytes(cat[66..68].try_into().unwrap()), 1);
+
+        // Entry 3: UEFI section entry (bootable, no-emulation, valid LBA)
+        assert_eq!(cat[96], 0x88);
+        assert_eq!(cat[97], 0x00);
+        let efi_sectors = u16::from_le_bytes(cat[102..104].try_into().unwrap());
+        assert_eq!(efi_sectors, (8u32 * 1024 * 1024 / 512) as u16);
+        let efi_lba = u32::from_le_bytes(cat[104..108].try_into().unwrap());
+        assert!(efi_lba >= 20 && efi_lba != bios_lba);
+
+        // Verify Boot Info Table inside eltorito.img at bios_lba
+        let bios_off = (bios_lba as usize) * ISO_BLK;
+        let elto = &bytes[bios_off..bios_off + raw_eltorito.len()];
+        assert_eq!(u32::from_le_bytes(elto[8..12].try_into().unwrap()), 16);
+        assert_eq!(
+            u32::from_le_bytes(elto[12..16].try_into().unwrap()),
+            bios_lba
+        );
+        assert_eq!(
+            u32::from_le_bytes(elto[16..20].try_into().unwrap()),
+            raw_eltorito.len() as u32
+        );
+        let expected_sum: u32 = raw_eltorito[64..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .fold(0u32, u32::wrapping_add);
+        assert_eq!(
+            u32::from_le_bytes(elto[20..24].try_into().unwrap()),
+            expected_sum
+        );
     }
 }

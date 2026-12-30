@@ -17,6 +17,10 @@ use crate::alpine::{
 use crate::archive::{
     MAX_COMPRESSED_ARCHIVE_BYTES, MAX_ENTRY_BYTES, decompress_gzip, read_bounded, read_file_capped,
 };
+use crate::bios::{
+    BiosBootMode, BiosGrubPayloads, build_bios_grub_payloads, patch_bios_boot_mbr,
+    patch_bios_core_img,
+};
 use crate::cmd::secure_iso::{
     cloud_partition_specs, render_cloud_boot_meta, write_ab_bundle_tar_gz,
 };
@@ -26,8 +30,8 @@ use crate::debian::ensure_grub_efi_cached;
 use crate::ext4::{find_mkfs_ext4, make_ext4};
 use crate::fat32::write_fat32_file;
 use crate::gpt::{
-    MIB, compute_layout, mib_to_sectors, read_partition_byte_offset, verify_raw_disk,
-    write_gpt_disk,
+    MIB, compute_layout, mib_to_sectors, protective_mbr, read_partition_byte_offset,
+    verify_bios_boot_disk, verify_raw_disk, write_gpt_disk_with_mbr,
 };
 use crate::iso9660::{DEFAULT_BASE_CMDLINE, IsoOptions, build_iso_image};
 use crate::{
@@ -319,6 +323,7 @@ pub fn run_hetzner(raw_args: &[String]) -> BuildResult<()> {
 
     if !args.skip_raw_image {
         let grub_efi = ensure_grub_efi_cached(&args.cache_dir)?;
+        let bios_payloads = build_bios_grub_payloads(BiosBootMode::Auto, false, None)?;
         let rel_020 = &releases["0.2.0"];
         let (raw_path, gz_path) = build_raw_disk_image(
             &args.out,
@@ -329,9 +334,15 @@ pub fn run_hetzner(raw_args: &[String]) -> BuildResult<()> {
             rel_020,
             &k3s_path,
             &args.k3s_version,
+            bios_payloads.as_ref(),
         )?;
+        let disk_label = if bios_payloads.is_some() {
+            "raw hybrid BIOS+UEFI GPT disk"
+        } else {
+            "raw UEFI GPT disk"
+        };
         artifacts.push((
-            "raw UEFI/BIOS GPT disk".to_string(),
+            disk_label.to_string(),
             raw_path.clone(),
             sha256_file(&raw_path)?,
             fs::metadata(&raw_path).map(|m| m.len()).unwrap_or(0),
@@ -342,6 +353,11 @@ pub fn run_hetzner(raw_args: &[String]) -> BuildResult<()> {
             sha256_file(&gz_path)?,
             fs::metadata(&gz_path).map(|m| m.len()).unwrap_or(0),
         ));
+        let mut iso_inline_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        if let Some(b) = bios_payloads.as_ref() {
+            iso_inline_files.insert("boot/grub/i386-pc/boot.img".to_string(), b.boot_img.clone());
+            iso_inline_files.insert("boot/grub/i386-pc/core.img".to_string(), b.core_img.clone());
+        }
         let iso_path = build_iso_image(&IsoOptions {
             out_dir: &args.out,
             cmdline_extra: &args.cmdline_extra,
@@ -355,9 +371,16 @@ pub fn run_hetzner(raw_args: &[String]) -> BuildResult<()> {
             extra_efi_files: None,
             extra_iso_files: None,
             custom_grub_cfg: None,
+            bios_eltorito: bios_payloads.as_ref().map(|b| b.eltorito_img.as_slice()),
+            extra_inline_files: (!iso_inline_files.is_empty()).then_some(&iso_inline_files),
         })?;
+        let iso_label = if bios_payloads.is_some() {
+            "bootable hybrid BIOS+UEFI ISO"
+        } else {
+            "bootable UEFI ISO"
+        };
         artifacts.push((
-            "bootable UEFI ISO".to_string(),
+            iso_label.to_string(),
             iso_path.clone(),
             sha256_file(&iso_path)?,
             fs::metadata(&iso_path).map(|m| m.len()).unwrap_or(0),
@@ -1254,11 +1277,15 @@ fn build_raw_disk_image(
     rel_020: &ReleaseBuildResult,
     k3s_path: &Path,
     k3s_version: &str,
+    bios: Option<&BiosGrubPayloads>,
 ) -> BuildResult<(PathBuf, PathBuf)> {
     let mkfs = find_mkfs_ext4()?;
     let specs = cloud_partition_specs();
     let total_sectors = mib_to_sectors(size_mib)?;
     let layout = compute_layout(total_sectors, &specs, 64)?;
+    let bios_part = layout
+        .partition_by_name("BIOS_BOOT")
+        .ok_or_else(|| BuildError::msg("missing BIOS_BOOT"))?;
     let boot_part = layout
         .partition_by_name("KIRI_BOOT")
         .ok_or_else(|| BuildError::msg("missing KIRI_BOOT"))?;
@@ -1294,6 +1321,10 @@ fn build_raw_disk_image(
         rel_020.initramfs_gz.clone(),
     );
     esp_files.insert("kiri/slot-b/os-version".to_string(), os_ver_bytes);
+    if let Some(b) = bios {
+        esp_files.insert("boot/grub/i386-pc/boot.img".to_string(), b.boot_img.clone());
+        esp_files.insert("boot/grub/i386-pc/core.img".to_string(), b.core_img.clone());
+    }
 
     let raw_path = out_dir.join("kiri-linux-hetzner-x86_64.raw");
     let gz_path = out_dir.join("kiri-linux-hetzner-x86_64.raw.gz");
@@ -1334,11 +1365,29 @@ fn build_raw_disk_image(
     )?;
 
     let mut part_imgs = BTreeMap::new();
+    let mbr_override = if let Some(b) = bios {
+        let patched_mbr = patch_bios_boot_mbr(
+            protective_mbr(layout.total_sectors),
+            &b.boot_img,
+            bios_part.first,
+        )?;
+        let patched_core = patch_bios_core_img(&b.core_img, bios_part.first, bios_part.size_bytes())?;
+        let core_img_path = tmp.path().join("bios_boot.img");
+        fs::write(&core_img_path, &patched_core)
+            .map_err(|e| BuildError::io("write patched BIOS core.img", e))?;
+        part_imgs.insert("BIOS_BOOT".to_string(), core_img_path);
+        Some(patched_mbr)
+    } else {
+        None
+    };
     part_imgs.insert("KIRI_BOOT".to_string(), esp_img);
     part_imgs.insert("KIRI_STATE".to_string(), state_img);
 
-    write_gpt_disk(&raw_path, &layout, &part_imgs, true)?;
+    write_gpt_disk_with_mbr(&raw_path, &layout, &part_imgs, true, false, mbr_override)?;
     verify_raw_disk(&raw_path, &layout)?;
+    if bios.is_some() {
+        verify_bios_boot_disk(&raw_path, &layout)?;
+    }
 
     log("compressing kiri-linux-hetzner-x86_64.raw -> kiri-linux-hetzner-x86_64.raw.gz");
     compress_gzip_file(&raw_path, &gz_path, 4)?;

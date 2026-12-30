@@ -266,6 +266,20 @@ pub fn write_gpt_disk_with_mode(
     sparse: bool,
     sensitive: bool,
 ) -> BuildResult<()> {
+    write_gpt_disk_with_mbr(output, layout, partition_images, sparse, sensitive, None)
+}
+
+/// Assemble a complete GPT disk image atomically with an optional pre-patched LBA 0 MBR
+/// (for hybrid Legacy BIOS + UEFI GPT disks that splice GRUB `boot.img` into bytes `0..440`
+/// while preserving the Protective MBR partition table in bytes `446..512`).
+pub fn write_gpt_disk_with_mbr(
+    output: &Path,
+    layout: &Layout,
+    partition_images: &BTreeMap<String, PathBuf>,
+    sparse: bool,
+    sensitive: bool,
+    mbr_override: Option<[u8; 512]>,
+) -> BuildResult<()> {
     let total = layout.total_sectors;
     let total_bytes = total
         .checked_mul(SECTOR)
@@ -273,7 +287,17 @@ pub fn write_gpt_disk_with_mode(
     let disk_guid = uuid_v4_le();
     let entries = entry_array(layout);
     let entries_crc = crc32fast::hash(&entries);
-    let mbr = protective_mbr(total);
+    let mbr = match mbr_override {
+        Some(custom) => {
+            if custom[450] != PROTECTIVE_MBR_TYPE || custom[510..512] != MBR_SIGNATURE {
+                return Err(BuildError::msg(
+                    "custom MBR override must preserve GPT Protective MBR (0xEE + 0x55AA)",
+                ));
+            }
+            custom
+        }
+        None => protective_mbr(total),
+    };
     let primary = gpt_header(1, total - 1, 2, &disk_guid, entries_crc, layout);
     let backup_entries_lba = total
         .checked_sub(1)
@@ -630,6 +654,85 @@ pub fn verify_gpt_structure(path: &Path, layout: &Layout) -> BuildResult<Vec<Str
     }
 
     Ok(notes)
+}
+
+/// Verify that a hybrid Legacy BIOS + UEFI GPT disk has valid GRUB `i386-pc` MBR boot code
+/// pointing at `BIOS_BOOT` and a patched `core.img` blocklist inside `BIOS_BOOT`.
+pub fn verify_bios_boot_disk(path: &Path, layout: &Layout) -> BuildResult<()> {
+    use crate::bios::{
+        GRUB_BOOT_KERNEL_SECTOR_OFFSET, GRUB_CORE_BLOCKLIST_OFFSET,
+        GRUB_CORE_BLOCKLIST_TERM_OFFSET, GRUB_CORE_LOAD_SEGMENT, MBR_BOOTSTRAP_BYTES,
+    };
+
+    let bios_part = layout
+        .partition_by_name("BIOS_BOOT")
+        .ok_or_else(|| BuildError::msg("hybrid BIOS disk is missing BIOS_BOOT partition"))?;
+    let mut f =
+        File::open(path).map_err(|e| BuildError::io(format!("open {}", path.display()), e))?;
+
+    let mbr = read_at(&mut f, 0, SECTOR as usize)?;
+    if mbr[0..MBR_BOOTSTRAP_BYTES].iter().all(|&b| b == 0) {
+        return Err(BuildError::msg(
+            "hybrid BIOS disk MBR bootstrap code (0..440) is empty",
+        ));
+    }
+    let mbr_target_lba = u64::from_le_bytes(
+        mbr[GRUB_BOOT_KERNEL_SECTOR_OFFSET..GRUB_BOOT_KERNEL_SECTOR_OFFSET + 8]
+            .try_into()
+            .unwrap(),
+    );
+    if mbr_target_lba != bios_part.first {
+        return Err(BuildError::msg(format!(
+            "MBR kernel_sector LBA {mbr_target_lba} does not match BIOS_BOOT first LBA {}",
+            bios_part.first
+        )));
+    }
+
+    let core_off = bios_part
+        .first
+        .checked_mul(SECTOR)
+        .ok_or_else(|| BuildError::msg("BIOS_BOOT offset overflows u64"))?;
+    let sector0 = read_at(&mut f, core_off, SECTOR as usize)?;
+    let start = u64::from_le_bytes(
+        sector0[GRUB_CORE_BLOCKLIST_OFFSET..GRUB_CORE_BLOCKLIST_OFFSET + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let count = u16::from_le_bytes(
+        sector0[GRUB_CORE_BLOCKLIST_OFFSET + 8..GRUB_CORE_BLOCKLIST_OFFSET + 10]
+            .try_into()
+            .unwrap(),
+    );
+    let seg = u16::from_le_bytes(
+        sector0[GRUB_CORE_BLOCKLIST_OFFSET + 10..GRUB_CORE_BLOCKLIST_OFFSET + 12]
+            .try_into()
+            .unwrap(),
+    );
+    if start != bios_part.first + 1 {
+        return Err(BuildError::msg(format!(
+            "BIOS_BOOT core.img blocklist start LBA {start} != {}",
+            bios_part.first + 1
+        )));
+    }
+    if count == 0 || (u64::from(count) + 1) * SECTOR > bios_part.size_bytes() {
+        return Err(BuildError::msg(format!(
+            "BIOS_BOOT core.img blocklist sector count {count} is out of bounds"
+        )));
+    }
+    if seg != GRUB_CORE_LOAD_SEGMENT {
+        return Err(BuildError::msg(format!(
+            "BIOS_BOOT core.img load segment 0x{seg:04x} != 0x{GRUB_CORE_LOAD_SEGMENT:04x}"
+        )));
+    }
+    if sector0[GRUB_CORE_BLOCKLIST_TERM_OFFSET..GRUB_CORE_BLOCKLIST_OFFSET]
+        .iter()
+        .any(|&b| b != 0)
+    {
+        return Err(BuildError::msg(
+            "BIOS_BOOT core.img has non-zero terminator blocklist slot",
+        ));
+    }
+    Ok(())
 }
 
 /// Verify a Hetzner / Cloud 3-partition raw disk (BIOS_BOOT, FAT32 KIRI_BOOT, ext4 KIRI_STATE).

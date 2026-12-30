@@ -59,10 +59,12 @@ jobs:
         include:
           - label: linux-x64
             os: ubuntu-24.04
-            qemu_pkgs: qemu-system-x86 qemu-utils ovmf
+            qemu_pkgs: qemu-system-x86 qemu-utils ovmf grub-pc-bin grub-efi-amd64-bin
+            require_seabios_test: "1"
           - label: linux-arm64
             os: ubuntu-24.04-arm
             qemu_pkgs: qemu-system-arm qemu-utils qemu-efi-aarch64
+            require_seabios_test: "0"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -86,6 +88,8 @@ jobs:
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace tests (including real QEMU VM lifecycle tests)
+        env:
+          KIRI_REQUIRE_SEABIOS_TEST: ${{ matrix.require_seabios_test }}
         run: cargo test --workspace --locked
 
   musl:

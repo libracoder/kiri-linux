@@ -68,7 +68,13 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Install musl and image tools on Linux
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential musl-tools e2fsprogs xz-utils
+        run: |
+          sudo apt-get update -qq
+          PKGS="build-essential musl-tools e2fsprogs xz-utils"
+          if [ "${{ matrix.iso_arch }}" = "amd64" ]; then
+            PKGS="$PKGS grub-pc-bin"
+          fi
+          sudo apt-get install -y -qq $PKGS
       - name: Build release binaries
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
@@ -93,8 +99,13 @@ jobs:
           tar -czf "dist-release/kiri-fleetd-${TAG}-${SUFFIX}.tar.gz" -C "target/${TARGET}/release" kiri-fleetd
           if [ "${{ runner.os }}" = "Linux" ]; then
             tar -czf "dist-release/kiri-initd-${TAG}-${SUFFIX}.tar.gz" -C "target/${TARGET}/release" kiri-initd
+            BIOS_FLAG="--bios-boot off"
+            if [ "${ISO_ARCH}" = "amd64" ]; then
+              BIOS_FLAG="--bios-boot require"
+            fi
             target/release/kiri-imgbuild secure-iso \
               --arch "${ISO_ARCH}" \
+              ${BIOS_FLAG} \
               --initd "target/${TARGET}/release/kiri-initd" \
               --version "${TAG#v}" \
               --out dist-release \
