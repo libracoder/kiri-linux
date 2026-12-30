@@ -781,9 +781,7 @@ mod tests {
         let tp = jwk_thumbprint(&jwk);
         assert_eq!(tp.len(), 43, "SHA-256 base64url thumbprint is 43 chars");
 
-        use ring::rand::SecureRandom;
-        let mut nonce_bytes = [0u8; 16];
-        rng.fill(&mut nonce_bytes).unwrap();
+        let nonce_bytes: [u8; 16] = ring::rand::generate(&rng).unwrap().expose();
         let test_nonce = b64url_encode(&nonce_bytes);
         let jws_str = build_jws_envelope(
             "https://acme.example/new-order",

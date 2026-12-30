@@ -1196,10 +1196,8 @@ mod tests {
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
         let rng = SystemRandom::new();
-        let mut salt = [0u8; 4];
-        let mut pw_bytes = [0u8; 8];
-        rng.fill(&mut salt).unwrap();
-        rng.fill(&mut pw_bytes).unwrap();
+        let salt: [u8; 4] = ring::rand::generate(&rng).unwrap().expose();
+        let pw_bytes: [u8; 8] = ring::rand::generate(&rng).unwrap().expose();
         let test_pw: String = pw_bytes.iter().map(|b| format!("{b:02x}")).collect();
         let expected = format!(
             "md5{}",

@@ -807,12 +807,10 @@ pub mod tpm2 {
 
     /// Generates a fresh 16-byte CSPRNG `nonceCaller` for `TPM2_StartAuthSession`.
     pub fn random_tpm_nonce() -> Result<[u8; 16], String> {
-        use ring::rand::SecureRandom;
-        let mut nonce = [0u8; 16];
-        ring::rand::SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| "CSPRNG failed generating TPM 2.0 session nonce".to_string())?;
-        Ok(nonce)
+        let rng = ring::rand::SystemRandom::new();
+        ring::rand::generate::<[u8; 16]>(&rng)
+            .map(ring::rand::Random::expose)
+            .map_err(|_| "CSPRNG failed generating TPM 2.0 session nonce".to_string())
     }
 
     fn compute_pcr_policy_digest(dev: &Path, pcrs: &[u8]) -> Result<Vec<u8>, String> {
