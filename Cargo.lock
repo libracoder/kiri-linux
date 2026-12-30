@@ -315,7 +315,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kiri-fleetd"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "base64",
  "flate2",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-hive-compose"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "kiri-hive-proto",
  "serde",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-hive-core"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "kiri-hive-proto",
  "serde",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-hive-proto"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-imgbuild"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "base64",
  "crc32fast",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-initd"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "base64",
  "flate2",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-node-config"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "serde",
  "thiserror",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-node-ctl"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "base64",
  "kiri-hive-compose",
@@ -426,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-node-proto"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "kiri-node-config",
  "rcgen",

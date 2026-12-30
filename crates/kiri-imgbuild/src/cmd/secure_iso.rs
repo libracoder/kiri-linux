@@ -170,7 +170,7 @@ pub fn run(raw_args: &[String]) -> BuildResult<()> {
         .map_err(|e| BuildError::io(format!("read {}", initd_path.display()), e))?;
     let index = load_alpine_index(&cache_dir, arch.alpine_arch, "main")?;
     let sb = ensure_secure_boot_chain(&cache_dir, &arch, args.with_gpu_drivers)?;
-    let initramfs_gz = build_initramfs_gz(
+    let (initramfs_gz, mut components) = build_initramfs_gz(
         &cache_dir,
         &arch,
         &index,
@@ -180,6 +180,11 @@ pub fn run(raw_args: &[String]) -> BuildResult<()> {
         !args.no_vm_runtime,
         args.with_gpu_drivers,
     )?;
+    components.insert("debian_base".to_string(), "12 (bookworm)".to_string());
+    components.insert("linux_kernel".to_string(), sb.kernel_version.clone());
+    components.insert("linux_kernel_package".to_string(), sb.kernel_package.clone());
+    components.insert("shim".to_string(), sb.shim_version.clone());
+    components.insert("grub".to_string(), sb.grub_version.clone());
 
     let iso_name = args.iso_name.as_deref().unwrap_or(arch.iso_name);
     let iso_path = build_iso_image(&IsoOptions {
@@ -207,6 +212,7 @@ pub fn run(raw_args: &[String]) -> BuildResult<()> {
             &arch,
             &sb.vmlinuz,
             &initramfs_gz,
+            &components,
         )?;
         bundle_sha256 = digest.clone();
         let bsize = fs::metadata(&bundle_path)
@@ -310,7 +316,15 @@ fn build_initramfs_gz(
     os_version: &str,
     with_vm_runtime: bool,
     with_gpu_drivers: bool,
-) -> BuildResult<Vec<u8>> {
+) -> BuildResult<(Vec<u8>, BTreeMap<String, String>)> {
+    let mut components: BTreeMap<String, String> = BTreeMap::new();
+    components.insert("alpine_base".to_string(), "3.21".to_string());
+    if let Some(rec) = index.get("busybox-static") {
+        components.insert("busybox".to_string(), rec.version.clone());
+    }
+    if let Some(rec) = index.get("musl") {
+        components.insert("musl".to_string(), rec.version.clone());
+    }
     let bb_found = fetch_and_extract_apk(cache, index, "busybox-static", |n, is_file, _| {
         is_file && n.ends_with("busybox.static")
     })?;
@@ -478,6 +492,12 @@ fn build_initramfs_gz(
     let mut bundled_gpu_firmware: Vec<String> = Vec::new();
     if with_vm_runtime {
         let vm_bundle = vm_files_with_meta(cache, index, arch.alpine_arch, with_gpu_drivers)?;
+        if let Some(ver) = vm_bundle.qemu_version {
+            components.insert("qemu".to_string(), ver);
+        }
+        if let Some(ver) = vm_bundle.firmware_version {
+            components.insert("uefi_firmware".to_string(), ver);
+        }
         let count = vm_bundle.files.len();
         bundled_gpu_firmware = vm_bundle.bundled_gpu_firmware;
         for entry in vm_bundle.files {
@@ -550,7 +570,8 @@ fn build_initramfs_gz(
     );
 
     let raw_cpio = cpio_newc(&entries)?;
-    compress_gzip_bytes(&raw_cpio, 6, 0, Some("initramfs.cpio"))
+    let initramfs_gz = compress_gzip_bytes(&raw_cpio, 6, 0, Some("initramfs.cpio"))?;
+    Ok((initramfs_gz, components))
 }
 
 /// Compute truthful GPU driver metadata (`/etc/kiri/gpu-drivers.conf` and optional
@@ -591,6 +612,8 @@ struct ReleaseManifest {
     bundle_path: String,
     sha256: String,
     size_bytes: u64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    components: BTreeMap<String, String>,
 }
 
 /// Package `vmlinuz`, `initramfs.cpio.gz`, and `os-version` into a deterministic GNU `.tar.gz` bundle.
@@ -660,6 +683,7 @@ fn build_ab_bundle(
     arch: &ArchSpec,
     vmlinuz: &[u8],
     initramfs_gz: &[u8],
+    components: &BTreeMap<String, String>,
 ) -> BuildResult<(PathBuf, Option<PathBuf>, String)> {
     let bundle_path = out_dir.join(bundle_name);
     let os_version_bytes = format!("Kiri Linux {os_version} ({})\n", arch.name).into_bytes();
@@ -676,6 +700,7 @@ fn build_ab_bundle(
             bundle_path: format!("/v1/releases/{os_version}/{}/bundle.tar.gz", arch.name),
             sha256: digest.clone(),
             size_bytes,
+            components: components.clone(),
         };
         let text = serde_json::to_string_pretty(&manifest)
             .map_err(|e| BuildError::json("serialize manifest", e))?;
@@ -952,5 +977,47 @@ mod tests {
         assert!(off_drv_txt.contains("modules=\n"));
         assert!(off_drv_txt.contains("firmware_packages=\n"));
         assert!(off_mod.is_none());
+    }
+
+    #[test]
+    fn release_manifest_serializes_component_versions_for_changelogs() {
+        let mut components = BTreeMap::new();
+        components.insert("linux_kernel".to_string(), "6.1.133-1".to_string());
+        components.insert(
+            "linux_kernel_package".to_string(),
+            "linux-image-6.1.0-33-amd64".to_string(),
+        );
+        components.insert("busybox".to_string(), "1.37.0-r12".to_string());
+        let tmp = std::env::temp_dir().join(format!(
+            "kiri-secure-iso-manifest-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let (_bundle, manifest_path, _digest) = build_ab_bundle(
+            &tmp,
+            "test-bundle.tar.gz",
+            Some("test-manifest.json"),
+            "0.4.0-alpha.2",
+            &ARCH_AMD64,
+            b"vmlinuz-bytes",
+            b"initramfs-bytes",
+            &components,
+        )
+        .unwrap();
+        let mp = manifest_path.expect("manifest written");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&mp).unwrap()).unwrap();
+        assert_eq!(parsed["image"], "Kiri Linux 0.4.0-alpha.2");
+        assert_eq!(parsed["arch"], "x86_64");
+        assert_eq!(parsed["components"]["linux_kernel"], "6.1.133-1");
+        assert_eq!(
+            parsed["components"]["linux_kernel_package"],
+            "linux-image-6.1.0-33-amd64"
+        );
+        assert_eq!(parsed["components"]["busybox"], "1.37.0-r12");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

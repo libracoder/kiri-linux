@@ -87,7 +87,8 @@ jobs:
           ISO_ARCH: ${{ matrix.iso_arch }}
           ISO_UNAME: ${{ matrix.iso_uname }}
         run: |
-          mkdir -p dist-release
+          mkdir -p dist-release release-meta
+          rustc --version > "release-meta/rustc-version-${SUFFIX}.txt"
           tar -czf "dist-release/kirictl-${TAG}-${SUFFIX}.tar.gz" -C "target/${TARGET}/release" kirictl
           tar -czf "dist-release/kiri-fleetd-${TAG}-${SUFFIX}.tar.gz" -C "target/${TARGET}/release" kiri-fleetd
           if [ "${{ runner.os }}" = "Linux" ]; then
@@ -106,6 +107,10 @@ jobs:
         with:
           name: binaries-${{ matrix.suffix }}
           path: dist-release/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-meta-${{ matrix.suffix }}
+          path: release-meta/*
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -114,9 +119,18 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: binaries-*
           path: artifacts
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-meta-*
+          path: release-meta
           merge-multiple: true
       - name: Generate SHA256SUMS
         working-directory: artifacts
@@ -131,4 +145,18 @@ jobs:
           case "$TAG" in
             *-alpha*|*-beta*|*-rc*|*-preview*) PRE="--prerelease" ;;
           esac
-          gh release create "$TAG" artifacts/* -R "$REPO" --title "Kiri Linux ${TAG}" --generate-notes $PRE
+          python3 scripts/ci/render-release-notes.py \
+            --artifacts artifacts \
+            --meta-dir release-meta \
+            --require-arch x86_64 \
+            --require-arch aarch64 \
+            --output release-components.md
+          gh api "repos/${REPO}/releases/generate-notes" \
+            -f tag_name="$TAG" \
+            --jq .body > generated-notes.md
+          {
+            cat release-components.md
+            printf '\n'
+            cat generated-notes.md
+          } > release-notes.md
+          gh release create "$TAG" artifacts/* -R "$REPO" --title "Kiri Linux ${TAG}" --notes-file release-notes.md $PRE
