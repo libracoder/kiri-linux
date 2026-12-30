@@ -106,7 +106,8 @@ Nodes:
   kirictl node ls [--json]                              (alias: kirictl nodes)
   kirictl node approve [id...] [--json]
   kirictl node reject|revoke <id...> [--json]
-  kirictl node join-cmd [--disk /dev/sda] [--label <text>] [--auto-approve]
+  kirictl node join-cmd [--label <text>] [--labels k=v,...] [--auto-approve]
+  kirictl node install-cmd [--disk /dev/sda] [--label <text>] [--auto-approve]
   kirictl node export <id> --out <dir>
 
 Day-2 Operations (target with -c <cluster>, -n <node>, --addr + --pki-dir, or --socket):
@@ -157,6 +158,7 @@ pub fn main_entry() {
 /// Runs `kiri hive <args...>` in-process without calling `std::process::exit`.
 /// Suitable for embedding `kiri hive ...` inside the `kiri` CLI binary.
 pub fn run_hive(args: &[String]) -> Result<(), String> {
+    let _prefix_guard = PrefixGuard::set("kiri hive");
     hive_cli::run_with_bin("kiri", args)
 }
 
@@ -164,8 +166,8 @@ fn fleet_usage_text() -> &'static str {
     "Kiri Fleet commands (manage Kiri Linux controllers, clusters, and nodes):
   kiri fleet login <https://host:8443> --ca-fp <sha256> --token <key>
   kiri fleet logout | whoami | use <cluster>
-  kiri fleet context set|show | overview | machines | join-cmd
-  kiri fleet node ls|approve|reject|revoke|join-cmd|export [args...]
+  kiri fleet context set|show | overview | machines | join-cmd | install-cmd
+  kiri fleet node ls|approve|reject|revoke|join-cmd|install-cmd|export [args...]
   kiri fleet cluster create|ls|upgrade|rollout-abort|rollout-retry|destroy [args...]
   kiri fleet kubeconfig [cluster] [-o <path>]
   kiri fleet deploy providers|<provider>|userdata [args...]
@@ -233,6 +235,7 @@ fn is_known_fleet_subcommand(s: &str) -> bool {
             | "reject"
             | "revoke"
             | "join-cmd"
+            | "install-cmd"
             | "config"
     )
 }
@@ -348,6 +351,7 @@ fn classify_fleet_dispatch(args: &[String]) -> FleetDispatch {
             | "reject"
             | "revoke"
             | "join-cmd"
+            | "install-cmd"
             | "config"
             | "observe",
         )) => FleetDispatch::FleetCli,
@@ -381,6 +385,10 @@ pub(crate) fn format_usage(raw: &str) -> String {
     let prefix = CLI_PREFIX.with(Cell::get);
     if prefix == "kiri fleet" {
         rewrite_fleet_error(raw.to_string())
+    } else if prefix == "kiri hive" {
+        raw.replace("kirictl fleet ", "kiri fleet ")
+            .replace("kirictl hive ", "kiri hive ")
+            .replace("kirictl ", "kiri hive ")
     } else {
         raw.to_string()
     }
@@ -439,7 +447,8 @@ fn run_node(args: &[String]) -> Result<(), String> {
                  kirictl node approve [id...] [--json]\n  \
                  kirictl node reject <id...> [--json]\n  \
                  kirictl node revoke <id...> [--json]\n  \
-                 kirictl node join-cmd [--disk /dev/sda] [--label <text>] [--auto-approve]\n  \
+                 kirictl node join-cmd [--label <text>] [--labels k=v,...] [--auto-approve]\n  \
+                 kirictl node install-cmd [--disk /dev/sda] [--label <text>] [--auto-approve]\n  \
                  kirictl node export <id> --out <dir>"
             )
         );
@@ -473,14 +482,14 @@ fn run_node(args: &[String]) -> Result<(), String> {
         return cluster_cli::print_local_nodes(cluster_filter.as_deref());
     }
     match args[0].as_str() {
-        "approve" | "reject" | "revoke" | "join-cmd" => fleet_cli::run(args),
+        "approve" | "reject" | "revoke" | "join-cmd" | "install-cmd" => fleet_cli::run(args),
         "export" => {
             let mut f = vec!["config".to_string(), "export".to_string()];
             f.extend_from_slice(&args[1..]);
             fleet_cli::run(&f)
         }
         other => Err(format!(
-            "unknown `kirictl node` subcommand '{other}' (expected ls|approve|reject|revoke|join-cmd|export)"
+            "unknown `kirictl node` subcommand '{other}' (expected ls|approve|reject|revoke|join-cmd|install-cmd|export)"
         )),
     }
 }
@@ -1583,5 +1592,16 @@ mod tests {
         .is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_dispatch_routes_install_cmd_and_honors_help() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(classify_fleet_dispatch(&s(&["join-cmd"])), FleetDispatch::FleetCli);
+        assert_eq!(classify_fleet_dispatch(&s(&["install-cmd"])), FleetDispatch::FleetCli);
+        assert_eq!(classify_fleet_dispatch(&s(&["install-cmd", "--disk", "/dev/nvme0n1"])), FleetDispatch::FleetCli);
+        assert_eq!(run_fleet(&s(&["install-cmd", "--help"])).expect("install-cmd --help"), 0);
+        assert_eq!(run_fleet(&s(&["join-cmd", "--help"])).expect("join-cmd --help"), 0);
+        assert_eq!(run_fleet(&s(&["node", "install-cmd", "--help"])).expect("node install-cmd --help"), 0);
     }
 }

@@ -517,9 +517,21 @@ pub fn restart_backoff(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << shift).min(MAX_BACKOFF_SECS))
 }
 
+/// Translates the default Kiri OS mesh interface `wg0` to `kiri-wg0` in `--host` mode so
+/// k3s/Flannel binds to Kiri's dedicated WireGuard interface rather than failing or attaching to
+/// an admin's existing `wg0` VPN.
+pub fn effective_flannel_iface(iface: Option<&str>, host_mode: bool) -> Option<String> {
+    match iface {
+        Some("wg0") if host_mode => Some("kiri-wg0".to_string()),
+        Some(other) => Some(other.to_string()),
+        None => None,
+    }
+}
+
 #[derive(Debug)]
 pub struct K3sManager {
     pub store_root: PathBuf,
+    pub host_mode: bool,
     pub enabled: bool,
     pub role: String,
     pub version: String,
@@ -550,6 +562,7 @@ impl K3sManager {
     pub fn new(store_root: PathBuf, hostname: String) -> Self {
         Self {
             store_root,
+            host_mode: false,
             enabled: false,
             role: "server".into(),
             version: DEFAULT_K3S_VERSION.into(),
@@ -658,7 +671,7 @@ impl K3sManager {
         let server_url = normalize_opt(&spec.server_url);
         let token = normalize_opt(&spec.token);
         let node_ip = normalize_opt(&spec.node_ip);
-        let flannel_iface = normalize_opt(&spec.flannel_iface);
+        let flannel_iface = effective_flannel_iface(normalize_opt(&spec.flannel_iface).as_deref(), self.host_mode);
         let cluster_init = spec.cluster_init;
         let was_enabled = self.enabled;
         self.enabled = true;
@@ -883,7 +896,7 @@ impl K3sManager {
         self.server_url = normalize_opt(&spec.server_url);
         self.token = normalize_opt(&spec.token);
         self.node_ip = normalize_opt(&spec.node_ip);
-        self.flannel_iface = normalize_opt(&spec.flannel_iface);
+        self.flannel_iface = effective_flannel_iface(normalize_opt(&spec.flannel_iface).as_deref(), self.host_mode);
         self.cluster_init = spec.cluster_init;
         self.state = "downloading".into();
     }
@@ -1085,7 +1098,7 @@ impl K3sManager {
             server_url: self.server_url.clone(),
             token: self.token.clone(),
             node_ip: self.node_ip.clone(),
-            flannel_iface: self.flannel_iface.clone(),
+            flannel_iface: effective_flannel_iface(self.flannel_iface.as_deref(), self.host_mode),
             cluster_init: self.cluster_init,
         };
         let mut args = build_k3s_args_with_cri(
@@ -1769,6 +1782,12 @@ fn find_kiri_cri_binaries(store_root: &Path) -> Option<(PathBuf, PathBuf)> {
 #[cfg(target_os = "linux")]
 fn ensure_k3s_iptables_symlinks_if_unpacked(data_dir: &Path, kiri_bin_dir: &Path) {
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // Only replace /usr/sbin/iptables* symlinks on zero-shell Kiri OS (PID 1);
+    // never overwrite an existing Linux distro's iptables binaries in `--host` mode.
+    if std::process::id() != 1 {
+        return;
+    }
 
     if Path::new("/usr/sbin/iptables").exists() && kiri_bin_dir.join("iptables").exists() {
         return;
@@ -2520,5 +2539,64 @@ mod tests {
         assert!(mgr.etcd_remove_member("cp-1", false).is_err());
         let rm = mgr.etcd_remove_member("cp-2", false).expect("remove sibling");
         assert!(rm.contains("cp-2"));
+    }
+
+    #[test]
+    fn host_mode_translates_default_wg0_flannel_iface_to_kiri_wg0() {
+        assert_eq!(effective_flannel_iface(Some("wg0"), true).as_deref(), Some("kiri-wg0"));
+        assert_eq!(effective_flannel_iface(Some("wg0"), false).as_deref(), Some("wg0"));
+        assert_eq!(effective_flannel_iface(Some("eth1"), true).as_deref(), Some("eth1"));
+        assert_eq!(effective_flannel_iface(None, true), None);
+
+        let dir = TempDir::new("host-flannel");
+        let mut mgr = K3sManager::new(dir.0.clone(), "host-cp".into());
+        mgr.host_mode = true;
+        let server_spec = KubernetesWorkload {
+            enabled: true,
+            role: Some("server".into()),
+            flannel_iface: Some("wg0".into()),
+            ..Default::default()
+        };
+        mgr.reconcile(&server_spec, "host-cp", false);
+        assert_eq!(mgr.flannel_iface.as_deref(), Some("kiri-wg0"));
+        let resolved_server = KubernetesWorkload {
+            flannel_iface: mgr.flannel_iface.clone(),
+            ..server_spec
+        };
+        let server_args = build_k3s_args_from_spec(
+            &resolved_server,
+            &dir.0,
+            &dir.0.join("k3s.yaml"),
+            "host-cp",
+        );
+        assert!(server_args.iter().any(|a| a == "--flannel-iface=kiri-wg0"), "{server_args:?}");
+
+        let agent_spec = KubernetesWorkload {
+            enabled: true,
+            role: Some("agent".into()),
+            server_url: Some("https://100.88.0.1:6443".into()),
+            token: Some("tok".into()),
+            flannel_iface: Some("wg0".into()),
+            ..Default::default()
+        };
+        mgr.reconcile(&agent_spec, "host-wk", false);
+        assert_eq!(mgr.flannel_iface.as_deref(), Some("kiri-wg0"));
+        let resolved_agent = KubernetesWorkload {
+            flannel_iface: mgr.flannel_iface.clone(),
+            ..agent_spec.clone()
+        };
+        let agent_args = build_k3s_args_from_spec(
+            &resolved_agent,
+            &dir.0,
+            &dir.0.join("k3s.yaml"),
+            "host-wk",
+        );
+        assert!(agent_args.iter().any(|a| a == "--flannel-iface=kiri-wg0"), "{agent_args:?}");
+
+        // mark_downloading + retry must also preserve kiri-wg0 in host_mode.
+        mgr.mark_downloading(&agent_spec, "host-wk");
+        assert_eq!(mgr.flannel_iface.as_deref(), Some("kiri-wg0"));
+        mgr.record_download_error("transient network timeout".into());
+        assert_eq!(mgr.flannel_iface.as_deref(), Some("kiri-wg0"));
     }
 }

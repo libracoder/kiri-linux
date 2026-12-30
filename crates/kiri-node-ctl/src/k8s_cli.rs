@@ -22,7 +22,8 @@ pub fn k8s_usage() -> &'static str {
   kirictl up <cluster> --cp <ids> [--workers <ids>] [--ha]    Create a cluster (add -o kubeconfig to wait & save)
   kirictl join <cluster> <id...> [--role worker|cp]           Add machine(s) to a running cluster
   kirictl leave <cluster> <id...>                             Remove machine(s) from a running cluster
-  kirictl join-cmd [--disk /dev/sda] [--auto-approve]         Mint a join token and print a 1-line server flash command
+  kirictl node join-cmd [--labels k=v,...] [--auto-approve]   Mint a join token and print an in-place Linux server join command
+  kirictl node install-cmd [--disk /dev/sda] [--auto-approve] Mint a join token and print a whole-disk Kiri OS flash command
   kirictl kubeconfig [cluster] [-c <init-name>] [-o <path>]   Fetch kubeconfig (Fleet cluster, init kit, or direct node)
 
 Kubernetes commands (bootstrap Kubernetes directly on Kiri Linux):

@@ -31,7 +31,16 @@ fn print_usage(bin: &str) {
     println!(
         "{}",
         crate::format_usage(&format!(
-            "Kiri Hive commands (Compose-first declarative orchestration):
+            "Kiri Hive commands (Compose-first multi-node orchestration):
+
+Connect & register Linux servers:
+  {bin} hive login <https://host:8443> --ca-fp <sha256> --token <key>
+  {bin} hive logout | whoami
+  {bin} hive join-cmd [--label <text>] [--labels k=v,...] [--auto-approve] [--json]
+  {bin} hive approve|reject|revoke [machine-id...] [--all] [--json]
+  {bin} hive nodes [--json]
+
+Deploy & manage Compose apps:
   {bin} hive migrate -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--write <out.yml>] [--json]
   {bin} hive plan    -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--json]
   {bin} hive deploy  -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--expected-revision <r>] [--idempotency-key <k>] [--json]
@@ -40,7 +49,6 @@ fn print_usage(bin: &str) {
   {bin} hive scale <hive> <service>=<replicas> [--idempotency-key <k>] [--json]
   {bin} hive rollback <hive> [--to <rev>] [--idempotency-key <k>] [--json]
   {bin} hive rm <hive> [--idempotency-key <k>] [--json]
-  {bin} hive nodes [--json]
   {bin} hive cordon <machine-id> [--json]
   {bin} hive uncordon <machine-id> [--json]
   {bin} hive fence <machine-id> [--json]
@@ -197,7 +205,7 @@ fn parse_compose_args(
                 file = Some(PathBuf::from(other));
                 i += 1;
             }
-            other => return Err(format!("unknown or unexpected argument '{other}'")),
+            other => return Err(format!("unknown or unexpected argument '{}'", redact_arg(other))),
         }
     }
 
@@ -661,7 +669,7 @@ fn parse_simple_args(
                 pos.push(other.to_owned());
                 i += 1;
             }
-            other => return Err(format!("unknown or unsupported option '{other}' ({usage})")),
+            other => return Err(format!("unknown or unsupported option '{}' ({usage})", redact_arg(other))),
         }
     }
     if pos.len() != expected_pos {
@@ -1126,7 +1134,7 @@ fn run_secret(bin: &str, args: &[String]) -> Result<(), String> {
                         name = Some(other.to_owned());
                         i += 1;
                     }
-                    other => return Err(format!("unknown or unexpected argument '{other}'")),
+                    other => return Err(format!("unknown or unexpected argument '{}'", redact_arg(other))),
                 }
             }
             let name = name.ok_or_else(|| {
@@ -1205,9 +1213,14 @@ fn run_secret(bin: &str, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "unknown `{bin} hive secret` subcommand '{other}' (expected ls|set|rm)"
+            "unknown `{bin} hive secret` subcommand '{}' (expected ls|set|rm)",
+            redact_arg(other)
         )),
     }
+}
+
+fn redact_arg(arg: &str) -> &str {
+    arg.split('=').next().unwrap_or(arg)
 }
 
 /// Dispatches `kirictl hive <subcommand> ...`.
@@ -1224,6 +1237,10 @@ pub(crate) fn run_with_bin(bin: &str, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let res = match args[0].as_str() {
+        "login" => crate::fleet_cli::run_login(&args[1..]),
+        "logout" => crate::fleet_cli::run_logout(&args[1..]),
+        "whoami" => crate::fleet_cli::run_whoami(&args[1..]),
+        "join-cmd" | "approve" | "reject" | "revoke" => crate::fleet_cli::run(args),
         "migrate" => run_migrate(bin, &args[1..]),
         "plan" => run_plan(bin, &args[1..]),
         "deploy" => run_deploy(bin, &args[1..]),
@@ -1238,18 +1255,25 @@ pub(crate) fn run_with_bin(bin: &str, args: &[String]) -> Result<(), String> {
         "fence" => run_node_action(bin, "fence", &args[1..]),
         "routes" => run_routes(bin, &args[1..]),
         "secret" | "secrets" => run_secret(bin, &args[1..]),
-        other => Err(format!(
-            "unknown `{bin} hive` subcommand '{other}' (run `{bin} hive --help`)"
-        )),
+        other => {
+            let shown = redact_arg(other);
+            Err(format!(
+                "unknown `{bin} hive` subcommand '{shown}' (run `{bin} hive --help`)"
+            ))
+        }
     };
-    if bin != "kirictl" {
-        res.map_err(|e| {
-            e.replace("kirictl fleet ", &format!("{bin} fleet "))
-                .replace("kirictl hive ", &format!("{bin} hive "))
-        })
-    } else {
-        res
-    }
+    res.map_err(|e| {
+        let e = e
+            .replace("kirictl fleet help", &format!("{bin} hive --help"))
+            .replace("kirictl fleet context set", &format!("{bin} hive login"))
+            .replace("kirictl fleet ", &format!("{bin} hive "))
+            .replace("kirictl hive ", &format!("{bin} hive "));
+        if bin != "kirictl" {
+            e.replace("kirictl ", &format!("{bin} hive "))
+        } else {
+            e
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1475,5 +1499,49 @@ services:
         assert!(keys.contains("COMPOSE_PROFILES"));
         assert!(!keys.contains("NOT_A_VAR"));
         assert!(!keys.contains("AWS_SECRET_ACCESS_KEY"));
+    }
+
+    #[test]
+    fn hive_onboarding_aliases_dispatch_and_honor_help_safely() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        // `--help` on any onboarding alias exits cleanly without touching config or network.
+        for cmd in [
+            &["login", "https://127.0.0.1:1", "--ca-fp", "00", "--token", "t", "--help"][..],
+            &["logout", "--help"][..],
+            &["whoami", "--help"][..],
+            &["join-cmd", "--help"][..],
+            &["approve", "--help"][..],
+            &["reject", "--help"][..],
+            &["revoke", "--help"][..],
+        ] {
+            run_with_bin("kiri", &s(cmd)).expect("help on hive onboarding alias must succeed");
+        }
+        // Unknown flags on `kiri hive` and `kirictl hive` aliases/subcommands never echo `=VALUE`
+        // secrets, never double-prefix (`hive hive`), and preserve `{bin} hive` branding.
+        for bin in ["kiri", "kirictl"] {
+            for cmd in [
+                &["login", "--bogus=SECRET"][..],
+                &["approve", "--bogus=SECRET"][..],
+                &["join-cmd", "--bogus=SECRET"][..],
+                &["ls", "--bogus=SECRET"][..],
+                &["cordon", "--bogus=SECRET"][..],
+                &["foo=SECRET"][..],
+            ] {
+                let err = run_with_bin(bin, &s(cmd))
+                    .expect_err("invalid flag or arg must fail");
+                assert!(!err.contains("SECRET"), "{bin} {cmd:?} -> {err}");
+                assert!(!err.contains("hive hive"), "{bin} {cmd:?} -> {err}");
+                assert!(!err.contains("hive context set"), "{bin} {cmd:?} -> {err}");
+                assert!(!err.contains(&format!("{bin} fleet ")), "{bin} {cmd:?} -> {err}");
+                if bin != "kirictl" {
+                    assert!(!err.contains("kirictl "), "{bin} {cmd:?} -> {err}");
+                }
+            }
+        }
+
+        let top_err = run_with_bin("kiri", &s(&["--bogus=TOPSECRET"]))
+            .expect_err("invalid top-level flag must fail");
+        assert!(top_err.contains("--bogus"), "{top_err}");
+        assert!(!top_err.contains("TOPSECRET"), "{top_err}");
     }
 }

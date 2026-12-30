@@ -7,11 +7,15 @@
 # 2. Install & start a Fleet Controller on a Linux server (systemd):
 #    curl -fsSL https://os.runkiri.com/install.sh | sh -s -- controller
 #
-# 3. Flash a cloud or Rescue Mode server disk and enroll it automatically:
+# 3. Join an existing Linux server (Ubuntu/Debian/Rocky/Fedora) in place (zero disk wipe):
+#    curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- join \
+#      --fleet https://<IP>:8443 --ca-fp <SHA256> --join <kjt_...>
+#
+# 4. Flash a cloud or Rescue Mode server disk with Kiri OS and enroll it automatically:
 #    curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- install-disk \
 #      --disk /dev/sda --fleet https://<IP>:8443 --ca-fp <SHA256> --join <kjt_...> --reboot
 #
-# 4. Download SHA-256 verified bare-metal ISO, cloud image, or A/B bundle:
+# 5. Download SHA-256 verified bare-metal ISO, cloud image, or A/B bundle:
 #    curl -fsSL https://os.runkiri.com/install.sh | sh -s -- iso
 #    curl -fsSL https://os.runkiri.com/install.sh | sh -s -- cloud
 #    curl -fsSL https://os.runkiri.com/install.sh | sh -s -- bundle
@@ -33,6 +37,12 @@ DATA_DIR="${KIRI_DATA_DIR:-/var/lib/kiri-fleet}"
 RELEASES_DIR="${KIRI_RELEASES_DIR:-/var/lib/kiri-fleet/releases}"
 FLEET_NAME="${KIRI_FLEET_NAME:-Kiri Fleet}"
 EXTRA_SANS=""
+
+# join (in-place host node) options
+NODE_STATE_DIR="${KIRI_NODE_STATE_DIR:-/var/lib/kiri}"
+NODE_LISTEN_ADDR="${KIRI_NODE_LISTEN_ADDR:-0.0.0.0:7443}"
+NODE_MESH_PORT="${KIRI_NODE_MESH_PORT:-51821}"
+NODE_HOSTNAME=""
 
 # install-disk / disk options
 TARGET_DISK=""
@@ -68,6 +78,7 @@ Modes:
                 and print ready-to-paste CLI and machine join commands
   fleet         Install kiri-fleetd + kirictl binaries (add --start on Linux for systemd)
   all           Install both kirictl and kiri-fleetd binaries
+  join          Join an existing Linux server in place (installs kiri-initd + systemd service, zero disk wipe)
   disk <dev>    Short alias for `install-disk --disk <dev> --reboot` (pass --no-reboot to stay)
   install-disk  Flash a whole disk in Rescue Mode or live Linux and inject config or join args
   iso           Download and SHA-256 verify the bootable hybrid BIOS/UEFI x86_64 ISO
@@ -89,6 +100,16 @@ Controller / fleet options:
   --data-dir <dir>      Data directory (default: /var/lib/kiri-fleet)
   --releases-dir <dir>  Releases directory (default: /var/lib/kiri-fleet/releases)
   --fleet-name <name>   Fleet display name (default: Kiri Fleet)
+
+join options (existing Linux server, zero disk wipe):
+  --fleet <url>         Fleet controller URL (https://...)
+  --ca-fp <sha256>      64-hex SHA-256 fingerprint of the Fleet root CA
+  --join <token>        Join token minted by kiri hive join-cmd / kiri fleet join-cmd (kjt_...)
+  --labels <k=v,...>    Optional machine labels (e.g. region=eu,tier=web)
+  --hostname <name>     Override node hostname reported to Fleet (defaults to host's hostname)
+  --state-dir <dir>     Persistent node state directory (default: /var/lib/kiri)
+  --node-listen <addr>  Node mTLS listen address (default: 0.0.0.0:7443)
+  --mesh-port <port>    WireGuard kiri-wg0 UDP listen port (default: 51821, avoids wg0:51820)
 
 install-disk options:
   --disk <dev>          Whole disk to wipe and flash (e.g. /dev/sda, /dev/vda, /dev/nvme0n1)
@@ -123,7 +144,7 @@ while [ $# -gt 0 ]; do
         shift
       fi
       ;;
-    kirictl|controller|fleet|all|install-disk|iso|cloud|bundle)
+    kirictl|controller|fleet|all|join|install-disk|iso|cloud|bundle)
       MODE="$1"
       if [ "$MODE" = "controller" ]; then
         START_SERVICE=1
@@ -211,6 +232,26 @@ while [ $# -gt 0 ]; do
     --labels)
       [ $# -ge 2 ] || fail "--labels requires a value"
       NODE_LABELS="$2"
+      shift 2
+      ;;
+    --hostname)
+      [ $# -ge 2 ] || fail "--hostname requires a value"
+      NODE_HOSTNAME="$2"
+      shift 2
+      ;;
+    --state-dir)
+      [ $# -ge 2 ] || fail "--state-dir requires a value"
+      NODE_STATE_DIR="$2"
+      shift 2
+      ;;
+    --node-listen)
+      [ $# -ge 2 ] || fail "--node-listen requires a value"
+      NODE_LISTEN_ADDR="$2"
+      shift 2
+      ;;
+    --mesh-port)
+      [ $# -ge 2 ] || fail "--mesh-port requires a value"
+      NODE_MESH_PORT="$2"
       shift 2
       ;;
     --config)
@@ -428,7 +469,8 @@ install_binary() {
   chmod 0755 "$TMP/unpack-${name}/${name}"
 
   if [ -w "$TARGET_BIN_DIR" ] 2>/dev/null || { [ ! -e "$TARGET_BIN_DIR" ] && mkdir -p "$TARGET_BIN_DIR" 2>/dev/null; }; then
-    mv "$TMP/unpack-${name}/${name}" "$TARGET_BIN_DIR/${name}"
+    # Use `install` (not `mv`) so SELinux contexts in /usr/local/bin are inherited on Rocky/Fedora.
+    install -m 0755 "$TMP/unpack-${name}/${name}" "$TARGET_BIN_DIR/${name}"
   else
     run_root mkdir -p "$TARGET_BIN_DIR"
     run_root install -m 0755 "$TMP/unpack-${name}/${name}" "$TARGET_BIN_DIR/${name}"
@@ -523,8 +565,14 @@ EOF
 
   # Wait briefly for first-boot PKI and admin.token generation
   waited=0
+  ca_cert_path=""
   while [ "$waited" -lt 10 ]; do
-    if run_root test -f "${DATA_DIR}/admin.token" && run_root test -f "${DATA_DIR}/ca.crt"; then
+    if run_root test -f "${DATA_DIR}/pki/ca.crt"; then
+      ca_cert_path="${DATA_DIR}/pki/ca.crt"
+    elif run_root test -f "${DATA_DIR}/ca.crt"; then
+      ca_cert_path="${DATA_DIR}/ca.crt"
+    fi
+    if run_root test -f "${DATA_DIR}/admin.token" && [ -n "$ca_cert_path" ]; then
       break
     fi
     sleep 1
@@ -536,23 +584,23 @@ EOF
   say "Kiri Fleet controller is running (systemctl status kiri-fleetd)."
   say "Fleet Console: ${display_url}/"
 
-  if run_root test -f "${DATA_DIR}/admin.token" && run_root test -f "${DATA_DIR}/ca.crt"; then
+  if run_root test -f "${DATA_DIR}/admin.token" && [ -n "$ca_cert_path" ]; then
     admin_tok="$(run_root cat "${DATA_DIR}/admin.token" | tr -d '[:space:]')"
     ca_fp=""
     if command -v openssl >/dev/null 2>&1; then
-      ca_fp="$(run_root openssl x509 -in "${DATA_DIR}/ca.crt" -noout -fingerprint -sha256 2>/dev/null \
+      ca_fp="$(run_root openssl x509 -in "$ca_cert_path" -noout -fingerprint -sha256 2>/dev/null \
         | sed 's/^.*=//; s/://g' | tr '[:upper:]' '[:lower:]' || true)"
     fi
     if [ -n "$ca_fp" ] && [ -n "$admin_tok" ]; then
       say ""
-      say "1. Connect your laptop CLI (kirictl):"
-      say "   kirictl login ${display_url} --ca-fp ${ca_fp} --token ${admin_tok}"
+      say "1. Connect your laptop CLI (kiri or kirictl):"
+      say "   kiri hive login ${display_url} --ca-fp ${ca_fp} --token ${admin_tok}"
       say ""
-      say "2. Generate a 1-line server flash command (or mint a join token):"
-      say "   kirictl node join-cmd"
+      say "2. Generate a 1-line in-place Linux server join command (zero disk wipe):"
+      say "   kiri hive join-cmd"
       say ""
-      say "3. Flash a cloud / Rescue Mode server and enroll it in one command:"
-      say "   curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- install-disk --disk /dev/sda --fleet ${display_url} --ca-fp ${ca_fp} --join <kjt_...> --reboot"
+      say "3. Or generate a whole-disk Kiri OS flash command for bare metal / Rescue Mode:"
+      say "   kiri fleet install-cmd --disk /dev/sda"
       return
     fi
   fi
@@ -560,6 +608,255 @@ EOF
   say "View CA fingerprint and join details:"
   say "  journalctl -u kiri-fleetd -n 30 --no-pager"
   say "Admin token file: ${DATA_DIR}/admin.token"
+}
+
+toml_escape_basic() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+validate_toml_string() {
+  val="$1"
+  name="$2"
+  nl='
+'
+  cr="$(printf '\r')"
+  case "$val" in
+    *"$nl"*|*"$cr"*)
+      fail "${name} must not contain newline characters"
+      ;;
+  esac
+  # Reject ASCII control characters (0x00-0x1F, 0x7F) that are invalid unescaped in TOML strings.
+  cleaned="$(printf '%s' "$val" | LC_ALL=C tr -d '\000-\037\177')"
+  [ "$cleaned" = "$val" ] || fail "${name} must not contain control characters"
+}
+
+validate_systemd_arg() {
+  val="$1"
+  name="$2"
+  [ -n "$val" ] || fail "${name} must not be empty"
+  validate_toml_string "$val" "$name"
+  case "$val" in
+    *[[:space:]]*|*\"*|*\'*|*\\*|*%*|*\$*)
+      fail "${name} must not contain whitespace, quotes, backslashes, %, or $ characters"
+      ;;
+  esac
+}
+
+validate_port() {
+  val="$1"
+  name="$2"
+  case "$val" in
+    ""|0*|*[!0-9]*) fail "${name} must be an integer between 1 and 65535" ;;
+  esac
+  if [ "${#val}" -gt 5 ] || [ "$val" -lt 1 ] || [ "$val" -gt 65535 ]; then
+    fail "${name} must be an integer between 1 and 65535"
+  fi
+}
+
+read_existing_fleet_field() {
+  file="$1"
+  key="$2"
+  [ -f "$file" ] || return 0
+  awk -v k="$key" '
+    /^\[/ { in_fleet = ($0 == "[fleet]"); next }
+    in_fleet && index($0, k " = ") == 1 {
+      sub("^[^=]*= ", "")
+      print
+      exit
+    }
+  ' "$file"
+}
+
+run_join_host() {
+  [ "$OS" = "linux" ] || fail "join must run on a Linux server"
+  [ "$(id -u)" = "0" ] || fail "join requires root (re-run with sudo)"
+  [ -d /run/systemd/system ] || fail "systemd not detected; start kiri-initd --host directly instead"
+  [ -n "$FLEET_URL" ] || fail "join requires --fleet <https://host:8443>"
+  [ -n "$CA_FP" ] || fail "join requires --ca-fp <64-hex-sha256>"
+  [ -n "$JOIN_TOKEN" ] || fail "join requires --join <kjt_...>"
+
+  validate_systemd_arg "$FLEET_URL" "--fleet"
+  case "$FLEET_URL" in
+    https://*) ;;
+    *) fail "--fleet must start with https://" ;;
+  esac
+  validate_toml_string "$CA_FP" "--ca-fp"
+  validate_toml_string "$JOIN_TOKEN" "--join"
+  validate_systemd_arg "$NODE_STATE_DIR" "--state-dir"
+  case "$NODE_STATE_DIR" in
+    /) fail "--state-dir must not be /" ;;
+    /*) ;;
+    *) fail "--state-dir must be an absolute path" ;;
+  esac
+  validate_systemd_arg "$NODE_LISTEN_ADDR" "--node-listen"
+  validate_port "$NODE_MESH_PORT" "--mesh-port"
+  if [ -n "$NODE_HOSTNAME" ]; then
+    validate_toml_string "$NODE_HOSTNAME" "--hostname"
+  fi
+
+  ca_fp_norm="$(printf '%s' "$CA_FP" | tr '[:upper:]' '[:lower:]')"
+  case "$ca_fp_norm" in
+    *[!0-9a-f]*) fail "--ca-fp must be 64 hexadecimal characters" ;;
+  esac
+  [ "${#ca_fp_norm}" -eq 64 ] || fail "--ca-fp must be 64 hexadecimal characters"
+
+  if [ -n "$BIN_DIR" ]; then
+    validate_systemd_arg "$BIN_DIR" "--bin-dir"
+    case "$BIN_DIR" in
+      /*) ;;
+      *) fail "--bin-dir must be an absolute path" ;;
+    esac
+  fi
+  TARGET_BIN_DIR="$(choose_bin_dir)"
+  validate_systemd_arg "$TARGET_BIN_DIR" "--bin-dir"
+  case "$TARGET_BIN_DIR" in
+    /*) ;;
+    *) fail "--bin-dir must be an absolute path" ;;
+  esac
+  install_binary kiri-initd
+
+  host_name="$NODE_HOSTNAME"
+  if [ -z "$host_name" ]; then
+    host_name="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "kiri-host")"
+  fi
+  host_name="$(printf '%s' "$host_name" | tr -d '\r\n' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9.-]/-/g; s/^-*//; s/-*$//')"
+  [ -n "$host_name" ] || host_name="kiri-host"
+
+  mkdir -p /etc/kiri "${NODE_STATE_DIR}/state" "${NODE_STATE_DIR}/pki"
+  chmod 0700 "${NODE_STATE_DIR}/state" "${NODE_STATE_DIR}/pki"
+
+  fleet_ctrl_toml="\"$(toml_escape_basic "$FLEET_URL")\""
+  fleet_ca_toml="\"${ca_fp_norm}\""
+  fleet_tok_toml="\"$(toml_escape_basic "$JOIN_TOKEN")\""
+
+  same_enrollment=0
+  if [ -f /etc/kiri/node.toml ]; then
+    prev_ctrl="$(read_existing_fleet_field /etc/kiri/node.toml controller)"
+    prev_ca="$(read_existing_fleet_field /etc/kiri/node.toml ca_fingerprint)"
+    prev_tok="$(read_existing_fleet_field /etc/kiri/node.toml join_token)"
+    if [ "$prev_ctrl" = "$fleet_ctrl_toml" ] \
+      && [ "$prev_ca" = "$fleet_ca_toml" ] \
+      && [ "$prev_tok" = "$fleet_tok_toml" ]; then
+      same_enrollment=1
+    fi
+  fi
+
+  {
+    printf 'schema = "kiri.node/v1"\n\n'
+    printf '[node]\n'
+    printf 'hostname = "%s"\n' "$(toml_escape_basic "$host_name")"
+    printf 'image = "host-linux"\n'
+    printf 'rollback_timeout_secs = 90\n\n'
+    printf '[fleet]\n'
+    printf 'controller = %s\n' "$fleet_ctrl_toml"
+    printf 'ca_fingerprint = %s\n' "$fleet_ca_toml"
+    printf 'join_token = %s\n' "$fleet_tok_toml"
+    printf 'mesh_port = %s\n' "$NODE_MESH_PORT"
+    if [ -n "$NODE_LABELS" ]; then
+      validate_toml_string "$NODE_LABELS" "--labels"
+      printf '\n[fleet.labels]\n'
+      seen_keys=","
+      rest="${NODE_LABELS},"
+      while [ -n "$rest" ]; do
+        pair="${rest%%,*}"
+        rest="${rest#*,}"
+        [ -n "$pair" ] || continue
+        case "$pair" in
+          *=*)
+            lk="${pair%%=*}"
+            lv="${pair#*=}"
+            case "$lk" in
+              ""|*[!A-Za-z0-9._/-]*) fail "invalid label key '${lk}'" ;;
+            esac
+            case "$seen_keys" in
+              *,"${lk}",*) fail "duplicate --labels key '${lk}'" ;;
+            esac
+            seen_keys="${seen_keys}${lk},"
+            validate_toml_string "$lv" "--labels"
+            printf '"%s" = "%s"\n' "$lk" "$(toml_escape_basic "$lv")"
+            ;;
+          *) fail "invalid --labels entry '${pair}' (expected k=v)" ;;
+        esac
+      done
+    fi
+  } >"$TMP/node.toml"
+  # Stop any existing kiri-node.service before modifying persisted state so the old agent cannot
+  # race and overwrite cleared state/node.toml or keep running if stop fails.
+  if [ -f /etc/systemd/system/kiri-node.service ] || systemctl is-active --quiet kiri-node.service 2>/dev/null; then
+    systemctl stop kiri-node.service || fail "failed to stop existing kiri-node.service"
+  fi
+  install -m 0600 "$TMP/node.toml" /etc/kiri/node.toml
+  # Clear persisted node.toml AND applied-rev together so the controller always re-pushes desired
+  # config after restart instead of thinking the host is already up to date.
+  rm -f "${NODE_STATE_DIR}/state/node.toml" "${NODE_STATE_DIR}/fleet/applied-rev"
+  # When joining a different fleet/CA or with a fresh join token, clear prior enrollment credentials
+  # so kiri-initd cleanly re-enrolls instead of syncing with stale credentials.
+  if [ "$same_enrollment" != "1" ]; then
+    rm -f \
+      "${NODE_STATE_DIR}/fleet/machine.token" \
+      "${NODE_STATE_DIR}/fleet/mesh-ip" \
+      "${NODE_STATE_DIR}/pki/ca.crt" \
+      "${NODE_STATE_DIR}/pki/node.crt" \
+      "${NODE_STATE_DIR}/pki/node.key"
+  fi
+
+  cat >"$TMP/kiri-node.service" <<EOF
+[Unit]
+Description=Kiri Linux Fleet Node Agent (in-place host mode)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+UMask=0027
+ExecStart=${TARGET_BIN_DIR}/kiri-initd --host --config /etc/kiri/node.toml --state-dir ${NODE_STATE_DIR} --listen ${NODE_LISTEN_ADDR} --pki-dir ${NODE_STATE_DIR}/pki
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  install -m 0644 "$TMP/kiri-node.service" /etc/systemd/system/kiri-node.service
+  systemctl daemon-reload
+  systemctl enable kiri-node.service
+  systemctl reset-failed kiri-node.service 2>/dev/null || true
+  before_restarts="$(systemctl show -p NRestarts --value kiri-node.service)" \
+    || fail "could not read kiri-node.service restart count from systemd (inspect with: systemctl status kiri-node)"
+  case "$before_restarts" in
+    ""|*[!0-9]*)
+      fail "could not read kiri-node.service restart count from systemd (inspect with: systemctl status kiri-node)"
+      ;;
+  esac
+  systemctl start kiri-node.service
+  # Poll briefly after start so a fast-crashing Type=simple process (e.g. bad config or an
+  # older kiri-initd binary without --host) is caught instead of slipping past an immediate check.
+  checks=0
+  while [ "$checks" -lt 2 ]; do
+    sleep 1
+    if ! systemctl is-active --quiet kiri-node.service; then
+      fail "kiri-node.service failed to stay active (inspect with: journalctl -u kiri-node -n 50 --no-pager)"
+    fi
+    n_restarts="$(systemctl show -p NRestarts --value kiri-node.service)" \
+      || fail "could not read kiri-node.service restart count from systemd (inspect with: systemctl status kiri-node)"
+    case "$n_restarts" in
+      ""|*[!0-9]*)
+        fail "could not read kiri-node.service restart count from systemd (inspect with: systemctl status kiri-node)"
+        ;;
+    esac
+    if [ "$n_restarts" -gt "$before_restarts" ]; then
+      fail "kiri-node.service crash-looped after start (NRestarts=${n_restarts}; inspect with: journalctl -u kiri-node -n 50 --no-pager)"
+    fi
+    checks=$((checks + 1))
+  done
+
+  say ""
+  say "Joined this Linux host (${host_name}) to Kiri Fleet (in-place, no disk changes)."
+  say "Service status: systemctl status kiri-node"
+  say "Approve from your laptop (if token was not --auto-approve):"
+  say "  kiri hive approve"
+  say "  kiri hive nodes"
 }
 
 run_install_disk() {
@@ -754,6 +1051,9 @@ case "$MODE" in
       say "Or install and start as a systemd service on Linux:"
       say "  curl -fsSL https://os.runkiri.com/install.sh | sh -s -- controller"
     fi
+    ;;
+  join)
+    run_join_host
     ;;
   install-disk)
     run_install_disk

@@ -43,7 +43,20 @@ enum Direction {
 /// The leading `table inet kiri_host` + `delete table inet kiri_host` pair is valid even
 /// when the table does not yet exist, guaranteeing an atomic single-transaction replacement
 /// with zero packet gap.
+#[cfg(test)]
 pub fn render_nft_ruleset(fw: &HostFirewallConfig, mesh_port: u16, control_port: u16) -> Result<String, String> {
+    render_nft_ruleset_for_iface(fw, mesh_port, control_port, "wg0")
+}
+
+/// Renders an atomic `nft -f -` transaction script allowing Kiri mesh traffic only on `mesh_iface`
+/// (`wg0` on Kiri OS, `kiri-wg0` in `--host` mode so an admin's own `wg0` VPN is untouched).
+pub fn render_nft_ruleset_for_iface(
+    fw: &HostFirewallConfig,
+    mesh_port: u16,
+    control_port: u16,
+    mesh_iface: &str,
+) -> Result<String, String> {
+    validate_token(mesh_iface, "mesh interface")?;
     let mut out = String::new();
     out.push_str("table inet kiri_host\n");
     out.push_str("delete table inet kiri_host\n");
@@ -67,7 +80,7 @@ pub fn render_nft_ruleset(fw: &HostFirewallConfig, mesh_port: u16, control_port:
         if mesh_port > 0 {
             let _ = writeln!(out, "        udp dport {mesh_port} accept comment \"kiri-wireguard\"");
         }
-        out.push_str("        iifname \"wg0\" accept comment \"kiri-mesh\"\n");
+        let _ = writeln!(out, "        iifname \"{mesh_iface}\" accept comment \"kiri-mesh\"");
     }
     for rule in &fw.ingress {
         let line = render_nft_rule(rule, Direction::Ingress)?;
@@ -80,7 +93,7 @@ pub fn render_nft_ruleset(fw: &HostFirewallConfig, mesh_port: u16, control_port:
     out.push_str("        oifname \"lo\" accept\n");
     out.push_str("        ct state established,related accept\n");
     if fw.allow_kiri_control {
-        out.push_str("        oifname \"wg0\" accept comment \"kiri-mesh\"\n");
+        let _ = writeln!(out, "        oifname \"{mesh_iface}\" accept comment \"kiri-mesh\"");
         if mesh_port > 0 {
             let _ = writeln!(out, "        udp sport {mesh_port} accept comment \"kiri-wireguard\"");
         }
@@ -161,7 +174,19 @@ fn format_nft_port(port: Option<u16>, port_end: Option<u16>) -> Result<Option<St
 
 /// Renders an IPv4 `iptables-restore --noflush` ruleset using dedicated `KIRI_HOST_IN` and
 /// `KIRI_HOST_OUT` chains so existing k3s / CNI rules in `INPUT` and `OUTPUT` remain intact.
+#[cfg(test)]
 pub fn render_iptables_restore(fw: &HostFirewallConfig, mesh_port: u16, control_port: u16) -> Result<String, String> {
+    render_iptables_restore_for_iface(fw, mesh_port, control_port, "wg0")
+}
+
+/// Renders an IPv4 `iptables-restore --noflush` ruleset allowing Kiri mesh traffic only on `mesh_iface`.
+pub fn render_iptables_restore_for_iface(
+    fw: &HostFirewallConfig,
+    mesh_port: u16,
+    control_port: u16,
+    mesh_iface: &str,
+) -> Result<String, String> {
+    validate_token(mesh_iface, "mesh interface")?;
     let mut out = String::new();
     out.push_str("*filter\n");
     out.push_str(":KIRI_HOST_IN - [0:0]\n");
@@ -180,7 +205,7 @@ pub fn render_iptables_restore(fw: &HostFirewallConfig, mesh_port: u16, control_
             if mesh_port > 0 {
                 let _ = writeln!(out, "-A KIRI_HOST_IN -p udp --dport {mesh_port} -j ACCEPT");
             }
-            out.push_str("-A KIRI_HOST_IN -i wg0 -j ACCEPT\n");
+            let _ = writeln!(out, "-A KIRI_HOST_IN -i {mesh_iface} -j ACCEPT");
         }
         for rule in &fw.ingress {
             if let Some(line) = render_iptables_rule("KIRI_HOST_IN", rule, Direction::Ingress)? {
@@ -196,7 +221,7 @@ pub fn render_iptables_restore(fw: &HostFirewallConfig, mesh_port: u16, control_
         out.push_str("-A KIRI_HOST_OUT -o lo -j ACCEPT\n");
         out.push_str("-A KIRI_HOST_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n");
         if fw.allow_kiri_control {
-            out.push_str("-A KIRI_HOST_OUT -o wg0 -j ACCEPT\n");
+            let _ = writeln!(out, "-A KIRI_HOST_OUT -o {mesh_iface} -j ACCEPT");
             if mesh_port > 0 {
                 let _ = writeln!(out, "-A KIRI_HOST_OUT -p udp --sport {mesh_port} -j ACCEPT");
             }
@@ -325,15 +350,26 @@ fn validate_comment(val: &str) -> Result<(), String> {
 
 /// Applies `fw` atomically to the Linux kernel via `nft` (primary) or `iptables-restore`
 /// (fallback). Off Linux, validates rendering and returns [`FirewallBackend::DryRun`].
+#[allow(dead_code)]
 pub fn apply_host_firewall(
     fw: &HostFirewallConfig,
     mesh_port: u16,
     control_port: u16,
 ) -> Result<FirewallBackend, String> {
-    let nft_script = render_nft_ruleset(fw, mesh_port, control_port)?;
+    apply_host_firewall_for_iface(fw, mesh_port, control_port, "wg0")
+}
+
+/// Applies `fw` atomically using `mesh_iface` (`wg0` on Kiri OS, `kiri-wg0` in `--host` mode).
+pub fn apply_host_firewall_for_iface(
+    fw: &HostFirewallConfig,
+    mesh_port: u16,
+    control_port: u16,
+    mesh_iface: &str,
+) -> Result<FirewallBackend, String> {
+    let nft_script = render_nft_ruleset_for_iface(fw, mesh_port, control_port, mesh_iface)?;
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = render_iptables_restore(fw, mesh_port, control_port)?;
+        let _ = render_iptables_restore_for_iface(fw, mesh_port, control_port, mesh_iface)?;
         let _ = nft_script;
         Ok(if fw.enabled {
             FirewallBackend::DryRun
@@ -367,7 +403,7 @@ pub fn apply_host_firewall(
                 "/var/lib/kiri/bin/iptables-restore",
             ]),
         ) {
-            let script = render_iptables_restore(fw, mesh_port, control_port)?;
+            let script = render_iptables_restore_for_iface(fw, mesh_port, control_port, mesh_iface)?;
             run_with_stdin(&ipt_restore, &["--noflush"], &script)?;
             ensure_iptables_jump(&ipt_bin, "INPUT", "KIRI_HOST_IN", fw.enabled)?;
             ensure_iptables_jump(&ipt_bin, "OUTPUT", "KIRI_HOST_OUT", fw.enabled)?;

@@ -1195,6 +1195,10 @@ impl FleetArgs {
                 i += 1;
             } else if VALUE_FLAGS.contains(&a) || is_cluster_flag(a) {
                 let v = args.get(i + 1).ok_or_else(|| format!("{a} needs a value"))?;
+                if matches!(v.as_str(), "-h" | "--help") {
+                    out.bools.insert(v.clone());
+                    return Ok(out);
+                }
                 out.values.insert(a.to_string(), v.clone());
                 i += 2;
             } else if BOOL_FLAGS.contains(&a) {
@@ -1272,7 +1276,10 @@ pub fn fleet_usage() -> &'static str {
   kirictl fleet token revoke <id>
   kirictl fleet machines [--json]
   kirictl fleet approve|reject|revoke [machine-id...] [--all] [--json]
-  kirictl fleet join-cmd [--label <text>] [--disk /dev/sda] [--ttl <secs>] [--max-uses <n>] [--auto-approve]
+  kirictl fleet join-cmd [--label <text>] [--labels k=v,...] [--ttl <secs>] [--max-uses <n>] [--auto-approve] [--json]
+                         (prints safe in-place Linux server join command, no disk wipe; pass --disk <dev> for whole-disk flash)
+  kirictl fleet install-cmd [--disk /dev/sda] [--label <text>] [--labels k=v,...] [--ttl <secs>] [--max-uses <n>] [--auto-approve] [--json]
+                            (prints whole-disk Kiri OS flash command)
   kirictl fleet config apply <machine-id> <file.toml> [--json]
   kirictl fleet config export <machine-id> --out <dir> [--json]
   kirictl fleet cluster create [name] [--cp <id1[,id2]>] [--workers <id3[,id4]>]
@@ -1429,6 +1436,67 @@ fn build_observe_audit_path(a: &FleetArgs) -> Result<String, String> {
         params.push(("limit", l.to_string()));
     }
     Ok(append_query("observe/audit", &params))
+}
+
+/// POSIX shell quoting for command-line arguments: leaves safe plain tokens unquoted and wraps
+/// anything containing spaces or shell metacharacters in single quotes.
+fn sh_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b':' | b'.' | b'-' | b'_' | b'=' | b',')
+        })
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Formats a parsed label map into a canonical, deduplicated `k=v,k2=v2` string suitable for
+/// `scripts/install.sh --labels` and `NodeConfig::parse_toml`, rejecting invalid label keys.
+fn format_canonical_labels(labels: &BTreeMap<String, String>) -> Result<String, String> {
+    let mut parts = Vec::with_capacity(labels.len());
+    for (k, v) in labels {
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+        {
+            return Err(format!(
+                "invalid label key '{k}': allowed characters are letters, digits, '.', '_', '/', '-'"
+            ));
+        }
+        parts.push(format!("{k}={v}"));
+    }
+    Ok(parts.join(","))
+}
+
+/// Builds the one-line server onboarding command. Defaults to safe in-place Linux host join
+/// (`install.sh ... join`, zero disk wipe); emits the whole-disk Kiri OS flash command
+/// (`install.sh ... disk <dev>`) only when `disk` is explicitly set.
+fn render_join_command(
+    disk: Option<&str>,
+    controller_url: &str,
+    ca_fingerprint: &str,
+    token: &str,
+    labels: Option<&str>,
+) -> String {
+    let labels_flag = labels
+        .map(|l| format!(" --labels {}", sh_quote(l)))
+        .unwrap_or_default();
+    let url = sh_quote(controller_url);
+    let fp = sh_quote(ca_fingerprint);
+    let tok = sh_quote(token);
+    if let Some(dev) = disk {
+        let dev_q = sh_quote(dev);
+        format!(
+            "curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk {dev_q} --fleet {url} --ca-fp {fp} --join {tok}{labels_flag}"
+        )
+    } else {
+        format!(
+            "curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- join --fleet {url} --ca-fp {fp} --join {tok}{labels_flag}"
+        )
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1615,39 +1683,48 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        ["join-cmd"] => {
+        ["join-cmd"] | ["install-cmd"] => {
+            let is_install = pos.as_slice() == ["install-cmd"];
             let ov: FleetOverview = client.get("overview")?.json()?;
             let mut body = serde_json::json!({
-                "label": a.value("--label").unwrap_or("join"),
+                "label": a.value("--label").unwrap_or(if is_install { "install" } else { "join" }),
                 "ttl_secs": a.num::<u64>("--ttl")?.unwrap_or(3600),
                 "max_uses": a.num::<u32>("--max-uses")?.unwrap_or(5),
                 "auto_approve": a.flag("--auto-approve"),
             });
+            let mut normalized_labels: Option<String> = None;
             if let Some(raw) = a.value("--labels") {
-                body["labels"] = serde_json::to_value(parse_labels(raw)?).unwrap_or_default();
+                let parsed = parse_labels(raw)?;
+                if !parsed.is_empty() {
+                    normalized_labels = Some(format_canonical_labels(&parsed)?);
+                }
+                body["labels"] = serde_json::to_value(parsed).unwrap_or_default();
             }
             let created: CreateTokenResponse = client.post("tokens", &body)?.json()?;
-            let disk = a.value("--disk").unwrap_or("/dev/sda");
-            let labels_flag = a
-                .value("--labels")
-                .map(|l| format!(" --labels {l}"))
-                .unwrap_or_default();
-            let cmd = format!(
-                "curl -fsSL https://os.runkiri.com/install.sh | sudo sh -s -- disk {disk} --fleet {} --ca-fp {} --join {}{labels_flag}",
-                ov.controller_url, ov.ca_fingerprint, created.token
+            let disk = if is_install {
+                Some(a.value("--disk").unwrap_or("/dev/sda"))
+            } else {
+                a.value("--disk")
+            };
+            let cmd = render_join_command(
+                disk,
+                &ov.controller_url,
+                &ov.ca_fingerprint,
+                &created.token,
+                normalized_labels.as_deref(),
             );
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "command": cmd,
-                        "token": created.token,
-                        "fleet_url": ov.controller_url,
-                        "ca_fp": ov.ca_fingerprint,
-                        "disk": disk,
-                    }))
-                    .unwrap_or_default()
-                );
+                let mut obj = serde_json::json!({
+                    "mode": if disk.is_some() { "disk" } else { "join" },
+                    "command": cmd,
+                    "token": created.token,
+                    "fleet_url": ov.controller_url,
+                    "ca_fp": ov.ca_fingerprint,
+                });
+                if let Some(d) = disk {
+                    obj["disk"] = serde_json::Value::String(d.to_string());
+                }
+                println!("{}", serde_json::to_string_pretty(&obj).unwrap_or_default());
                 return Ok(());
             }
             println!("{cmd}");
@@ -3036,5 +3113,50 @@ mod tests {
             .expect_err("unknown flag must fail");
         assert!(err.contains("--bogus"), "{err}");
         assert!(!err.contains("SECRETVAL"), "{err}");
+    }
+
+    #[test]
+    fn render_join_command_defaults_to_in_place_join_and_uses_disk_only_when_requested() {
+        let in_place = render_join_command(
+            None,
+            "https://fleet.example:8443",
+            "abcd",
+            "kjt_123",
+            Some("region=eu"),
+        );
+        assert!(in_place.contains("-- join --fleet https://fleet.example:8443"));
+        assert!(in_place.contains("--ca-fp abcd --join kjt_123 --labels region=eu"));
+        assert!(!in_place.contains("disk /dev/"));
+
+        let whole_disk = render_join_command(
+            Some("/dev/nvme0n1"),
+            "https://fleet.example:8443",
+            "abcd",
+            "kjt_123",
+            None,
+        );
+        assert!(whole_disk.contains("-- disk /dev/nvme0n1 --fleet https://fleet.example:8443"));
+        assert!(whole_disk.contains("--ca-fp abcd --join kjt_123"));
+
+        // Labels with spaces or shell metacharacters are single-quoted cleanly.
+        let quoted = render_join_command(
+            None,
+            "https://fleet.example:8443",
+            "abcd",
+            "kjt_123",
+            Some("note=eu west;rm"),
+        );
+        assert!(quoted.contains("--labels 'note=eu west;rm'"), "{quoted}");
+
+        // `--help` after a value flag triggers help instead of being consumed as the flag's value.
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        run(&s(&["install-cmd", "--label", "--help"])).expect("install-cmd --label --help must print usage");
+
+        // Canonical label formatting trims whitespace, deduplicates keys, and rejects bad keys.
+        let normalized = format_canonical_labels(&parse_labels("zone=a, rack = r1 ,empty=").unwrap()).unwrap();
+        assert_eq!(normalized, "empty=,rack=r1,zone=a");
+        let deduped = format_canonical_labels(&parse_labels("zone=a,zone=b").unwrap()).unwrap();
+        assert_eq!(deduped, "zone=b");
+        assert!(format_canonical_labels(&parse_labels("bad key=v").unwrap()).is_err());
     }
 }
