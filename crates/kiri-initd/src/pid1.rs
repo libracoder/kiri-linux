@@ -687,10 +687,7 @@ mod imp {
                 };
                 if rc == 0 {
                     let mnt_path = Path::new(iso_mnt);
-                    let has_kernel = mnt_path.join("kiri/slot-a/vmlinuz").is_file()
-                        || mnt_path.join("kiri/slot-a/Image").is_file()
-                        || mnt_path.join("KIRI/SLOT_A/VMLINUZ").is_file();
-                    if has_kernel {
+                    if crate::ab::source_has_bootable_slot(mnt_path) {
                         iso_guard.0 = Some(iso_mnt.to_string());
                         source_boot_dir = mnt_path.to_path_buf();
                         eprintln!("pid1: install: using live ISO media {dev} mounted at {iso_mnt}");

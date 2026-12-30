@@ -7,6 +7,7 @@ crates/kiri-initd/src/ab.rs::install_bundle_rejects_path_traversal_absolute_and_
 crates/kiri-initd/src/ab.rs::install_bundle_rejects_symlinks_and_missing_kernel	32a7438	A/B upgrade bundle unpacker must reject symlink entries and bundles missing a kernel image
 crates/kiri-initd/src/ab.rs::install_bundle_rejects_wrong_sha_and_leaves_slot_untouched	32a7438	mismatched A/B bundle SHA-256 digest must leave the inactive boot slot untouched
 crates/kiri-initd/src/ab.rs::slot_devices_refuse_raw_write_without_discovered_gpt_label	#28	root slot device resolution fell back to hardcoded /dev/vda2 and /dev/vda3 after BIOS_BOOT shifted GPT partition numbers
+crates/kiri-initd/src/ab.rs::stage_boot_tree_supports_iso9660_fallback_names_and_bios_files	#30	unattended ISO installs accepted ISO 9660 fallback slot paths in pid1 without staging them or validating them before wiping the target disk
 crates/kiri-initd/src/cdi.rs::single_gpu_rejects_aggregate_all_and_empty_device_names	#17	hook-free CDI discovery could advertise aggregate all alias ahead of specific device ID on single-GPU hosts
 crates/kiri-initd/src/ebpf.rs::cgroup_skb_deny_with_flow_map_passes_static_checks_and_uses_atomics	f6057d7	cgroup_skb flow counter updates used non-atomic stores and failed kernel eBPF verifier checks
 crates/kiri-initd/src/ebpf.rs::flow_tracker_skips_ports_on_non_initial_ipv4_fragments_and_keeps_df_and_first_fragment	f6057d7	eBPF flow tracker misread transport ports on non-initial IPv4 fragments or dropped DF-flagged first fragments

@@ -1228,33 +1228,116 @@ mod installer {
         Ok(out)
     }
 
+    /// Resolved kernel and initramfs source paths for one boot slot (supports both canonical
+    /// `kiri/slot-{a,b}` Rock Ridge / FAT32 trees and ISO 9660 Level 1 fallback filenames).
+    #[derive(Debug, Clone)]
+    pub struct ResolvedSlotSource {
+        pub kernel_src: PathBuf,
+        pub kernel_name: &'static str,
+        pub initrd_src: PathBuf,
+        pub dir: PathBuf,
+    }
+
+    fn resolve_single_slot(source_boot_dir: &Path, slot: Slot) -> Option<ResolvedSlotSource> {
+        let letter = slot_letter(slot);
+        let upper = letter.to_ascii_uppercase();
+        let dir_candidates = [
+            source_boot_dir.join("kiri").join(format!("slot-{letter}")),
+            source_boot_dir.join("kiri").join(format!("slot_{letter}")),
+            source_boot_dir.join("KIRI").join(format!("SLOT_{upper}")),
+        ];
+        let kernel_candidates: [(&str, &str); 4] = [
+            ("vmlinuz", "vmlinuz"),
+            ("VMLINUZ", "vmlinuz"),
+            ("Image", "Image"),
+            ("IMAGE", "Image"),
+        ];
+        let initrd_candidates = [INITRAMFS_FILE, "initramf.gz", "INITRAMF.GZ"];
+
+        for dir in dir_candidates {
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some((kernel_src, kernel_name)) = kernel_candidates.iter().find_map(|(src_name, dst_name)| {
+                let p = dir.join(src_name);
+                non_empty_file(&p).then_some((p, *dst_name))
+            }) else {
+                continue;
+            };
+            let Some(initrd_src) = initrd_candidates.iter().find_map(|name| {
+                let p = dir.join(name);
+                non_empty_file(&p).then_some(p)
+            }) else {
+                continue;
+            };
+            return Some(ResolvedSlotSource { kernel_src, kernel_name, initrd_src, dir });
+        }
+        None
+    }
+
+    /// Resolves bootable Slot A and Slot B sources from `source_boot_dir` (duplicating whichever
+    /// slot is present if only one exists). Called both before wiping a target disk and during
+    /// `stage_boot_tree` so ISO 9660 and canonical sources stay strictly in sync.
+    pub fn resolve_bootable_slots(source_boot_dir: &Path) -> Result<(ResolvedSlotSource, ResolvedSlotSource), String> {
+        let a = resolve_single_slot(source_boot_dir, Slot::A);
+        let b = resolve_single_slot(source_boot_dir, Slot::B);
+        match (a, b) {
+            (Some(sa), Some(sb)) => Ok((sa, sb)),
+            (Some(sa), None) => Ok((sa.clone(), sa)),
+            (None, Some(sb)) => Ok((sb.clone(), sb)),
+            (None, None) => Err(format!(
+                "{} has no bootable kiri/slot-a or kiri/slot-b (kernel + initramfs); pass kiri.install_url= and kiri.install_sha256=",
+                source_boot_dir.display()
+            )),
+        }
+    }
+
+    /// Returns true when `source_boot_dir` contains at least one bootable slot (kernel + initramfs).
+    pub fn source_has_bootable_slot(source_boot_dir: &Path) -> bool {
+        resolve_bootable_slots(source_boot_dir).is_ok()
+    }
+
+    fn copy_file_synced(src: &Path, dst: &Path) -> Result<(), String> {
+        fs::copy(src, dst).map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+        if let Ok(f) = File::open(dst) {
+            let _ = f.sync_all();
+        }
+        Ok(())
+    }
+
+    fn stage_resolved_slot(src: &ResolvedSlotSource, to: &Path, copied: &mut Vec<String>, label: &str) -> Result<(), String> {
+        fs::create_dir_all(to).map_err(|e| format!("create {}: {e}", to.display()))?;
+        copy_file_synced(&src.kernel_src, &to.join(src.kernel_name))?;
+        copied.push(format!("{label}/{}", src.kernel_name));
+        copy_file_synced(&src.initrd_src, &to.join(INITRAMFS_FILE))?;
+        copied.push(format!("{label}/{INITRAMFS_FILE}"));
+        // Copy optional flat companions (os-version, manifest.json) when present alongside canonical names.
+        for extra in ["os-version", "manifest.json"] {
+            let p = src.dir.join(extra);
+            if non_empty_file(&p) {
+                copy_file_synced(&p, &to.join(extra))?;
+                copied.push(format!("{label}/{extra}"));
+            }
+        }
+        sync_dir(to);
+        Ok(())
+    }
+
     /// Copies the boot tree of a running node (`source_boot_dir`) onto a freshly formatted boot
     /// partition (`dest_boot_dir`): `kiri/slot-a` (and `slot-b`, or a copy of `slot-a` as the
-    /// fallback), the `EFI/BOOT` loader binaries, then a fresh grub.cfg with slot A as default.
-    /// Returns the relative paths copied.
+    /// fallback), the `EFI/BOOT` loader binaries, Legacy BIOS GRUB templates when present, then a
+    /// fresh grub.cfg with slot A as default. Returns the relative paths copied.
     pub fn stage_boot_tree(source_boot_dir: &Path, dest_boot_dir: &Path, cmdline: &str) -> Result<Vec<String>, String> {
         let mut copied = Vec::new();
-        let src_a = slot_dir(source_boot_dir, Slot::A);
-        let src_b = slot_dir(source_boot_dir, Slot::B);
-        let has_a = slot_is_bootable(&src_a);
-        let has_b = slot_is_bootable(&src_b);
-        let (from_a, from_b) = match (has_a, has_b) {
-            (true, true) => (src_a, src_b),
-            (true, false) => (src_a.clone(), src_a),
-            (false, true) => (src_b.clone(), src_b),
-            (false, false) => {
-                return Err(format!(
-                    "{} has no bootable kiri/slot-a or kiri/slot-b; pass kiri.install_url= and kiri.install_sha256=",
-                    source_boot_dir.display()
-                ));
-            }
-        };
+        let (from_a, from_b) = resolve_bootable_slots(source_boot_dir)?;
         for (from, slot) in [(from_a, Slot::A), (from_b, Slot::B)] {
             let to = slot_dir(dest_boot_dir, slot);
-            copy_flat_dir(&from, &to, &mut copied, &format!("kiri/slot-{}", slot_letter(slot)))?;
+            stage_resolved_slot(&from, &to, &mut copied, &format!("kiri/slot-{}", slot_letter(slot)))?;
         }
-        let efi_src = source_boot_dir.join("EFI/BOOT");
-        if efi_src.is_dir() {
+        let efi_src = [source_boot_dir.join("EFI/BOOT"), source_boot_dir.join("efi/boot")]
+            .into_iter()
+            .find(|p| p.is_dir());
+        if let Some(efi_src) = efi_src {
             copy_flat_dir(&efi_src, &dest_boot_dir.join("EFI/BOOT"), &mut copied, "EFI/BOOT")?;
         }
         copy_bios_grub_files(source_boot_dir, &dest_boot_dir.join(BIOS_GRUB_DIR), &mut copied)?;
@@ -1264,10 +1347,6 @@ mod installer {
         write_grub_slot_config(dest_boot_dir, Slot::A, Slot::B, cmdline)?;
         copied.sort();
         Ok(copied)
-    }
-
-    fn slot_is_bootable(dir: &Path) -> bool {
-        KERNEL_FILES.iter().any(|k| non_empty_file(&dir.join(k))) && non_empty_file(&dir.join(INITRAMFS_FILE))
     }
 
     /// Copies only `boot.img` and `core.img` (never `eltorito.img`) when present under `source_boot_dir`
@@ -1389,10 +1468,14 @@ mod installer {
                 busy.join(", ")
             ));
         }
-        // Check filesystem formatters and Legacy BIOS payloads BEFORE touching the target disk so
-        // we never wipe a disk when tools or required SeaBIOS payloads are missing/corrupt.
+        // Check filesystem formatters, bootable source media, and Legacy BIOS payloads BEFORE
+        // touching the target disk so we never wipe a disk when tools, kernels, or required
+        // SeaBIOS payloads are missing/corrupt.
         platform::require_tool("mkfs.vfat")?;
         platform::require_tool("mkfs.ext4")?;
+        if opts.bundle.is_none() {
+            resolve_bootable_slots(&opts.source_boot_dir)?;
+        }
         let mut dev = fs::OpenOptions::new().read(true).write(true).open(&opts.target).map_err(|e| format!("open {}: {e}", opts.target))?;
         let disk_bytes = dev.seek(std::io::SeekFrom::End(0)).map_err(|e| format!("size {}: {e}", opts.target))?;
         let parts = plan_install_layout(disk_bytes)?;
@@ -1581,7 +1664,11 @@ mod platform {
     /// `Ok(true)` once `etc/kiri-release` is readable from the mounted slot, `Ok(false)` when there
     /// is nothing to do.
     pub fn mount_root_slot(dev: &str, target: &str) -> Result<bool, String> {
-        if !is_pid1() || !Path::new(dev).exists() || !super::has_ext4_superblock(Path::new(dev)) {
+        if !is_pid1() || !Path::new(dev).exists() {
+            return Ok(false);
+        }
+        if !super::has_ext4_superblock(Path::new(dev)) {
+            eprintln!("ab: skipping unformatted root slot {dev} (no ext4 superblock)");
             return Ok(false);
         }
         fs::create_dir_all(target).map_err(|e| format!("create {target}: {e}"))?;
@@ -1870,6 +1957,38 @@ mod tests {
         let reloaded: BootMeta = serde_json::from_slice(&fs::read(dir.join(BOOT_JSON)).unwrap()).unwrap();
         assert_eq!(&reloaded, mgr.meta());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stage_boot_tree_supports_iso9660_fallback_names_and_bios_files() {
+        let root = fresh_dir("iso9660-stage");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("KIRI/SLOT_A")).unwrap();
+        fs::create_dir_all(src.join("BOOT/GRUB/I386_PC")).unwrap();
+        fs::create_dir_all(src.join("EFI/BOOT")).unwrap();
+
+        // Kernel without initramfs must fail pre-wipe validation.
+        fs::write(src.join("KIRI/SLOT_A/VMLINUZ"), b"kernel-bytes").unwrap();
+        assert!(!source_has_bootable_slot(&src));
+        assert!(resolve_bootable_slots(&src).is_err());
+
+        // Adding ISO 9660 Level 1 INITRAMF.GZ + BIOS payloads stages to canonical paths.
+        fs::write(src.join("KIRI/SLOT_A/INITRAMF.GZ"), b"initrd-bytes").unwrap();
+        fs::write(src.join("BOOT/GRUB/I386_PC/BOOT.IMG"), b"boot-img").unwrap();
+        fs::write(src.join("BOOT/GRUB/I386_PC/CORE.IMG"), b"core-img").unwrap();
+        fs::write(src.join("EFI/BOOT/BOOTX64.EFI"), b"efi-bytes").unwrap();
+        assert!(source_has_bootable_slot(&src));
+
+        let copied = stage_boot_tree(&src, &dst, "rdinit=/init console=ttyS0,115200").unwrap();
+        assert!(dst.join("kiri/slot-a/vmlinuz").is_file());
+        assert!(dst.join("kiri/slot-a/initramfs.cpio.gz").is_file());
+        assert!(dst.join("kiri/slot-b/vmlinuz").is_file());
+        assert!(dst.join("kiri/slot-b/initramfs.cpio.gz").is_file());
+        assert!(dst.join("boot/grub/i386-pc/boot.img").is_file());
+        assert!(dst.join("boot/grub/i386-pc/core.img").is_file());
+        assert!(copied.iter().any(|p| p == "boot/grub/i386-pc/core.img"));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
