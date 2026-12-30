@@ -1048,13 +1048,25 @@ fn main() {
         } else {
             seed_dir.clone()
         };
+        let describe_tls_err = |err: &tls::TlsError| -> &'static str {
+            match err {
+                tls::TlsError::Io(_) => "I/O error",
+                tls::TlsError::Rcgen(_) => "PKI generation error",
+                tls::TlsError::Rustls(_) => "TLS config error",
+                tls::TlsError::Verifier(_) => "client verifier error",
+                tls::TlsError::Pem(_) => "invalid PEM",
+                tls::TlsError::Certificate(_) => "invalid certificate",
+                tls::TlsError::ServerName(_) => "invalid server name",
+            }
+        };
         let live = Arc::new(
             tls::LiveServerTls::from_dir(&active_pki_dir)
                 .or_else(|e| {
                     if active_pki_dir != seed_dir {
                         eprintln!(
-                            "pid1: persisted PKI at {} unreadable ({e}), falling back to {}",
+                            "pid1: persisted PKI at {} unreadable ({}), falling back to {}",
                             active_pki_dir.display(),
+                            describe_tls_err(&e),
                             seed_dir.display()
                         );
                         tls::LiveServerTls::from_dir(&seed_dir)
@@ -1066,7 +1078,7 @@ fn main() {
                     if fleet_boot.is_some() || is_pid1 {
                         // Zero-PKI generic image: generate an ephemeral local mTLS cert
                         // instead of ever exiting PID 1.
-                        eprintln!("pid1: zero-PKI boot ({e}); generating ephemeral mTLS cert");
+                        eprintln!("pid1: zero-PKI boot ({}); generating ephemeral mTLS cert", describe_tls_err(&e));
                         let tmp_pki = tls::PkiBundle::generate(&hostname, &[])?;
                         tls::LiveServerTls::from_pem(&tmp_pki.ca_cert_pem, &tmp_pki.node_cert_pem, &tmp_pki.node_key_pem)
                     } else {
@@ -1074,7 +1086,11 @@ fn main() {
                     }
                 })
                 .unwrap_or_else(|e| {
-                    eprintln!("failed to load mTLS PKI from {}: {e}", active_pki_dir.display());
+                    eprintln!(
+                        "failed to load mTLS PKI from {}: {}",
+                        active_pki_dir.display(),
+                        describe_tls_err(&e)
+                    );
                     std::process::exit(1);
                 }),
         );

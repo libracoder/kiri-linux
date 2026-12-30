@@ -781,9 +781,11 @@ mod tests {
         let tp = jwk_thumbprint(&jwk);
         assert_eq!(tp.len(), 43, "SHA-256 base64url thumbprint is 43 chars");
 
+        let nonce_bytes: [u8; 16] = ring::rand::generate(&rng).unwrap().expose();
+        let test_nonce = b64url_encode(&nonce_bytes);
         let jws_str = build_jws_envelope(
             "https://acme.example/new-order",
-            "nonce-123",
+            &test_nonce,
             JwsAuth::Jwk(&jwk),
             Some(&serde_json::json!({"identifiers": [{"type": "dns", "value": "fleet.example.com"}]})),
             &acct,
