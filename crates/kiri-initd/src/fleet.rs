@@ -1497,7 +1497,7 @@ pub fn spawn_agent(
                         };
                         match res {
                             kiri_node_proto::Response::Error { message } => {
-                                eprintln!("fleet: etcd action {req_id} failed: {message}");
+                                eprintln!("fleet: etcd action {req_id} failed (error reported to fleet controller)");
                                 completed_etcd_action_id = Some(req_id);
                                 etcd_action_error = Some(message);
                             }
