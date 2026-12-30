@@ -191,6 +191,16 @@ def render_markdown(
             )
         )
 
+    grub_bios = format_per_arch(manifests, "grub_bios")
+    if grub_bios:
+        rows.append(
+            (
+                "Legacy BIOS (SeaBIOS)",
+                f"GRUB i386-pc {grub_bios}",
+                "GNU GRUB (hybrid BIOS+UEFI)",
+            )
+        )
+
     busybox = format_per_arch(manifests, "busybox")
     musl = format_per_arch(manifests, "musl")
     alpine_label = format_per_arch(manifests, "alpine_base", as_code=False) or "3.21"

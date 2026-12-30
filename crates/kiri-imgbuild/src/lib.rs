@@ -4,6 +4,7 @@
 
 pub mod alpine;
 pub mod archive;
+pub mod bios;
 pub mod cmd;
 pub mod cpio;
 pub mod debian;

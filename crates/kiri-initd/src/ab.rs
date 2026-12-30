@@ -1,7 +1,7 @@
 //! A/B immutable root slot manager with watchdog rollback (Pillar 3).
 //!
-//! The disk has two read-only root slots, `ROOT_A` (`/dev/vda2`) and `ROOT_B` (`/dev/vda3`), and a
-//! small `KIRI_BOOT` partition (`/dev/vda1`, mounted at `/boot/kiri`) that holds `boot.json`. The
+//! Slots are discovered by GPT partition label (`KIRI_BOOT` mounted at `/boot/kiri`, optional
+//! `ROOT_A`/`KIRI_ROOT_A` and `ROOT_B`/`KIRI_ROOT_B` raw root partitions, and `KIRI_STATE`). The
 //! metadata in `boot.json` says which slot is active, which one was last confirmed good, and how
 //! many boots the active slot has had without a confirmation.
 //!
@@ -235,30 +235,46 @@ impl AbManager {
         &self.meta
     }
 
-    /// Block device that holds the root image for `slot`, discovered by GPT partition label
-    /// (`ROOT_A` / `ROOT_B`) so both 4-partition virtio disks and 5-partition NVMe/SATA/USB UEFI
-    /// disks resolve cleanly, falling back to `/dev/vda2` and `/dev/vda3` if sysfs has no labels.
-    pub fn resolve_slot_device(slot: Slot) -> String {
+    /// Block device that holds the root image for `slot`, discovered strictly by GPT partition
+    /// label (`ROOT_A`/`KIRI_ROOT_A` and `ROOT_B`/`KIRI_ROOT_B`). Returns `None` on 3-partition
+    /// cloud/installer layouts (`BIOS_BOOT` + `KIRI_BOOT` + `KIRI_STATE`) or when no matching
+    /// label exists, so raw writes can never target the wrong partition number.
+    pub fn resolve_slot_device(slot: Slot) -> Option<String> {
         let disks = crate::hw::discover_gpt_partitions();
         match slot {
-            Slot::A => disks.root_a.unwrap_or_else(|| Self::slot_device(Slot::A).to_string()),
-            Slot::B => disks.root_b.unwrap_or_else(|| Self::slot_device(Slot::B).to_string()),
+            Slot::A => disks.root_a,
+            Slot::B => disks.root_b,
         }
     }
 
-    /// Default virtio block device that holds the root image for `slot`.
-    pub fn slot_device(slot: Slot) -> &'static str {
-        match slot {
-            Slot::A => "/dev/vda2",
-            Slot::B => "/dev/vda3",
+    /// Validates whether a raw rootfs write for `slot` has a positively discovered target device.
+    /// Under PID 1 (`is_pid1 == true`), a missing `ROOT_*` / `KIRI_ROOT_*` partition fails closed
+    /// so we never write raw image bytes to a guessed partition number. Outside PID 1 (unit tests
+    /// and local dev hosts), returns `Ok(None)` so metadata staging tests still run without root.
+    fn resolve_slot_device_for_write(
+        discovered: Option<String>,
+        is_pid1: bool,
+        slot: Slot,
+    ) -> Result<Option<String>, String> {
+        match discovered {
+            Some(dev) => Ok(Some(dev)),
+            None if is_pid1 => {
+                let letter = slot_letter(slot).to_ascii_uppercase();
+                Err(format!(
+                    "cannot write root image for slot {letter}: no ROOT_{letter} or KIRI_ROOT_{letter} GPT partition found"
+                ))
+            }
+            None => Ok(None),
         }
     }
 
     /// Stages a new root image in the standby slot and starts a trial boot on it.
     ///
-    /// With `rootfs_image_bytes`, the image is written to the standby partition on Linux when that
-    /// partition exists. Without bytes, only the metadata changes and the digest covers the staged
-    /// descriptor `kiri-slot:{slot}:{oci_ref}`. Returns the target slot and the SHA-256 in hex.
+    /// With `rootfs_image_bytes`, the image is written to the standby partition on Linux only when
+    /// a matching `ROOT_*` / `KIRI_ROOT_*` GPT partition is positively discovered; under PID 1 a
+    /// missing partition returns an error rather than writing to a guessed partition number.
+    /// Without bytes, only the metadata changes and the digest covers the staged descriptor
+    /// `kiri-slot:{slot}:{oci_ref}`. Returns the target slot and the SHA-256 in hex.
     pub fn stage_upgrade(&mut self, oci_ref: &str, rootfs_image_bytes: Option<&[u8]>) -> Result<(Slot, String), String> {
         let target = self.meta.active_slot.other();
         let (sha256, bytes_len) = match rootfs_image_bytes {
@@ -267,11 +283,17 @@ impl AbManager {
         };
 
         if let Some(bytes) = rootfs_image_bytes {
-            let dev = Self::resolve_slot_device(target);
-            if Path::new(&dev).exists() {
-                platform::write_slot_device(&dev, bytes)?;
+            let is_pid1 = platform::is_pid1();
+            if let Some(dev) = Self::resolve_slot_device_for_write(Self::resolve_slot_device(target), is_pid1, target)? {
+                if Path::new(&dev).exists() {
+                    platform::write_slot_device(&dev, bytes)?;
+                } else if is_pid1 {
+                    return Err(format!("discovered root slot device {dev} does not exist"));
+                } else {
+                    eprintln!("ab: {dev} not present, staging metadata only");
+                }
             } else {
-                eprintln!("ab: {dev} not present, staging metadata only");
+                eprintln!("ab: no ROOT_* GPT partition discovered (non-PID-1), staging metadata only");
             }
         }
 
@@ -348,7 +370,9 @@ impl AbManager {
     fn mount_active_root(&mut self) {
         self.root_slot_mounted = false;
         let slot = self.meta.active_slot;
-        let dev = Self::resolve_slot_device(slot);
+        let Some(dev) = Self::resolve_slot_device(slot) else {
+            return;
+        };
         match platform::mount_root_slot(&dev, ROOT_SLOT_MOUNT) {
             Ok(true) => {
                 self.root_slot_mounted = true;
@@ -824,14 +848,20 @@ mod installer {
     /// Sectors used by the partition entry array (128 entries x 128 bytes).
     const GPT_ENTRY_SECTORS: u64 = GPT_ENTRIES * GPT_ENTRY_SIZE / SECTOR;
     const MIB_SECTORS: u64 = 1024 * 1024 / SECTOR;
+    /// Size of the `BIOS_BOOT` partition for GRUB `i386-pc` `core.img` (Legacy BIOS / SeaBIOS).
+    pub const INSTALL_BIOS_BOOT_BYTES: u64 = 1 << 20;
     /// Size of the `KIRI_BOOT` EFI system partition: two slots, a staging bundle and a `.new` copy.
     pub const INSTALL_BOOT_BYTES: u64 = 2 << 30;
     /// Smallest disk the installer accepts.
     pub const INSTALL_MIN_DISK_BYTES: u64 = 4 << 30;
+    /// BIOS boot partition type GUID (used by GRUB `i386-pc` on GPT disks).
+    pub const GPT_TYPE_BIOS_BOOT: &str = "21686148-6449-6E6F-744E-656564454649";
     /// EFI System Partition type GUID.
     pub const GPT_TYPE_ESP: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
     /// Linux filesystem data type GUID.
     pub const GPT_TYPE_LINUX: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+    /// Relative directory under `KIRI_BOOT` holding GRUB `i386-pc` `boot.img` and `core.img`.
+    pub const BIOS_GRUB_DIR: &str = "boot/grub/i386-pc";
     /// Where the installer mounts the new boot partition while it fills it.
     const INSTALL_BOOT_MOUNT: &str = "/run/kiri/install-boot";
 
@@ -871,22 +901,178 @@ mod installer {
         if disk.ends_with(|c: char| c.is_ascii_digit()) { format!("{disk}p{n}") } else { format!("{disk}{n}") }
     }
 
-    /// The installer layout: `KIRI_BOOT` (EFI system partition, FAT32) then `KIRI_STATE` (ext4) over
-    /// the rest of the disk, 1 MiB aligned.
+    /// The installer layout: `BIOS_BOOT` (1 MiB for Legacy BIOS GRUB `core.img`), `KIRI_BOOT`
+    /// (EFI system partition, FAT32), then `KIRI_STATE` (ext4) over the rest of the disk, 1 MiB aligned.
     pub fn plan_install_layout(disk_bytes: u64) -> Result<Vec<GptPartition>, String> {
         if disk_bytes < INSTALL_MIN_DISK_BYTES {
             return Err(format!("disk is {disk_bytes} bytes; the installer needs at least {INSTALL_MIN_DISK_BYTES}"));
         }
         let total = disk_bytes / SECTOR;
         let last_usable = total - 1 - GPT_ENTRY_SECTORS - 1;
-        let boot_first = MIB_SECTORS;
+        let bios_first = MIB_SECTORS;
+        let bios_last = bios_first + INSTALL_BIOS_BOOT_BYTES / SECTOR - 1;
+        let boot_first = bios_last + 1;
         let boot_last = boot_first + INSTALL_BOOT_BYTES / SECTOR - 1;
         let state_first = boot_last + 1;
         let state_last = ((last_usable + 1) / MIB_SECTORS) * MIB_SECTORS - 1;
         Ok(vec![
+            GptPartition { name: "BIOS_BOOT".into(), type_guid: GPT_TYPE_BIOS_BOOT.into(), first_lba: bios_first, last_lba: bios_last },
             GptPartition { name: crate::hw::LABEL_BOOT.into(), type_guid: GPT_TYPE_ESP.into(), first_lba: boot_first, last_lba: boot_last },
             GptPartition { name: crate::hw::LABEL_STATE.into(), type_guid: GPT_TYPE_LINUX.into(), first_lba: state_first, last_lba: state_last },
         ])
+    }
+
+    /// Returns true on architectures that support Legacy BIOS (`i386-pc`) boot (`x86_64`).
+    pub fn host_supports_bios_boot() -> bool {
+        cfg!(target_arch = "x86_64")
+    }
+
+    /// Returns true when the running host is an `x86_64` system booted in Legacy BIOS (SeaBIOS)
+    /// mode (i.e. `/sys/firmware/efi` is absent), meaning installed disks MUST have BIOS GRUB.
+    pub fn host_requires_bios_boot() -> bool {
+        cfg!(target_arch = "x86_64") && !Path::new("/sys/firmware/efi").exists()
+    }
+
+    /// Validates `boot.img`, `core.img`, and the target `BIOS_BOOT` byte extent BEFORE wiping or
+    /// writing any disk sectors. Returns `(bios_boot_byte_offset, padded_core_len)`.
+    pub fn validate_bios_grub_payloads(
+        bios_boot_first_lba: u64,
+        bios_boot_bytes: u64,
+        boot_img: &[u8],
+        core_img: &[u8],
+    ) -> Result<(u64, usize), String> {
+        if bios_boot_first_lba < 2 + GPT_ENTRY_SECTORS {
+            return Err(format!("BIOS_BOOT LBA {bios_boot_first_lba} overlaps GPT"));
+        }
+        let bios_offset = bios_boot_first_lba
+            .checked_mul(SECTOR)
+            .ok_or_else(|| "BIOS_BOOT byte offset overflows u64".to_string())?;
+        bios_boot_first_lba
+            .checked_add(1)
+            .ok_or_else(|| "BIOS_BOOT LBA overflows u64".to_string())?;
+        if boot_img.len() != SECTOR as usize || boot_img[510..512] != [0x55, 0xAA] {
+            return Err("invalid GRUB i386-pc boot.img (expected 512 bytes with 0x55AA)".into());
+        }
+        if boot_img[0..440].iter().all(|&b| b == 0) {
+            return Err("invalid GRUB i386-pc boot.img (bootstrap code is empty)".into());
+        }
+        if core_img.len() < 2 * (SECTOR as usize) {
+            return Err(format!("GRUB core.img too small ({} bytes)", core_img.len()));
+        }
+        let padded_len = core_img
+            .len()
+            .checked_next_multiple_of(SECTOR as usize)
+            .ok_or_else(|| "GRUB core.img padded length overflows usize".to_string())?;
+        if (padded_len as u64) > bios_boot_bytes {
+            return Err(format!("GRUB core.img ({padded_len} B) exceeds BIOS_BOOT partition ({bios_boot_bytes} B)"));
+        }
+        bios_offset
+            .checked_add(padded_len as u64)
+            .ok_or_else(|| "BIOS_BOOT write extent overflows u64".to_string())?;
+        let remaining_sectors = (padded_len / (SECTOR as usize)) - 1;
+        if remaining_sectors > u16::MAX as usize {
+            return Err(format!("GRUB core.img sector count {remaining_sectors} exceeds u16 limit"));
+        }
+        let count = u16::from_le_bytes(core_img[508..510].try_into().unwrap_or_default());
+        let seg = u16::from_le_bytes(core_img[510..512].try_into().unwrap_or_default());
+        if seg != 0x0820 || usize::from(count) != remaining_sectors {
+            return Err(format!(
+                "GRUB core.img blocklist mismatch (count={count}, expected {remaining_sectors}; seg=0x{seg:04x}, expected 0x0820)"
+            ));
+        }
+        if core_img[488..500].iter().any(|&b| b != 0) {
+            return Err("GRUB core.img has non-zero terminator blocklist slot".into());
+        }
+        Ok((bios_offset, padded_len))
+    }
+
+    /// Validated `(boot.img, core.img)` GRUB `i386-pc` payload pair for Legacy BIOS disk installs.
+    pub type BiosGrubPair = (Vec<u8>, Vec<u8>);
+
+    /// Reads and validates the `boot.img` + `core.img` payload pair from `source_boot_dir` BEFORE
+    /// touching the target disk. Distinguishes genuinely absent files (`ErrorKind::NotFound`) from
+    /// real I/O errors, rejects partial pairs, and fails closed when `require_bios` is true.
+    pub fn load_and_validate_bios_grub(
+        source_boot_dir: &Path,
+        bios_boot_first_lba: u64,
+        bios_boot_bytes: u64,
+        require_bios: bool,
+    ) -> Result<Option<BiosGrubPair>, String> {
+        let read_candidates = |rels: &[&str]| -> Result<Option<Vec<u8>>, String> {
+            for rel in rels {
+                let p = source_boot_dir.join(rel);
+                match fs::read(&p) {
+                    Ok(bytes) => return Ok(Some(bytes)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("read {}: {e}", p.display())),
+                }
+            }
+            Ok(None)
+        };
+        let boot = read_candidates(&[
+            "boot/grub/i386-pc/boot.img",
+            "boot/grub/i386_pc/boot.img",
+            "BOOT/GRUB/I386_PC/BOOT.IMG",
+        ])?;
+        let core = read_candidates(&[
+            "boot/grub/i386-pc/core.img",
+            "boot/grub/i386_pc/core.img",
+            "BOOT/GRUB/I386_PC/CORE.IMG",
+        ])?;
+        match (boot, core) {
+            (Some(boot_img), Some(core_img)) => {
+                validate_bios_grub_payloads(bios_boot_first_lba, bios_boot_bytes, &boot_img, &core_img)?;
+                Ok(Some((boot_img, core_img)))
+            }
+            (Some(_), None) => Err(format!(
+                "incomplete Legacy BIOS GRUB payloads in {}: found boot.img without core.img",
+                source_boot_dir.display()
+            )),
+            (None, Some(_)) => Err(format!(
+                "incomplete Legacy BIOS GRUB payloads in {}: found core.img without boot.img",
+                source_boot_dir.display()
+            )),
+            (None, None) if require_bios => Err(format!(
+                "Legacy BIOS (SeaBIOS) host requires {BIOS_GRUB_DIR}/{{boot.img,core.img}} in {} to make the installed disk bootable",
+                source_boot_dir.display()
+            )),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Patches GRUB `i386-pc` `boot.img` into LBA 0 (`0..440`, preserving the Protective MBR
+    /// partition table at `440..512`) and writes `core.img` into the `BIOS_BOOT` partition with
+    /// its `diskboot.img` sector-0 blocklist pointing at `bios_boot_first_lba + 1`.
+    pub fn install_bios_grub_to_disk<F: std::io::Read + std::io::Write + std::io::Seek>(
+        dev: &mut F,
+        bios_boot_first_lba: u64,
+        bios_boot_bytes: u64,
+        boot_img: &[u8],
+        core_img: &[u8],
+    ) -> Result<(), String> {
+        use std::io::SeekFrom;
+        let (bios_offset, padded_len) =
+            validate_bios_grub_payloads(bios_boot_first_lba, bios_boot_bytes, boot_img, core_img)?;
+
+        let mut mbr = [0u8; SECTOR as usize];
+        dev.seek(SeekFrom::Start(0)).map_err(|e| format!("seek MBR: {e}"))?;
+        dev.read_exact(&mut mbr).map_err(|e| format!("read MBR: {e}"))?;
+        if mbr[450] != 0xEE || mbr[510..512] != [0x55, 0xAA] {
+            return Err("target disk does not have a valid GPT Protective MBR at LBA 0".into());
+        }
+        mbr[0..440].copy_from_slice(&boot_img[0..440]);
+        mbr[0x5C..0x64].copy_from_slice(&bios_boot_first_lba.to_le_bytes());
+
+        let sector1_lba = bios_boot_first_lba + 1;
+        let mut patched_core = vec![0u8; padded_len];
+        patched_core[..core_img.len()].copy_from_slice(core_img);
+        patched_core[500..508].copy_from_slice(&sector1_lba.to_le_bytes());
+
+        dev.seek(SeekFrom::Start(0)).map_err(|e| format!("seek MBR write: {e}"))?;
+        dev.write_all(&mbr).map_err(|e| format!("write BIOS MBR: {e}"))?;
+        dev.seek(SeekFrom::Start(bios_offset)).map_err(|e| format!("seek BIOS_BOOT: {e}"))?;
+        dev.write_all(&patched_core).map_err(|e| format!("write BIOS_BOOT core.img: {e}"))?;
+        dev.flush().map_err(|e| format!("flush BIOS GRUB: {e}"))
     }
 
     /// Encodes a textual GUID in GPT's mixed-endian byte order.
@@ -1070,6 +1256,8 @@ mod installer {
         if efi_src.is_dir() {
             copy_flat_dir(&efi_src, &dest_boot_dir.join("EFI/BOOT"), &mut copied, "EFI/BOOT")?;
         }
+        let bios_src = source_boot_dir.join(BIOS_GRUB_DIR);
+        copy_bios_grub_files(&bios_src, &dest_boot_dir.join(BIOS_GRUB_DIR), &mut copied)?;
         if !dest_boot_dir.join("EFI/BOOT").read_dir().is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().to_ascii_uppercase().ends_with(".EFI")))) {
             eprintln!("ab: install: no EFI/BOOT/*.EFI loader in {}; UEFI firmware will not find a boot loader", source_boot_dir.display());
         }
@@ -1080,6 +1268,31 @@ mod installer {
 
     fn slot_is_bootable(dir: &Path) -> bool {
         KERNEL_FILES.iter().any(|k| non_empty_file(&dir.join(k))) && non_empty_file(&dir.join(INITRAMFS_FILE))
+    }
+
+    /// Copies only `boot.img` and `core.img` (never `eltorito.img`) when present under `from`.
+    fn copy_bios_grub_files(from: &Path, to: &Path, copied: &mut Vec<String>) -> Result<(), String> {
+        let mut created = false;
+        for name in ["boot.img", "core.img"] {
+            let src = from.join(name);
+            if !fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file()) {
+                continue;
+            }
+            if !created {
+                fs::create_dir_all(to).map_err(|e| format!("create {}: {e}", to.display()))?;
+                created = true;
+            }
+            let dst = to.join(name);
+            fs::copy(&src, &dst).map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+            if let Ok(f) = File::open(&dst) {
+                let _ = f.sync_all();
+            }
+            copied.push(format!("{BIOS_GRUB_DIR}/{name}"));
+        }
+        if created {
+            sync_dir(to);
+        }
+        Ok(())
     }
 
     /// Copies the regular files of `from` (not subdirectories, not links, not grub.cfg) into `to`.
@@ -1154,15 +1367,38 @@ mod installer {
                 busy.join(", ")
             ));
         }
-        // Check filesystem formatters BEFORE touching the target disk so we never wipe a disk
-        // when the image is missing mkfs.vfat or mkfs.ext4.
+        // Check filesystem formatters and Legacy BIOS payloads BEFORE touching the target disk so
+        // we never wipe a disk when tools or required SeaBIOS payloads are missing/corrupt.
         platform::require_tool("mkfs.vfat")?;
         platform::require_tool("mkfs.ext4")?;
-        eprintln!("ab: install: [1/6] writing GPT to {}", opts.target);
         let mut dev = fs::OpenOptions::new().read(true).write(true).open(&opts.target).map_err(|e| format!("open {}: {e}", opts.target))?;
         let disk_bytes = dev.seek(std::io::SeekFrom::End(0)).map_err(|e| format!("size {}: {e}", opts.target))?;
         let parts = plan_install_layout(disk_bytes)?;
+        let bios_part = &parts[0];
+        let bios_bytes = (bios_part.last_lba - bios_part.first_lba + 1) * SECTOR;
+        let bios_payloads = if host_supports_bios_boot() {
+            let loaded = load_and_validate_bios_grub(
+                &opts.source_boot_dir,
+                bios_part.first_lba,
+                bios_bytes,
+                host_requires_bios_boot(),
+            )?;
+            if loaded.is_none() {
+                eprintln!(
+                    "ab: install: warning: no {BIOS_GRUB_DIR}/{{boot.img,core.img}} in {}; installed disk will be UEFI-only",
+                    opts.source_boot_dir.display()
+                );
+            }
+            loaded
+        } else {
+            None
+        };
+        eprintln!("ab: install: [1/6] writing GPT to {}", opts.target);
         write_gpt(&mut dev, disk_bytes, &parts)?;
+        if let Some((boot_img, core_img)) = &bios_payloads {
+            install_bios_grub_to_disk(&mut dev, bios_part.first_lba, bios_bytes, boot_img, core_img)?;
+            eprintln!("ab: install: wrote Legacy BIOS GRUB (i386-pc) to MBR and BIOS_BOOT");
+        }
         dev.sync_all().map_err(|e| format!("sync {}: {e}", opts.target))?;
         let written = read_gpt(&mut dev)?;
         if written != parts {
@@ -1172,8 +1408,8 @@ mod installer {
 
         eprintln!("ab: install: [2/6] re-reading the partition table");
         platform::reread_partition_table(&opts.target)?;
-        let boot_part = partition_device(&opts.target, 1);
-        let state_part = partition_device(&opts.target, 2);
+        let boot_part = partition_device(&opts.target, 2);
+        let state_part = partition_device(&opts.target, 3);
         platform::wait_for_node(&boot_part)?;
         platform::wait_for_node(&state_part)?;
 
@@ -1195,6 +1431,8 @@ mod installer {
                 if efi_src.is_dir() {
                     copy_flat_dir(&efi_src, &dest.join("EFI/BOOT"), &mut files, "EFI/BOOT")?;
                 }
+                let bios_src = opts.source_boot_dir.join(BIOS_GRUB_DIR);
+                copy_bios_grub_files(&bios_src, &dest.join(BIOS_GRUB_DIR), &mut files)?;
                 write_grub_slot_config(dest, Slot::A, Slot::B, &opts.cmdline)?;
                 files
             } else {
@@ -1595,9 +1833,62 @@ mod tests {
     }
 
     #[test]
-    fn slot_devices_match_the_gpt_layout() {
-        assert_eq!(AbManager::slot_device(Slot::A), "/dev/vda2");
-        assert_eq!(AbManager::slot_device(Slot::B), "/dev/vda3");
+    fn slot_devices_refuse_raw_write_without_discovered_gpt_label() {
+        // Under PID 1, a missing ROOT_*/KIRI_ROOT_* label MUST fail closed rather than falling
+        // back to hardcoded /dev/vda2 or /dev/vda3 (which now overlap KIRI_BOOT / KIRI_STATE).
+        let err = AbManager::resolve_slot_device_for_write(None, true, Slot::B).unwrap_err();
+        assert!(err.contains("ROOT_B") && err.contains("KIRI_ROOT_B"), "{err}");
+        let err_a = AbManager::resolve_slot_device_for_write(None, true, Slot::A).unwrap_err();
+        assert!(err_a.contains("ROOT_A") && err_a.contains("KIRI_ROOT_A"), "{err_a}");
+
+        // Outside PID 1, returns Ok(None) (never a guessed /dev/vda2 or /dev/vda3 path).
+        assert_eq!(AbManager::resolve_slot_device_for_write(None, false, Slot::B).unwrap(), None);
+
+        // When positively discovered by GPT label, passes the exact device through.
+        assert_eq!(
+            AbManager::resolve_slot_device_for_write(Some("/dev/vda4".into()), true, Slot::B).unwrap(),
+            Some("/dev/vda4".into())
+        );
+    }
+
+    #[test]
+    fn bios_grub_loader_validates_fail_closed_before_disk_wipe() {
+        let dir = fresh_dir("bios-loader");
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing on SeaBIOS (require_bios=true) fails; optional (require_bios=false) returns Ok(None).
+        assert!(load_and_validate_bios_grub(&dir, 2048, 1 << 20, true).is_err());
+        assert_eq!(load_and_validate_bios_grub(&dir, 2048, 1 << 20, false).unwrap(), None);
+
+        // Partial pair (boot.img without core.img) fails even when optional.
+        let bios_dir = dir.join(BIOS_GRUB_DIR);
+        fs::create_dir_all(&bios_dir).unwrap();
+        let mut boot_img = [0u8; 512];
+        boot_img[0] = 0xEB;
+        boot_img[510] = 0x55;
+        boot_img[511] = 0xAA;
+        fs::write(bios_dir.join("boot.img"), boot_img).unwrap();
+        assert!(load_and_validate_bios_grub(&dir, 2048, 1 << 20, false).is_err());
+
+        // Non-NotFound I/O error (core.img is a directory) fails.
+        fs::create_dir_all(bios_dir.join("core.img")).unwrap();
+        assert!(load_and_validate_bios_grub(&dir, 2048, 1 << 20, false).is_err());
+        fs::remove_dir_all(bios_dir.join("core.img")).unwrap();
+
+        // Corrupt core.img (bad blocklist) fails.
+        fs::write(bios_dir.join("core.img"), vec![0u8; 2048]).unwrap();
+        assert!(load_and_validate_bios_grub(&dir, 2048, 1 << 20, false).is_err());
+
+        // Valid pair succeeds and overflowed LBA fails before any write.
+        let mut core_img = vec![0u8; 2048];
+        core_img[508..510].copy_from_slice(&3u16.to_le_bytes());
+        core_img[510..512].copy_from_slice(&0x0820u16.to_le_bytes());
+        fs::write(bios_dir.join("core.img"), &core_img).unwrap();
+        let (b, c) = load_and_validate_bios_grub(&dir, 2048, 1 << 20, true).unwrap().unwrap();
+        assert_eq!(b.len(), 512);
+        assert_eq!(c.len(), 2048);
+        assert!(validate_bios_grub_payloads(u64::MAX / 512 + 1, 1 << 20, &b, &c).is_err());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1906,21 +2197,47 @@ mod tests {
         f.set_len(size).unwrap();
         assert!(plan_install_layout(1 << 30).is_err(), "tiny disks are refused");
         let parts = plan_install_layout(size).unwrap();
-        assert_eq!(parts[0].name, "KIRI_BOOT");
-        assert_eq!(parts[0].type_guid, GPT_TYPE_ESP);
+        assert_eq!(parts[0].name, "BIOS_BOOT");
+        assert_eq!(parts[0].type_guid, GPT_TYPE_BIOS_BOOT);
         assert_eq!(parts[0].first_lba, 2048);
-        assert_eq!((parts[0].last_lba - parts[0].first_lba + 1) * 512, INSTALL_BOOT_BYTES);
-        assert_eq!(parts[1].name, "KIRI_STATE");
-        assert_eq!(parts[1].first_lba % 2048, 0);
-        assert!(parts[1].last_lba < size / 512 - 33);
+        assert_eq!((parts[0].last_lba - parts[0].first_lba + 1) * 512, INSTALL_BIOS_BOOT_BYTES);
+        assert_eq!(parts[1].name, "KIRI_BOOT");
+        assert_eq!(parts[1].type_guid, GPT_TYPE_ESP);
+        assert_eq!(parts[1].first_lba, 4096);
+        assert_eq!((parts[1].last_lba - parts[1].first_lba + 1) * 512, INSTALL_BOOT_BYTES);
+        assert_eq!(parts[2].name, "KIRI_STATE");
+        assert_eq!(parts[2].first_lba % 2048, 0);
+        assert!(parts[2].last_lba < size / 512 - 33);
         write_gpt(&mut f, size, &parts).unwrap();
+        assert_eq!(read_gpt(&mut f).unwrap(), parts);
+
+        // Verify Legacy BIOS GRUB install patches MBR 0..440 + 0x5C and BIOS_BOOT core.img blocklist
+        let mut boot_img = vec![0u8; 512];
+        boot_img[0..3].copy_from_slice(&[0xEB, 0x63, 0x90]);
+        boot_img[0x5C..0x64].copy_from_slice(&1u64.to_le_bytes());
+        boot_img[510..512].copy_from_slice(&[0x55, 0xAA]);
+        let mut core_img = vec![0x90u8; 6 * 512 - 11];
+        core_img[488..500].fill(0);
+        core_img[500..508].copy_from_slice(&2u64.to_le_bytes());
+        core_img[508..510].copy_from_slice(&5u16.to_le_bytes());
+        core_img[510..512].copy_from_slice(&0x0820u16.to_le_bytes());
+        install_bios_grub_to_disk(&mut f, parts[0].first_lba, INSTALL_BIOS_BOOT_BYTES, &boot_img, &core_img).unwrap();
+        // GPT must remain intact after BIOS MBR install
         assert_eq!(read_gpt(&mut f).unwrap(), parts);
 
         use std::io::{Read, Seek, SeekFrom};
         let mut mbr = [0u8; 512];
         f.seek(SeekFrom::Start(0)).unwrap();
         f.read_exact(&mut mbr).unwrap();
+        assert_eq!(&mbr[0..3], &[0xEB, 0x63, 0x90]);
+        assert_eq!(u64::from_le_bytes(mbr[0x5C..0x64].try_into().unwrap()), 2048);
         assert_eq!((mbr[450], mbr[510], mbr[511]), (0xEE, 0x55, 0xAA));
+        let mut core_hdr = [0u8; 512];
+        f.seek(SeekFrom::Start(2048 * 512)).unwrap();
+        f.read_exact(&mut core_hdr).unwrap();
+        assert_eq!(u64::from_le_bytes(core_hdr[500..508].try_into().unwrap()), 2049);
+        assert_eq!(u16::from_le_bytes(core_hdr[508..510].try_into().unwrap()), 5);
+        assert_eq!(u16::from_le_bytes(core_hdr[510..512].try_into().unwrap()), 0x0820);
         let mut backup = [0u8; 8];
         f.seek(SeekFrom::Start(size - 512)).unwrap();
         f.read_exact(&mut backup).unwrap();
@@ -1950,13 +2267,20 @@ mod tests {
         fs::create_dir_all(src.join("EFI/BOOT")).unwrap();
         fs::write(src.join("EFI/BOOT/BOOTX64.EFI"), b"grub-efi").unwrap();
         fs::write(src.join("EFI/BOOT/grub.cfg"), b"old config").unwrap();
+        fs::create_dir_all(src.join(BIOS_GRUB_DIR)).unwrap();
+        fs::write(src.join(BIOS_GRUB_DIR).join("boot.img"), b"boot").unwrap();
+        fs::write(src.join(BIOS_GRUB_DIR).join("core.img"), b"core").unwrap();
 
         let copied = stage_boot_tree(&src, &dst, "console=ttyS0 kiri.install=/dev/sda kiri.join=kjt_1").unwrap();
         assert!(copied.contains(&"EFI/BOOT/BOOTX64.EFI".to_string()));
+        assert!(copied.contains(&"boot/grub/i386-pc/boot.img".to_string()));
+        assert!(copied.contains(&"boot/grub/i386-pc/core.img".to_string()));
         assert!(copied.contains(&"kiri/slot-a/vmlinuz".to_string()));
         assert!(copied.contains(&"kiri/slot-b/vmlinuz".to_string()), "slot A doubles as the fallback");
         assert_eq!(fs::read(slot_dir(&dst, Slot::B).join("initramfs.cpio.gz")).unwrap(), b"i");
         let grub = fs::read_to_string(dst.join(GRUB_EFI_CFG)).unwrap();
+        let bios_grub = fs::read_to_string(dst.join(GRUB_BIOS_CFG)).unwrap();
+        assert_eq!(grub, bios_grub, "both UEFI and BIOS grub.cfg must be written");
         assert!(grub.contains("linux /kiri/slot-a/vmlinuz console=ttyS0 kiri.join=kjt_1 kiri.slot=a"));
         assert!(!grub.contains("kiri.install="), "the installed system must not reinstall itself");
         assert!(!grub.contains("old config"));

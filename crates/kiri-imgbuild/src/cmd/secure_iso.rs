@@ -14,6 +14,10 @@ use crate::alpine::{
     load_alpine_index, module_key, render_gpu_drivers_conf, render_gpu_modules_conf,
     render_kvm_modprobe_conf, render_kvm_modules_conf, vm_files_with_meta,
 };
+use crate::bios::{
+    BiosBootMode, BiosGrubPayloads, build_bios_grub_payloads, patch_bios_boot_mbr,
+    patch_bios_core_img,
+};
 use crate::cmd::{next_arg, next_u64};
 use crate::cpio::{CpioEntry, S_IFDIR, S_IFLNK, S_IFREG, cpio_newc};
 use crate::debian::{ArchSpec, arch_spec, ensure_secure_boot_chain};
@@ -21,7 +25,8 @@ use crate::ext4::{find_mkfs_ext4, make_ext4};
 use crate::fat32::write_fat32_file;
 use crate::gpt::{
     BIOS_BOOT_GUID, EFI_SYSTEM_GUID, LINUX_DATA_GUID, MIB, PartitionSpec, compute_layout,
-    mib_to_sectors, verify_raw_disk, write_gpt_disk,
+    mib_to_sectors, protective_mbr, verify_bios_boot_disk, verify_raw_disk,
+    write_gpt_disk_with_mbr,
 };
 use crate::iso9660::{IsoOptions, build_iso_image};
 use crate::{
@@ -49,6 +54,8 @@ pub struct SecureIsoArgs {
     pub no_vm_runtime: bool,
     pub with_gpu_drivers: bool,
     pub cmdline_extra: String,
+    pub bios_boot: BiosBootMode,
+    pub grub_bios_dir: Option<PathBuf>,
 }
 
 impl Default for SecureIsoArgs {
@@ -68,6 +75,8 @@ impl Default for SecureIsoArgs {
             no_vm_runtime: false,
             with_gpu_drivers: false,
             cmdline_extra: String::new(),
+            bios_boot: BiosBootMode::Auto,
+            grub_bios_dir: None,
         }
     }
 }
@@ -75,23 +84,25 @@ impl Default for SecureIsoArgs {
 pub fn print_help() {
     println!(
         "Usage: kiri-imgbuild secure-iso [OPTIONS]\n\n\
-         Build UEFI Secure Boot Kiri Linux ISOs, A/B bundles, and cloud GPT disks (arm64 and amd64).\n\n\
+         Build UEFI Secure Boot (and hybrid Legacy BIOS on amd64) Kiri Linux ISOs, A/B bundles, and cloud GPT disks.\n\n\
          Options:\n\
-           --arch <arm64|amd64>      Target architecture (default: arm64)\n\
-           --out <DIR>               Output directory (default: dist/<arch>)\n\
-           --cache-dir <DIR>         Download cache directory\n\
-           --initd <PATH>            Pre-built static kiri-initd binary path\n\
-           --version <VER>           OS version string (default: 0.2.0-beta.5)\n\
-           --iso-name <NAME>         Override output ISO filename\n\
-           --bundle-name <NAME>      Also emit an A/B OS upgrade bundle tarball\n\
-           --manifest-name <NAME>    Also emit a release manifest JSON alongside --bundle-name\n\
-           --cloud-raw-name <NAME>   Also emit a pre-partitioned GPT .raw.gz cloud disk image\n\
-           --cloud-size-mib <N>      Virtual disk size in MiB for --cloud-raw-name (default: 1536)\n\
-           --build                   Compile kiri-initd via cargo zigbuild\n\
-           --no-vm-runtime           Omit QEMU/KVM, qemu-img, and UEFI firmware from initramfs\n\
-           --with-gpu-drivers        Also bundle open GPU firmware and module autoload hooks\n\
-           --cmdline-extra <STR>     Extra kernel command-line parameters\n\
-           -h, --help                Show this help"
+           --arch <arm64|amd64>          Target architecture (default: arm64)\n\
+           --out <DIR>                   Output directory (default: dist/<arch>)\n\
+           --cache-dir <DIR>             Download cache directory\n\
+           --initd <PATH>                Pre-built static kiri-initd binary path\n\
+           --version <VER>               OS version string (default: 0.2.0-beta.5)\n\
+           --iso-name <NAME>             Override output ISO filename\n\
+           --bundle-name <NAME>          Also emit an A/B OS upgrade bundle tarball\n\
+           --manifest-name <NAME>        Also emit a release manifest JSON alongside --bundle-name\n\
+           --cloud-raw-name <NAME>       Also emit a pre-partitioned GPT .raw.gz cloud disk image\n\
+           --cloud-size-mib <N>          Virtual disk size in MiB for --cloud-raw-name (default: 1536)\n\
+           --bios-boot <auto|require|off> Legacy BIOS (SeaBIOS/i386-pc) boot mode on amd64 (default: auto)\n\
+           --grub-bios-dir <DIR>         Override GRUB i386-pc module directory (default: /usr/lib/grub/i386-pc)\n\
+           --build                       Compile kiri-initd via cargo zigbuild\n\
+           --no-vm-runtime               Omit QEMU/KVM, qemu-img, and UEFI firmware from initramfs\n\
+           --with-gpu-drivers            Also bundle open GPU firmware and module autoload hooks\n\
+           --cmdline-extra <STR>         Extra kernel command-line parameters\n\
+           -h, --help                    Show this help"
     );
 }
 
@@ -130,6 +141,14 @@ pub fn run(raw_args: &[String]) -> BuildResult<()> {
             "--cmdline-extra" => {
                 args.cmdline_extra = next_arg(raw_args, &mut i, "--cmdline-extra")?
             }
+            "--bios-boot" => {
+                let raw = next_arg(raw_args, &mut i, "--bios-boot")?;
+                args.bios_boot = BiosBootMode::parse(&raw)?;
+            }
+            "--grub-bios-dir" => {
+                args.grub_bios_dir =
+                    Some(PathBuf::from(next_arg(raw_args, &mut i, "--grub-bios-dir")?))
+            }
             other => {
                 return Err(BuildError::msg(format!(
                     "unknown argument for secure-iso: '{other}'"
@@ -140,6 +159,8 @@ pub fn run(raw_args: &[String]) -> BuildResult<()> {
     }
 
     let arch = arch_spec(&args.arch)?;
+    // Validate BIOS boot toolchain upfront before expensive downloads.
+    let bios = build_bios_grub_payloads(args.bios_boot, arch.is_arm64, args.grub_bios_dir.as_deref())?;
     let root = repo_root();
     let t0 = Instant::now();
     let out_dir = args
@@ -185,6 +206,15 @@ pub fn run(raw_args: &[String]) -> BuildResult<()> {
     components.insert("linux_kernel_package".to_string(), sb.kernel_package.clone());
     components.insert("shim".to_string(), sb.shim_version.clone());
     components.insert("grub".to_string(), sb.grub_version.clone());
+    if let Some(ref b) = bios {
+        components.insert("grub_bios".to_string(), b.grub_version.clone());
+    }
+
+    let mut extra_iso_inline = BTreeMap::new();
+    if let Some(ref b) = bios {
+        extra_iso_inline.insert("boot/grub/i386-pc/boot.img".to_string(), b.boot_img.clone());
+        extra_iso_inline.insert("boot/grub/i386-pc/core.img".to_string(), b.core_img.clone());
+    }
 
     let iso_name = args.iso_name.as_deref().unwrap_or(arch.iso_name);
     let iso_path = build_iso_image(&IsoOptions {
@@ -200,6 +230,8 @@ pub fn run(raw_args: &[String]) -> BuildResult<()> {
         extra_efi_files: Some(&sb.extra_efi),
         extra_iso_files: None,
         custom_grub_cfg: None,
+        bios_eltorito: bios.as_ref().map(|b| b.eltorito_img.as_slice()),
+        extra_inline_files: (!extra_iso_inline.is_empty()).then_some(&extra_iso_inline),
     })?;
 
     let mut bundle_sha256 = sha256_file(&iso_path)?;
@@ -241,6 +273,7 @@ pub fn run(raw_args: &[String]) -> BuildResult<()> {
             &sb.vmlinuz,
             &initramfs_gz,
             &bundle_sha256,
+            bios.as_ref(),
         )?;
         let csize = fs::metadata(&gz_path)
             .map_err(|e| BuildError::io("stat cloud raw gz", e))?
@@ -256,8 +289,13 @@ pub fn run(raw_args: &[String]) -> BuildResult<()> {
     let iso_size = fs::metadata(&iso_path)
         .map_err(|e| BuildError::io("stat iso", e))?
         .len();
+    let boot_mode_label = if bios.is_some() {
+        "hybrid BIOS+UEFI Secure Boot ISO"
+    } else {
+        "UEFI Secure Boot ISO"
+    };
     log(&format!(
-        "Built {} UEFI Secure Boot ISO in {:.1}s: {} ({iso_size} B, sha256={})",
+        "Built {} {boot_mode_label} in {:.1}s: {} ({iso_size} B, sha256={})",
         arch.name,
         t0.elapsed().as_secs_f64(),
         iso_path.display(),
@@ -809,11 +847,15 @@ fn build_cloud_raw_gz(
     vmlinuz: &[u8],
     initramfs_gz: &[u8],
     bundle_sha256: &str,
+    bios: Option<&BiosGrubPayloads>,
 ) -> BuildResult<PathBuf> {
     let specs = cloud_partition_specs();
     let total_sectors = mib_to_sectors(size_mib)?;
     let layout = compute_layout(total_sectors, &specs, 64)?;
     let mkfs = find_mkfs_ext4()?;
+    let bios_part = layout
+        .partition_by_name("BIOS_BOOT")
+        .ok_or_else(|| BuildError::msg("missing BIOS_BOOT"))?;
     let boot_part = layout
         .partition_by_name("KIRI_BOOT")
         .ok_or_else(|| BuildError::msg("missing KIRI_BOOT"))?;
@@ -856,6 +898,10 @@ fn build_cloud_raw_gz(
     for (rel, blob) in extra_efi {
         esp_files.insert(rel.clone(), blob.clone());
     }
+    if let Some(b) = bios {
+        esp_files.insert("boot/grub/i386-pc/boot.img".to_string(), b.boot_img.clone());
+        esp_files.insert("boot/grub/i386-pc/core.img".to_string(), b.core_img.clone());
+    }
 
     let gz_path = out_dir.join(cloud_raw_name);
     let raw_stem = cloud_raw_name
@@ -893,12 +939,30 @@ fn build_cloud_raw_gz(
     )?;
 
     let mut part_imgs = BTreeMap::new();
+    let mbr_override = if let Some(b) = bios {
+        let patched_mbr = patch_bios_boot_mbr(
+            protective_mbr(layout.total_sectors),
+            &b.boot_img,
+            bios_part.first,
+        )?;
+        let patched_core = patch_bios_core_img(&b.core_img, bios_part.first, bios_part.size_bytes())?;
+        let core_img_path = tmp.path().join("bios_boot.img");
+        fs::write(&core_img_path, &patched_core)
+            .map_err(|e| BuildError::io("write patched BIOS core.img", e))?;
+        part_imgs.insert("BIOS_BOOT".to_string(), core_img_path);
+        Some(patched_mbr)
+    } else {
+        None
+    };
     part_imgs.insert("KIRI_BOOT".to_string(), esp_img);
     part_imgs.insert("KIRI_STATE".to_string(), state_img);
 
     let raw_path = tmp.path().join(&raw_stem);
-    write_gpt_disk(&raw_path, &layout, &part_imgs, true)?;
+    write_gpt_disk_with_mbr(&raw_path, &layout, &part_imgs, true, false, mbr_override)?;
     verify_raw_disk(&raw_path, &layout)?;
+    if bios.is_some() {
+        verify_bios_boot_disk(&raw_path, &layout)?;
+    }
 
     log(&format!("compressing {raw_stem} -> {cloud_raw_name}"));
     compress_gzip_file(&raw_path, &gz_path, 4)?;

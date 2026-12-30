@@ -63,10 +63,10 @@ Every release publishes SHA-256 verified artifacts on [GitHub Releases](https://
 
 | Artifact | Purpose |
 | --- | --- |
-| `kiri-linux-v0.4.0-alpha.2-x86_64.iso` | Bootable `x86_64` UEFI Secure Boot ISO (~32 MiB, pure-text TUI + `:8080` Web Installer + `F2`/`F12` DCUI) |
+| `kiri-linux-v0.4.0-alpha.2-x86_64.iso` | Bootable `x86_64` hybrid Legacy BIOS (SeaBIOS) + UEFI Secure Boot ISO (~32 MiB, pure-text TUI + `:8080` Web Installer + `F2`/`F12` DCUI) |
 | `kiri-linux-v0.4.0-alpha.2-aarch64.iso` | Bootable `aarch64` / ARM64 UEFI Secure Boot ISO (~55 MiB, Apple Silicon / VirtualBox / QEMU / ARM servers) |
 | `kiri-linux-v0.4.0-alpha.2-{x86_64,aarch64}-bundle.tar.gz` | Atomic A/B OS upgrade payload (`vmlinuz` + `initramfs.cpio.gz` + `os-version`) + `-manifest.json` |
-| `kiri-linux-v0.4.0-alpha.2-{x86_64,aarch64}-cloud.raw.gz` | Pre-partitioned GPT cloud disk image (`BIOS_BOOT` + FAT32 `KIRI_BOOT` A/B + ext4 `KIRI_STATE`) |
+| `kiri-linux-v0.4.0-alpha.2-{x86_64,aarch64}-cloud.raw.gz` | Pre-partitioned GPT cloud disk image (`BIOS_BOOT` + FAT32 `KIRI_BOOT` A/B + ext4 `KIRI_STATE`; hybrid Legacy BIOS/SeaBIOS + UEFI on `x86_64`, UEFI on `aarch64`) |
 | `kirictl-v0.4.0-alpha.2-{darwin,linux}-{amd64,arm64}.tar.gz` | Unified `kirictl` CLI for local clusters, direct mTLS node ops, Ed25519 release signing, etcd backups, Observe, and Fleet management |
 | `kiri-fleetd-v0.4.0-alpha.2-{darwin,linux}-{amd64,arm64}.tar.gz` | Self-hosted Fleet Controller (SQLite WAL or active-active PostgreSQL HA, OIDC/JWKS SSO, ACME TLS, PXE `--netboot`, Observe & Security, embedded Fleet Console) |
 | `kiri-initd-v0.4.0-alpha.2-linux-{amd64,arm64}.tar.gz` | Standalone static musl Rust PID 1 daemon (`rtnetlink`/DHCPv4/WireGuard, `nftables`, eBPF `cgroup_skb` flow telemetry, runtime security, LUKS2/TPM2, `dm-verity`) |

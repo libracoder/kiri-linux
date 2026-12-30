@@ -52,6 +52,7 @@ fn render_release_notes_includes_component_versions_and_fails_closed() {
             "linux_kernel_package": "linux-image-6.1.0-33-amd64",
             "shim": "15.8-1~deb12u1",
             "grub": "1+2.06+13+deb12u1",
+            "grub_bios": "2.12-1ubuntu7",
             "alpine_base": "3.21",
             "busybox": "1.37.0-r12",
             "musl": "1.2.5-r9",
@@ -114,6 +115,8 @@ fn render_release_notes_includes_component_versions_and_fails_closed() {
     let md = String::from_utf8_lossy(&ok_out.stdout);
     assert!(md.contains("## Component Versions"), "{md}");
     assert!(md.contains("`6.1.133-1` (`linux-image-6.1.0-33-*`)"), "{md}");
+    assert!(md.contains("Legacy BIOS (SeaBIOS)"), "{md}");
+    assert!(md.contains("x86_64: `2.12-1ubuntu7`"), "{md}");
     assert!(md.contains("BusyBox `1.37.0-r12`"), "{md}");
     assert!(md.contains("QEMU `9.1.2-r0`"), "{md}");
     assert!(md.contains("Kubernetes (`k3s` default)"), "{md}");

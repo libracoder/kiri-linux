@@ -16,10 +16,15 @@ use std::fmt::Write as _;
 /// GPT sector size in bytes.
 pub const SECTOR_SIZE: u64 = 512;
 const MIB: u64 = 1024 * 1024;
+const BIOS_BOOT_PART_BYTES: u64 = MIB;
 const BOOT_PART_BYTES: u64 = 512 * MIB;
 const ROOT_SLOT_BYTES: u64 = 1024 * MIB;
 const MIN_DISK_BYTES: u64 = 4 * 1024 * MIB;
 
+/// BIOS Boot Partition Type GUID (`21686148-6449-6E6F-744E-656564454649`) in mixed-endian GPT layout.
+const GUID_BIOS_BOOT: [u8; 16] = [
+    0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6f, 0x6e, 0x74, 0x4e, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49,
+];
 /// EFI System Partition Type GUID (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`) in mixed-endian GPT layout.
 const GUID_EFI_SYSTEM: [u8; 16] = [
     0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
@@ -558,10 +563,11 @@ impl InstallerState {
                 let _ = writeln!(out, "  {blue}|{reset}   Hostname     : {bold}{}{reset}  |  Mode: {}", self.hostname, self.workload.label());
                 let _ = writeln!(out, "  {blue}|{reset}");
                 let _ = writeln!(out, "  {blue}|{reset}   {dim}Partitions to create (GPT):{reset}");
-                let _ = writeln!(out, "  {blue}|{reset}     1. KIRI_BOOT    512 MiB  FAT32 (UEFI ESP + GRUB + Slot A/B kernels)");
-                let _ = writeln!(out, "  {blue}|{reset}     2. KIRI_ROOT_A  1.0 GiB  Immutable OS Slot A");
-                let _ = writeln!(out, "  {blue}|{reset}     3. KIRI_ROOT_B  1.0 GiB  Immutable OS Slot B (atomic upgrade)");
-                let _ = writeln!(out, "  {blue}|{reset}     4. KIRI_STATE   Rest     ext4 (/var/lib/kiri persistent state)");
+                let _ = writeln!(out, "  {blue}|{reset}     1. BIOS_BOOT    1 MiB    Legacy BIOS GRUB core.img (SeaBIOS)");
+                let _ = writeln!(out, "  {blue}|{reset}     2. KIRI_BOOT    512 MiB  FAT32 (UEFI ESP + GRUB + Slot A/B kernels)");
+                let _ = writeln!(out, "  {blue}|{reset}     3. KIRI_ROOT_A  1.0 GiB  Immutable OS Slot A");
+                let _ = writeln!(out, "  {blue}|{reset}     4. KIRI_ROOT_B  1.0 GiB  Immutable OS Slot B (atomic upgrade)");
+                let _ = writeln!(out, "  {blue}|{reset}     5. KIRI_STATE   Rest     ext4 (/var/lib/kiri persistent state)");
                 let _ = writeln!(out, "  {blue}|{reset}");
                 let _ = writeln!(out, "  {blue}|{reset}   {red}WARNING: ALL DATA ON {dev} WILL BE PERMANENTLY ERASED.{reset}");
                 let _ = writeln!(
@@ -654,11 +660,14 @@ pub struct KiriGptLayout {
     pub primary_sectors: Vec<u8>,
     pub backup_sectors: Vec<u8>,
     pub backup_lba_start: u64,
+    pub bios_boot_first_lba: u64,
+    pub bios_boot_bytes: u64,
     #[allow(dead_code)]
     pub total_sectors: u64,
 }
 
-/// Builds the complete Protective MBR, Primary GPT, and Backup GPT for Kiri Linux's 4-partition A/B scheme.
+/// Builds the complete Protective MBR, Primary GPT, and Backup GPT for Kiri Linux's 5-partition
+/// hybrid BIOS+UEFI A/B scheme (`BIOS_BOOT`, `KIRI_BOOT`, `KIRI_ROOT_A`, `KIRI_ROOT_B`, `KIRI_STATE`).
 pub fn build_kiri_gpt(disk_size_bytes: u64, disk_guid: [u8; 16]) -> Result<KiriGptLayout, String> {
     if disk_size_bytes < MIN_DISK_BYTES {
         return Err(format!(
@@ -675,7 +684,9 @@ pub fn build_kiri_gpt(disk_size_bytes: u64, disk_guid: [u8; 16]) -> Result<KiriG
 
     // 1 MiB aligned LBA spans (2048 sectors = 1 MiB).
     let align = 2048u64;
-    let boot_start = align;
+    let bios_start = align;
+    let bios_end = bios_start + (BIOS_BOOT_PART_BYTES / SECTOR_SIZE) - 1;
+    let boot_start = bios_end + 1;
     let boot_end = boot_start + (BOOT_PART_BYTES / SECTOR_SIZE) - 1;
     let root_a_start = boot_end + 1;
     let root_a_end = root_a_start + (ROOT_SLOT_BYTES / SECTOR_SIZE) - 1;
@@ -689,11 +700,12 @@ pub fn build_kiri_gpt(disk_size_bytes: u64, disk_guid: [u8; 16]) -> Result<KiriG
 
     // Build 128-entry partition table array (128 * 128 = 16384 bytes = 32 sectors).
     let mut entries = vec![0u8; 128 * 128];
-    let specs: [([u8; 16], u64, u64, &str, u8); 4] = [
-        (GUID_EFI_SYSTEM, boot_start, boot_end, "KIRI_BOOT", 1),
-        (GUID_LINUX_FS, root_a_start, root_a_end, "KIRI_ROOT_A", 2),
-        (GUID_LINUX_FS, root_b_start, root_b_end, "KIRI_ROOT_B", 3),
-        (GUID_LINUX_FS, state_start, state_end, "KIRI_STATE", 4),
+    let specs: [([u8; 16], u64, u64, &str, u8); 5] = [
+        (GUID_BIOS_BOOT, bios_start, bios_end, "BIOS_BOOT", 1),
+        (GUID_EFI_SYSTEM, boot_start, boot_end, "KIRI_BOOT", 2),
+        (GUID_LINUX_FS, root_a_start, root_a_end, "KIRI_ROOT_A", 3),
+        (GUID_LINUX_FS, root_b_start, root_b_end, "KIRI_ROOT_B", 4),
+        (GUID_LINUX_FS, state_start, state_end, "KIRI_STATE", 5),
     ];
     for (idx, (type_guid, first_lba, last_lba, name, seed)) in specs.iter().enumerate() {
         let off = idx * 128;
@@ -756,6 +768,8 @@ pub fn build_kiri_gpt(disk_size_bytes: u64, disk_guid: [u8; 16]) -> Result<KiriG
         primary_sectors,
         backup_sectors,
         backup_lba_start: backup_entries_lba,
+        bios_boot_first_lba: bios_start,
+        bios_boot_bytes: BIOS_BOOT_PART_BYTES,
         total_sectors,
     })
 }
@@ -1059,7 +1073,7 @@ fn simulate_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Result<
         .current_disk()
         .map(|d| d.dev.clone())
         .unwrap_or_default();
-    push_progress_shared(shared, 25, &format!("[dry-run] Built Kiri 4-partition GPT for {dev}"));
+    push_progress_shared(shared, 25, &format!("[dry-run] Built Kiri 5-partition GPT for {dev}"));
     std::thread::sleep(std::time::Duration::from_millis(250));
     push_progress_shared(shared, 60, "[dry-run] Validated node.toml and A/B grub.cfg");
     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -1090,8 +1104,82 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
         .to_le_bytes();
     guid.copy_from_slice(&now);
 
-    push_progress_shared(shared, 15, &format!("[gpt] Writing Protective MBR + GPT to {}", disk.dev));
+    struct MountGuard(Vec<String>);
+    impl Drop for MountGuard {
+        fn drop(&mut self) {
+            for m in self.0.iter().rev() {
+                unmount_simple(m);
+            }
+        }
+    }
+    let mut mounts = MountGuard(Vec::new());
+
+    // Build layout and validate live boot media + Legacy BIOS payloads BEFORE wiping any disk
+    // sectors, preferring mounted optical ISO (/dev/sr0..) over /boot/kiri so an older installed
+    // Kiri disk mounted by PID 1 cannot hijack a live ISO installation.
     let layout = build_kiri_gpt(disk.size_bytes, guid)?;
+
+    let mnt_iso = "/tmp/kiri-inst-iso";
+    let _ = std::fs::create_dir_all(mnt_iso);
+    let mut src_root = "/boot/kiri";
+    for dev in ["/dev/sr0", "/dev/sr1", "/dev/cdrom"] {
+        if std::path::Path::new(dev).exists() && mount_ro(dev, mnt_iso, "iso9660").is_ok() {
+            let has_kernel = std::path::Path::new(&format!("{mnt_iso}/kiri/slot-a/vmlinuz")).exists()
+                || std::path::Path::new(&format!("{mnt_iso}/KIRI/SLOT_A/VMLINUZ")).exists();
+            if has_kernel {
+                mounts.0.push(mnt_iso.to_string());
+                src_root = mnt_iso;
+                break;
+            }
+            unmount_simple(mnt_iso);
+        }
+    }
+
+    let vmlinuz_srcs = [
+        format!("{src_root}/kiri/slot-a/vmlinuz"),
+        format!("{src_root}/KIRI/SLOT_A/VMLINUZ"),
+    ];
+    let initrd_srcs = [
+        format!("{src_root}/kiri/slot-a/initramfs.cpio.gz"),
+        format!("{src_root}/KIRI/SLOT_A/INITRAMF.GZ"),
+    ];
+    let efi_x64_srcs = [
+        format!("{src_root}/EFI/BOOT/BOOTX64.EFI"),
+        format!("{src_root}/efi/boot/bootx64.efi"),
+    ];
+    let efi_aa64_srcs = [
+        format!("{src_root}/EFI/BOOT/BOOTAA64.EFI"),
+        format!("{src_root}/efi/boot/bootaa64.efi"),
+    ];
+    if !vmlinuz_srcs.iter().any(|c| std::path::Path::new(c).exists()) {
+        return Err(format!("could not locate vmlinuz on live boot media ({src_root}) before wiping disk"));
+    }
+    if !initrd_srcs.iter().any(|c| std::path::Path::new(c).exists()) {
+        return Err(format!("could not locate initramfs.cpio.gz on live boot media ({src_root}) before wiping disk"));
+    }
+    if !efi_x64_srcs.iter().chain(efi_aa64_srcs.iter()).any(|c| std::path::Path::new(c).exists()) {
+        return Err(format!("could not locate UEFI bootloader on live boot media ({src_root}) before wiping disk"));
+    }
+    let bios_payloads = if crate::ab::host_supports_bios_boot() {
+        let loaded = crate::ab::load_and_validate_bios_grub(
+            std::path::Path::new(src_root),
+            layout.bios_boot_first_lba,
+            layout.bios_boot_bytes,
+            crate::ab::host_requires_bios_boot(),
+        )?;
+        if loaded.is_none() {
+            push_progress_shared(
+                shared,
+                10,
+                "[bios] Warning: live media has no Legacy BIOS GRUB payloads; installed disk will be UEFI-only",
+            );
+        }
+        loaded
+    } else {
+        None
+    };
+
+    push_progress_shared(shared, 15, &format!("[gpt] Writing Protective MBR + GPT to {}", disk.dev));
     {
         let mut f = OpenOptions::new()
             .read(true)
@@ -1114,8 +1202,8 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
     }
     std::thread::sleep(std::time::Duration::from_millis(800));
 
-    let p_boot = partition_path(&disk.dev, 1);
-    let p_state = partition_path(&disk.dev, 4);
+    let p_boot = partition_path(&disk.dev, 2);
+    let p_state = partition_path(&disk.dev, 5);
     for _ in 0..20 {
         if std::path::Path::new(&p_boot).exists() && std::path::Path::new(&p_state).exists() {
             break;
@@ -1160,7 +1248,9 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
     let _ = std::fs::create_dir_all(mnt_boot);
     let _ = std::fs::create_dir_all(mnt_state);
     mount_simple(&p_boot, mnt_boot, "vfat")?;
+    mounts.0.push(mnt_boot.to_string());
     mount_simple(&p_state, mnt_state, "ext4")?;
+    mounts.0.push(mnt_state.to_string());
 
     let _ = std::fs::create_dir_all(format!("{mnt_boot}/boot/grub"));
     let _ = std::fs::create_dir_all(format!("{mnt_boot}/grub"));
@@ -1170,22 +1260,6 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
     let _ = std::fs::create_dir_all(format!("{mnt_boot}/kiri/slot-b"));
     let _ = std::fs::create_dir_all(format!("{mnt_state}/state"));
 
-    // Locate live boot media artifacts: mounted /boot/kiri (USB/disk) or optical ISO (/dev/sr0).
-    let mnt_iso = "/tmp/kiri-inst-iso";
-    let mut iso_mounted = false;
-    let src_root = if std::path::Path::new("/boot/kiri/kiri/slot-a/vmlinuz").exists() {
-        "/boot/kiri"
-    } else {
-        let _ = std::fs::create_dir_all(mnt_iso);
-        for dev in ["/dev/sr0", "/dev/sr1", "/dev/cdrom"] {
-            if std::path::Path::new(dev).exists() && mount_ro(dev, mnt_iso, "iso9660").is_ok() {
-                iso_mounted = true;
-                break;
-            }
-        }
-        if iso_mounted { mnt_iso } else { "/boot/kiri" }
-    };
-
     let copy_first = |candidates: &[String], dst: &str| {
         for c in candidates {
             if std::path::Path::new(c).exists() && std::fs::copy(c, dst).is_ok() {
@@ -1194,23 +1268,6 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
         }
         false
     };
-
-    let vmlinuz_srcs = [
-        format!("{src_root}/kiri/slot-a/vmlinuz"),
-        format!("{src_root}/KIRI/SLOT_A/VMLINUZ"),
-    ];
-    let initrd_srcs = [
-        format!("{src_root}/kiri/slot-a/initramfs.cpio.gz"),
-        format!("{src_root}/KIRI/SLOT_A/INITRAMF.GZ"),
-    ];
-    let efi_x64_srcs = [
-        format!("{src_root}/EFI/BOOT/BOOTX64.EFI"),
-        format!("{src_root}/efi/boot/bootx64.efi"),
-    ];
-    let efi_aa64_srcs = [
-        format!("{src_root}/EFI/BOOT/BOOTAA64.EFI"),
-        format!("{src_root}/efi/boot/bootaa64.efi"),
-    ];
 
     if !copy_first(&vmlinuz_srcs, &format!("{mnt_boot}/kiri/slot-a/vmlinuz")) {
         return Err(format!("could not copy vmlinuz from live boot media ({src_root})"));
@@ -1236,6 +1293,32 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
         let _ = copy_first(&srcs, &format!("{mnt_boot}/EFI/BOOT/{companion}"));
     }
 
+    // Write pre-validated Legacy BIOS (SeaBIOS / i386-pc) GRUB payloads to KIRI_BOOT, MBR (0..440),
+    // and BIOS_BOOT so the installed disk boots under both SeaBIOS and UEFI.
+    if let Some((boot_img, core_img)) = &bios_payloads {
+        let bios_dst_dir = format!("{mnt_boot}/boot/grub/i386-pc");
+        std::fs::create_dir_all(&bios_dst_dir)
+            .map_err(|e| format!("create {bios_dst_dir}: {e}"))?;
+        std::fs::write(format!("{bios_dst_dir}/boot.img"), boot_img)
+            .map_err(|e| format!("write {bios_dst_dir}/boot.img: {e}"))?;
+        std::fs::write(format!("{bios_dst_dir}/core.img"), core_img)
+            .map_err(|e| format!("write {bios_dst_dir}/core.img: {e}"))?;
+        let mut dev_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&disk.dev)
+            .map_err(|e| format!("open {} for BIOS GRUB: {e}", disk.dev))?;
+        crate::ab::install_bios_grub_to_disk(
+            &mut dev_f,
+            layout.bios_boot_first_lba,
+            layout.bios_boot_bytes,
+            boot_img,
+            core_img,
+        )?;
+        dev_f.sync_all().map_err(|e| format!("sync {} after BIOS GRUB: {e}", disk.dev))?;
+        push_progress_shared(shared, 90, "[bios] Installed Legacy BIOS GRUB (i386-pc) to MBR + BIOS_BOOT");
+    }
+
     let forward_cfg = "search --no-floppy --set=root --file /boot/grub/grub.cfg\nconfigfile /boot/grub/grub.cfg\n";
     std::fs::write(format!("{mnt_boot}/boot/grub/grub.cfg"), &grub_cfg)
         .map_err(|e| format!("write grub.cfg: {e}"))?;
@@ -1248,11 +1331,7 @@ fn execute_disk_install_shared(shared: &std::sync::Mutex<InstallerState>) -> Res
     std::fs::write(format!("{mnt_state}/state/node.toml"), &node_toml)
         .map_err(|e| format!("write node.toml: {e}"))?;
 
-    if iso_mounted {
-        unmount_simple(mnt_iso);
-    }
-    unmount_simple(mnt_boot);
-    unmount_simple(mnt_state);
+    drop(mounts);
     // SAFETY: flush all filesystem buffers before completion prompt.
     unsafe {
         libc::sync();
@@ -1361,15 +1440,26 @@ mod tests {
         b_verify[16..20].fill(0);
         assert_eq!(b_stored, crc32_ieee(&b_verify));
 
-        // Partition 1 UTF-16LE label == KIRI_BOOT
+        // Partition 1 UTF-16LE label == BIOS_BOOT, Partition 2 == KIRI_BOOT
         let p1 = &layout.primary_sectors[1024..1024 + 128];
-        let name_u16: Vec<u16> = p1[56..56 + 18]
+        let p1_u16: Vec<u16> = p1[56..56 + 18]
             .as_chunks::<2>()
             .0
             .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        assert_eq!(String::from_utf16(&name_u16).unwrap(), "KIRI_BOOT");
+        assert_eq!(String::from_utf16(&p1_u16).unwrap(), "BIOS_BOOT");
+        assert_eq!(&p1[0..16], &GUID_BIOS_BOOT);
+        assert_eq!(layout.bios_boot_first_lba, 2048);
+
+        let p2 = &layout.primary_sectors[1024 + 128..1024 + 256];
+        let p2_u16: Vec<u16> = p2[56..56 + 18]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&p2_u16).unwrap(), "KIRI_BOOT");
     }
 
     #[test]

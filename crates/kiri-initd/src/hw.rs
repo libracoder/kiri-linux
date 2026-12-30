@@ -12,10 +12,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// GPT partition labels written by `kiri-imgbuild`.
+/// GPT partition labels written by `kiri-imgbuild` and the `kiri-initd` disk installers.
 pub const LABEL_BOOT: &str = "KIRI_BOOT";
 pub const LABEL_ROOT_A: &str = "ROOT_A";
 pub const LABEL_ROOT_B: &str = "ROOT_B";
+pub const LABEL_KIRI_ROOT_A: &str = "KIRI_ROOT_A";
+pub const LABEL_KIRI_ROOT_B: &str = "KIRI_ROOT_B";
 pub const LABEL_STATE: &str = "KIRI_STATE";
 /// GPT names an EFI system partition commonly carries. Used for the boot partition only when no
 /// partition is named `KIRI_BOOT` (matched without regard to case).
@@ -105,8 +107,8 @@ fn assign_partitions(parts: &[(String, String)]) -> DiscoveredDisks {
     for (dev, label) in &sorted {
         let slot = match label.as_str() {
             LABEL_BOOT => &mut disks.boot_part,
-            LABEL_ROOT_A => &mut disks.root_a,
-            LABEL_ROOT_B => &mut disks.root_b,
+            LABEL_ROOT_A | LABEL_KIRI_ROOT_A => &mut disks.root_a,
+            LABEL_ROOT_B | LABEL_KIRI_ROOT_B => &mut disks.root_b,
             LABEL_STATE => &mut disks.state_part,
             other if EFI_LABELS.iter().any(|l| l.eq_ignore_ascii_case(other)) => &mut disks.efi_part,
             _ => continue,
@@ -1068,6 +1070,35 @@ mod tests {
     fn fs_label_pairs_with_dev_prefix_are_not_doubled() {
         let parts = vec![("/dev/sda1".to_string(), "KIRI_BOOT".to_string())];
         assert_eq!(assign_partitions(&parts).boot_part.as_deref(), Some("/dev/sda1"));
+    }
+
+    #[test]
+    fn assign_partitions_recognizes_three_and_five_partition_bios_gpt_layouts() {
+        // 3-partition cloud / kiri.install= layout (no separate ROOT_A/ROOT_B partitions).
+        let three = vec![
+            ("vda1".to_string(), "BIOS_BOOT".to_string()),
+            ("vda2".to_string(), "KIRI_BOOT".to_string()),
+            ("vda3".to_string(), "KIRI_STATE".to_string()),
+        ];
+        let d3 = assign_partitions(&three);
+        assert_eq!(d3.boot_part.as_deref(), Some("/dev/vda2"));
+        assert_eq!(d3.state_part.as_deref(), Some("/dev/vda3"));
+        assert_eq!(d3.root_a, None);
+        assert_eq!(d3.root_b, None);
+
+        // 5-partition interactive installer layout (KIRI_ROOT_A / KIRI_ROOT_B at p3 / p4).
+        let five = vec![
+            ("vda1".to_string(), "BIOS_BOOT".to_string()),
+            ("vda2".to_string(), "KIRI_BOOT".to_string()),
+            ("vda3".to_string(), "KIRI_ROOT_A".to_string()),
+            ("vda4".to_string(), "KIRI_ROOT_B".to_string()),
+            ("vda5".to_string(), "KIRI_STATE".to_string()),
+        ];
+        let d5 = assign_partitions(&five);
+        assert_eq!(d5.boot_part.as_deref(), Some("/dev/vda2"));
+        assert_eq!(d5.root_a.as_deref(), Some("/dev/vda3"));
+        assert_eq!(d5.root_b.as_deref(), Some("/dev/vda4"));
+        assert_eq!(d5.state_part.as_deref(), Some("/dev/vda5"));
     }
 
     #[test]

@@ -6,6 +6,9 @@ crates/kiri-imgbuild/src/archive.rs::apk_rejects_datahash_mismatch_and_extra_str
 crates/kiri-imgbuild/src/archive.rs::decompression_bomb_limits_enforced	#7	unbounded gzip and archive decompression allowed memory exhaustion from crafted compression bombs
 crates/kiri-imgbuild/src/archive.rs::symlink_confinement_and_two_pass_staging	#7	archive symlinks materialized during extraction could redirect subsequent writes outside the staging root
 crates/kiri-imgbuild/src/archive.rs::tar_rejects_fifo_and_escaping_hardlink	#7	tar extraction did not reject device/FIFO special entries or hardlinks escaping the staging directory
+crates/kiri-imgbuild/src/bios.rs::bios_mbr_and_core_patch_preserves_protective_mbr_and_sets_lba	#28	x86_64 cloud GPT disks left MBR bootstrap code and BIOS_BOOT empty, preventing boot on SeaBIOS and Legacy BIOS VDS providers
+crates/kiri-imgbuild/src/bios.rs::eltorito_boot_info_table_patches_lba_length_and_checksum	#28	x86_64 live ISOs lacked a patched El Torito Boot Info Table for GRUB i386-pc cdboot.img on SeaBIOS hosts
+crates/kiri-imgbuild/src/bios.rs::real_seabios_qemu_boots_hybrid_gpt_disk_and_iso	#28	SeaBIOS QEMU boot verification for hybrid Legacy BIOS + UEFI x86_64 GPT disks and El Torito ISOs
 crates/kiri-imgbuild/src/cmd/ab_disk.rs::ab_disk_overlay_blocks_escaping_symlinks	#7	A/B disk rootfs overlay copy followed or preserved symlinks escaping the overlay root
 crates/kiri-imgbuild/src/cmd/ab_disk.rs::ab_disk_rejects_size_mib_overflow	#7	oversized --size-mib wrapped disk sector arithmetic and failed after external mkfs.ext4 lookup instead of failing upfront
 crates/kiri-imgbuild/src/cmd/hetzner.rs::smoke_initramfs_contains_static_ip_for_kiri_initd_validation	#7	weekly LTS QEMU smoke initramfs wrote dhcp = false without a static CIDR address, failing kiri-node-config validation at boot
@@ -23,6 +26,7 @@ crates/kiri-imgbuild/src/fat32.rs::fat32_rejects_undersized_fat_and_invalid_or_t
 crates/kiri-imgbuild/src/fat32.rs::malformed_fat32_bpb_rejected_without_panic	#7	malformed FAT32 BIOS parameter blocks could trigger division-by-zero or out-of-bounds panics
 crates/kiri-imgbuild/src/gpt.rs::malformed_gpt_table_bounds_rejected	#7	GPT parser accepted out-of-bounds partition entry counts and offsets without bounds checks
 crates/kiri-imgbuild/src/gpt.rs::size_mib_overflow_rejected_never_wraps	#7	GPT layout arithmetic could overflow u64 sector calculations on extreme disk sizes
+crates/kiri-imgbuild/src/iso9660.rs::iso9660_hybrid_bios_and_uefi_el_torito_catalog_and_boot_info_table	#28	x86_64 ISOs emitted a UEFI-only El Torito catalog without an x86 BIOS (0x00) entry, failing to boot on SeaBIOS VMs
 crates/kiri-imgbuild/src/lib.rs::archive_path_validation_rejects_traversal_and_absolute	#7	archive entry paths with .. segments or leading slashes were not rejected before staging
 crates/kiri-imgbuild/src/lib.rs::repo_root_resolves_workspace_via_manifest_dir	#7	running kiri-imgbuild via cargo run --manifest-path outside the repo failed to locate default repo assets
 crates/kiri-imgbuild/src/lib.rs::tempdir_0700_sensitive_0600_and_atomic_ignores_partial_symlink	#7	temporary staging directories were created 0755 instead of 0700 and atomic file writes risked following pre-existing partial symlinks
