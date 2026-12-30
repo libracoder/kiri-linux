@@ -29,7 +29,9 @@ const MAX_SECRET_BYTES: usize = 64 * 1024;
 
 fn print_usage(bin: &str) {
     println!(
-        "Kiri Hive commands (Compose-first declarative orchestration):
+        "{}",
+        crate::format_usage(&format!(
+            "Kiri Hive commands (Compose-first declarative orchestration):
   {bin} hive migrate -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--write <out.yml>] [--json]
   {bin} hive plan    -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--json]
   {bin} hive deploy  -f <compose.yml> [--name <n>] [--env-file <p>...] [--no-dotenv] [--profile <p>...] [--expected-revision <r>] [--idempotency-key <k>] [--json]
@@ -49,6 +51,7 @@ fn print_usage(bin: &str) {
 
 Fleet connection flags (override ~/.kiri/config.toml and KIRI_FLEET/KIRI_CA_FP/KIRI_ADMIN_TOKEN):
   --fleet <https://host:8443> --ca-fp <sha256> --token <key>"
+        ))
     );
 }
 
@@ -1040,10 +1043,13 @@ fn run_routes(bin: &str, args: &[String]) -> Result<(), String> {
 fn run_secret(bin: &str, args: &[String]) -> Result<(), String> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         println!(
-            "Secret commands (encrypted AES-256-GCM at rest on kiri-fleetd):\n  \
-             {bin} hive secret ls [--json]\n  \
-             {bin} hive secret set <name> (--from-file <path> | --from-stdin) [--json]\n  \
-             {bin} hive secret rm <name> [--json]"
+            "{}",
+            crate::format_usage(&format!(
+                "Secret commands (encrypted AES-256-GCM at rest on kiri-fleetd):\n  \
+                 {bin} hive secret ls [--json]\n  \
+                 {bin} hive secret set <name> (--from-file <path> | --from-stdin) [--json]\n  \
+                 {bin} hive secret rm <name> [--json]"
+            ))
         );
         return Ok(());
     }
@@ -1210,7 +1216,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 }
 
 pub(crate) fn run_with_bin(bin: &str, args: &[String]) -> Result<(), String> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty()
+        || args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
         print_usage(bin);
         return Ok(());
     }

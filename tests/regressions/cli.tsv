@@ -13,6 +13,7 @@ crates/kiri-node-ctl/src/fleet_cli.rs::settings_roundtrip_escapes_windows_backsl
 crates/kiri-node-ctl/src/hive_cli.rs::hive_cli_rejects_surplus_arguments_and_unsupported_flags	#16	kirictl hive CLI silently ignored surplus positional arguments and unknown flags
 crates/kiri-node-ctl/src/hive_cli.rs::hive_plan_posts_to_hives_plan_endpoint	#23	kirictl hive plan posted to singular /api/v1/hive/plan instead of /api/v1/hives/plan and returned HTTP 404
 crates/kiri-node-ctl/src/k8s_cli.rs::k8s_cluster_flag_routes_start_to_fleet_and_kubeconfig_to_context	#24	k8s start --cluster was shadowed by context parsing and dropped the Fleet cluster name
+crates/kiri-node-ctl/src/lib.rs::embedded_help_flags_are_readonly_and_use_kiri_fleet_branding	#25	trailing --help on login/use mutated config, nested hive --help exited 1, and embedded fleet help printed kirictl
 crates/kiri-node-ctl/src/lib.rs::fleet_dispatch_handles_leading_flags_and_audit_routing	#24	kiri fleet misrouted leading flags before subcommands and sent audit to local nodes instead of the fleet controller
 crates/kiri-node-ctl/src/lib.rs::library_entrypoints_return_cleanly_without_exiting_process	#24	embedded kiri hive and kiri fleet entrypoints must never call process::exit or execute destructive actions on --help
 crates/kiri-node-ctl/src/lib.rs::pki_init_refuses_overwrite_without_force_and_replaces_with_force	#7	kiri-node pki init silently overwrote an existing ca.key without --force

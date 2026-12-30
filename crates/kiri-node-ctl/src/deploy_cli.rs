@@ -143,8 +143,10 @@ pub struct DeployOptions {
 }
 
 fn print_deploy_usage() {
-    eprintln!(
-        "kirictl deploy: generate cloud & bare-metal deployment scripts, Terraform/OpenTofu, and user-data.
+    println!(
+        "{}",
+        crate::format_usage(&format!(
+            "kirictl deploy: generate cloud & bare-metal deployment scripts, Terraform/OpenTofu, and user-data.
 
 Usage:
   kirictl deploy providers
@@ -170,6 +172,7 @@ Options:
   --out <path>             Write output to file instead of stdout
 
 Docs: {DOCS_DEPLOY_BASE}"
+        ))
     );
 }
 
@@ -881,7 +884,10 @@ locals {{
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty()
+        || args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
         print_deploy_usage();
         return Ok(());
     }

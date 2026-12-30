@@ -78,9 +78,8 @@ fn load_config(path: &str) -> Result<NodeConfig, String> {
     NodeConfig::parse_toml(&raw).map_err(|e| e.to_string())
 }
 
-fn print_usage() {
-    eprintln!(
-        "kirictl: manage Kiri Linux clusters, nodes, and fleets (no SSH, mTLS + declarative TOML).
+fn usage_text() -> &'static str {
+    "kirictl: manage Kiri Linux clusters, nodes, and fleets (no SSH, mTLS + declarative TOML).
 
 Connect & Context:
   kirictl login <https://host:8443> --ca-fp <sha256> --token <key>
@@ -133,7 +132,14 @@ Admin (when logged into Kiri Fleet):
 Standalone & Air-Gapped:
   kirictl k8s start|stop|status [args...]
   kirictl pki init|rotate|kit [args...]"
-    );
+}
+
+fn print_usage() {
+    eprintln!("{}", usage_text());
+}
+
+fn print_usage_stdout() {
+    println!("{}", usage_text());
 }
 
 pub fn main_entry() {
@@ -154,9 +160,8 @@ pub fn run_hive(args: &[String]) -> Result<(), String> {
     hive_cli::run_with_bin("kiri", args)
 }
 
-fn print_fleet_usage() {
-    println!(
-        "Kiri Fleet commands (manage Kiri Linux controllers, clusters, and nodes):
+fn fleet_usage_text() -> &'static str {
+    "Kiri Fleet commands (manage Kiri Linux controllers, clusters, and nodes):
   kiri fleet login <https://host:8443> --ca-fp <sha256> --token <key>
   kiri fleet logout | whoami | use <cluster>
   kiri fleet context set|show | overview | machines | join-cmd
@@ -169,7 +174,14 @@ fn print_fleet_usage() {
   kiri fleet token|user|release|pki|k8s [args...]
 
 For multi-node Compose deployments, use `kiri hive --help`."
-    );
+}
+
+fn print_fleet_usage() {
+    println!("{}", fleet_usage_text());
+}
+
+fn print_fleet_usage_stderr() {
+    eprintln!("{}", fleet_usage_text());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +356,36 @@ fn classify_fleet_dispatch(args: &[String]) -> FleetDispatch {
     }
 }
 
+use std::cell::Cell;
+
+thread_local! {
+    static CLI_PREFIX: Cell<&'static str> = const { Cell::new("kirictl") };
+}
+
+struct PrefixGuard(&'static str);
+
+impl PrefixGuard {
+    fn set(prefix: &'static str) -> Self {
+        let prev = CLI_PREFIX.with(|c| c.replace(prefix));
+        Self(prev)
+    }
+}
+
+impl Drop for PrefixGuard {
+    fn drop(&mut self) {
+        CLI_PREFIX.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn format_usage(raw: &str) -> String {
+    let prefix = CLI_PREFIX.with(Cell::get);
+    if prefix == "kiri fleet" {
+        rewrite_fleet_error(raw.to_string())
+    } else {
+        raw.to_string()
+    }
+}
+
 fn rewrite_fleet_error(err: String) -> String {
     err.replace("kirictl fleet ", "kiri fleet ")
         .replace("kirictl hive ", "kiri hive ")
@@ -356,13 +398,16 @@ fn rewrite_fleet_error(err: String) -> String {
 /// subcommands (`login`, `node`, `cluster`, `deploy`, `upgrade`, `logs`, `exec`, etc.)
 /// at a single level without requiring `kiri fleet fleet ...`.
 pub fn run_fleet(args: &[String]) -> Result<i32, String> {
+    let _prefix_guard = PrefixGuard::set("kiri fleet");
     let res = match classify_fleet_dispatch(args) {
         FleetDispatch::Help => {
             print_fleet_usage();
             Ok(0)
         }
         FleetDispatch::FleetCli => fleet_cli::run(args).map(|()| 0),
-        FleetDispatch::TopLevel(0) => run_args_with_usage(args, print_fleet_usage),
+        FleetDispatch::TopLevel(0) => {
+            run_args_with_usage(args, print_fleet_usage, print_fleet_usage_stderr)
+        }
         FleetDispatch::TopLevel(cmd_idx) => {
             // Move leading global flags (for example `--json cluster destroy prod` or
             // `--fleet <url> cluster ls`) after the subcommand and its arguments, before any `--`,
@@ -376,13 +421,30 @@ pub fn run_fleet(args: &[String]) -> Result<i32, String> {
             reordered.extend_from_slice(&args[cmd_idx..split]);
             reordered.extend_from_slice(&args[..cmd_idx]);
             reordered.extend_from_slice(&args[split..]);
-            run_args_with_usage(&reordered, print_fleet_usage)
+            run_args_with_usage(&reordered, print_fleet_usage, print_fleet_usage_stderr)
         }
     };
     res.map_err(rewrite_fleet_error)
 }
 
 fn run_node(args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        println!(
+            "{}",
+            format_usage(
+                "Node commands:\n  \
+                 kirictl node ls [--json] [-c <cluster>]\n  \
+                 kirictl node approve [id...] [--json]\n  \
+                 kirictl node reject <id...> [--json]\n  \
+                 kirictl node revoke <id...> [--json]\n  \
+                 kirictl node join-cmd [--disk /dev/sda] [--label <text>] [--auto-approve]\n  \
+                 kirictl node export <id> --out <dir>"
+            )
+        );
+        return Ok(());
+    }
     if args.is_empty() || matches!(args[0].as_str(), "ls" | "list") {
         let rest = if args.is_empty() { &[][..] } else { &args[1..] };
         let mut cluster_filter: Option<String> = None;
@@ -411,18 +473,6 @@ fn run_node(args: &[String]) -> Result<(), String> {
         return cluster_cli::print_local_nodes(cluster_filter.as_deref());
     }
     match args[0].as_str() {
-        "-h" | "--help" | "help" => {
-            println!(
-                "Node commands:\n  \
-                 kirictl node ls [--json] [-c <cluster>]\n  \
-                 kirictl node approve [id...] [--json]\n  \
-                 kirictl node reject <id...> [--json]\n  \
-                 kirictl node revoke <id...> [--json]\n  \
-                 kirictl node join-cmd [--disk /dev/sda] [--label <text>] [--auto-approve]\n  \
-                 kirictl node export <id> --out <dir>"
-            );
-            Ok(())
-        }
         "approve" | "reject" | "revoke" | "join-cmd" => fleet_cli::run(args),
         "export" => {
             let mut f = vec!["config".to_string(), "export".to_string()];
@@ -436,12 +486,18 @@ fn run_node(args: &[String]) -> Result<(), String> {
 }
 
 fn run_token(args: &[String]) -> Result<(), String> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty()
+        || args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
         println!(
-            "Token commands:\n  \
-             kirictl token create [--label <text>] [--labels k=v,...] [--ttl <secs>] [--max-uses <n>] [--auto-approve] [--json]\n  \
-             kirictl token ls [--json]\n  \
-             kirictl token revoke <id>"
+            "{}",
+            format_usage(
+                "Token commands:\n  \
+                 kirictl token create [--label <text>] [--labels k=v,...] [--ttl <secs>] [--max-uses <n>] [--auto-approve] [--json]\n  \
+                 kirictl token ls [--json]\n  \
+                 kirictl token revoke <id>"
+            )
         );
         return Ok(());
     }
@@ -457,12 +513,18 @@ fn run_token(args: &[String]) -> Result<(), String> {
 }
 
 fn run_user(args: &[String]) -> Result<(), String> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty()
+        || args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
         println!(
-            "User commands (Team RBAC):\n  \
-             kirictl user ls [--json]\n  \
-             kirictl user create --name <name> [--email <email>] [--role admin|operator|viewer] [--json]\n  \
-             kirictl user revoke <id> [--json]"
+            "{}",
+            format_usage(
+                "User commands (Team RBAC):\n  \
+                 kirictl user ls [--json]\n  \
+                 kirictl user create --name <name> [--email <email>] [--role admin|operator|viewer] [--json]\n  \
+                 kirictl user revoke <id> [--json]"
+            )
         );
         return Ok(());
     }
@@ -478,13 +540,18 @@ fn run_user(args: &[String]) -> Result<(), String> {
 }
 
 fn run_release(args: &[String]) -> Result<(), String> {
-    if args.first().is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
+    if args.first().is_some_and(|a| a == "help")
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
         println!(
-            "Release commands:\n  \
-             kirictl release ls [--json]\n  \
-             kirictl release keygen --out <dir> [--force]\n  \
-             kirictl release sign --key <kiri-release.key> --bundle <bundle.tar.gz> --image <name> --arch <x86_64|aarch64> [--manifest <manifest.json>]\n  \
-             kirictl release verify --pubkey <ed25519:...|path.pub> --manifest <manifest.json> [--bundle <bundle.tar.gz>]"
+            "{}",
+            format_usage(
+                "Release commands:\n  \
+                 kirictl release ls [--json]\n  \
+                 kirictl release keygen --out <dir> [--force]\n  \
+                 kirictl release sign --key <kiri-release.key> --bundle <bundle.tar.gz> --image <name> --arch <x86_64|aarch64> [--manifest <manifest.json>]\n  \
+                 kirictl release verify --pubkey <ed25519:...|path.pub> --manifest <manifest.json> [--bundle <bundle.tar.gz>]"
+            )
         );
         return Ok(());
     }
@@ -705,17 +772,21 @@ fn run_pki_init(pki_dir: &Path, node_name: &str, sans: &[String], force: bool) -
 
 /// Runs `kirictl <args...>` in-process, returning the desired exit code instead of exiting.
 pub fn run_args(args: &[String]) -> Result<i32, String> {
-    run_args_with_usage(args, print_usage)
+    run_args_with_usage(args, print_usage_stdout, print_usage)
 }
 
-fn run_args_with_usage(args: &[String], show_usage: fn()) -> Result<i32, String> {
+fn run_args_with_usage(
+    args: &[String],
+    show_usage_stdout: fn(),
+    show_usage_err: fn(),
+) -> Result<i32, String> {
     if args.is_empty() {
-        show_usage();
+        show_usage_err();
         return Ok(2);
     }
     match args[0].as_str() {
         "-h" | "--help" | "help" => {
-            show_usage();
+            show_usage_stdout();
             return Ok(0);
         }
         "login" => return fleet_cli::run_login(&args[1..]).map(|()| 0),
@@ -734,6 +805,15 @@ fn run_args_with_usage(args: &[String], show_usage: fn()) -> Result<i32, String>
         "k8s" => return k8s_cli::run(&args[1..]).map(|()| 0),
         "kubeconfig" => {
             let rest = &args[1..];
+            if rest.first().is_some_and(|a| a == "help")
+                || rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+            {
+                println!(
+                    "{}",
+                    format_usage("Usage: kirictl kubeconfig [cluster] [-o <path>]")
+                );
+                return Ok(0);
+            }
             let direct_flags = rest.iter().any(|a| {
                 let key = a.split('=').next().unwrap_or(a.as_str());
                 matches!(key, "--addr" | "--pki-dir" | "--dir" | "--socket" | "--role")
@@ -930,7 +1010,7 @@ fn run_args_with_usage(args: &[String], show_usage: fn()) -> Result<i32, String>
     }
 
     if pos.iter().any(|a| matches!(*a, "-h" | "--help")) {
-        show_usage();
+        show_usage_stdout();
         return Ok(0);
     }
 
@@ -1227,7 +1307,7 @@ fn run_args_with_usage(args: &[String], show_usage: fn()) -> Result<i32, String>
         )?)
         .map(|()| 0),
         _ => {
-            show_usage();
+            show_usage_err();
             Ok(2)
         }
     }
@@ -1348,6 +1428,72 @@ mod tests {
         let audit_conflict = run_fleet(&s(&["audit", "--fleet", "-c", "prod"]))
             .expect_err("audit --fleet with -c must conflict");
         assert!(audit_conflict.contains("cannot combine --fleet"), "{audit_conflict}");
+    }
+
+    #[test]
+    fn embedded_help_flags_are_readonly_and_use_kiri_fleet_branding() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-embedded-help-readonly-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        // `login ... --help` must NEVER create or overwrite the `--out` config file.
+        let login_res = run_fleet(&s(&[
+            "login",
+            "https://127.0.0.1:8443",
+            "--ca-fp",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--token",
+            "secret-tok",
+            "--out",
+            &cfg_path.display().to_string(),
+            "--help",
+        ]));
+        assert_eq!(login_res.unwrap(), 0);
+        assert!(
+            !cfg_path.exists(),
+            "`login ... --help` must never write config file"
+        );
+
+        // `use <cluster> --help`, `whoami --help`, `kubeconfig --help`, `deploy --help`, `k8s --help`
+        // and nested `hive <subcommand> --help` must all return Ok(0)/Ok(()) cleanly.
+        assert_eq!(run_fleet(&s(&["use", "prod", "--help"])).unwrap(), 0);
+        assert_eq!(run_fleet(&s(&["whoami", "--help"])).unwrap(), 0);
+        assert_eq!(run_fleet(&s(&["kubeconfig", "--help"])).unwrap(), 0);
+        assert_eq!(run_fleet(&s(&["kubeconfig", "--socket", "/tmp/nonexistent.sock", "--help"])).unwrap(), 0);
+        assert_eq!(run_fleet(&s(&["kubeconfig", "--socket", "--help"])).unwrap(), 0);
+        assert_eq!(run_args(&s(&["kubeconfig", "--socket", "/tmp/nonexistent.sock", "--help"])).unwrap(), 0);
+        assert_eq!(run_args(&s(&["kubeconfig", "--socket", "--help"])).unwrap(), 0);
+        assert_eq!(run_fleet(&s(&["deploy", "--help"])).unwrap(), 0);
+        assert_eq!(run_fleet(&s(&["k8s", "--help"])).unwrap(), 0);
+        assert_eq!(run_fleet(&s(&["cluster", "create", "--help"])).unwrap(), 0);
+        assert_eq!(run_fleet(&s(&["cluster", "create", "help"])).unwrap(), 0);
+        assert_eq!(run_fleet(&s(&["cluster", "ls", "--help"])).unwrap(), 0);
+        assert_eq!(run_fleet(&s(&["cluster", "join", "--help"])).unwrap(), 0);
+        assert_eq!(run_fleet(&s(&["hive", "--help"])).unwrap(), 0);
+        assert_eq!(run_fleet(&s(&["hive", "deploy", "--help"])).unwrap(), 0);
+        assert!(run_hive(&s(&["deploy", "--help"])).is_ok());
+        assert!(run_hive(&s(&["rm", "--help"])).is_ok());
+        assert!(run_hive(&s(&["secret", "set", "--help"])).is_ok());
+
+        // `format_usage` rewrites `kirictl` to `kiri fleet` (and `kirictl hive` to `kiri hive`)
+        // inside `PrefixGuard` and restores afterward.
+        assert_eq!(format_usage("Usage: kirictl login"), "Usage: kirictl login");
+        {
+            let _g = PrefixGuard::set("kiri fleet");
+            assert_eq!(
+                format_usage("Usage: kirictl login / kirictl fleet overview / kirictl hive deploy"),
+                "Usage: kiri fleet login / kiri fleet overview / kiri hive deploy"
+            );
+            assert!(!format_usage(cluster_cli::cluster_usage()).contains("kirictl"));
+        }
+        assert_eq!(format_usage("Usage: kirictl login"), "Usage: kirictl login");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
