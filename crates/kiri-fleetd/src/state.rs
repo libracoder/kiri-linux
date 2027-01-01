@@ -800,10 +800,9 @@ impl FleetStore {
     pub fn legacy_observe_alerts(
         &self,
         limit: usize,
-    ) -> Vec<kiri_node_proto::observe::RuntimeSecurityAlert> {
+    ) -> Result<Vec<kiri_node_proto::observe::RuntimeSecurityAlert>, String> {
         self.db
             .query_observe_alerts(None, None, None, false, limit)
-            .unwrap_or_default()
     }
 
     /// Verifies a machine credential (`machine_id` + bearer `machine_token`) without side effects.
