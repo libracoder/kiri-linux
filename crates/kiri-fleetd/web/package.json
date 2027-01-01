@@ -1,7 +1,7 @@
 {
   "name": "kiri-fleet-console",
   "private": true,
-  "version": "0.4.0-alpha.3",
+  "version": "0.4.0-alpha.4",
   "description": "Fleet Console for Kiri Linux: nodes, containers, virtual machines and Kubernetes in one place.",
   "license": "Apache-2.0",
   "type": "module",

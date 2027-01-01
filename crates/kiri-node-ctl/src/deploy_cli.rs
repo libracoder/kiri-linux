@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-pub const DEFAULT_RELEASE_VERSION: &str = "v0.4.0-alpha.3";
+pub const DEFAULT_RELEASE_VERSION: &str = "v0.4.0-alpha.4";
 const DOCS_DEPLOY_BASE: &str = "https://docs.runkiri.com/kiri-linux/deploy/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
