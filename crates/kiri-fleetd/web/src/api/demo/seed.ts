@@ -235,11 +235,6 @@ protocol = "tcp"
 port = 6443
 cidr = "100.88.0.0/16"
 ` : ""}
-[observe.runtime_security]
-enabled = true
-mode = "enforce"
-builtin_rules = true
-
 [workloads.kubernetes]
 enabled = ${!!m.cluster}
 ${own}`;
@@ -249,8 +244,6 @@ ${own}`;
   const token = (label: string, rack: string, region: string, max: number, used: number, ago: number, left: number): JoinToken =>
     ({ id: `tok_${hex(8)}`, prefix: `kjt_${hex(6)}`, label, labels: { region, rack }, auto_approve: false, max_uses: max, used_count: used, created_epoch_secs: t - ago, expires_epoch_secs: t + left, revoked: false });
   w.tokens.push(token("Rack c5 bring-up", "c5", "us-east-1", 4, 2, 5400, 16_200), token("Rack a2 spare", "a2", "eu-central-1", 1, 1, DAY * 9, -DAY * 8));
-  const user = (id: string, name: string, email: string, role: TeamUser["role"], ago: number): TeamUser => ({ id, name, email, role, token_prefix: `kfu_${hex(5)}`, created_epoch_secs: t - DAY * ago, revoked: false });
-  w.users.push(user("usr_1", "Platform on-call", "oncall@example.com", "operator", 60), user("usr_2", "Auditor", "audit@example.com", "viewer", 30), user("usr_3", "Release bot", "", "operator", 12));
 
   const steady = w.machines.filter((m) => m.state === "running"), outage = steady.slice(20, 26), rolled = steady.slice(4, 8), rebooted = steady[30]!;
   const log = (ago: number, actor: string, action: string, target: string, detail: string): void => { w.audit.push({ epoch_secs: t - ago, actor, action, target, detail }); };
@@ -267,17 +260,6 @@ ${own}`;
   log(9 * DAY + 900, "oncall", "rollout.start", "prod-eu", "Started upgrading prod-eu to v0.4.2-kiri");
   log(12 * DAY, "oncall", "machine.approve", "iad-spare-02", "Approved iad-spare-02 after checking its pairing code");
   log(17 * DAY + 7200, "kiri-fleetd", "machine.offline", outage[0]!.id, `${outage.length} nodes stopped reporting for 12 hours`);
-
-  const alert = (ago: number, id: string, rule: string, severity: SecAlert["severity"], action: string, syscall: string, comm: string, cmdline: string, target: string | null, detail: string, acknowledged = false): void => {
-    const m = w.machines.find((x) => x.id === id);
-    if (!m) return;
-    w.alerts.push({ id: `alrt-${hex(6)}`, epoch_secs: t - ago, machine_id: id, hostname: m.hostname, rule_id: rule, severity, action, syscall, pid: 1000 + Math.floor(rnd() * 40_000), ppid: 1, uid: 1000, comm, exe: `/usr/bin/${comm}`, cmdline, container_id: hex(12), target_path: target, detail, acknowledged });
-  };
-  alert(840, "km-n04spec", "KIRI-SEC-001", "critical", "blocked", "execve", "sh", "sh -i", null, "interactive shell 'sh' spawned inside a container");
-  alert(910, "km-n04spec", "KIRI-SEC-006", "medium", "blocked", "connect", "sh", "sh -i", null, "outbound tcp connection to high-risk C2/mining port 203.0.113.40:4444");
-  alert(7300, "km-2ab96d", "KIRI-SEC-004", "high", "alerted", "ptrace", "gdb", "gdb -p 812", "/proc/812/mem", "ptrace debugger attached to a monitored process");
-  alert(93_000, "km-7f21ac", "KIRI-SEC-003", "critical", "killed", "finit_module", "insmod", "insmod probe.ko", "/tmp/probe.ko", "kernel module utility 'insmod' executed by non-PID1 process", true);
-  alert(3 * DAY, "km-e05f77", "KIRI-SEC-007", "high", "alerted", "setuid", "fio", "fio --name=bench", null, "container process 'fio' holds privileged effective capabilities: CAP_SYS_ADMIN", true);
 
   w.certs = [
     makeCert(w, "cert-ca-root", "kiri-fleet-root-ca", "ca", null, 120, 1705, w.ca), makeCert(w, "cert-cp-server", "kiri-fleetd-control-plane", "control_plane", null, 21, 69),

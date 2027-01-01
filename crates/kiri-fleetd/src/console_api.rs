@@ -1348,7 +1348,7 @@ impl FleetStore {
         let done = |status: &str| DeleteResponse { id: id.to_string(), status: status.into() };
         if vm.status == "failed" || host_gone {
             self.delete_vm_rows(id)?;
-            self.record_audit(actor, "VM_DELETE", id, format!("Removed the record of VM {}", vm.name));
+            let _ = self.record_audit(actor, "VM_DELETE", id, format!("Removed the record of VM {}", vm.name));
             return Ok(done("deleted"));
         }
         self.ensure_vm_settled(&vm)?;
@@ -1490,7 +1490,7 @@ impl FleetStore {
         match snap.status.as_str() {
             "failed" => {
                 self.set_vm_snapshot_status(snap_id, None)?;
-                self.record_audit(
+                let _ = self.record_audit(
                     actor,
                     "VM_SNAPSHOT_DELETE",
                     vm_id,
@@ -1664,7 +1664,7 @@ impl FleetStore {
             return Err((401, "this console link was already used, has expired or is not valid".into()));
         }
         let vm = self.get_vm(vm_id)?;
-        self.record_audit("console", "VM_CONSOLE_OPEN", vm_id, format!("Opened the console page of VM {}", vm.name));
+        let _ = self.record_audit("console", "VM_CONSOLE_OPEN", vm_id, format!("Opened the console page of VM {}", vm.name));
         Ok(vm)
     }
 
@@ -1694,7 +1694,7 @@ impl FleetStore {
             })
             .map_err(db_err)?;
 
-        self.record_audit(
+        let _ = self.record_audit(
             actor,
             "VM_CONSOLE_TICKET",
             vm_id,
@@ -2931,7 +2931,6 @@ mod telemetry_tests {
             releases_dir: None,
             admin_token_override: Some("kfa_test_admin_secret".into()),
             database_url: None,
-            oidc: None,
         })
         .unwrap();
         let request = |method: &str, body: &str, status: u16| -> Value {
@@ -3003,7 +3002,6 @@ mod telemetry_tests {
             releases_dir: None,
             admin_token_override: Some("kfa_test_env_secret".into()),
             database_url: None,
-            oidc: None,
         })
         .unwrap();
 

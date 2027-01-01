@@ -17,19 +17,21 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use kiri_fleetd::http::handle_connection;
+use kiri_fleetd::http::{
+    FleetCapabilities, FleetExtension, handle_connection, handle_connection_with_extension,
+};
 use kiri_fleetd::hive::{
     PublishedRouteTable, SecretMetadata, HiveDeployResponse, HiveDetailResponse,
     HivePlanResponse, HiveListResponse, WorkerDirective, WorkerHeartbeat, WorkerSyncRequest,
     WorkerSyncResponse,
 };
-use kiri_fleetd::state::{FleetStore, FleetStoreConfig};
+use kiri_fleetd::state::{FleetStore, FleetStoreConfig, Principal, TeamRole};
 use kiri_initd::edge_proxy::EdgeProxy;
 use kiri_initd::hive_worker::{
     HostCapacity, HiveWorker, StartedTask, TaskLaunch, TaskRuntime, TaskStatus, WorkerConfig,
 };
 use kiri_node_proto::fleet::{
-    CreateTokenRequest, CreateUserRequest, MachineJoinRequest, MachineSyncRequest,
+    CreateTokenRequest, MachineJoinRequest, MachineSyncRequest,
 };
 use kiri_node_proto::{BootState, HostTelemetry, NodeStatus, Slot};
 use kiri_hive_core::{RolloutStatus, ServicePlanAction};
@@ -71,8 +73,31 @@ impl Write for MockStream {
     }
 }
 
-fn call_http(
+struct TestRbacExt;
+
+impl FleetExtension for TestRbacExt {
+    fn capabilities(&self) -> FleetCapabilities {
+        FleetCapabilities::oss()
+    }
+
+    fn authenticate_bearer(&self, _store: &FleetStore, token: &str) -> Option<Principal> {
+        match token {
+            "kfu_hive_viewer" => Some(Principal {
+                name: "v".to_owned(),
+                role: TeamRole::Viewer,
+            }),
+            "kfu_hive_operator" => Some(Principal {
+                name: "op".to_owned(),
+                role: TeamRole::Operator,
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn call_http_with_ext(
     store: &FleetStore,
+    ext: Option<&dyn FleetExtension>,
     method: &str,
     path: &str,
     headers: &[(&str, &str)],
@@ -96,7 +121,11 @@ fn call_http(
         read: Cursor::new(req_bytes),
         written: Vec::new(),
     };
-    handle_connection(&mut stream, store, Some("127.0.0.1".to_owned()));
+    if let Some(ext) = ext {
+        handle_connection_with_extension(&mut stream, store, Some("127.0.0.1".to_owned()), Some(ext));
+    } else {
+        handle_connection(&mut stream, store, Some("127.0.0.1".to_owned()));
+    }
 
     let resp_str = String::from_utf8_lossy(&stream.written).into_owned();
     let (head, body_part) = resp_str
@@ -112,6 +141,16 @@ fn call_http(
         .parse()
         .unwrap();
     (status, body_part.to_owned())
+}
+
+fn call_http(
+    store: &FleetStore,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> (u16, String) {
+    call_http_with_ext(store, Some(&TestRbacExt), method, path, headers, body)
 }
 
 fn enroll_machine(
@@ -161,7 +200,6 @@ fn full_hive_lifecycle_encrypted_secrets_versioned_rollback_and_restart_persiste
         admin_token_override: Some("kfa_test_admin_token_001".to_owned()),
         releases_dir: None,
         database_url: None,
-        oidc: None,
     };
     let startup = FleetStore::open(cfg.clone()).expect("open FleetStore");
     let store = startup.store;
@@ -878,7 +916,6 @@ fn v2_level_triggered_redelivery_edge_quorum_fencing_labels_and_plan_fidelity() 
         admin_token_override: Some("kfa_v2_admin_001".to_owned()),
         releases_dir: None,
         database_url: None,
-        oidc: None,
     };
     let startup = FleetStore::open(cfg.clone()).expect("open FleetStore");
     let store = startup.store;
@@ -1346,34 +1383,12 @@ fn hive_rbac_viewer_is_read_only_and_operator_can_mutate() {
         admin_token_override: Some("kfa_rbac_admin_001".to_owned()),
         releases_dir: None,
         database_url: None,
-        oidc: None,
     })
     .expect("open FleetStore");
     let store = startup.store;
 
-    let viewer = store
-        .create_user(
-            CreateUserRequest {
-                name: "v".to_owned(),
-                email: "v@example.com".to_owned(),
-                role: "viewer".to_owned(),
-            },
-            "admin",
-        )
-        .unwrap();
-    let operator = store
-        .create_user(
-            CreateUserRequest {
-                name: "op".to_owned(),
-                email: "op@example.com".to_owned(),
-                role: "operator".to_owned(),
-            },
-            "admin",
-        )
-        .unwrap();
-
-    let v_auth = format!("Bearer {}", viewer.token);
-    let o_auth = format!("Bearer {}", operator.token);
+    let v_auth = "Bearer kfu_hive_viewer".to_owned();
+    let o_auth = "Bearer kfu_hive_operator".to_owned();
 
     // Viewer can read all Hive GET endpoints.
     for path in [
@@ -1507,23 +1522,12 @@ fn v3_edge_demotion_revoke_race_token_labels_viewer_redaction_audit_and_plan_rot
         admin_token_override: Some("kfa_v3_admin_001".to_owned()),
         releases_dir: None,
         database_url: None,
-        oidc: None,
     };
     let startup = FleetStore::open(cfg.clone()).expect("open FleetStore");
     let store = startup.store;
     let auth_admin = format!("Bearer {}", startup.admin_token);
 
-    let viewer = store
-        .create_user(
-            CreateUserRequest {
-                name: "v3-viewer".to_owned(),
-                email: "v3v@example.com".to_owned(),
-                role: "viewer".to_owned(),
-            },
-            "admin",
-        )
-        .unwrap();
-    let v_auth = format!("Bearer {}", viewer.token);
+    let v_auth = "Bearer kfu_hive_viewer".to_owned();
 
     // 1. Operator token label `pool=batch` must override machine self-reported `pool=apps`.
     let mut tok_labels = BTreeMap::new();
@@ -1854,7 +1858,6 @@ fn v4_operator_labels_stale_edge_ack_revocation_tombstone_and_atomic_audit() {
         admin_token_override: Some("kfa_v4_admin_token".to_owned()),
         releases_dir: None,
         database_url: None,
-        oidc: None,
     };
     let startup = FleetStore::open(cfg.clone()).expect("open FleetStore");
     let store = startup.store;
@@ -2470,7 +2473,6 @@ fn worker_and_edge_serve_deploy_rolling_update_rollback_and_revocation_end_to_en
         admin_token_override: Some("kfa_test_admin_token_001".to_owned()),
         releases_dir: None,
         database_url: None,
-        oidc: None,
     })
     .expect("open FleetStore");
     let store = startup.store;

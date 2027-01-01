@@ -432,11 +432,11 @@ export function createDemo(role: Role): { answer: (method: Method, path: string,
     return out;
   }
   function obsOverview(): ObsOverview {
-    const nodes = w.machines.filter((m) => !["pending", "revoked"].includes(m.state)), open = w.alerts.filter((a) => !a.acknowledged), g = gpus(), fl = flows(), rep = nodes.filter((m) => !["offline", "rebooting"].includes(m.state)).length;
+    const nodes = w.machines.filter((m) => !["pending", "revoked"].includes(m.state)), g = gpus(), fl = flows(), rep = nodes.filter((m) => !["offline", "rebooting"].includes(m.state)).length;
     return {
-      total_machines: nodes.length, ebpf_active_machines: rep, enforcing_machines: rep, active_flows: fl.length, dropped_packets: sum(fl, (x) => x.dropped_packets), total_gpus: g.length, total_gpu_power_watts: sum(g, (x) => x.power_watts ?? 0),
-      avg_gpu_temp_celsius: g.length ? sum(g, (x) => x.temp_celsius ?? 0) / g.length : null, total_vram_used_mib: sum(g, (x) => x.vram_used_mib ?? 0), total_vram_total_mib: sum(g, (x) => x.vram_total_mib ?? 0), open_alerts: open.length,
-      critical_alerts: open.filter((a) => a.severity === "critical").length, high_alerts: open.filter((a) => a.severity === "high").length, total_blocked_anomalies: w.alerts.filter((a) => a.action !== "alerted").length, total_audit_entries: w.audit.length + w.alerts.length,
+      total_machines: nodes.length, ebpf_active_machines: rep, enforcing_machines: 0, active_flows: fl.length, dropped_packets: sum(fl, (x) => x.dropped_packets), total_gpus: g.length, total_gpu_power_watts: sum(g, (x) => x.power_watts ?? 0),
+      avg_gpu_temp_celsius: g.length ? sum(g, (x) => x.temp_celsius ?? 0) / g.length : null, total_vram_used_mib: sum(g, (x) => x.vram_used_mib ?? 0), total_vram_total_mib: sum(g, (x) => x.vram_total_mib ?? 0), open_alerts: 0,
+      critical_alerts: 0, high_alerts: 0, total_blocked_anomalies: 0, total_audit_entries: w.audit.length,
     };
   }
   function averages(q: URLSearchParams): MetricPoint[] {

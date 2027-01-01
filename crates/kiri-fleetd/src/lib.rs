@@ -7,7 +7,6 @@ pub mod db;
 pub mod http;
 pub mod netboot;
 pub mod observe;
-pub mod oidc;
 pub mod pg;
 pub mod hive;
 mod hive_http;

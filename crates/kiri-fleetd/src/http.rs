@@ -12,8 +12,8 @@ use crate::{netboot, vm_console};
 use crate::state::{FleetStore, Principal, TeamRole, is_safe_path_component};
 use kiri_node_proto::fleet::{
     ClusterBackupRequest, ClusterRestoreRequest, CreateClusterRequest, CreateTokenRequest,
-    CreateUserRequest, JoinClusterRequest, MachineJoinRequest, MachineSyncRequest,
-    PushMachineConfigRequest, UpgradeClusterRequest,
+    JoinClusterRequest, MachineJoinRequest, MachineSyncRequest, PushMachineConfigRequest,
+    UpgradeClusterRequest,
 };
 use rustls::{ServerConnection, StreamOwned};
 use serde::Serialize;
@@ -143,6 +143,22 @@ pub trait FleetExtension: Send + Sync + 'static {
         _req: &PublicExtensionRequest<'_>,
     ) -> Option<HttpResponse> {
         None
+    }
+
+    /// Optional bearer token authentication hook invoked when a token does not match the
+    /// bootstrap root admin token (`kfa_...`).
+    fn authenticate_bearer(&self, _store: &FleetStore, _token: &str) -> Option<Principal> {
+        None
+    }
+
+    /// Optional hook invoked when an approved machine reports an observability snapshot.
+    fn on_observe_snapshot(
+        &self,
+        _store: &FleetStore,
+        _machine_id: &str,
+        _hostname: &str,
+        _snap: &kiri_node_proto::observe::ObserveSnapshot,
+    ) {
     }
 
     /// Optional handler for authenticated `/api/v1/*` routes not matched by OSS `kiri-fleetd`.
@@ -409,7 +425,7 @@ pub fn handle_stream_with_config<S: ExtensionStream>(
         && is_websocket_upgrade(&req)
         && let Some(api_path) = req.path.strip_prefix("/api/v1/")
     {
-        let principal = authenticate_upgrade(store, &req);
+        let principal = authenticate_upgrade(store, &req, ext);
         let up = UpgradeRequest {
             method: &req.method,
             path: api_path,
@@ -619,11 +635,19 @@ fn dispatch(
             Err(e) => return HttpResponse::error(400, format!("invalid sync payload: {e}")),
         };
         let machine_id = body.machine_id.clone();
+        let hostname = body.status.hostname.clone();
+        let observe_snap = body.observe.clone();
         let uptime_secs = body.status.telemetry.uptime_secs;
         let sync = match store.sync_machine(body, remote_ip) {
             Ok(resp) => resp,
             Err((status, msg)) => return HttpResponse::error(status, msg),
         };
+        if sync.approved
+            && !sync.revoked
+            && let (Some(ext_impl), Some(snap)) = (ext, observe_snap.as_ref())
+        {
+            ext_impl.on_observe_snapshot(store, &machine_id, &hostname, snap);
+        }
         // An approved 200 acknowledges every submitted result. Reject malformed reports
         // and persistence failures so the agent retains its command log for retry.
         let SyncCommandResults {
@@ -689,7 +713,7 @@ fn dispatch(
 
     // OS release artifacts (authenticated machine or operator/admin bearer token).
     if let Some(rest) = req.path.strip_prefix("/v1/releases/") {
-        return dispatch_release(store, req, rest);
+        return dispatch_release(store, req, rest, ext);
     }
 
     // Admin API (`/api/v1/*`): allow extension public routes (e.g. first-boot setup claim),
@@ -708,7 +732,8 @@ fn dispatch(
                 return resp;
             }
         }
-        let principal = authenticate(store, req).or_else(|| authenticate_machine_ingest(store, req, rest));
+        let principal =
+            authenticate(store, req, ext).or_else(|| authenticate_machine_ingest(store, req, rest));
         let Some(principal) = principal else {
             return HttpResponse::error(401, "unauthorized: valid Bearer API token required");
         };
@@ -1068,10 +1093,17 @@ fn cookie_token<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
     None
 }
 
-/// Resolves the request's bearer token or `kiri_session` cookie to the root admin or a Team RBAC user.
-fn authenticate(store: &FleetStore, req: &HttpRequest) -> Option<Principal> {
+/// Resolves the request's bearer token or `kiri_session` cookie to the root admin
+/// or an extension-authenticated principal.
+fn authenticate(
+    store: &FleetStore,
+    req: &HttpRequest,
+    ext: Option<&dyn FleetExtension>,
+) -> Option<Principal> {
     let token = bearer_token(req).or_else(|| cookie_token(req, "kiri_session"))?;
-    store.authenticate_bearer(token)
+    store
+        .authenticate_bearer(token)
+        .or_else(|| ext.and_then(|e| e.authenticate_bearer(store, token)))
 }
 
 /// Allows enrolled machine agents to push telemetry or logs directly to their own
@@ -1118,11 +1150,17 @@ fn authenticate_machine_ingest(
 /// Resolves an optional principal for WebSocket upgrade requests from either
 /// `Authorization: Bearer <token>`, a `Sec-WebSocket-Protocol` bearer token,
 /// or a `kiri_session` cookie.
-fn authenticate_upgrade(store: &FleetStore, req: &HttpRequest) -> Option<Principal> {
+fn authenticate_upgrade(
+    store: &FleetStore,
+    req: &HttpRequest,
+    ext: Option<&dyn FleetExtension>,
+) -> Option<Principal> {
     let token = bearer_token(req)
         .or_else(|| ws_protocol_bearer_token(req))
         .or_else(|| cookie_token(req, "kiri_session"))?;
-    store.authenticate_bearer(token)
+    store
+        .authenticate_bearer(token)
+        .or_else(|| ext.and_then(|e| e.authenticate_bearer(store, token)))
 }
 
 fn forbidden(role: TeamRole, needed: &str) -> HttpResponse {
@@ -1163,7 +1201,12 @@ fn authorize(principal: &Principal, method: &str, segs: &[&str]) -> Result<(), H
 }
 
 /// `/v1/releases/<tag>/<arch>/{bundle.tar.gz,manifest.json}`
-fn dispatch_release(store: &FleetStore, req: &HttpRequest, rest: &str) -> HttpResponse {
+fn dispatch_release(
+    store: &FleetStore,
+    req: &HttpRequest,
+    rest: &str,
+    ext: Option<&dyn FleetExtension>,
+) -> HttpResponse {
     if req.method != "GET" {
         return HttpResponse::error(405, "method not allowed");
     }
@@ -1176,7 +1219,7 @@ fn dispatch_release(store: &FleetStore, req: &HttpRequest, rest: &str) -> HttpRe
         store.verify_machine_credentials(id, token).then_some(())
     };
     let operator_ok = || {
-        authenticate(store, req)
+        authenticate(store, req, ext)
             .filter(|p| p.role >= TeamRole::Operator)
             .map(|_| ())
     };
@@ -1248,26 +1291,9 @@ fn dispatch_admin(
         ),
         ("GET", ["overview"]) => HttpResponse::json(200, &store.overview()),
         ("GET", ["releases"]) => HttpResponse::json(200, &store.list_releases()),
-
-        // Team RBAC users (admin only)
-        ("GET", ["users"]) => HttpResponse::json(200, &store.list_users()),
-        ("POST", ["users"]) => {
-            let body: CreateUserRequest = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return HttpResponse::error(400, format!("invalid user payload: {e}")),
-            };
-            match store.create_user(body, actor) {
-                Ok(resp) => HttpResponse::json(201, &resp),
-                Err((s, m)) => HttpResponse::error(s, m),
-            }
-        }
-        ("DELETE", ["users", id]) => match store.revoke_user(id, actor) {
-            Ok(resp) => HttpResponse::json(200, &resp),
-            Err((s, m)) => HttpResponse::error(s, m),
-        },
         ("GET", ["audit"]) => HttpResponse::json(200, &store.list_audit()),
 
-        // Observe & Runtime Security
+        // Observe (host metrics, eBPF flows, GPUs, fleet audit search)
         ("GET", ["observe", "overview"]) => match store.observe_overview() {
             Ok(resp) => HttpResponse::json(200, &resp),
             Err((s, m)) => HttpResponse::error(s, m),
@@ -1324,28 +1350,6 @@ fn dispatch_admin(
                 Err((s, m)) => HttpResponse::error(s, m),
             }
         }
-        ("GET", ["observe", "alerts"]) => {
-            let params = parse_query_params(&req.query);
-            let limit = match query_usize(&params, "limit", 200, 5_000) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let unacked = query_bool(&params, "unacked");
-            match store.observe_alerts(
-                query_opt(&params, "machine"),
-                query_opt(&params, "severity"),
-                query_opt(&params, "rule"),
-                unacked,
-                limit,
-            ) {
-                Ok(resp) => HttpResponse::json(200, &resp),
-                Err((s, m)) => HttpResponse::error(s, m),
-            }
-        }
-        ("POST", ["observe", "alerts", id, "ack"]) => match store.ack_observe_alert(id, actor) {
-            Ok(()) => HttpResponse::json(200, &serde_json::json!({ "ok": true, "id": id })),
-            Err((s, m)) => HttpResponse::error(s, m),
-        },
         ("GET", ["observe", "audit"]) => {
             let params = parse_query_params(&req.query);
             let since = match query_u64(&params, "since") {
@@ -1943,11 +1947,6 @@ fn query_usize(
     Ok(parsed.clamp(1, max))
 }
 
-fn query_bool(params: &HashMap<String, String>, key: &str) -> bool {
-    query_opt(params, key)
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-}
-
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -2048,7 +2047,6 @@ mod tests {
                 admin_token_override: Some(admin_token.clone()),
                 releases_dir,
                 database_url: None,
-                oidc: None,
             })
             .unwrap();
             let ca_fp = startup.ca_fingerprint.clone();
@@ -2061,6 +2059,59 @@ mod tests {
                 admin_token,
                 store,
                 dir,
+            }
+        }
+
+        fn start_with_extension(tag: &str, ext: Arc<dyn FleetExtension>) -> Self {
+            let seq = HTTP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "kiri-fleetd-http-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let admin_token = format!("kfa_http_test_secret_{seq}");
+            let startup = FleetStore::open(FleetStoreConfig {
+                data_dir: dir.clone(),
+                fleet_name: "TLS Test Fleet".into(),
+                controller_url: format!("https://{addr}"),
+                extra_sans: vec!["127.0.0.1".into()],
+                admin_token_override: Some(admin_token.clone()),
+                releases_dir: None,
+                database_url: None,
+            })
+            .unwrap();
+            let ca_fp = startup.ca_fingerprint.clone();
+            let store = Arc::clone(&startup.store);
+            let srv_store = Arc::clone(&store);
+            std::thread::spawn(move || serve_tls_with_extension(listener, srv_store, Some(ext)));
+            Self {
+                addr,
+                ca_fp,
+                admin_token,
+                store,
+                dir,
+            }
+        }
+    }
+
+    struct TestRoleExt;
+    impl FleetExtension for TestRoleExt {
+        fn capabilities(&self) -> FleetCapabilities {
+            FleetCapabilities::oss()
+        }
+        fn authenticate_bearer(&self, _store: &FleetStore, token: &str) -> Option<Principal> {
+            match token {
+                "kfu_test_viewer" => Some(Principal {
+                    name: "test-viewer".into(),
+                    role: TeamRole::Viewer,
+                }),
+                "kfu_test_operator" => Some(Principal {
+                    name: "test-operator".into(),
+                    role: TeamRole::Operator,
+                }),
+                _ => None,
             }
         }
     }
@@ -2937,48 +2988,32 @@ dhcp = true
     }
 
     #[test]
-    fn team_rbac_viewer_operator_admin_enforced_over_tls() {
-        let srv = TestTlsServer::start("rbac");
+    fn extension_rbac_viewer_operator_admin_enforced_over_tls() {
+        let srv = TestTlsServer::start_with_extension("rbac", Arc::new(TestRoleExt));
         let (a, fp) = (srv.addr, srv.ca_fp.as_str());
         let admin = srv.admin_token.as_str();
+        let v = "kfu_test_viewer";
+        let o = "kfu_test_operator";
 
-        let mut keys = BTreeMap::new();
-        for role in ["viewer", "operator", "admin"] {
-            let (st, body) = tls_json(
-                a,
-                fp,
-                "POST",
-                "/api/v1/users",
-                Some(admin),
-                Some(&serde_json::json!({ "name": format!("u-{role}"), "email": "", "role": role })),
-            )
-            .unwrap();
-            assert_eq!(st, 201, "{body}");
-            let created: kiri_node_proto::fleet::CreateUserResponse = serde_json::from_str(&body).unwrap();
-            assert!(created.token.starts_with("kfu_"));
-            keys.insert(role, created.token);
-        }
         let get = |path: &str, tok: &str| tls_get(a, fp, path, Some(tok)).unwrap().0;
         let post = |path: &str, tok: &str| {
             tls_json(a, fp, "POST", path, Some(tok), Some(&serde_json::json!({}))).unwrap().0
         };
 
-        // whoami reflects the role for every key (and the root token).
-        let (st, body) = tls_get(a, fp, "/api/v1/whoami", Some(&keys["viewer"])).unwrap();
+        // whoami reflects the role for extension-authenticated keys and the root token.
+        let (st, body) = tls_get(a, fp, "/api/v1/whoami", Some(v)).unwrap();
         assert_eq!(st, 200);
         let who: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!((who["name"].as_str(), who["role"].as_str()), (Some("u-viewer"), Some("viewer")));
+        assert_eq!((who["name"].as_str(), who["role"].as_str()), (Some("test-viewer"), Some("viewer")));
         let (_, body) = tls_get(a, fp, "/api/v1/whoami", Some(admin)).unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["role"], "admin");
 
         // Viewer: read-only; credential exports and all mutations are 403.
-        let v = keys["viewer"].as_str();
         assert_eq!(get("/api/v1/overview", v), 200);
         assert_eq!(get("/api/v1/machines", v), 200);
         assert_eq!(get("/api/v1/releases", v), 200);
         assert_eq!(get("/api/v1/machines/km-x/kiri-config", v), 403);
         assert_eq!(get("/api/v1/clusters/prod/kubeconfig", v), 403);
-        assert_eq!(get("/api/v1/users", v), 403);
         assert_eq!(post("/api/v1/tokens", v), 403);
         assert_eq!(post("/api/v1/machines/km-x/approve", v), 403);
         assert_eq!(
@@ -2986,35 +3021,18 @@ dhcp = true
             403
         );
 
-        // Operator: may operate (404 = authorized but target missing) yet never manage users.
-        let o = keys["operator"].as_str();
+        // Operator: may operate (404 = authorized but target missing), while /api/v1/users is Admin-only (403).
         assert_eq!(post("/api/v1/tokens", o), 201);
         assert_eq!(get("/api/v1/machines/km-x/kiri-config", o), 404);
         assert_eq!(get("/api/v1/clusters/prod/kubeconfig", o), 404);
         assert_eq!(get("/api/v1/users", o), 403);
-        assert_eq!(post("/api/v1/users", o), 403);
-        assert_eq!(
-            tls_json::<()>(a, fp, "DELETE", "/api/v1/users/usr_x", Some(o), None).unwrap().0,
-            403
-        );
 
-        // Admin user: full access including user management.
-        let ad = keys["admin"].as_str();
-        assert_eq!(get("/api/v1/users", ad), 200);
-        assert_eq!(post("/api/v1/tokens", ad), 201);
+        // Root admin token: full access; OSS does not expose /api/v1/users.
+        assert_eq!(get("/api/v1/users", admin), 404);
+        assert_eq!(post("/api/v1/tokens", admin), 201);
 
-        // Revoking a user kills the key immediately; unknown keys are 401.
-        let (_, body) = tls_get(a, fp, "/api/v1/users", Some(admin)).unwrap();
-        let users: Vec<kiri_node_proto::fleet::TeamUserSummary> = serde_json::from_str(&body).unwrap();
-        assert_eq!(users.len(), 3);
-        let viewer_id = users.iter().find(|u| u.role == "viewer").unwrap().id.clone();
-        assert!(!body.contains(v), "plaintext keys must never be listed");
-        let (st, _) = tls_json::<()>(a, fp, "DELETE", &format!("/api/v1/users/{viewer_id}"), Some(ad), None).unwrap();
-        assert_eq!(st, 200);
-        assert_eq!(get("/api/v1/overview", v), 401);
+        // Unknown keys are 401.
         assert_eq!(get("/api/v1/overview", "kfu_unknown"), 401);
-        let actions: Vec<String> = srv.store.list_audit().into_iter().map(|e| e.action).collect();
-        assert!(actions.contains(&"USER_CREATE".to_string()) && actions.contains(&"USER_REVOKE".to_string()));
     }
 
     #[test]
@@ -3080,17 +3098,10 @@ dhcp = true
         let (st, _) = tls_request(a, fp, "GET", "/v1/releases/9.9.9/x86_64/bundle.tar.gz", Some(&admin), None).unwrap();
         assert_eq!(st, 404);
 
-        // Auth: none -> 401, viewer -> 401, unknown machine -> 401.
+        // Auth: none -> 401, unknown bearer -> 401, unknown machine -> 401.
         let (st, _) = tls_request(a, fp, "GET", "/v1/releases/0.2.1/x86_64/bundle.tar.gz", None, None).unwrap();
         assert_eq!(st, 401);
-        let viewer = srv
-            .store
-            .create_user(
-                kiri_node_proto::fleet::CreateUserRequest { name: "v".into(), email: String::new(), role: "viewer".into() },
-                "admin",
-            )
-            .unwrap();
-        let (st, _) = tls_get(a, fp, "/v1/releases/0.2.1/x86_64/manifest.json", Some(&viewer.token)).unwrap();
+        let (st, _) = tls_get(a, fp, "/v1/releases/0.2.1/x86_64/manifest.json", Some("kfu_unknown")).unwrap();
         assert_eq!(st, 401);
         let (st, _, _) = tls_request_full(
             a, fp, "GET", "/v1/releases/0.2.1/x86_64/manifest.json", Some("Bearer nope"),
@@ -3272,52 +3283,24 @@ dhcp = true
     }
 
     #[test]
-    fn observe_tls_e2e_ingest_endpoints_audit_and_rbac() {
+    fn observe_tls_e2e_ingest_endpoints_audit_and_oss_enterprise_boundary() {
         use kiri_node_proto::observe::{
             AlertSeverity, FlowDirection, FlowVerdict, GpuTelemetrySample, HostMetricSample,
-            NetworkFlow, ObserveAlertsResponse, ObserveFlowsResponse, ObserveGpusResponse,
-            ObserveMetricsResponse, ObserveOverviewResponse, ObserveSnapshot, RuntimeSecurityAlert,
-            SecurityAction, UnifiedAuditSearchResponse,
+            NetworkFlow, ObserveFlowsResponse, ObserveGpusResponse, ObserveMetricsResponse,
+            ObserveOverviewResponse, ObserveSnapshot, RuntimeSecurityAlert, SecurityAction,
+            UnifiedAuditSearchResponse,
         };
 
-        let srv = TestTlsServer::start("observe-e2e");
+        let srv = TestTlsServer::start_with_extension("observe-e2e", Arc::new(TestRoleExt));
         let (a, fp) = (srv.addr, srv.ca_fp.as_str());
         let admin = srv.admin_token.as_str();
+        let vtok = "kfu_test_viewer";
 
-        // 1. Create Viewer and Operator team users to verify RBAC on observe routes.
-        let (st, body) = tls_json(
-            a,
-            fp,
-            "POST",
-            "/api/v1/users",
-            Some(admin),
-            Some(&CreateUserRequest {
-                name: "obs-viewer".into(),
-                email: "viewer@kiri.local".into(),
-                role: "viewer".into(),
-            }),
-        )
-        .unwrap();
-        assert_eq!(st, 201, "{body}");
-        let viewer: kiri_node_proto::fleet::CreateUserResponse =
-            serde_json::from_str(&body).unwrap();
-
-        let (st, body) = tls_json(
-            a,
-            fp,
-            "POST",
-            "/api/v1/users",
-            Some(admin),
-            Some(&CreateUserRequest {
-                name: "obs-operator".into(),
-                email: "operator@kiri.local".into(),
-                role: "operator".into(),
-            }),
-        )
-        .unwrap();
-        assert_eq!(st, 201, "{body}");
-        let operator: kiri_node_proto::fleet::CreateUserResponse =
-            serde_json::from_str(&body).unwrap();
+        // 1. OSS Fleet returns 404 for Enterprise-only Team RBAC & Runtime Security endpoints.
+        let (st, _) = tls_get(a, fp, "/api/v1/users", Some(admin)).unwrap();
+        assert_eq!(st, 404, "OSS must not expose /api/v1/users");
+        let (st, _) = tls_get(a, fp, "/api/v1/observe/alerts", Some(admin)).unwrap();
+        assert_eq!(st, 404, "OSS must not expose /api/v1/observe/alerts");
 
         // 2. Create auto-approve join token and join a machine.
         let (st, body) = tls_json(
@@ -3356,7 +3339,8 @@ dhcp = true
         assert_eq!(st, 200, "{body}");
         let joined: MachineJoinResponse = serde_json::from_str(&body).unwrap();
 
-        // 3. Sync machine with ObserveSnapshot containing eBPF flows, GPU metrics, and blocked critical alert.
+        // 3. Sync machine with ObserveSnapshot containing eBPF flows, GPU metrics, and a
+        //    synthetic security alert (which OSS Fleet must sanitize away before persistence).
         let mut sync_req = sample_sync_req(
             "km-obs-1",
             &joined.machine_token,
@@ -3459,16 +3443,14 @@ dhcp = true
         let (st, body) = tls_json(a, fp, "POST", "/v1/machines/sync", None, Some(&sync_req)).unwrap();
         assert_eq!(st, 200, "sync observe snapshot: {body}");
 
-        // 4. Verify all GET observe endpoints as Viewer (read-only allowed).
-        let vtok = viewer.token.as_str();
-
+        // 4. Verify all OSS GET observe endpoints as an extension-authenticated Viewer.
         // 4a. GET /api/v1/observe/overview
         let (st, body) = tls_get(a, fp, "/api/v1/observe/overview", Some(vtok)).unwrap();
         assert_eq!(st, 200, "observe overview: {body}");
         let ov: ObserveOverviewResponse = serde_json::from_str(&body).unwrap();
         assert_eq!(ov.total_machines, 1);
         assert_eq!(ov.ebpf_active_machines, 1);
-        assert_eq!(ov.enforcing_machines, 1);
+        assert_eq!(ov.enforcing_machines, 0);
         assert_eq!(ov.active_flows, 2);
         assert_eq!(ov.dropped_packets, 9);
         assert_eq!(ov.total_gpus, 1);
@@ -3476,10 +3458,10 @@ dhcp = true
         assert!((ov.avg_gpu_temp_celsius.unwrap() - 68.0).abs() < 0.01);
         assert_eq!(ov.total_vram_used_mib, 49_152);
         assert_eq!(ov.total_vram_total_mib, 81_920);
-        assert_eq!(ov.open_alerts, 1);
-        assert_eq!(ov.critical_alerts, 1);
-        assert_eq!(ov.total_blocked_anomalies, 1);
-        assert!(ov.total_audit_entries >= 4);
+        assert_eq!(ov.open_alerts, 0);
+        assert_eq!(ov.critical_alerts, 0);
+        assert_eq!(ov.total_blocked_anomalies, 0);
+        assert!(ov.total_audit_entries >= 2);
 
         // 4b. GET /api/v1/observe/metrics
         let (st, body) = tls_get(
@@ -3522,92 +3504,42 @@ dhcp = true
         assert_eq!(gpus.history.len(), 1);
         assert_eq!(gpus.gpus[0].gpu.model, "H100 SXM5");
 
-        // 4e. GET /api/v1/observe/alerts
-        let (st, body) = tls_get(
-            a,
-            fp,
-            "/api/v1/observe/alerts?severity=critical&rule=KIRI-SEC-001&unacked=true",
-            Some(vtok),
-        )
-        .unwrap();
-        assert_eq!(st, 200, "observe alerts: {body}");
-        let alerts: ObserveAlertsResponse = serde_json::from_str(&body).unwrap();
-        assert_eq!(alerts.alerts.len(), 1);
-        assert_eq!(alerts.alerts[0].id, "alrt-crit-001");
-        assert_eq!(alerts.alerts[0].machine_id, "km-obs-1");
-        assert_eq!(alerts.total_open, 1);
-        assert_eq!(alerts.total_blocked, 1);
-
-        // 5. RBAC on POST /api/v1/observe/alerts/{id}/ack: Viewer -> 403, Operator -> 404 (missing) / 200 (real).
+        // 4e. Runtime security alert ack returns 404 in OSS.
         let (st, _) = tls_json::<serde_json::Value>(
             a,
             fp,
             "POST",
             "/api/v1/observe/alerts/alrt-crit-001/ack",
-            Some(vtok),
+            Some(admin),
             None,
         )
         .unwrap();
-        assert_eq!(st, 403, "viewer must be forbidden from acking alerts");
+        assert_eq!(st, 404);
 
-        let otok = operator.token.as_str();
-        let (st, _) = tls_json::<serde_json::Value>(
-            a,
-            fp,
-            "POST",
-            "/api/v1/observe/alerts/does-not-exist/ack",
-            Some(otok),
-            None,
-        )
-        .unwrap();
-        assert_eq!(st, 404, "unknown alert ID must return 404");
-
-        let (st, body) = tls_json::<serde_json::Value>(
-            a,
-            fp,
-            "POST",
-            "/api/v1/observe/alerts/alrt-crit-001/ack",
-            Some(otok),
-            None,
-        )
-        .unwrap();
-        assert_eq!(st, 200, "operator ack alert: {body}");
-        let ack_json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(ack_json["ok"], true);
-        assert_eq!(ack_json["id"], "alrt-crit-001");
-
-        // Confirm alert is now acknowledged and open count dropped to 0.
-        let (st, body) = tls_get(a, fp, "/api/v1/observe/alerts?unacked=true", Some(vtok)).unwrap();
-        assert_eq!(st, 200);
-        let unacked_after: ObserveAlertsResponse = serde_json::from_str(&body).unwrap();
-        assert!(unacked_after.alerts.is_empty());
-        assert_eq!(unacked_after.total_open, 0);
-
-        // 6. GET /api/v1/observe/audit returns BOTH Fleet control-plane and Security alert entries.
+        // 5. GET /api/v1/observe/audit returns Fleet control-plane entries only (no security alerts).
         let (st, body) = tls_get(a, fp, "/api/v1/observe/audit?limit=50", Some(vtok)).unwrap();
         assert_eq!(st, 200, "observe unified audit: {body}");
         let audit: UnifiedAuditSearchResponse = serde_json::from_str(&body).unwrap();
-        assert!(audit.entries.iter().any(|e| e.source == "security" && e.id == "alrt-crit-001"));
-        assert!(
-            audit
-                .entries
-                .iter()
-                .any(|e| e.source == "fleet" && e.action == "observe.alert.ack" && e.actor == "obs-operator")
-        );
+        assert!(!audit.entries.iter().any(|e| e.source == "security"));
         assert!(audit.entries.iter().any(|e| e.source == "fleet" && e.action == "JOIN"));
 
-        // Verify URL-decoded query string (`+` and `%20`) + source/severity filters on unified audit.
-        let (st, body) = tls_get(
+        // Verify extension Viewer is forbidden from mutating Fleet state (403).
+        let (st, _) = tls_json(
             a,
             fp,
-            "/api/v1/observe/audit?source=security&severity=critical&q=unsigned+kernel%20module",
+            "POST",
+            "/api/v1/tokens",
             Some(vtok),
+            Some(&CreateTokenRequest {
+                label: "denied".into(),
+                labels: BTreeMap::new(),
+                ttl_secs: 60,
+                max_uses: 1,
+                auto_approve: false,
+            }),
         )
         .unwrap();
-        assert_eq!(st, 200, "filtered unified audit: {body}");
-        let filtered_audit: UnifiedAuditSearchResponse = serde_json::from_str(&body).unwrap();
-        assert_eq!(filtered_audit.total_matched, 1);
-        assert_eq!(filtered_audit.entries[0].id, "alrt-crit-001");
+        assert_eq!(st, 403, "viewer must be forbidden from creating tokens");
     }
 
     use crate::commands::{CommandKind, NODE_API_PORT, QUEUE_TTL_SECS, RUN_TTL_SECS};
@@ -3929,7 +3861,6 @@ dhcp = true
             admin_token_override: Some(srv.admin_token.clone()),
             releases_dir: None,
             database_url: None,
-            oidc: None,
         })
         .unwrap();
         let pending = again.store.sync_commands("km-r", Vec::new(), 100).unwrap();
@@ -4298,14 +4229,10 @@ dhcp = true
 
     #[test]
     fn viewers_cannot_change_vms() {
-        let srv = TestTlsServer::start("vm-rbac");
+        let srv = TestTlsServer::start_with_extension("vm-rbac", Arc::new(TestRoleExt));
         let host = srv.join("km-hv", true);
         let id = confirmed_vm(&srv, &host.machine_token, json!({ "isTemplate": true }));
-        let key = |role: &str| {
-            let (_, user) = srv.api("POST", "users", json!({ "name": role, "email": "", "role": role }));
-            user["token"].as_str().unwrap().to_string()
-        };
-        let (viewer, operator) = (key("viewer"), key("operator"));
+        let (viewer, operator) = ("kfu_test_viewer", "kfu_test_operator");
         let call = |tok: &str, method: &str, path: &str, body: Value| {
             let path = format!("/api/v1/vms/{id}{path}");
             tls_json(srv.addr, &srv.ca_fp, method, &path, Some(tok), Some(&body)).unwrap().0
@@ -4317,10 +4244,10 @@ dhcp = true
             ("POST", "/backups/bak_1/restore"),
             ("DELETE", "/backups/bak_1"),
         ] {
-            assert_eq!(call(&viewer, method, path, json!({ "name": "x" })), 403, "{method} {path}");
+            assert_eq!(call(viewer, method, path, json!({ "name": "x" })), 403, "{method} {path}");
         }
-        assert_eq!(call(&viewer, "GET", "/backups", Value::Null), 200);
-        assert_eq!(call(&operator, "POST", "/clone", json!({ "name": "x" })), 202);
+        assert_eq!(call(viewer, "GET", "/backups", Value::Null), 200);
+        assert_eq!(call(operator, "POST", "/clone", json!({ "name": "x" })), 202);
     }
 
     #[test]
@@ -4568,19 +4495,9 @@ dhcp = true
 
     #[test]
     fn config_history_redacts_legacy_rows_for_viewers_and_admins() {
-        let srv = TestTlsServer::start("cfg-viewer");
+        let srv = TestTlsServer::start_with_extension("cfg-viewer", Arc::new(TestRoleExt));
         let joined = srv.join("km-history", true);
-        let viewer = srv
-            .store
-            .create_user(
-                kiri_node_proto::fleet::CreateUserRequest {
-                    name: "config-reader".into(),
-                    email: String::new(),
-                    role: "viewer".into(),
-                },
-                "admin",
-            )
-            .unwrap();
+        let viewer_token = "kfu_test_viewer".to_string();
         let secret = format!("test-cred-{}", std::process::id());
         let cfg = format!(
             r#"schema = "kiri.node/v1"
@@ -4642,7 +4559,7 @@ password = "{secret}"
                 .map_err(|e| e.to_string())
             })
             .unwrap();
-        for token in [&viewer.token, &srv.admin_token] {
+        for token in [&viewer_token, &srv.admin_token] {
             let (status, body) =
                 tls_get(srv.addr, &srv.ca_fp, "/api/v1/machines/km-history/config", Some(token)).unwrap();
             assert_eq!(status, 200);

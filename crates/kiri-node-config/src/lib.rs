@@ -53,9 +53,6 @@ pub struct ObserveConfig {
     /// Collection cadence in seconds (1..=300, default: 5).
     #[serde(default = "default_observe_interval")]
     pub sample_interval_secs: u64,
-    /// Runtime syscall and process anomaly detection / blocking engine (`[observe.runtime_security]`).
-    #[serde(default)]
-    pub runtime_security: RuntimeSecurityConfig,
 }
 
 impl Default for ObserveConfig {
@@ -65,90 +62,12 @@ impl Default for ObserveConfig {
             ebpf_flows: true,
             gpu_telemetry: true,
             sample_interval_secs: default_observe_interval(),
-            runtime_security: RuntimeSecurityConfig::default(),
         }
     }
 }
 
 fn default_observe_interval() -> u64 {
     5
-}
-
-/// Enforcement mode for runtime syscall anomaly detection (`audit` vs `enforce`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RuntimeSecurityMode {
-    /// Detect anomalies, record alerts, and ship them to Kiri Fleet without terminating workloads.
-    #[default]
-    Audit,
-    /// Actively block/terminate non-PID1 processes triggering critical or high anomaly rules.
-    Enforce,
-}
-
-/// Custom declarative runtime security rule (`[[observe.runtime_security.rules]]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyscallRuleConfig {
-    /// Unique rule identifier (e.g. `CUSTOM-001`).
-    pub id: String,
-    /// Human-readable description of the behavior matched by this rule.
-    pub description: String,
-    /// Severity: `"critical"`, `"high"`, `"medium"`, or `"low"`.
-    #[serde(default = "default_rule_severity")]
-    pub severity: String,
-    /// Substring or exact match against process `comm` / executable basename.
-    #[serde(default)]
-    pub comm_pattern: Option<String>,
-    /// Substring match against process command line (`/proc/<pid>/cmdline`).
-    #[serde(default)]
-    pub cmdline_pattern: Option<String>,
-    /// Open file path prefix matched via `/proc/<pid>/fd/*` (e.g. `/etc/shadow`).
-    #[serde(default)]
-    pub path_prefix: Option<String>,
-    /// Remote destination TCP/UDP port to flag or block.
-    #[serde(default)]
-    pub dst_port: Option<u16>,
-    /// Only trigger for processes running inside a container cgroup.
-    #[serde(default)]
-    pub container_only: bool,
-    /// Override global mode: force `"block"` or `"alert"` for this rule.
-    #[serde(default)]
-    pub action: Option<String>,
-}
-
-fn default_rule_severity() -> String {
-    "high".to_string()
-}
-
-/// Runtime security (Falco-class syscall & process anomaly protection) policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuntimeSecurityConfig {
-    /// Enable runtime anomaly monitoring (default: true).
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Operating mode: `"audit"` (alert only) or `"enforce"` (block/kill high+critical anomalies).
-    #[serde(default)]
-    pub mode: RuntimeSecurityMode,
-    /// Enable the built-in Kiri Linux default rule pack (`KIRI-SEC-001`..`KIRI-SEC-007`).
-    #[serde(default = "default_true")]
-    pub builtin_rules: bool,
-    /// Additional user-defined rules evaluated alongside built-in rules.
-    #[serde(default)]
-    pub rules: Vec<SyscallRuleConfig>,
-    /// Process basenames explicitly exempted from anomaly blocking (e.g. diagnostic tooling).
-    #[serde(default)]
-    pub allowlist_comms: Vec<String>,
-}
-
-impl Default for RuntimeSecurityConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            mode: RuntimeSecurityMode::Audit,
-            builtin_rules: true,
-            rules: Vec::new(),
-            allowlist_comms: Vec::new(),
-        }
-    }
 }
 
 /// Declarative extra storage configuration (`[storage.disks]`).
@@ -854,38 +773,6 @@ impl NodeConfig {
         if self.observe.sample_interval_secs == 0 || self.observe.sample_interval_secs > 300 {
             errors.push("observe.sample_interval_secs must be between 1 and 300".to_string());
         }
-        for rule in &self.observe.runtime_security.rules {
-            if rule.id.trim().is_empty() {
-                errors.push("observe.runtime_security.rules[].id must not be empty".to_string());
-            }
-            if !matches!(
-                rule.severity.to_ascii_lowercase().as_str(),
-                "critical" | "high" | "medium" | "low"
-            ) {
-                errors.push(format!(
-                    "observe.runtime_security.rules[{}]: invalid severity '{}'",
-                    rule.id, rule.severity
-                ));
-            }
-            if rule.comm_pattern.is_none()
-                && rule.cmdline_pattern.is_none()
-                && rule.path_prefix.is_none()
-                && rule.dst_port.is_none()
-            {
-                errors.push(format!(
-                    "observe.runtime_security.rules[{}]: must specify at least one matcher (comm_pattern, cmdline_pattern, path_prefix, or dst_port)",
-                    rule.id
-                ));
-            }
-            if let Some(act) = rule.action.as_deref()
-                && !matches!(act.to_ascii_lowercase().as_str(), "alert" | "block")
-            {
-                errors.push(format!(
-                    "observe.runtime_security.rules[{}]: invalid action '{}' (expected 'alert' or 'block')",
-                    rule.id, act
-                ));
-            }
-        }
         if let Some(fp) = &self.fleet.ca_fingerprint
             && (fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()))
         {
@@ -1071,15 +958,13 @@ impl NodeConfig {
                 op: DiffOp::Change,
                 path: "observe".into(),
                 summary: format!(
-                    "enabled: {} -> {}, ebpf_flows: {} -> {}, gpu: {} -> {}, sec_mode: {:?} -> {:?}",
+                    "enabled: {} -> {}, ebpf_flows: {} -> {}, gpu: {} -> {}",
                     self.observe.enabled,
                     desired.observe.enabled,
                     self.observe.ebpf_flows,
                     desired.observe.ebpf_flows,
                     self.observe.gpu_telemetry,
                     desired.observe.gpu_telemetry,
-                    self.observe.runtime_security.mode,
-                    desired.observe.runtime_security.mode,
                 ),
             });
         }
