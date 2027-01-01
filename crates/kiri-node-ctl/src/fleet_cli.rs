@@ -1307,7 +1307,7 @@ pub fn fleet_usage() -> &'static str {
 }
 
 pub fn observe_usage() -> &'static str {
-    "Fleet Observe & Runtime Security commands:
+    "Fleet Observe commands:
   kirictl fleet observe [overview] [--json]
   kirictl fleet observe flows [--machine <m>] [--proto tcp|udp|icmp] [--verdict allow|drop] [--q <filter>] [--since <epoch>] [--limit <n>] [--json]
   kirictl fleet observe alerts [--machine <m>] [--severity critical|high|medium|low] [--rule <id>] [--unacked] [--limit <n>] [--json]  (Enterprise)

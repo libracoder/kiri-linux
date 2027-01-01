@@ -161,6 +161,25 @@ pub trait FleetExtension: Send + Sync + 'static {
     ) {
     }
 
+    /// Optional hook allowing an extension to enrich `GET /api/v1/observe/overview`
+    /// (for example with Enterprise runtime security counters).
+    fn enrich_observe_overview(
+        &self,
+        _store: &FleetStore,
+        _overview: &mut kiri_node_proto::observe::ObserveOverviewResponse,
+    ) {
+    }
+
+    /// Optional hook allowing an extension to enrich `GET /api/v1/observe/audit`
+    /// (for example with Enterprise runtime security audit entries).
+    fn enrich_observe_audit(
+        &self,
+        _store: &FleetStore,
+        _query: &str,
+        _resp: &mut kiri_node_proto::observe::UnifiedAuditSearchResponse,
+    ) {
+    }
+
     /// Optional handler for authenticated `/api/v1/*` routes not matched by OSS `kiri-fleetd`.
     fn handle_admin_api(
         &self,
@@ -1295,7 +1314,12 @@ fn dispatch_admin(
 
         // Observe (host metrics, eBPF flows, GPUs, fleet audit search)
         ("GET", ["observe", "overview"]) => match store.observe_overview() {
-            Ok(resp) => HttpResponse::json(200, &resp),
+            Ok(mut resp) => {
+                if let Some(ext_impl) = ext {
+                    ext_impl.enrich_observe_overview(store, &mut resp);
+                }
+                HttpResponse::json(200, &resp)
+            }
             Err((s, m)) => HttpResponse::error(s, m),
         },
         ("GET", ["observe", "metrics"]) => {
@@ -1375,7 +1399,12 @@ fn dispatch_admin(
                 until,
                 limit,
             ) {
-                Ok(resp) => HttpResponse::json(200, &resp),
+                Ok(mut resp) => {
+                    if let Some(ext_impl) = ext {
+                        ext_impl.enrich_observe_audit(store, &req.query, &mut resp);
+                    }
+                    HttpResponse::json(200, &resp)
+                }
                 Err((s, m)) => HttpResponse::error(s, m),
             }
         }

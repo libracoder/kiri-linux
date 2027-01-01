@@ -38,7 +38,24 @@ pub struct NodeConfig {
     pub debug: DebugConfig,
 }
 
-/// Built-in eBPF telemetry, GPU hardware monitoring, and runtime syscall anomaly protection (`[observe]`).
+/// Opaque TOML value wrapper implementing [`Eq`] via canonical TOML serialization.
+///
+/// Used to preserve unknown or Enterprise-managed node configuration blocks
+/// (such as `[observe.runtime_security]`) across TOML/JSON round-trips without
+/// silently dropping settings during upgrades or A/B rollbacks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OpaqueTomlValue(pub toml::Value);
+
+impl PartialEq for OpaqueTomlValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_string() == other.0.to_string()
+    }
+}
+
+impl Eq for OpaqueTomlValue {}
+
+/// Built-in eBPF telemetry and GPU hardware monitoring (`[observe]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObserveConfig {
     /// Enable the lightweight Kiri Observe collector inside `kiri-initd` (default: true).
@@ -53,6 +70,10 @@ pub struct ObserveConfig {
     /// Collection cadence in seconds (1..=300, default: 5).
     #[serde(default = "default_observe_interval")]
     pub sample_interval_secs: u64,
+    /// Preserved opaquely for Enterprise runtime security policies so upgrades and
+    /// A/B rollbacks never silently drop existing `[observe.runtime_security]` blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_security: Option<OpaqueTomlValue>,
 }
 
 impl Default for ObserveConfig {
@@ -62,6 +83,7 @@ impl Default for ObserveConfig {
             ebpf_flows: true,
             gpu_telemetry: true,
             sample_interval_secs: default_observe_interval(),
+            runtime_security: None,
         }
     }
 }
@@ -1856,5 +1878,36 @@ mirrors = ["https://cache.internal.local"]
         assert!(err.contains("workloads.registries[1].host must not contain control"), "{err}");
         assert!(err.contains("workloads.registries[1].kind 'unknown-kind' is invalid"), "{err}");
         assert!(err.contains("workloads.registries[1].ecr_region"), "{err}");
+    }
+
+    #[test]
+    fn observe_runtime_security_preserved_opaquely_across_roundtrip() {
+        let toml_in = format!(
+            r#"{SAMPLE}
+[observe]
+enabled = true
+ebpf_flows = true
+gpu_telemetry = true
+
+[observe.runtime_security]
+enabled = true
+mode = "enforce"
+builtin_rules = true
+allowlist_comms = ["my-diag"]
+
+[[observe.runtime_security.rules]]
+id = "CUSTOM-001"
+description = "Block custom tool"
+severity = "high"
+comm_pattern = "evil"
+"#
+        );
+        let parsed = NodeConfig::parse_toml(&toml_in).unwrap();
+        assert!(parsed.observe.runtime_security.is_some());
+        let reserialized = toml::to_string(&parsed).unwrap();
+        assert!(reserialized.contains("mode = \"enforce\""), "{reserialized}");
+        assert!(reserialized.contains("CUSTOM-001"), "{reserialized}");
+        let reparsed = NodeConfig::parse_toml(&reserialized).unwrap();
+        assert_eq!(parsed, reparsed);
     }
 }

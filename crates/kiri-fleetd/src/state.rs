@@ -284,6 +284,10 @@ pub(crate) struct FleetStateData {
     pub(crate) commands: Vec<NodeCommand>,
     #[serde(default)]
     pub(crate) server_cert_rotated_at: Option<u64>,
+    /// Legacy team user records preserved opaquely across OSS saves so upgrading
+    /// controllers never erase pre-existing user credentials before an extension imports them.
+    #[serde(default, rename = "users", skip_serializing_if = "Vec::is_empty")]
+    legacy_users: Vec<serde_json::Value>,
 }
 
 impl FleetStateData {
@@ -297,6 +301,7 @@ impl FleetStateData {
             audit: Vec::new(),
             commands: Vec::new(),
             server_cert_rotated_at: None,
+            legacy_users: Vec::new(),
         }
     }
 }
@@ -723,7 +728,8 @@ impl FleetStore {
         None
     }
 
-    /// Appends a control-plane audit event from an external [`crate::http::FleetExtension`].
+    /// Appends a control-plane audit event from an external [`crate::http::FleetExtension`]
+    /// directly to SQLite/PostgreSQL and `audit.log` without rewriting the full snapshot.
     pub fn record_audit(
         &self,
         actor: &str,
@@ -731,11 +737,61 @@ impl FleetStore {
         target: &str,
         detail: impl Into<String>,
     ) -> Result<(), (u16, String)> {
+        let ev = AuditEvent {
+            epoch_secs: now_epoch_secs(),
+            actor: actor.to_string(),
+            action: action.to_string(),
+            target: target.to_string(),
+            detail: detail.into(),
+        };
+        self.db
+            .append_audit(&ev)
+            .map_err(|e| (500, format!("failed to append audit event: {e}")))?;
+        if let Ok(line) = serde_json::to_string(&ev) {
+            let _ = append_fsync_line(&self.audit_path, &line);
+        }
         let mut data = self.lock_state();
-        self.append_audit_locked(&mut data, actor, action, target, detail.into());
-        self.persist_locked(&data)
-            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
+        data.audit.push(ev);
+        if data.audit.len() > MAX_AUDIT_IN_MEMORY {
+            let excess = data.audit.len() - MAX_AUDIT_IN_MEMORY;
+            data.audit.drain(0..excess);
+        }
         Ok(())
+    }
+
+    /// Reads an extension-scoped key (`ext:<key>`) from the shared Fleet metadata store
+    /// (SQLite WAL or PostgreSQL HA). Rejects invalid key names so internal keys cannot be read.
+    pub fn get_extension_meta(&self, key: &str) -> Result<Option<String>, String> {
+        if !is_safe_path_component(key) {
+            return Err(format!("invalid extension metadata key '{key}'"));
+        }
+        self.db.get_meta(&format!("ext:{key}"))
+    }
+
+    /// Writes an extension-scoped key (`ext:<key>`) to the shared Fleet metadata store
+    /// (SQLite WAL or PostgreSQL HA). Rejects invalid key names so internal keys cannot be modified.
+    pub fn set_extension_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        if !is_safe_path_component(key) {
+            return Err(format!("invalid extension metadata key '{key}'"));
+        }
+        self.db.set_meta(&format!("ext:{key}"), value)
+    }
+
+    /// Returns any pre-upgrade team user records preserved in `fleet_snapshot` for one-time
+    /// migration by an external [`crate::http::FleetExtension`].
+    pub fn legacy_users_json(&self) -> Vec<serde_json::Value> {
+        self.lock_state().legacy_users.clone()
+    }
+
+    /// Returns any pre-upgrade runtime security alerts stored in the `observe_security_alerts`
+    /// table for one-time migration by an external [`crate::http::FleetExtension`].
+    pub fn legacy_observe_alerts(
+        &self,
+        limit: usize,
+    ) -> Vec<kiri_node_proto::observe::RuntimeSecurityAlert> {
+        self.db
+            .query_observe_alerts(None, None, None, false, limit)
+            .unwrap_or_default()
     }
 
     /// Verifies a machine credential (`machine_id` + bearer `machine_token`) without side effects.
@@ -4420,6 +4476,92 @@ mod tests {
         assert!(store.authenticate_bearer("kfa_wrong_secret").is_none());
         assert!(store.authenticate_bearer("kfu_enterprise_only").is_none());
         assert_eq!(store.db_journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_preserves_legacy_users_in_snapshot_and_extension_meta_roundtrips() {
+        let (dir, startup) = test_store("legacy-users-preserve");
+        let store = &startup.store;
+
+        // Inject a pre-upgrade `users` entry directly into `fleet_snapshot` and reopen.
+        let mut raw_snap: serde_json::Value =
+            serde_json::from_str(&store.db.load_snapshot_json().unwrap().unwrap()).unwrap();
+        raw_snap["users"] = serde_json::json!([{
+            "summary": {
+                "id": "usr_legacy01",
+                "name": "legacy-admin",
+                "email": "admin@example.com",
+                "role": "admin",
+                "token_prefix": "kfu_1234",
+                "created_epoch_secs": 1700000000,
+                "revoked": false
+            },
+            "token_hash": "deadbeef"
+        }]);
+        let patched = serde_json::to_string(&raw_snap).unwrap();
+        store
+            .db
+            .with_sqlite(|conn| {
+                conn.execute(
+                    "UPDATE fleet_snapshot SET payload_json = ?1 WHERE id = 1",
+                    rusqlite::params![patched],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "INSERT INTO users (id, name, role, revoked) VALUES ('usr_legacy01', 'legacy-admin', 'admin', 0)",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        drop(startup);
+
+        let reopened = FleetStore::open(FleetStoreConfig {
+            data_dir: dir.clone(),
+            fleet_name: "test".into(),
+            controller_url: "https://127.0.0.1:8443".into(),
+            extra_sans: vec!["127.0.0.1".into()],
+            admin_token_override: Some("kfa_test_admin_secret".into()),
+            releases_dir: None,
+            database_url: None,
+        })
+        .unwrap();
+
+        // Trigger both a lightweight audit append and a full snapshot save (token create).
+        reopened
+            .store
+            .record_audit("admin", "TEST_AUDIT", "target", "ok")
+            .unwrap();
+        reopened
+            .store
+            .create_token(
+                CreateTokenRequest {
+                    label: "after-upgrade".into(),
+                    labels: BTreeMap::new(),
+                    ttl_secs: 600,
+                    max_uses: 1,
+                    auto_approve: false,
+                },
+                "admin",
+            )
+            .unwrap();
+
+        let preserved = reopened.store.legacy_users_json();
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(preserved[0]["summary"]["id"], "usr_legacy01");
+
+        // Extension metadata KV works and blocks traversal/internal keys.
+        assert!(reopened.store.get_extension_meta("../admin_token_hash").is_err());
+        reopened
+            .store
+            .set_extension_meta("ent_rbac_users", r#"{"users":[]}"#)
+            .unwrap();
+        assert_eq!(
+            reopened.store.get_extension_meta("ent_rbac_users").unwrap().as_deref(),
+            Some(r#"{"users":[]}"#)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

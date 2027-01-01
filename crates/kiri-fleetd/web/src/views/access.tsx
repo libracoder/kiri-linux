@@ -14,7 +14,7 @@ const SOON = 14 * 86_400;
 export function Access() {
   const s = useStore(), { tab, q } = useRoute(), t = now();
   return (
-    <section className="page on" id="p-access" data-src={q.source ? "stream" : "fleet"}>
+    <section className="page on" id="p-access" data-src={q.source === "stream" ? "stream" : "fleet"}>
       <Tabs label="Access and audit sections" at={tab} onPick={(x) => navigate({ ...getRoute(), tab: x, q: {} })} items={[{ id: "api", label: "API access", n: s.clusters.length + realNodes().length }, { id: "certs", label: "Certificates", n: s.certs.length, tone: s.certs.some((c) => c.notAfter !== null && c.notAfter - t < SOON) ? "warn" : "" }, { id: "audit", label: "Audit log", n: s.audit.length }]} />
       {tab === "certs" ? <Certs /> : tab === "audit" ? <Audit /> : <ApiAccess />}
     </section>
