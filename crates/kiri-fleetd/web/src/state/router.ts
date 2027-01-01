@@ -35,8 +35,8 @@ export const TABS: Partial<Record<Page, readonly string[]>> = {
   netcfg: ["map", "firewall", "interfaces"],
   clusters: ["list", "upgrades", "backups"],
   media: ["waiting", "new", "tokens", "boot"],
-  observe: ["metrics", "flows", "alerts", "rules", "gpus"],
-  access: ["team", "api", "certs", "audit"],
+  observe: ["metrics", "flows", "gpus"],
+  access: ["api", "certs", "audit"],
   settings: ["appearance", "live", "account", "notify", "controller"],
 };
 const DRAWERS: DrawerKind[] = ["node", "vm", "ctr", "hive"];
@@ -50,7 +50,8 @@ function modern(seg: string[]): string[] {
   if (a === "audit" || a === "security") return ["access", b === "certs" ? "certs" : "audit"];
   if (a === "observe" && b === "audit") return ["access", "audit"];
   if (a === "observe" && b === "network") return ["observe", "flows"];
-  if (a === "access" && (b === "clusters" || b === "nodes")) return ["access", "api"];
+  if (a === "observe" && (b === "alerts" || b === "rules")) return ["observe", "metrics"];
+  if (a === "access" && (b === "clusters" || b === "nodes" || b === "team")) return ["access", "api"];
   if ((a === "access" || a === "settings") && b === "tokens") return ["pairing", "tokens"];
   if (a === "firewall") return ["network", "firewall"];
   if (a === "node" || a === "machine") return ["nodes"];
@@ -65,8 +66,7 @@ export function parse(hash: string): Route {
   const arg = seg[1] ? decode(seg[1]) : "";
   let name = "", tab = TABS[page]?.includes(arg) ? arg : TABS[page]?.[0] ?? "";
   if (page === "clusters" && arg && !TABS.clusters?.includes(arg)) { page = "cluster"; name = arg; tab = ""; }
-  if (raw[0] === "observe" && raw[1] === "audit") q.source ??= "all";
-  if (raw[0] === "security" && raw[1] !== "certs") q.source ??= "security";
+  if (raw[0] === "observe" && raw[1] === "audit") q.source ??= "fleet";
   if ((raw[0] === "node" || raw[0] === "machine") && raw[1]) { q.node = decode(raw[1]); if (raw[2]) q.tab = raw[2]; }
   if (q.console) { q.vm = q.console; q.tab = "console"; delete q.console; }
   let drawer: Drawer | null = null;

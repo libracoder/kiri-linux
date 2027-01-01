@@ -1137,42 +1137,20 @@ done
             if cri_tok_obj.get("summary", {}).get("auto_approve") is not True:
                 raise E2EError("hetzner-cri token did not enable auto_approve")
 
-            # Verify Team RBAC: viewer user can read overview/machines, but mutating call returns HTTP 403.
-            viewer_obj = json.loads(
-                fleet_ctl(
-                    "users",
-                    "create",
-                    "--name",
-                    "hetzner-e2e-viewer",
-                    "--email",
-                    "viewer@kiri.test",
-                    "--role",
-                    "viewer",
-                ).stdout
-            )
-            viewer_token = viewer_obj["token"]
-            all_secrets.append(viewer_token)
-
-            v_ov = fleet_ctl("overview", token_override=viewer_token, check=True)
-            if v_ov.returncode != 0:
-                raise E2EError("viewer role failed read-only overview query")
-            v_mut = fleet_ctl(
-                "token",
-                "create",
-                "--label",
-                "viewer-denied",
-                token_override=viewer_token,
-                check=False,
-            )
-            v_mut_out = (v_mut.stderr or "") + (v_mut.stdout or "")
-            if v_mut.returncode == 0 or ("403" not in v_mut_out and "forbidden" not in v_mut_out.lower()):
+            # Verify OSS boundary: root admin can query overview, while Enterprise-only /api/v1/users returns 404.
+            ov = fleet_ctl("overview", check=True)
+            if ov.returncode != 0:
+                raise E2EError("admin failed overview query")
+            u_res = fleet_ctl("users", "list", check=False)
+            u_out = (u_res.stderr or "") + (u_res.stdout or "")
+            if u_res.returncode == 0 or "404" not in u_out:
                 raise E2EError(
-                    f"expected HTTP 403 forbidden for viewer mutation, got rc={v_mut.returncode}"
+                    f"expected HTTP 404 for Enterprise-only /api/v1/users in OSS, got rc={u_res.returncode}"
                 )
 
             return (
                 f"{CONTROLLER_NAME} live at {fleet_url} (ca_fp={ca_fp[:12]}...), "
-                f"releases 0.2.0 & 0.2.1 indexed, 2 join tokens minted, Team RBAC viewer=200/mutate=403 verified"
+                f"releases 0.2.0 & 0.2.1 indexed, 2 join tokens minted, OSS boundary verified"
             )
 
         run_stage("Stage 1: Provision Fleet Controller, TLS Pinning & Team RBAC", stage_1_fleet_controller)

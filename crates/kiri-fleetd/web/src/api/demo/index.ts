@@ -1,7 +1,7 @@
 import { shortImage } from "../../lib/format";
 import type { Method } from "../client";
 import type {
-  AlertAnswer, BootProfile, BootProfileRequest, Cluster, ConfigDiff, CreateClusterRequest, CreateVmRequest, EtcdSnapshot, Flow, FlowAnswer, Gpu, HealthDay, LogLine, Machine, MetricPoint,
+  BootProfile, BootProfileRequest, Cluster, ConfigDiff, CreateClusterRequest, CreateVmRequest, EtcdSnapshot, Flow, FlowAnswer, Gpu, HealthDay, LogLine, Machine, MetricPoint,
   MintTokenRequest, NodeCommand, NodeConfig, ObsOverview, PatchVmRequest, Role, RolloutNode, StreamAnswer, StreamEntry, Telemetry, Vm, VmBackup, VmStatus,
 } from "../types";
 import { createHive, HIVE_ROOTS } from "./hive";
@@ -432,11 +432,11 @@ export function createDemo(role: Role): { answer: (method: Method, path: string,
     return out;
   }
   function obsOverview(): ObsOverview {
-    const nodes = w.machines.filter((m) => !["pending", "revoked"].includes(m.state)), open = w.alerts.filter((a) => !a.acknowledged), g = gpus(), fl = flows(), rep = nodes.filter((m) => !["offline", "rebooting"].includes(m.state)).length;
+    const nodes = w.machines.filter((m) => !["pending", "revoked"].includes(m.state)), g = gpus(), fl = flows(), rep = nodes.filter((m) => !["offline", "rebooting"].includes(m.state)).length;
     return {
-      total_machines: nodes.length, ebpf_active_machines: rep, enforcing_machines: rep, active_flows: fl.length, dropped_packets: sum(fl, (x) => x.dropped_packets), total_gpus: g.length, total_gpu_power_watts: sum(g, (x) => x.power_watts ?? 0),
-      avg_gpu_temp_celsius: g.length ? sum(g, (x) => x.temp_celsius ?? 0) / g.length : null, total_vram_used_mib: sum(g, (x) => x.vram_used_mib ?? 0), total_vram_total_mib: sum(g, (x) => x.vram_total_mib ?? 0), open_alerts: open.length,
-      critical_alerts: open.filter((a) => a.severity === "critical").length, high_alerts: open.filter((a) => a.severity === "high").length, total_blocked_anomalies: w.alerts.filter((a) => a.action !== "alerted").length, total_audit_entries: w.audit.length + w.alerts.length,
+      total_machines: nodes.length, ebpf_active_machines: rep, enforcing_machines: 0, active_flows: fl.length, dropped_packets: sum(fl, (x) => x.dropped_packets), total_gpus: g.length, total_gpu_power_watts: sum(g, (x) => x.power_watts ?? 0),
+      avg_gpu_temp_celsius: g.length ? sum(g, (x) => x.temp_celsius ?? 0) / g.length : null, total_vram_used_mib: sum(g, (x) => x.vram_used_mib ?? 0), total_vram_total_mib: sum(g, (x) => x.vram_total_mib ?? 0), open_alerts: 0,
+      critical_alerts: 0, high_alerts: 0, total_blocked_anomalies: 0, total_audit_entries: w.audit.length,
     };
   }
   function averages(q: URLSearchParams): MetricPoint[] {
@@ -453,7 +453,7 @@ export function createDemo(role: Role): { answer: (method: Method, path: string,
     }
     return [...cells.values()];
   }
-  function observe(method: Method, s: string[], q: URLSearchParams): unknown {
+  function observe(_method: Method, s: string[], q: URLSearchParams): unknown {
     const has = (v: string | null | undefined, f: string | null): boolean => !f || String(v ?? "").toLowerCase().includes(f.toLowerCase());
     const id = q.get("machine"), limit = Number(q.get("limit")) || 200;
     switch (s[1]) {
@@ -464,20 +464,9 @@ export function createDemo(role: Role): { answer: (method: Method, path: string,
         const list = flows().filter((f) => (!id || f.machine_id === id) && (!q.get("proto") || f.proto === q.get("proto")) && (!q.get("verdict") || f.verdict === q.get("verdict")) && has(`${f.src_ip}:${f.src_port} ${f.dst_ip}:${f.dst_port} ${f.process_name} ${f.hostname}`, q.get("q")));
         return { edges: [], flows: list, total_packets: sum(list, (f) => f.packets), total_bytes: sum(list, (f) => f.bytes), total_dropped: sum(list, (f) => f.dropped_packets) } satisfies FlowAnswer;
       }
-      case "alerts": {
-        if (method === "POST") {
-          const a = need(w.alerts.find((x) => x.id === s[2]), "Alert");
-          a.acknowledged = true;
-          log("alert.ack", a.hostname, `Acknowledged ${a.rule_id} on ${a.hostname}`);
-          return a;
-        }
-        const alerts = w.alerts.filter((a) => (!id || a.machine_id === id) && (!q.get("severity") || a.severity === q.get("severity")) && has(a.rule_id, q.get("rule")) && (q.get("unacked") !== "true" || !a.acknowledged));
-        return { alerts: alerts.slice(0, limit), total_open: w.alerts.filter((a) => !a.acknowledged).length, total_blocked: w.alerts.filter((a) => a.action !== "alerted").length } satisfies AlertAnswer;
-      }
       case "audit": {
         const src = q.get("source"), all: StreamEntry[] = [
           ...w.audit.map((a, i): StreamEntry => ({ id: `a${i}-${a.epoch_secs}`, epoch_secs: a.epoch_secs, source: "fleet", severity: "info", actor: a.actor, action: a.action, target: a.target, machine_id: null, hostname: null, detail: a.detail })),
-          ...w.alerts.map((a): StreamEntry => ({ id: a.id, epoch_secs: a.epoch_secs, source: "runtime-security", severity: a.severity, actor: a.comm, action: a.action, target: a.rule_id, machine_id: a.machine_id, hostname: a.hostname, detail: a.detail })),
         ];
         const hit = all.filter((e) => (!src || e.source === src) && (!q.get("severity") || e.severity === q.get("severity")) && (!id || e.machine_id === id) && has(`${e.actor} ${e.action} ${e.target} ${e.detail} ${e.hostname ?? ""}`, q.get("q"))).sort((a, b) => b.epoch_secs - a.epoch_secs);
         return { entries: hit.slice(0, limit), total_matched: hit.length } satisfies StreamAnswer;
@@ -535,15 +524,6 @@ export function createDemo(role: Role): { answer: (method: Method, path: string,
         log("token.create", b.label, `Created join token ${b.label}`);
         const labels = Object.entries(b.labels).map(([k, v]) => `${k}=${v}`).join(",");
         return { summary, token, ca_fingerprint: w.ca, controller_url: CONTROLLER, kernel_cmdline: `kiri.fleet=${CONTROLLER} kiri.ca_fp=${w.ca} kiri.join=${token}${labels ? ` kiri.labels=${labels}` : ""}` };
-      }
-      case "users": {
-        if (method === "GET") return w.users;
-        if (method === "DELETE") { const u = need(w.users.find((y) => y.id === s[1]), "User"); u.revoked = true; log("user.revoke", u.name, `Revoked the API key for ${u.name}`); return u; }
-        const b = body as { name: string; email?: string; role: Role }, token = `kfu_${w.hex(32)}`;
-        const user = { id: `usr_${w.hex(6)}`, name: b.name, email: b.email ?? "", role: b.role, token_prefix: token.slice(0, 9), created_epoch_secs: t, revoked: false };
-        w.users.push(user);
-        log("user.create", b.name, `Created an API key for ${b.name}`);
-        return { user, token };
       }
     }
     throw new Error("Not available in the sample fleet");

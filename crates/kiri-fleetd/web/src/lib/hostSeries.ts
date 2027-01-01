@@ -12,7 +12,7 @@ export function hostSeries(all: MetricPoint[], span: number): HostSeries {
   const counts = [...per.values()].sort((a, b) => a - b), n = Math.max(12, Math.min(96, counts[counts.length >> 1] ?? 0)), step = span / n, cells = Array.from({ length: n }, () => new Map<string, Cell>());
   for (const p of points) {
     const c = cells[Math.min(n - 1, Math.floor((p.epoch_secs - start) / step))]!, o = c.get(p.machine_id) ?? { n: 0, load: 0, used: 0, total: 0, flows: 0, drops: 0 };
-    o.n++; o.load += p.load_1m; o.used += p.mem_used_kib; o.total += p.mem_total_kib; o.flows += p.active_flows; o.drops += p.dropped_packets + (p.sec_enforced_blocks ?? 0);
+    o.n++; o.load += p.load_1m; o.used += p.mem_used_kib; o.total += p.mem_total_kib; o.flows += p.active_flows; o.drops += p.dropped_packets;
     c.set(p.machine_id, o);
   }
   const each = cells.map((c) => [...c.values()]), add = (a: Cell[], f: (o: Cell) => number): number => a.reduce((x, o) => x + f(o), 0), row = (f: (a: Cell[]) => number | null): Vals => each.map((a) => (a.length ? f(a) : null)), mem = (o: Cell): number => (o.total ? (o.used / o.total) * 100 : 0);

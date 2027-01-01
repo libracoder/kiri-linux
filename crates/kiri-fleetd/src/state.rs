@@ -5,25 +5,23 @@
 use crate::commands::NodeCommand;
 use crate::db::{
     ClusterIndexRow, FleetDb, MachineIndexRow, SharedPkiRecord, StateWriteBatch, TokenIndexRow,
-    UserIndexRow,
 };
 use crate::observe::{self, UnifiedAuditQuery};
-use crate::oidc::{OidcConfig, OidcVerifier};
 use kiri_node_config::{
     ConfigDiff, InterfaceConfig, KubernetesWorkload, NodeConfig, NodeMeta, SCHEMA_V1,
 };
 use kiri_node_proto::fleet::{
     AuditEvent, ClusterBackupRequest, ClusterBackupsResponse, ClusterRestoreRequest, ClusterRole,
     ClusterRollout, CreateClusterRequest, CreateTokenRequest, CreateTokenResponse,
-    CreateUserRequest, CreateUserResponse, EtcdClusterAction, ExportKiriConfigResponse,
-    FleetOverview, JoinClusterRequest, JoinTokenSummary, KiriCluster, KiriMachine, MachineEvent,
-    MachineJoinRequest, MachineJoinResponse, MachineState, MachineSyncRequest, MachineSyncResponse,
-    MeshPeer, ReleaseArtifact, RolloutNodeProgress, RolloutNodeStatus, RolloutStatus,
-    TeamUserSummary, UpgradeClusterRequest, pairing_code, sha256_hex,
+    EtcdClusterAction, ExportKiriConfigResponse, FleetOverview, JoinClusterRequest,
+    JoinTokenSummary, KiriCluster, KiriMachine, MachineEvent, MachineJoinRequest,
+    MachineJoinResponse, MachineState, MachineSyncRequest, MachineSyncResponse, MeshPeer,
+    ReleaseArtifact, RolloutNodeProgress, RolloutNodeStatus, RolloutStatus, UpgradeClusterRequest,
+    pairing_code, sha256_hex,
 };
 use kiri_node_proto::observe::{
-    ObserveAlertsResponse, ObserveFlowsResponse, ObserveGpusResponse, ObserveMetricsResponse,
-    ObserveOverviewResponse, SecurityAction, UnifiedAuditSearchResponse,
+    ObserveFlowsResponse, ObserveGpusResponse, ObserveMetricsResponse, ObserveOverviewResponse,
+    ObserveSnapshot, UnifiedAuditSearchResponse,
 };
 use kiri_node_proto::{ClientRole, EtcdSnapshotInfo, tls};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -101,8 +99,6 @@ pub struct FleetStoreConfig {
     /// Optional database URL (`postgres://...` / `postgresql://...` / `sqlite://...`).
     /// Defaults to embedded SQLite WAL at `<data-dir>/fleet-state.db` when `None`.
     pub database_url: Option<String>,
-    /// Optional OIDC / SSO Bearer JWT verifier (Okta, GitHub Actions, Keycloak, Auth0, Google).
-    pub oidc: Option<OidcConfig>,
 }
 
 /// Result returned when opening [`FleetStore`], including startup display info.
@@ -248,40 +244,11 @@ impl TeamRole {
     }
 }
 
-/// An authenticated API caller: the bootstrap root admin or a Team RBAC user.
+/// An authenticated API caller: the bootstrap root admin or an extension-provided principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
     pub name: String,
     pub role: TeamRole,
-}
-
-/// Persisted Team RBAC user. Only the SHA-256 hash of the API key is stored.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct TeamUserRecord {
-    id: String,
-    name: String,
-    #[serde(default)]
-    email: String,
-    role: String,
-    token_hash: String,
-    token_prefix: String,
-    created_epoch_secs: u64,
-    #[serde(default)]
-    revoked: bool,
-}
-
-impl TeamUserRecord {
-    fn summary(&self) -> TeamUserSummary {
-        TeamUserSummary {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            email: self.email.clone(),
-            role: self.role.clone(),
-            token_prefix: self.token_prefix.clone(),
-            created_epoch_secs: self.created_epoch_secs,
-            revoked: self.revoked,
-        }
-    }
 }
 
 /// Lenient on-disk release manifest (`manifest.json`). `bundle_path` is always recomputed.
@@ -312,13 +279,15 @@ pub(crate) struct FleetStateData {
     pub(crate) clusters: BTreeMap<String, StoredCluster>,
     #[serde(default)]
     audit: Vec<AuditEvent>,
-    #[serde(default)]
-    users: Vec<TeamUserRecord>,
     /// Commands for nodes, oldest first, with what became of them.
     #[serde(default)]
     pub(crate) commands: Vec<NodeCommand>,
     #[serde(default)]
     pub(crate) server_cert_rotated_at: Option<u64>,
+    /// Legacy team user records preserved opaquely across OSS saves so upgrading
+    /// controllers never erase pre-existing user credentials before an extension imports them.
+    #[serde(default, rename = "users", skip_serializing_if = "Vec::is_empty")]
+    legacy_users: Vec<serde_json::Value>,
 }
 
 impl FleetStateData {
@@ -330,9 +299,9 @@ impl FleetStateData {
             machines: BTreeMap::new(),
             clusters: BTreeMap::new(),
             audit: Vec::new(),
-            users: Vec::new(),
             commands: Vec::new(),
             server_cert_rotated_at: None,
+            legacy_users: Vec::new(),
         }
     }
 }
@@ -358,7 +327,6 @@ pub struct FleetStore {
     pub(crate) dispatching: Mutex<HashSet<String>>,
     boot_assets: Mutex<crate::netboot::BootAssetCache>,
     admin_token_hash: String,
-    oidc: Option<OidcVerifier>,
     releases_dir: Option<PathBuf>,
     pub(crate) rng: SystemRandom,
     state: Mutex<FleetStateData>,
@@ -569,7 +537,6 @@ impl FleetStore {
             dispatching: Mutex::new(HashSet::new()),
             boot_assets: Mutex::default(),
             admin_token_hash,
-            oidc: cfg.oidc.map(OidcVerifier::new),
             releases_dir: cfg.releases_dir,
             rng,
             state: Mutex::new(state_data),
@@ -743,21 +710,13 @@ impl FleetStore {
         random_hex(&self.rng, num_bytes).map_err(|_| (500, "random generator failure".into()))
     }
 
-    /// Appends an audit event to SQLite, `audit.log`, and the in-memory ring buffer.
-    pub fn record_audit(&self, actor: &str, action: &str, target: &str, detail: impl Into<String>) {
-        let mut data = self.lock_state();
-        self.append_audit_locked(&mut data, actor, action, target, detail);
-    }
-
     /// Constant-time verification of the admin bearer token.
     pub fn verify_admin_token(&self, candidate: &str) -> bool {
         let candidate_hash = sha256_hex(candidate.as_bytes());
         ct_eq(candidate_hash.as_bytes(), self.admin_token_hash.as_bytes())
     }
 
-    /// Resolves a bearer token to a [`Principal`]: the bootstrap root admin token (`kfa_...`),
-    /// any non-revoked Team user key (`kfu_...`) whose SHA-256 hash matches, or (when configured)
-    /// a verified OIDC/JWKS SSO Bearer JWT.
+    /// Resolves a bearer token to the bootstrap root admin [`Principal`] (`kfa_...`).
     pub fn authenticate_bearer(&self, candidate: &str) -> Option<Principal> {
         let candidate_hash = sha256_hex(candidate.as_bytes());
         if ct_eq(candidate_hash.as_bytes(), self.admin_token_hash.as_bytes()) {
@@ -766,28 +725,84 @@ impl FleetStore {
                 role: TeamRole::Admin,
             });
         }
-        {
-            let data = self.lock_state();
-            let mut found = None;
-            for user in &data.users {
-                // Compare every record so timing does not reveal which hash matched.
-                if ct_eq(candidate_hash.as_bytes(), user.token_hash.as_bytes()) && !user.revoked {
-                    found = TeamRole::parse(&user.role).map(|role| Principal {
-                        name: user.name.clone(),
-                        role,
-                    });
-                }
-            }
-            if found.is_some() {
-                return found;
-            }
-        }
-        if let Some(ref oidc) = self.oidc
-            && candidate.bytes().filter(|&b| b == b'.').count() == 2
-        {
-            return oidc.verify_jwt(candidate).ok();
-        }
         None
+    }
+
+    /// Appends a control-plane audit event from an external [`crate::http::FleetExtension`]
+    /// directly to SQLite/PostgreSQL and `audit.log` without rewriting the full snapshot.
+    pub fn record_audit(
+        &self,
+        actor: &str,
+        action: &str,
+        target: &str,
+        detail: impl Into<String>,
+    ) -> Result<(), (u16, String)> {
+        let ev = AuditEvent {
+            epoch_secs: now_epoch_secs(),
+            actor: actor.to_string(),
+            action: action.to_string(),
+            target: target.to_string(),
+            detail: detail.into(),
+        };
+        self.db
+            .append_audit(&ev)
+            .map_err(|e| (500, format!("failed to append audit event: {e}")))?;
+        if let Ok(line) = serde_json::to_string(&ev) {
+            let _ = append_fsync_line(&self.audit_path, &line);
+        }
+        let mut data = self.lock_state();
+        data.audit.push(ev);
+        if data.audit.len() > MAX_AUDIT_IN_MEMORY {
+            let excess = data.audit.len() - MAX_AUDIT_IN_MEMORY;
+            data.audit.drain(0..excess);
+        }
+        Ok(())
+    }
+
+    /// Reads an extension-scoped key (`ext:<key>`) from the shared Fleet metadata store
+    /// (SQLite WAL or PostgreSQL HA). Rejects invalid key names so internal keys cannot be read.
+    pub fn get_extension_meta(&self, key: &str) -> Result<Option<String>, String> {
+        if !is_safe_path_component(key) {
+            return Err(format!("invalid extension metadata key '{key}'"));
+        }
+        self.db.get_meta(&format!("ext:{key}"))
+    }
+
+    /// Writes an extension-scoped key (`ext:<key>`) to the shared Fleet metadata store
+    /// (SQLite WAL or PostgreSQL HA). Rejects invalid key names so internal keys cannot be modified.
+    pub fn set_extension_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        if !is_safe_path_component(key) {
+            return Err(format!("invalid extension metadata key '{key}'"));
+        }
+        self.db.set_meta(&format!("ext:{key}"), value)
+    }
+
+    /// Atomically reads, transforms, and persists an extension-scoped key (`ext:<key>`) inside a
+    /// serialized SQLite `IMMEDIATE` transaction or PostgreSQL advisory-locked transaction.
+    pub fn update_extension_meta<F, R>(&self, key: &str, f: F) -> Result<R, String>
+    where
+        F: FnOnce(Option<String>) -> Result<(Option<String>, R), String>,
+    {
+        if !is_safe_path_component(key) {
+            return Err(format!("invalid extension metadata key '{key}'"));
+        }
+        self.db.update_meta(&format!("ext:{key}"), f)
+    }
+
+    /// Returns any pre-upgrade team user records preserved in `fleet_snapshot` for one-time
+    /// migration by an external [`crate::http::FleetExtension`].
+    pub fn legacy_users_json(&self) -> Vec<serde_json::Value> {
+        self.lock_state().legacy_users.clone()
+    }
+
+    /// Returns any pre-upgrade runtime security alerts stored in the `observe_security_alerts`
+    /// table for one-time migration by an external [`crate::http::FleetExtension`].
+    pub fn legacy_observe_alerts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<kiri_node_proto::observe::RuntimeSecurityAlert>, String> {
+        self.db
+            .query_observe_alerts(None, None, None, false, limit)
     }
 
     /// Verifies a machine credential (`machine_id` + bearer `machine_token`) without side effects.
@@ -809,87 +824,6 @@ impl FleetStore {
                 MachineState::Pending | MachineState::Revoked
             )
         })
-    }
-
-    // ---------------------------------------------------------------------
-    // Team RBAC users
-    // ---------------------------------------------------------------------
-
-    pub fn list_users(&self) -> Vec<TeamUserSummary> {
-        let data = self.lock_state();
-        data.users.iter().map(TeamUserRecord::summary).collect()
-    }
-
-    pub fn create_user(
-        &self,
-        req: CreateUserRequest,
-        actor: &str,
-    ) -> Result<CreateUserResponse, (u16, String)> {
-        let name = req.name.trim().to_string();
-        if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-            return Err((400, "user name must be 1-64 printable characters".into()));
-        }
-        let email = req.email.trim().to_string();
-        if email.chars().count() > 254 || email.chars().any(char::is_control) {
-            return Err((400, "user email is invalid".into()));
-        }
-        let role = req.role.trim().to_ascii_lowercase();
-        if TeamRole::parse(&role).is_none() {
-            return Err((400, "role must be one of: admin, operator, viewer".into()));
-        }
-        let id = format!(
-            "usr_{}",
-            random_hex(&self.rng, 6).map_err(|e| (500, e.to_string()))?
-        );
-        let token = format!(
-            "kfu_{}",
-            random_hex(&self.rng, 24).map_err(|e| (500, e.to_string()))?
-        );
-        let record = TeamUserRecord {
-            id: id.clone(),
-            name: name.clone(),
-            email,
-            role: role.clone(),
-            token_hash: sha256_hex(token.as_bytes()),
-            token_prefix: token.chars().take(8).collect(),
-            created_epoch_secs: now_epoch_secs(),
-            revoked: false,
-        };
-        let summary = record.summary();
-        let mut data = self.lock_state();
-        data.users.push(record);
-        self.append_audit_locked(
-            &mut data,
-            actor,
-            "USER_CREATE",
-            &id,
-            format!("Created {role} user {name}"),
-        );
-        self.persist_locked(&data)
-            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
-        Ok(CreateUserResponse {
-            token,
-            user: summary,
-        })
-    }
-
-    pub fn revoke_user(&self, id: &str, actor: &str) -> Result<TeamUserSummary, (u16, String)> {
-        let mut data = self.lock_state();
-        let Some(user) = data.users.iter_mut().find(|u| u.id == id) else {
-            return Err((404, format!("user '{id}' not found")));
-        };
-        user.revoked = true;
-        let summary = user.summary();
-        self.append_audit_locked(
-            &mut data,
-            actor,
-            "USER_REVOKE",
-            id,
-            format!("Revoked {} user {}", summary.role, summary.name),
-        );
-        self.persist_locked(&data)
-            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
-        Ok(summary)
     }
 
     // ---------------------------------------------------------------------
@@ -1179,17 +1113,6 @@ impl FleetStore {
                 expires_epoch_secs: t.expires_epoch_secs,
             })
             .collect();
-        let users: Vec<UserIndexRow> = data
-            .users
-            .iter()
-            .map(|u| UserIndexRow {
-                id: u.id.clone(),
-                name: u.name.clone(),
-                role: u.role.clone(),
-                revoked: u.revoked,
-            })
-            .collect();
-
         let new_rev = self
             .db
             .save_state_with(
@@ -1200,7 +1123,7 @@ impl FleetStore {
                     machines: &machines,
                     clusters: &clusters,
                     tokens: &tokens,
-                    users: &users,
+                    users: &[],
                 },
                 related,
             )
@@ -1376,10 +1299,6 @@ impl FleetStore {
             .db
             .latest_observe_gpus()
             .map_err(|e| (500, format!("query observe gpus: {e}")))?;
-        let alerts = self
-            .db
-            .query_observe_alerts(None, None, None, false, 10_000)
-            .map_err(|e| (500, format!("query observe alerts: {e}")))?;
         let fleet_audit_count = self
             .db
             .count_audit_events()
@@ -1388,7 +1307,7 @@ impl FleetStore {
             total_machines,
             &latest_machines,
             &latest_gpus,
-            &alerts,
+            &[],
             fleet_audit_count,
         ))
     }
@@ -1435,67 +1354,6 @@ impl FleetStore {
         Ok(observe::build_gpus_response(history))
     }
 
-    pub fn observe_alerts(
-        &self,
-        machine: Option<&str>,
-        severity: Option<&str>,
-        rule_id: Option<&str>,
-        unacked_only: bool,
-        limit: usize,
-    ) -> Result<ObserveAlertsResponse, (u16, String)> {
-        let alerts = self
-            .db
-            .query_observe_alerts(machine, severity, rule_id, unacked_only, limit)
-            .map_err(|e| (500, format!("query observe alerts: {e}")))?;
-        let all_alerts = self
-            .db
-            .query_observe_alerts(None, None, None, false, 10_000)
-            .map_err(|e| (500, format!("query observe alert totals: {e}")))?;
-        let latest_machines = self
-            .db
-            .latest_machine_observe_status()
-            .map_err(|e| (500, format!("query observe status totals: {e}")))?;
-        let total_open = all_alerts.iter().filter(|a| !a.acknowledged).count();
-        let blocked_from_alerts = all_alerts
-            .iter()
-            .filter(|a| matches!(a.action, SecurityAction::Blocked | SecurityAction::Killed))
-            .count() as u64;
-        let blocked_from_machines: u64 = latest_machines
-            .iter()
-            .map(|m| m.sec_enforced_blocks)
-            .fold(0u64, u64::saturating_add);
-        Ok(ObserveAlertsResponse {
-            alerts,
-            total_open,
-            total_blocked: blocked_from_machines.max(blocked_from_alerts),
-        })
-    }
-
-    pub fn ack_observe_alert(&self, alert_id: &str, actor: &str) -> Result<(), (u16, String)> {
-        let id = alert_id.trim();
-        if id.is_empty() {
-            return Err((400, "alert id must not be empty".into()));
-        }
-        let found = self
-            .db
-            .ack_observe_alert(id)
-            .map_err(|e| (500, format!("ack observe alert: {e}")))?;
-        if !found {
-            return Err((404, format!("security alert '{id}' not found")));
-        }
-        let mut data = self.lock_state();
-        self.append_audit_locked(
-            &mut data,
-            actor,
-            "observe.alert.ack",
-            id,
-            format!("Acknowledged runtime security alert {id}"),
-        );
-        self.persist_locked(&data)
-            .map_err(|e| (500, format!("failed to persist state: {e}")))?;
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn search_unified_audit(
         &self,
@@ -1513,13 +1371,9 @@ impl FleetStore {
             .db
             .list_all_audit_events(5_000)
             .map_err(|e| (500, format!("query fleet audit events: {e}")))?;
-        let sec_alerts = self
-            .db
-            .query_observe_alerts(None, None, None, false, 5_000)
-            .map_err(|e| (500, format!("query security alerts: {e}")))?;
         Ok(observe::search_unified_audit(
             &fleet_audits,
-            &sec_alerts,
+            &[],
             &UnifiedAuditQuery {
                 q,
                 source,
@@ -2175,15 +2029,22 @@ impl FleetStore {
             .map_err(|e| (500, format!("failed to persist state: {e}")))?;
         drop(data);
 
-        if let Some(ref snap) = req.observe
-            && let Err(err) =
+        if let Some(ref snap) = req.observe {
+            let sanitized = ObserveSnapshot {
+                security_mode: "disabled".to_string(),
+                security_alerts: Vec::new(),
+                sec_enforced_blocks: 0,
+                ..snap.clone()
+            };
+            if let Err(err) =
                 self.db
-                    .ingest_observe_snapshot(&req.machine_id, &current_hostname, snap)
-        {
-            eprintln!(
-                "[kiri-fleetd] warn: failed to ingest observe snapshot for {}: {err}",
-                req.machine_id
-            );
+                    .ingest_observe_snapshot(&req.machine_id, &current_hostname, &sanitized)
+            {
+                eprintln!(
+                    "[kiri-fleetd] warn: failed to ingest observe snapshot for {}: {err}",
+                    req.machine_id
+                );
+            }
         }
 
         Ok(MachineSyncResponse {
@@ -4243,7 +4104,6 @@ mod tests {
             releases_dir: None,
             admin_token_override: Some("kfa_test_admin_secret".into()),
             database_url: None,
-            oidc: None,
         })
         .expect("open store");
         (dir, startup)
@@ -4264,7 +4124,6 @@ mod tests {
             releases_dir: Some(releases_dir),
             admin_token_override: Some("kfa_test_admin_secret".into()),
             database_url: None,
-            oidc: None,
         })
         .expect("open store");
         (dir, startup)
@@ -4619,63 +4478,107 @@ mod tests {
     }
 
     #[test]
-    fn team_users_store_only_hashes_authenticate_by_role_and_revoke() {
-        let (dir, startup) = test_store("users");
+    fn root_admin_token_authenticates_bootstrap_admin_only() {
+        let (dir, startup) = test_store("root-auth");
         let store = &startup.store;
         let root = store.authenticate_bearer("kfa_test_admin_secret").unwrap();
+        assert_eq!(root.name, "admin");
         assert_eq!(root.role, TeamRole::Admin);
+        assert!(store.authenticate_bearer("kfa_wrong_secret").is_none());
+        assert!(store.authenticate_bearer("kfu_enterprise_only").is_none());
+        assert_eq!(store.db_journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        let created = store
-            .create_user(
-                CreateUserRequest {
-                    name: "Ada".into(),
-                    email: "ada@example.com".into(),
-                    role: "viewer".into(),
+    #[test]
+    fn upgrade_preserves_legacy_users_in_snapshot_and_extension_meta_roundtrips() {
+        let (dir, startup) = test_store("legacy-users-preserve");
+        let store = &startup.store;
+
+        // Inject a pre-upgrade flat `TeamUserRecord` entry directly into `fleet_snapshot` and reopen.
+        let mut raw_snap: serde_json::Value =
+            serde_json::from_str(&store.db.load_snapshot_json().unwrap().unwrap()).unwrap();
+        raw_snap["users"] = serde_json::json!([{
+            "id": "usr_legacy01",
+            "name": "legacy-admin",
+            "email": "admin@example.com",
+            "role": "admin",
+            "token_hash": "deadbeef",
+            "token_prefix": "kfu_1234",
+            "created_epoch_secs": 1700000000,
+            "revoked": false
+        }]);
+        let patched = serde_json::to_string(&raw_snap).unwrap();
+        store
+            .db
+            .with_sqlite(|conn| {
+                conn.execute(
+                    "UPDATE fleet_snapshot SET payload_json = ?1 WHERE id = 1",
+                    rusqlite::params![patched],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "INSERT INTO users (id, name, role, revoked) VALUES ('usr_legacy01', 'legacy-admin', 'admin', 0)",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        drop(startup);
+
+        let reopened = FleetStore::open(FleetStoreConfig {
+            data_dir: dir.clone(),
+            fleet_name: "test".into(),
+            controller_url: "https://127.0.0.1:8443".into(),
+            extra_sans: vec!["127.0.0.1".into()],
+            admin_token_override: Some("kfa_test_admin_secret".into()),
+            releases_dir: None,
+            database_url: None,
+        })
+        .unwrap();
+
+        // Trigger both a lightweight audit append and a full snapshot save (token create).
+        reopened
+            .store
+            .record_audit("admin", "TEST_AUDIT", "target", "ok")
+            .unwrap();
+        reopened
+            .store
+            .create_token(
+                CreateTokenRequest {
+                    label: "after-upgrade".into(),
+                    labels: BTreeMap::new(),
+                    ttl_secs: 600,
+                    max_uses: 1,
+                    auto_approve: false,
                 },
                 "admin",
             )
             .unwrap();
-        assert!(created.token.starts_with("kfu_"));
-        assert!(created.token.starts_with(&created.user.token_prefix));
-        assert_eq!(created.user.token_prefix.len(), 8);
-        let p = store.authenticate_bearer(&created.token).unwrap();
-        assert_eq!((p.name.as_str(), p.role), ("Ada", TeamRole::Viewer));
-        assert!(store.authenticate_bearer("kfu_nope").is_none());
 
-        let on_disk = store.db.load_snapshot_json().unwrap().unwrap();
-        assert!(
-            !on_disk.contains(&created.token),
-            "plaintext user key leaked to sqlite snapshot"
-        );
-        assert!(on_disk.contains(&sha256_hex(created.token.as_bytes())));
-        assert_eq!(store.db_journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        let preserved = reopened.store.legacy_users_json();
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(preserved[0]["id"], "usr_legacy01");
 
-        assert_eq!(
-            store
-                .create_user(
-                    CreateUserRequest {
-                        name: "x".into(),
-                        email: String::new(),
-                        role: "root".into()
-                    },
-                    "admin"
-                )
-                .unwrap_err()
-                .0,
-            400
-        );
-        assert_eq!(store.list_users().len(), 1);
-        store.revoke_user(&created.user.id, "admin").unwrap();
-        assert!(store.authenticate_bearer(&created.token).is_none());
-        assert!(store.list_users()[0].revoked);
-        assert_eq!(
-            store.revoke_user("usr_missing", "admin").unwrap_err().0,
-            404
-        );
-        let audit: Vec<String> = store.list_audit().into_iter().map(|e| e.action).collect();
+        // Extension metadata KV works atomically and blocks traversal/internal keys.
+        assert!(reopened.store.get_extension_meta("../admin_token_hash").is_err());
         assert!(
-            audit.contains(&"USER_CREATE".to_string())
-                && audit.contains(&"USER_REVOKE".to_string())
+            reopened
+                .store
+                .update_extension_meta("../admin_token_hash", |_| Ok((None, ())))
+                .is_err()
+        );
+        reopened
+            .store
+            .update_extension_meta("ent_rbac_users", |prev| {
+                assert!(prev.is_none());
+                Ok((Some(r#"{"users":[]}"#.to_string()), ()))
+            })
+            .unwrap();
+        assert_eq!(
+            reopened.store.get_extension_meta("ent_rbac_users").unwrap().as_deref(),
+            Some(r#"{"users":[]}"#)
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5731,7 +5634,6 @@ dhcp = true
             releases_dir: None,
             admin_token_override: Some("kfa_test_admin_secret".into()),
             database_url: None,
-            oidc: None,
         })
         .expect("reopen store");
 
@@ -6398,7 +6300,6 @@ dhcp = true
             admin_token_override: Some("kfa_test_admin_secret".into()),
             releases_dir: None,
             database_url: None,
-            oidc: None,
         })
         .expect("reopen sqlite wal");
         assert_eq!(
@@ -6662,7 +6563,6 @@ dhcp = true
             admin_token_override: Some("kfa_shared_ha_secret".into()),
             releases_dir: None,
             database_url: Some(pg_url.clone()),
-            oidc: None,
         })
         .expect("open replica A");
 
@@ -6674,7 +6574,6 @@ dhcp = true
             admin_token_override: None, // should adopt Replica A's shared PKI + admin hash from Postgres
             releases_dir: None,
             database_url: Some(pg_url),
-            oidc: None,
         })
         .expect("open replica B");
 
@@ -6763,22 +6662,27 @@ dhcp = true
         assert_eq!(rep_b.store.lock_state().commands[0].id, queued.id);
 
         // Write on Replica B -> immediately visible on Replica A without restart.
-        let user = rep_b
+        let tok_from_b = rep_b
             .store
-            .create_user(
-                CreateUserRequest {
-                    name: "sre-b".into(),
-                    email: "sre@example.com".into(),
-                    role: "operator".into(),
+            .create_token(
+                CreateTokenRequest {
+                    label: "sre-b-token".into(),
+                    labels: BTreeMap::new(),
+                    ttl_secs: 600,
+                    max_uses: 2,
+                    auto_approve: false,
                 },
                 "admin",
             )
-            .expect("create user on B");
-        let principal = rep_a
-            .store
-            .authenticate_bearer(&user.token)
-            .expect("replica A must authenticate user created on replica B");
-        assert_eq!(principal.name, "sre-b");
+            .expect("create token on B");
+        assert!(
+            rep_a
+                .store
+                .list_tokens()
+                .iter()
+                .any(|t| t.id == tok_from_b.summary.id),
+            "replica A must see join token created on replica B"
+        );
 
         // Hive HA isolation + cross-replica CAS + revocation tombstone:
         // Replica A writes a Hive secret while Replica B writes an ordinary Fleet token and
@@ -6894,7 +6798,6 @@ dhcp = true
             admin_token_override: Some("kfa_cas_409_secret".into()),
             releases_dir: None,
             database_url: None,
-            oidc: None,
         })
         .expect("open store")
         .store;

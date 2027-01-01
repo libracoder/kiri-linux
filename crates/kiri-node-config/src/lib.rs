@@ -38,7 +38,24 @@ pub struct NodeConfig {
     pub debug: DebugConfig,
 }
 
-/// Built-in eBPF telemetry, GPU hardware monitoring, and runtime syscall anomaly protection (`[observe]`).
+/// Opaque TOML value wrapper implementing [`Eq`] via canonical TOML serialization.
+///
+/// Used to preserve unknown or Enterprise-managed node configuration blocks
+/// (such as `[observe.runtime_security]`) across TOML/JSON round-trips without
+/// silently dropping settings during upgrades or A/B rollbacks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OpaqueTomlValue(pub toml::Value);
+
+impl PartialEq for OpaqueTomlValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_string() == other.0.to_string()
+    }
+}
+
+impl Eq for OpaqueTomlValue {}
+
+/// Built-in eBPF telemetry and GPU hardware monitoring (`[observe]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObserveConfig {
     /// Enable the lightweight Kiri Observe collector inside `kiri-initd` (default: true).
@@ -53,9 +70,10 @@ pub struct ObserveConfig {
     /// Collection cadence in seconds (1..=300, default: 5).
     #[serde(default = "default_observe_interval")]
     pub sample_interval_secs: u64,
-    /// Runtime syscall and process anomaly detection / blocking engine (`[observe.runtime_security]`).
-    #[serde(default)]
-    pub runtime_security: RuntimeSecurityConfig,
+    /// Preserved opaquely for Enterprise runtime security policies so upgrades and
+    /// A/B rollbacks never silently drop existing `[observe.runtime_security]` blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_security: Option<OpaqueTomlValue>,
 }
 
 impl Default for ObserveConfig {
@@ -65,90 +83,13 @@ impl Default for ObserveConfig {
             ebpf_flows: true,
             gpu_telemetry: true,
             sample_interval_secs: default_observe_interval(),
-            runtime_security: RuntimeSecurityConfig::default(),
+            runtime_security: None,
         }
     }
 }
 
 fn default_observe_interval() -> u64 {
     5
-}
-
-/// Enforcement mode for runtime syscall anomaly detection (`audit` vs `enforce`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RuntimeSecurityMode {
-    /// Detect anomalies, record alerts, and ship them to Kiri Fleet without terminating workloads.
-    #[default]
-    Audit,
-    /// Actively block/terminate non-PID1 processes triggering critical or high anomaly rules.
-    Enforce,
-}
-
-/// Custom declarative runtime security rule (`[[observe.runtime_security.rules]]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyscallRuleConfig {
-    /// Unique rule identifier (e.g. `CUSTOM-001`).
-    pub id: String,
-    /// Human-readable description of the behavior matched by this rule.
-    pub description: String,
-    /// Severity: `"critical"`, `"high"`, `"medium"`, or `"low"`.
-    #[serde(default = "default_rule_severity")]
-    pub severity: String,
-    /// Substring or exact match against process `comm` / executable basename.
-    #[serde(default)]
-    pub comm_pattern: Option<String>,
-    /// Substring match against process command line (`/proc/<pid>/cmdline`).
-    #[serde(default)]
-    pub cmdline_pattern: Option<String>,
-    /// Open file path prefix matched via `/proc/<pid>/fd/*` (e.g. `/etc/shadow`).
-    #[serde(default)]
-    pub path_prefix: Option<String>,
-    /// Remote destination TCP/UDP port to flag or block.
-    #[serde(default)]
-    pub dst_port: Option<u16>,
-    /// Only trigger for processes running inside a container cgroup.
-    #[serde(default)]
-    pub container_only: bool,
-    /// Override global mode: force `"block"` or `"alert"` for this rule.
-    #[serde(default)]
-    pub action: Option<String>,
-}
-
-fn default_rule_severity() -> String {
-    "high".to_string()
-}
-
-/// Runtime security (Falco-class syscall & process anomaly protection) policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuntimeSecurityConfig {
-    /// Enable runtime anomaly monitoring (default: true).
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Operating mode: `"audit"` (alert only) or `"enforce"` (block/kill high+critical anomalies).
-    #[serde(default)]
-    pub mode: RuntimeSecurityMode,
-    /// Enable the built-in Kiri Linux default rule pack (`KIRI-SEC-001`..`KIRI-SEC-007`).
-    #[serde(default = "default_true")]
-    pub builtin_rules: bool,
-    /// Additional user-defined rules evaluated alongside built-in rules.
-    #[serde(default)]
-    pub rules: Vec<SyscallRuleConfig>,
-    /// Process basenames explicitly exempted from anomaly blocking (e.g. diagnostic tooling).
-    #[serde(default)]
-    pub allowlist_comms: Vec<String>,
-}
-
-impl Default for RuntimeSecurityConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            mode: RuntimeSecurityMode::Audit,
-            builtin_rules: true,
-            rules: Vec::new(),
-            allowlist_comms: Vec::new(),
-        }
-    }
 }
 
 /// Declarative extra storage configuration (`[storage.disks]`).
@@ -854,38 +795,6 @@ impl NodeConfig {
         if self.observe.sample_interval_secs == 0 || self.observe.sample_interval_secs > 300 {
             errors.push("observe.sample_interval_secs must be between 1 and 300".to_string());
         }
-        for rule in &self.observe.runtime_security.rules {
-            if rule.id.trim().is_empty() {
-                errors.push("observe.runtime_security.rules[].id must not be empty".to_string());
-            }
-            if !matches!(
-                rule.severity.to_ascii_lowercase().as_str(),
-                "critical" | "high" | "medium" | "low"
-            ) {
-                errors.push(format!(
-                    "observe.runtime_security.rules[{}]: invalid severity '{}'",
-                    rule.id, rule.severity
-                ));
-            }
-            if rule.comm_pattern.is_none()
-                && rule.cmdline_pattern.is_none()
-                && rule.path_prefix.is_none()
-                && rule.dst_port.is_none()
-            {
-                errors.push(format!(
-                    "observe.runtime_security.rules[{}]: must specify at least one matcher (comm_pattern, cmdline_pattern, path_prefix, or dst_port)",
-                    rule.id
-                ));
-            }
-            if let Some(act) = rule.action.as_deref()
-                && !matches!(act.to_ascii_lowercase().as_str(), "alert" | "block")
-            {
-                errors.push(format!(
-                    "observe.runtime_security.rules[{}]: invalid action '{}' (expected 'alert' or 'block')",
-                    rule.id, act
-                ));
-            }
-        }
         if let Some(fp) = &self.fleet.ca_fingerprint
             && (fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()))
         {
@@ -1071,15 +980,13 @@ impl NodeConfig {
                 op: DiffOp::Change,
                 path: "observe".into(),
                 summary: format!(
-                    "enabled: {} -> {}, ebpf_flows: {} -> {}, gpu: {} -> {}, sec_mode: {:?} -> {:?}",
+                    "enabled: {} -> {}, ebpf_flows: {} -> {}, gpu: {} -> {}",
                     self.observe.enabled,
                     desired.observe.enabled,
                     self.observe.ebpf_flows,
                     desired.observe.ebpf_flows,
                     self.observe.gpu_telemetry,
                     desired.observe.gpu_telemetry,
-                    self.observe.runtime_security.mode,
-                    desired.observe.runtime_security.mode,
                 ),
             });
         }
@@ -1971,5 +1878,36 @@ mirrors = ["https://cache.internal.local"]
         assert!(err.contains("workloads.registries[1].host must not contain control"), "{err}");
         assert!(err.contains("workloads.registries[1].kind 'unknown-kind' is invalid"), "{err}");
         assert!(err.contains("workloads.registries[1].ecr_region"), "{err}");
+    }
+
+    #[test]
+    fn observe_runtime_security_preserved_opaquely_across_roundtrip() {
+        let toml_in = format!(
+            r#"{SAMPLE}
+[observe]
+enabled = true
+ebpf_flows = true
+gpu_telemetry = true
+
+[observe.runtime_security]
+enabled = true
+mode = "enforce"
+builtin_rules = true
+allowlist_comms = ["my-diag"]
+
+[[observe.runtime_security.rules]]
+id = "CUSTOM-001"
+description = "Block custom tool"
+severity = "high"
+comm_pattern = "evil"
+"#
+        );
+        let parsed = NodeConfig::parse_toml(&toml_in).unwrap();
+        assert!(parsed.observe.runtime_security.is_some());
+        let reserialized = toml::to_string(&parsed).unwrap();
+        assert!(reserialized.contains("mode = \"enforce\""), "{reserialized}");
+        assert!(reserialized.contains("CUSTOM-001"), "{reserialized}");
+        let reparsed = NodeConfig::parse_toml(&reserialized).unwrap();
+        assert_eq!(parsed, reparsed);
     }
 }

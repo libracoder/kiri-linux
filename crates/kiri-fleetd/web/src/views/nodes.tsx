@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, enc, errorText, get, isDemo, isUnauthorized, stream } from "../api/client";
-import type { AlertAnswer, ConfigDiff, Drive, GpuAnswer, LogLine, Machine, Nic, NodeCommand, NodeConfig } from "../api/types";
+import type { ConfigDiff, Drive, GpuAnswer, LogLine, Machine, Nic, NodeCommand, NodeConfig } from "../api/types";
 import { DiffNotes, DiffView, pushConfig } from "../components/configEdit";
 import { isNvme, linkUp, SilDrive } from "../components/hardware";
 import { Icon } from "../components/icons";
@@ -74,7 +74,6 @@ export function NodeDrawer({ id, tab }: { id: string; tab: string }) {
         {shown.length > 0 && <div className="lis">{shown.map((a) => <Li key={a.id} title={actWord(a.action)} sub={a.detail || "Waiting for the node to check in."}><CmdState a={a} /></Li>)}</div>}
         {m.state === "rolled-back" && m.rollback_reason && <Banner title="Rolled back" end={m.cluster && <Btn small onClick={() => go("clusters", { tab: "upgrades" })}>Open upgrades</Btn>}>{m.rollback_reason}</Banner>}
         {m.state === "offline" && <Banner tone="warnb" title="Offline">Last heartbeat was {fmtAgo(m.last_seen_epoch_secs)}. Everything below is from its last report.</Banner>}
-        <OpenAlerts m={m} />
       </div>
       <Tabs label="Node details" items={tabs} at={at} onPick={setDrawerTab} />
       <div className="pane" role="tabpanel" key={at}>
@@ -82,11 +81,6 @@ export function NodeDrawer({ id, tab }: { id: string; tab: string }) {
       </div>
     </SidePanel>
   );
-}
-function OpenAlerts({ m }: { m: Machine }) {
-  const { data } = useApi<AlertAnswer>(`/api/v1/observe/alerts?machine=${enc(m.id)}&unacked=true&limit=50`, 15_000), a = data?.alerts ?? [];
-  if (!a.length) return null;
-  return <Banner tone="warnb" title={plural(a.length, "open alert")} end={<Btn small icon="bell" onClick={() => go("observe", { tab: "alerts", q: { node: m.id } })}>See {a.length > 1 ? "them" : "it"}</Btn>}>{a[0]!.detail || a[0]!.rule_id}{a.length > 1 && ` and ${a.length - 1} more`}</Banner>;
 }
 function NodeOverview({ m, down }: { m: Machine; down: boolean }) {
   const t = tele(m), load = m.load_avg, hash = (t?.rootfsSha256 ?? "").replace(/^sha256:/, ""), tpm = t?.tpmStatus ?? "", back = t?.actions.find((a) => a.action === "rollback"), flipped = back?.status === "completed" && (back.finishedAt ?? 0) > m.last_seen_epoch_secs - m.uptime_secs, late = down ? ", at its last report" : "", none = <Muted>Not reported</Muted>;
@@ -103,7 +97,7 @@ function NodeOverview({ m, down }: { m: Machine; down: boolean }) {
         ["Cluster", m.cluster ? <><Link onClick={() => go("cluster", { name: m.cluster! })}>{m.cluster}</Link>, {roleName(m.role).toLowerCase()}</> : "None"], ["Uptime", fmtUptime(m.uptime_secs)], ["Last seen", fmtAgo(m.last_seen_epoch_secs)], ["Fleet config", `Revision ${m.applied_fleet_rev} applied${m.applied_fleet_rev === m.desired_fleet_rev ? "" : `, ${m.desired_fleet_rev} on its way`}`],
         ["Labels", Object.keys(m.labels).length ? Object.entries(m.labels).map(([k, v]) => <span className="tag" key={k}>{k}={v}</span>) : "None"], ["Pairing code", <Mono>{m.pairing_code}</Mono>], ["Node API", <Link onClick={() => go("access", { tab: "api" })}>Credentials are in API access</Link>],
       ]} /></Sec>
-      <Sec title="Look closer"><div className="acts-row"><Btn small icon="observe" onClick={() => go("observe", { q: { node: m.id } })}>Its metrics</Btn><Btn small icon="bell" onClick={() => go("observe", { tab: "alerts", q: { node: m.id } })}>Its alerts</Btn><Btn small icon="network" onClick={() => go("observe", { tab: "flows", q: { node: m.id } })}>Who it talks to</Btn></div></Sec>
+      <Sec title="Look closer"><div className="acts-row"><Btn small icon="observe" onClick={() => go("observe", { q: { node: m.id } })}>Its metrics</Btn><Btn small icon="network" onClick={() => go("observe", { tab: "flows", q: { node: m.id } })}>Who it talks to</Btn></div></Sec>
     </>
   );
 }

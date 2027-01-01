@@ -1294,9 +1294,9 @@ pub fn fleet_usage() -> &'static str {
   kirictl fleet cluster rollout-abort <name> [--json]
   kirictl fleet cluster rollout-retry <name> <machine-id> [--json]
   kirictl fleet cluster kubeconfig [name] [--out|-o <path>]
-  kirictl fleet users list [--json]
-  kirictl fleet users create --name <name> [--email <email>] [--role admin|operator|viewer] [--json]
-  kirictl fleet users revoke <id> [--json]
+  kirictl fleet users list [--json]                               (Enterprise)
+  kirictl fleet users create --name <name> [--email <email>] [--role admin|operator|viewer] [--json]  (Enterprise)
+  kirictl fleet users revoke <id> [--json]                        (Enterprise)
   kirictl fleet releases [--json]
   kirictl fleet audit [--tail <n>] [--json]
   kirictl fleet observe [overview|flows|alerts|ack|gpus|metrics|audit] [--help] [--json]
@@ -1307,11 +1307,11 @@ pub fn fleet_usage() -> &'static str {
 }
 
 pub fn observe_usage() -> &'static str {
-    "Fleet Observe & Runtime Security commands:
+    "Fleet Observe commands:
   kirictl fleet observe [overview] [--json]
   kirictl fleet observe flows [--machine <m>] [--proto tcp|udp|icmp] [--verdict allow|drop] [--q <filter>] [--since <epoch>] [--limit <n>] [--json]
-  kirictl fleet observe alerts [--machine <m>] [--severity critical|high|medium|low] [--rule <id>] [--unacked] [--limit <n>] [--json]
-  kirictl fleet observe ack <alert-id> [--json]
+  kirictl fleet observe alerts [--machine <m>] [--severity critical|high|medium|low] [--rule <id>] [--unacked] [--limit <n>] [--json]  (Enterprise)
+  kirictl fleet observe ack <alert-id> [--json]                   (Enterprise)
   kirictl fleet observe gpus [--machine <m>] [--since <epoch>] [--limit <n>] [--json]
   kirictl fleet observe metrics [--machine <m>] [--since <epoch>] [--limit <n>] [--json]
   kirictl fleet observe audit [--q <query>] [--source all|fleet|security] [--severity <sev>] [--actor <a>] [--action <act>] [--machine <m>] [--since <epoch>] [--until <epoch>] [--limit <n>] [--json]"

@@ -445,7 +445,7 @@ pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radiu
 
       <div class="obs-tabs" role="tablist" aria-label="Observe and security sections">
         <button type="button" class="on" data-obs-tab="flows">Network Flow Map<span class="cnt" id="obs-tab-flows-n">0</span></button>
-        <button type="button" data-obs-tab="alerts">Runtime Security<span class="cnt" id="obs-tab-alerts-n">0</span></button>
+        <button type="button" data-obs-tab="alerts" style="display:none">Runtime Security<span class="cnt" id="obs-tab-alerts-n">0</span></button>
         <button type="button" data-obs-tab="gpus">GPU &amp; Host Telemetry<span class="cnt" id="obs-tab-gpus-n">0</span></button>
         <button type="button" data-obs-tab="audit">Unified Audit Search<span class="cnt" id="obs-tab-audit-n">0</span></button>
       </div>
@@ -591,7 +591,7 @@ pre.snip{margin:0;background:var(--bg);border:1px solid var(--line);border-radiu
         </div>
       </div>
       <div class="grid g2" style="margin-top:14px">
-        <div class="card">
+        <div class="card" style="display:none">
           <div class="card-h"><h3>Team users and roles</h3><span id="users-whoami" class="muted" style="font-size:12px"></span></div>
           <div id="users-new-key" class="banner okb" style="display:none;margin:12px 16px 0"></div>
           <div id="users-admin-only" class="card-b muted" style="display:none;font-size:13px">Managing team users needs the admin role.</div>
@@ -961,9 +961,7 @@ async function refreshAll(force) {
       api("GET", "/api/v1/whoami").catch(err => { if (err.message === "unauthorized") throw err; return { name: "admin", role: "admin" }; }),
       api("GET", "/api/v1/observe/overview").catch(err => { if (err.message === "unauthorized") throw err; return null; })
     ]);
-    const users = me.role === "admin"
-      ? await api("GET", "/api/v1/users").catch(err => { if (err.message === "unauthorized") throw err; return []; })
-      : [];
+    const users = [];
     const sig = JSON.stringify([overview, machines, clusters, tokens, audit, me, users, obsOverview]);
     const changed = sig !== state.lastSig;
     state.lastSig = sig;
@@ -1643,14 +1641,7 @@ async function refreshObserveTab(force) {
       });
       tasks.push(api("GET", "/api/v1/observe/flows" + qs));
     } else if (tab === "alerts") {
-      const qs = obsQueryString({
-        machine: state.obsAlertMachine,
-        severity: state.obsAlertSev,
-        rule: state.obsAlertRule.trim(),
-        unacked: state.obsAlertUnacked ? "true" : "",
-        limit: 200
-      });
-      tasks.push(api("GET", "/api/v1/observe/alerts" + qs));
+      tasks.push(Promise.resolve({ alerts: [], total_open: 0, total_blocked: 0 }));
     } else if (tab === "gpus") {
       const gqs = obsQueryString({ machine: state.obsGpuMachine, limit: 200 });
       const mqs = obsQueryString({ machine: state.obsGpuMachine, limit: 120 });

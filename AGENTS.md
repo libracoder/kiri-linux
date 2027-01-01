@@ -20,8 +20,8 @@ Kiri Linux is positioned as **the modern Proxmox + Talos alternative**: one immu
   - Plain containers (Docker-compatible API, no kubelet required).
   - Kubernetes (embedded K3s / CNCF-conformant K8s, staged canary upgrades, etcd backup/restore, kubeconfig).
   - **Multi-node fleet KVM VMs**: create, start, stop, reboot, delete, snapshots, templates/clone, ISO & cloud-image + cloud-init, VM hardware editor (resize CPU/RAM/disk, UEFI/OVMF + vTPM, bridge/VLAN NIC, GPU passthrough), basic local/S3 VM backup & restore, and live VM console via `/console/{vm_id}` ticket + Kiri Viewer.
-- **Built-in Fleet Console (`kiri-fleetd`)**: self-hosted web UI, 6-character pairing codes, PXE boot profiles, declarative TOML/YAML config diff and push, zero-SSH live node logs, mTLS cert inventory/rotation, RBAC/OIDC, and audit log.
-- **Built-in Observability**: eBPF L4 network flows, runtime security rules (`KIRI-SEC-*`), host hardware telemetry (CPU, RAM, NICs, NVMe/SMART, thermals, power, RTT), and GPU telemetry (`#observe/gpus`).
+- **Built-in Fleet Console (`kiri-fleetd`)**: self-hosted web UI, 6-character pairing codes, PXE boot profiles, declarative TOML/YAML config diff and push, zero-SSH live node logs, mTLS cert inventory/rotation, and audit log (with `FleetExtension` hooks for Enterprise SSO/RBAC).
+- **Built-in Observability**: eBPF L4 network flows, host hardware telemetry (CPU, RAM, NICs, NVMe/SMART, thermals, power, RTT), and GPU telemetry (`#observe/gpus`).
 
 ### Priority Parity Targets
 - **Proxmox parity (Core)**:
@@ -37,6 +37,7 @@ Kiri Linux is positioned as **the modern Proxmox + Talos alternative**: one immu
 
 #### Belongs in Kiri Metal (separate private-cloud platform, NOT this repo)
 - **Clustered Hypervisor**: HA/DRS with Redfish fencing, placement/anti-affinity rules, live VM migration across hosts, CBT backups to S3/NFS, OVA/VMDK fleet image management.
+- **Enterprise Identity & Runtime Security**: OIDC/JWKS SSO, multi-user Team RBAC (`kfu_` keys, `/api/v1/users*`), and runtime syscall threat detection/enforcement (`KIRI-SEC-001`..`007`, `/api/v1/observe/alerts*`).
 - **Distributed Storage**: vSAN replicated block volumes and KiriFS distributed S3 storage.
 - **Cluster SDN**: VXLAN VPC overlays, VLAN trunks, distributed nftables security groups.
 - **Kiri AI Platform**: GPU passthrough pools, Inference Services, and AI Sandboxes with warm pools.

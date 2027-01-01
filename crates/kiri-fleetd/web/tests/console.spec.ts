@@ -33,8 +33,6 @@ const ALL_ROUTES = [
   "#pairing/boot",
   "#observe",
   "#observe/flows",
-  "#observe/alerts",
-  "#observe/rules",
   "#observe/gpus",
   "#access",
   "#access/api",
@@ -51,7 +49,7 @@ const MOBILE_ROUTES = [
   "#containers/new",
   "#vms/new",
   "#kubernetes",
-  "#observe/alerts",
+  "#observe/flows",
   "#settings",
 ];
 
@@ -158,7 +156,7 @@ test("mobile 390px viewport has zero overflow and zero errors", async ({ page })
   await guards.assertClean("mobile sweep");
 });
 
-test("overview shows top 2 full-width alerts with out-link to alerts and persists Silver/Black rack finish", async ({
+test("overview shows top 2 full-width issues with inline toggle and persists Silver/Black rack finish", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -167,10 +165,10 @@ test("overview shows top 2 full-width alerts with out-link to alerts and persist
 
   await page.goto("/?demo=1#overview", { waitUntil: "networkidle" });
 
-  // Top 2 alerts render as full-width rows with a header link navigating to all issues.
+  // Top 2 fleet issues render as full-width rows with an inline expand toggle.
   const alertButtons = page.locator(".needs .bn-grid .bn");
   await expect(alertButtons).toHaveCount(2);
-  const viewAll = page.getByRole("button", { name: /view all 4 issues/i });
+  const viewAll = page.getByRole("button", { name: /view all 3 issues/i });
   await expect(viewAll).toBeVisible();
 
   // Switch rack to Silver and confirm brushed grain + persistence across reload.
@@ -196,17 +194,13 @@ test("overview shows top 2 full-width alerts with out-link to alerts and persist
   );
   await expect(page.locator("svg defs pattern#hw-grain")).toHaveCount(0);
 
-  // Clicking "View all 4 issues" navigates to #observe/alerts where Fleet issues also cap at 2 rows.
-  await page.getByRole("button", { name: /view all 4 issues/i }).click();
-  await expect(page.locator("#p-observe")).toBeVisible();
-  const fleetIssues = page.locator("#p-observe .bn-grid .bn");
-  await expect(fleetIssues).toHaveCount(2);
-  await page.getByRole("button", { name: /show all 3/i }).click();
-  await expect(fleetIssues).toHaveCount(3);
+  // Expanding "View all 3 issues" reveals all 3 fleet issues inline and collapses back to 2.
+  await page.getByRole("button", { name: /view all 3 issues/i }).click();
+  await expect(alertButtons).toHaveCount(3);
   await page.getByRole("button", { name: /show top 2/i }).click();
-  await expect(fleetIssues).toHaveCount(2);
+  await expect(alertButtons).toHaveCount(2);
 
-  await guards.assertClean("overview alerts and rack finish");
+  await guards.assertClean("overview issues and rack finish");
 });
 
 test("run container form enforces explicit consent for non-loopback plain HTTP registries", async ({

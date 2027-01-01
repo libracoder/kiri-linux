@@ -1,33 +1,29 @@
 import { Fragment, useMemo, useState, type ReactNode } from "react";
-import { api, enc, metrics, query } from "../api/client";
-import type { AlertAnswer, Gpu, GpuAnswer, MetricPoint, SecAlert, Severity } from "../api/types";
+import { metrics, query } from "../api/client";
+import type { Gpu, GpuAnswer, MetricPoint, Severity } from "../api/types";
 import { Flows, nodeOptions } from "../components/Flows";
-import { Icon, type IconName } from "../components/icons";
-import { NodeLink } from "../components/node";
-import { Banner, Btn, Callout, Check, cx, Empty, IconBtn, Link, Meter, Mono, Muted, opts, Pager, Row, Search, Seg, Select, St, Sub, Table, Tabs, usePaged } from "../components/ui";
+import { Icon } from "../components/icons";
+import { Banner, Btn, cx, Empty, IconBtn, Link, Meter, Mono, Muted, Row, Seg, Select, St, Sub, Table, Tabs } from "../components/ui";
 import { level, machineOf } from "../lib/fleet";
-import { fmtAgo, fmtClock, fmtDay, fmtTime, now, plural, sum } from "../lib/format";
+import { fmtClock, fmtDay, fmtTime, now, plural, sum } from "../lib/format";
 import { hostSeries, type HostSeries, type Line } from "../lib/hostSeries";
-import { fleetNeeds } from "../lib/needs";
 import { getRoute, go, navigate, openDrawer, setQuery, useRoute } from "../state/router";
-import { change, refresh, useStore } from "../state/store";
+import { refresh, useStore } from "../state/store";
 import { useApi, useLoad } from "../state/useApi";
 
 export const Sev = ({ s }: { s: Severity }) => <span className={`sev sev-${s || "info"}`}>{s || "info"}</span>;
-const ACT: Record<string, [string, IconName, string]> = { killed: ["act-killed", "xCircle", "The process was killed"], blocked: ["act-blocked", "prohibit", "The call was refused and the process kept running"], alerted: ["act-alerted", "bell", "Nothing was stopped, an alert was raised"] };
-const Act = ({ a }: { a: string }) => { const [c, i, t] = ACT[a.toLowerCase()] ?? ACT.alerted!; return <span className={`act-pill ${c}`} title={t}><Icon n={i} />{a}</span>; };
 
 export function Observe() {
   const { obs: o, prefs } = useStore(), { tab, q } = useRoute(), node = q.node ?? "", keep = (t: string): void => go("observe", { tab: t, q: node ? { node } : {} });
-  const tile = (t: string, label: string, big: ReactNode, small: ReactNode): ReactNode => <button type="button" className="card stat go-tile" key={t} onClick={() => keep(t)}><span className="go-arr"><Icon n="right" /></span><small>{label}</small><b>{big}</b><i>{small}</i></button>;
+  const tile = (t: string, label: string, big: ReactNode, small: ReactNode, run?: () => void): ReactNode => <button type="button" className="card stat go-tile" key={t} onClick={run ?? (() => keep(t))}><span className="go-arr"><Icon n="right" /></span><small>{label}</small><b>{big}</b><i>{small}</i></button>;
   return (
     <section className="page on" id="p-observe">
       {o && <div className="grid g4" id="obs-kpis">
-        {tile("metrics", "Nodes reporting", <>{o.ebpf_active_machines} <em>/ {o.total_machines}</em></>, `${o.enforcing_machines} enforcing the syscall guard`)}{tile("flows", "Active flows", o.active_flows, o.dropped_packets ? <span className="t-crit">{o.dropped_packets.toLocaleString("en-US")} dropped packets</span> : "0 dropped packets")}
-        {tile("gpus", "GPUs", o.total_gpus, o.total_gpus ? `${o.total_gpu_power_watts.toFixed(0)} W${o.avg_gpu_temp_celsius === null ? "" : `, ${o.avg_gpu_temp_celsius.toFixed(0)}°C on average`}` : "No GPUs reported")}{tile("alerts", "Runtime alerts", <>{o.open_alerts} <em>open</em></>, `${o.critical_alerts} critical, ${o.high_alerts} high, ${o.total_blocked_anomalies} blocked`)}</div>}
-      <Tabs label="Observability sections" at={tab} onPick={keep} items={[{ id: "metrics", label: "Metrics" }, { id: "flows", label: "Network flows", n: o?.active_flows }, { id: "alerts", label: "Runtime alerts", n: o?.open_alerts, tone: o?.open_alerts ? "bad" : "" }, { id: "rules", label: "Security rules" }, { id: "gpus", label: "GPUs", n: o?.total_gpus }]}
+        {tile("metrics", "Nodes reporting", <>{o.ebpf_active_machines} <em>/ {o.total_machines}</em></>, "eBPF flow and host telemetry")}{tile("flows", "Active flows", o.active_flows, o.dropped_packets ? <span className="t-crit">{o.dropped_packets.toLocaleString("en-US")} dropped packets</span> : "0 dropped packets")}
+        {tile("gpus", "GPUs", o.total_gpus, o.total_gpus ? `${o.total_gpu_power_watts.toFixed(0)} W${o.avg_gpu_temp_celsius === null ? "" : `, ${o.avg_gpu_temp_celsius.toFixed(0)}°C on average`}` : "No GPUs reported")}{tile("audit", "Audit events", o.total_audit_entries, "Fleet control-plane trail", () => go("access", { tab: "audit" }))}</div>}
+      <Tabs label="Observability sections" at={tab} onPick={keep} items={[{ id: "metrics", label: "Metrics" }, { id: "flows", label: "Network flows", n: o?.active_flows }, { id: "gpus", label: "GPUs", n: o?.total_gpus }]}
         end={<span className="end" id="obs-acts"><span className="muted" style={{ fontSize: 12.5 }}>{prefs.poll < 0 ? "Paused" : "Live"}</span><Btn small icon="refresh" onClick={() => void refresh()}>Refresh</Btn></span>} />
-      {tab === "flows" ? <Flows q={q} /> : tab === "alerts" ? <Alerts q={q} /> : tab === "rules" ? <Rules /> : tab === "gpus" ? <Gpus q={q} /> : <Metrics q={q} />}
+      {tab === "flows" ? <Flows q={q} /> : tab === "gpus" ? <Gpus q={q} /> : <Metrics q={q} />}
     </section>
   );
 }
@@ -38,7 +34,7 @@ const RANGES = [["1h", 3600], ["6h", 21_600], ["24h", 86_400], ["7d", 604_800], 
 interface Chart { k: Line; name: string; note: string; color: string; pct?: boolean; fmt: (v: number) => string }
 const CHARTS: Chart[] = [
   { k: "load", name: "Load average, 1 min", note: "Mean across the nodes shown", color: "var(--s1)", fmt: (v) => v.toFixed(2) }, { k: "mem", name: "Memory in use", note: "Of all memory on the nodes shown", color: "var(--c2)", pct: true, fmt: (v) => `${v.toFixed(1)}%` },
-  { k: "flows", name: "Active flows", note: "Added up across the nodes shown", color: "var(--s2)", fmt: (v) => String(Math.round(v)) }, { k: "drops", name: "Dropped packets and blocks", note: "Added up across the nodes shown", color: "var(--crit)", fmt: (v) => String(Math.round(v)) },
+  { k: "flows", name: "Active flows", note: "Added up across the nodes shown", color: "var(--s2)", fmt: (v) => String(Math.round(v)) }, { k: "drops", name: "Dropped packets", note: "Added up across the nodes shown", color: "var(--crit)", fmt: (v) => String(Math.round(v)) },
 ];
 const nice = (v: number): number => { if (!(v > 0)) return 1; const p = 10 ** Math.floor(Math.log10(v)), f = v / p; return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p; };
 function HostChart({ c, s, at, onAt, big, onBig }: { c: Chart; s: HostSeries; at: number | null; onAt: (i: number | null) => void; big: boolean; onBig: () => void }) {
@@ -74,55 +70,7 @@ function Metrics({ q }: { q: Record<string, string> }) {
       {error && !data && <Banner title="Could not load the metrics">{error}</Banner>}
       <div className={cx("spark-grid", big && "has-big")} id="obs-metrics-sparks" onPointerLeave={() => setAt(null)}>{s ? CHARTS.map((c) => <HostChart key={c.k} c={c} s={s} at={at} onAt={setAt} big={big === c.k} onBig={() => setBig(big === c.k ? "" : c.k)} />) : <div className="spark-card muted">{error ? "No metrics" : "Loading host metrics"}</div>}</div>
       <div className="card"><div className="card-h"><h3>{node ? "Latest samples" : "Busiest nodes right now"}</h3><span>{node ? `Newest ${rows.length} of ${data?.length ?? 0} samples` : <>Top {rows.length} of {latest.length} by CPU load · <Link onClick={() => go("machines")}>All nodes</Link></>}</span></div>
-        <Table cols={["Node", "CPU load", "Memory", "~Flows", "~Dropped", "~Blocked", "~eBPF", "~Read at"]} empty={data ? "No samples in this range yet. Nodes send one about every 30 seconds." : "Loading samples..."}>{rows.map((p) => { const c = cpu(p); return <Row key={p.machine_id + p.epoch_secs} onOpen={() => openDrawer("node", p.machine_id)}><td><b>{p.hostname || p.machine_id}</b></td><td title={`Load ${p.load_1m.toFixed(2)}`}>{c === null ? <Mono>{p.load_1m.toFixed(2)}</Mono> : <Meter value={c} />}</td><td><Meter value={mem(p)} /></td><td className="lo mono">{p.active_flows}</td><td className={cx("lo mono", p.dropped_packets > 0 && "t-crit")}>{p.dropped_packets}</td><td className="lo mono">{p.sec_enforced_blocks ?? 0}</td><td className="lo">{p.ebpf_active ? <St tone="ok">Active</St> : <St tone="off">Fallback</St>}</td><td className="lo muted nw">{fmtClock(p.epoch_secs)}</td></Row>; })}</Table></div></>
-  );
-}
-
-/* ---- Runtime alerts ---- */
-function Alerts({ q }: { q: Record<string, string> }) {
-  const { data, error, reload } = useApi<AlertAnswer>(`/api/v1/observe/alerts${query({ machine: q.node, severity: q.severity, rule: q.rule, unacked: q.open === "1", limit: 200 })}`, 4000), rows = data?.alerts ?? [];
-  const fleetIssues = fleetNeeds().filter((n) => n.icon !== "access" && n.tone !== "done");
-  const [allIssues, setAllIssues] = useState(false);
-  const [per, setPer] = useState(15);
-  const { page, setPage, shown } = usePaged(rows, per, `${q.node ?? ""}|${q.severity ?? ""}|${q.rule ?? ""}|${q.open ?? ""}|${per}`);
-  const ack = async (a: SecAlert): Promise<void> => { if (await change("Acknowledge", () => api("POST", `/api/v1/observe/alerts/${enc(a.id)}/ack`), () => `${a.rule_id} on ${a.hostname} acknowledged`)) reload(); };
-  return (
-    <>
-      {fleetIssues.length > 0 && (
-        <div className="card">
-          <div className="card-h">
-            <span className="bn-h">
-              <h3>Fleet issues</h3>
-              <span className="bn-cnt">{fleetIssues.length > 2 && !allIssues ? `Showing 2 of ${fleetIssues.length}` : `${plural(fleetIssues.length, "item")} needing attention`}</span>
-            </span>
-            {fleetIssues.length > 2 && (
-              <button type="button" className="bn-toggle" aria-expanded={allIssues} onClick={() => setAllIssues(!allIssues)}>
-                {allIssues ? "Show top 2" : `Show all ${fleetIssues.length}`}
-              </button>
-            )}
-          </div>
-          <div className="card-b"><div className="bn-grid">{(allIssues ? fleetIssues : fleetIssues.slice(0, 2)).map((n) => <Callout key={n.title} tone={n.tone} icon={n.icon} title={n.title} text={n.text} action={n.action} onClick={n.run} />)}</div></div>
-        </div>
-      )}
-      <div className="card"><div className="card-h"><h3>What the guard caught</h3><span>{data && `${data.total_open} open · ${data.total_blocked} blocked · ${rows.length} shown`}</span></div>
-        <div className="toolbar"><NodePick q={q} label="Filter alerts by node" /><Select label="Filter alerts by severity" value={q.severity ?? ""} onChange={(v) => setQuery({ severity: v })} options={opts(["", "All severities"], ["critical", "Critical"], ["high", "High"], ["medium", "Medium"], ["low", "Low"])} /><Search value={q.rule ?? ""} onChange={(v) => setQuery({ rule: v })} placeholder="Filter by rule" label="Filter by rule" /><Check checked={q.open === "1"} onChange={(v) => setQuery({ open: v ? "1" : "" })}>Unacknowledged only</Check></div>
-        <Table cols={["Severity", "~Action", "Rule", "~Node", "~Process", "What happened", "~When", { label: "", right: true }]} empty={error ? `Could not load alerts: ${error}` : data ? "No alerts match this filter." : "Loading runtime security alerts..."}>{shown.map((a) => (
-          <tr key={a.id}><td><Sev s={a.severity} /></td><td className="lo"><Act a={a.action} /></td><td><b className="mono nw">{a.rule_id}</b><Sub>{a.syscall}</Sub></td><td className="lo"><NodeLink id={a.machine_id} name={a.hostname} />{a.container_id && <Sub className="mono">{a.container_id.slice(0, 18)}</Sub>}</td><td className="lo"><b>{a.comm}</b> <Muted>pid {a.pid}, uid {a.uid}</Muted>{(a.cmdline || a.exe) && <span className="muted mono cmd-cell" style={{ fontSize: 12 }} title={a.cmdline || a.exe}>{a.cmdline || a.exe}</span>}</td><td>{a.detail}{a.target_path && <Sub className="mono wrap">{a.target_path}</Sub>}</td><td className="lo muted nw" title={new Date(a.epoch_secs * 1000).toLocaleString()}>{fmtAgo(a.epoch_secs)}</td><td className="r">{a.acknowledged ? <span className="tag">Acknowledged</span> : <Btn small edit icon="check" onClick={() => void ack(a)}>Acknowledge</Btn>}</td></tr>))}</Table>
-        <div className="pgfoot"><Select value={String(per)} onChange={(v) => setPer(Number(v))} label="Alerts per page" options={opts(["15", "15 per page"], ["25", "25 per page"], ["50", "50 per page"], ["100", "100 per page"])} /><Pager page={page} per={per} total={rows.length} noun="alerts" onPage={setPage} /></div></div>
-    </>
-  );
-}
-
-/* ---- The rules built into Kiri Linux. Each node's config says whether they alert or block ---- */
-const RULES: [string, Severity, string, string][] = [
-  ["KIRI-SEC-001", "critical", "execve", "An interactive shell starts inside a container"], ["KIRI-SEC-002", "critical", "openat", "A process other than PID 1 opens a credential or kernel memory file"], ["KIRI-SEC-003", "critical", "finit_module", "A process other than PID 1 runs a kernel module tool"], ["KIRI-SEC-004", "high", "ptrace", "A debugger or memory injection attaches to a process"],
-  ["KIRI-SEC-005", "high", "execve", "A command matches a cryptominer or reverse shell"], ["KIRI-SEC-006", "medium", "connect", "A container connects to a high-risk port or the cloud metadata address"], ["KIRI-SEC-007", "high", "setuid", "A container process holds CAP_SYS_ADMIN or CAP_SYS_PTRACE"],
-];
-function Rules() {
-  const { obs } = useStore(), { data } = useApi<AlertAnswer>("/api/v1/observe/alerts?limit=1000", 15_000), hits = (id: string): number | null => data && data.alerts.filter((a) => a.rule_id === id).length;
-  return (
-    <div className="card"><div className="card-h"><h3>Syscall guard</h3><span>{plural(RULES.length, "rule")} built into Kiri Linux{obs ? `, enforced on ${obs.enforcing_machines} of ${plural(obs.total_machines, "node")}` : ""}</span></div><div className="pane-h"><span>A node either records what a rule catches or stops it too. That choice, and any rules of your own, sit in the node's config under <Mono>[observe.runtime_security]</Mono>.</span></div>
-      <Table cols={["Rule", "Severity", "~Watches", "When it fires", "Alerts"]}>{RULES.map(([id, s, call, what]) => { const n = hits(id); return <tr key={id}><td><b className="mono nw">{id}</b></td><td><Sev s={s} /></td><td className="lo"><span className="tag mono">{call}</span></td><td>{what}</td><td className="mono">{n === null ? "" : n ? <Link onClick={() => go("observe", { tab: "alerts", q: { rule: id } })}>{n}</Link> : "0"}</td></tr>; })}</Table></div>
+        <Table cols={["Node", "CPU load", "Memory", "~Flows", "~Dropped", "~eBPF", "~Read at"]} empty={data ? "No samples in this range yet. Nodes send one about every 30 seconds." : "Loading samples..."}>{rows.map((p) => { const c = cpu(p); return <Row key={p.machine_id + p.epoch_secs} onOpen={() => openDrawer("node", p.machine_id)}><td><b>{p.hostname || p.machine_id}</b></td><td title={`Load ${p.load_1m.toFixed(2)}`}>{c === null ? <Mono>{p.load_1m.toFixed(2)}</Mono> : <Meter value={c} />}</td><td><Meter value={mem(p)} /></td><td className="lo mono">{p.active_flows}</td><td className={cx("lo mono", p.dropped_packets > 0 && "t-crit")}>{p.dropped_packets}</td><td className="lo">{p.ebpf_active ? <St tone="ok">Active</St> : <St tone="off">Fallback</St>}</td><td className="lo muted nw">{fmtClock(p.epoch_secs)}</td></Row>; })}</Table></div></>
   );
 }
 

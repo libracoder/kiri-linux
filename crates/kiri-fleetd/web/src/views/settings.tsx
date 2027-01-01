@@ -45,13 +45,13 @@ function Account() {
 }
 
 /* The controller has no route for these yet. The sample fleet shows how they will work; a live one says so and keeps them locked. */
-const sample = { email: "ops@example.com", hook: "", offline: true, rollback: true, security: true, upgrade: false };
+const sample = { email: "ops@example.com", hook: "", offline: true, rollback: true, upgrade: false };
 function Notify() {
-  const { demo } = useStore(), [f, setF] = useState(demo ? sample : { email: "", hook: "", offline: false, rollback: false, security: false, upgrade: false }), up = (p: Partial<typeof f>): void => { const n = { ...f, ...p }; setF(n); if (demo) Object.assign(sample, n); };
+  const { demo } = useStore(), [f, setF] = useState(demo ? sample : { email: "", hook: "", offline: false, rollback: false, upgrade: false }), up = (p: Partial<typeof f>): void => { const n = { ...f, ...p }; setF(n); if (demo) Object.assign(sample, n); };
   return (
-    <div className="card" data-set=""><Head t="Notifications" s="For everyone, kept on the controller" />{!demo && <Banner tone="warnb" title="Not available yet">This controller cannot send notifications, so nothing here can be changed. Open alerts still show in the top bar and on the Overview.</Banner>}
+    <div className="card" data-set=""><Head t="Notifications" s="For everyone, kept on the controller" />{!demo && <Banner tone="warnb" title="Not available yet">This controller cannot send notifications, so nothing here can be changed. Fleet issues still show on the Overview.</Banner>}
       <SetRow title="Email" text="Where alerts are sent."><input className="inp" type="email" aria-label="Email" disabled={!demo} value={f.email} onChange={(e) => up({ email: e.target.value })} placeholder="ops@example.com" autoComplete="off" /></SetRow><SetRow title="Webhook" text="A URL the controller posts each alert to, for Slack or your pager."><input className="inp mono" type="url" aria-label="Webhook" disabled={!demo} value={f.hook} onChange={(e) => up({ hook: e.target.value })} placeholder="https://hooks.example.com/..." autoComplete="off" spellCheck={false} /></SetRow>
-      <SetRow title="Tell me when"><div className="chk">{([["offline", "A node goes offline"], ["rollback", "A node rolls back"], ["security", "A security alert opens"], ["upgrade", "An upgrade finishes"]] as const).map(([k, t]) => <Check key={k} disabled={!demo} checked={f[k]} onChange={(v) => up({ [k]: v })}>{t}</Check>)}</div></SetRow>
+      <SetRow title="Tell me when"><div className="chk">{([["offline", "A node goes offline"], ["rollback", "A node rolls back"], ["upgrade", "An upgrade finishes"]] as const).map(([k, t]) => <Check key={k} disabled={!demo} checked={f[k]} onChange={(v) => up({ [k]: v })}>{t}</Check>)}</div></SetRow>
       {demo && <SetRow title="Try it" text="Sends one test alert to the email and webhook above."><Btn icon="bell" edit onClick={() => toast("This is the sample fleet, so nothing was sent")}>Send a test alert</Btn></SetRow>}</div>
   );
 }

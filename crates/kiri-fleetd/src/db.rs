@@ -703,6 +703,116 @@ impl FleetDb {
         }
     }
 
+    /// Reads a key from the `meta` table (works identically on SQLite WAL and PostgreSQL HA).
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, String> {
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(|e| format!("read meta '{key}': {e}"))
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let rows = client.query(
+                    "SELECT value FROM meta WHERE key = $1",
+                    &[Some(key)],
+                )?;
+                Ok(rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten())
+            }
+        }
+    }
+
+    /// Writes a key/value entry into the `meta` table (durable on both SQLite WAL and PostgreSQL HA).
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                )
+                .map_err(|e| format!("write meta '{key}': {e}"))?;
+                Ok(())
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                client.execute(
+                    "INSERT INTO meta (key, value) VALUES ($1, $2)
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    &[Some(key), Some(value)],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Atomically reads, transforms, and writes a key in the `meta` table inside a serialized
+    /// SQLite `IMMEDIATE` transaction or PostgreSQL advisory-locked transaction.
+    pub fn update_meta<F, R>(&self, key: &str, f: F) -> Result<R, String>
+    where
+        F: FnOnce(Option<String>) -> Result<(Option<String>, R), String>,
+    {
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| format!("begin meta tx '{key}': {e}"))?;
+                let existing: Option<String> = tx
+                    .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |row| {
+                        row.get(0)
+                    })
+                    .optional()
+                    .map_err(|e| format!("read meta '{key}': {e}"))?;
+                let (next_val, out) = f(existing)?;
+                if let Some(val) = next_val {
+                    tx.execute(
+                        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![key, val],
+                    )
+                    .map_err(|e| format!("write meta '{key}': {e}"))?;
+                }
+                tx.commit()
+                    .map_err(|e| format!("commit meta tx '{key}': {e}"))?;
+                Ok(out)
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut f_opt = Some(f);
+                client.transaction(|tx| {
+                    tx.execute(
+                        "SELECT pg_advisory_xact_lock($1::bigint)",
+                        &[Some(PG_FLEET_LOCK_KEY)],
+                    )?;
+                    let rows = tx.query(
+                        "SELECT value FROM meta WHERE key = $1",
+                        &[Some(key)],
+                    )?;
+                    let existing = rows
+                        .into_iter()
+                        .next()
+                        .and_then(|r| r.into_iter().next())
+                        .flatten();
+                    let func = f_opt.take().ok_or_else(|| "meta closure consumed".to_string())?;
+                    let (next_val, out) = func(existing)?;
+                    if let Some(val) = next_val {
+                        tx.execute(
+                            "INSERT INTO meta (key, value) VALUES ($1, $2)
+                             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                            &[Some(key), Some(val.as_str())],
+                        )?;
+                    }
+                    Ok(out)
+                })
+            }
+        }
+    }
+
     /// Runs a closure with exclusive access to the underlying SQLite connection.
     pub(crate) fn with_sqlite<F, T>(&self, f: F) -> Result<T, String>
     where
@@ -2736,9 +2846,9 @@ fn save_state_sqlite(
         }
     }
 
-    tx.execute("DELETE FROM users", [])
-        .map_err(|e| format!("clear users: {e}"))?;
-    {
+    if !batch.users.is_empty() {
+        tx.execute("DELETE FROM users", [])
+            .map_err(|e| format!("clear users: {e}"))?;
         let mut stmt = tx
             .prepare_cached(
                 "INSERT INTO users (id, name, role, revoked)
@@ -2849,19 +2959,21 @@ fn save_state_postgres(
             )?;
         }
 
-        tx.execute("DELETE FROM users", &[])?;
-        for u in batch.users {
-            let rev_s = if u.revoked { "true" } else { "false" };
-            tx.execute(
-                "INSERT INTO users (id, name, role, revoked)
-                 VALUES ($1, $2, $3, $4::boolean)",
-                &[
-                    Some(u.id.as_str()),
-                    Some(u.name.as_str()),
-                    Some(u.role.as_str()),
-                    Some(rev_s),
-                ],
-            )?;
+        if !batch.users.is_empty() {
+            tx.execute("DELETE FROM users", &[])?;
+            for u in batch.users {
+                let rev_s = if u.revoked { "true" } else { "false" };
+                tx.execute(
+                    "INSERT INTO users (id, name, role, revoked)
+                     VALUES ($1, $2, $3, $4::boolean)",
+                    &[
+                        Some(u.id.as_str()),
+                        Some(u.name.as_str()),
+                        Some(u.role.as_str()),
+                        Some(rev_s),
+                    ],
+                )?;
+            }
         }
 
         Ok(new_rev)

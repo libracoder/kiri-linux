@@ -13,7 +13,7 @@ import { getRoute, go, navigate, openDrawer, setQuery, useRoute } from "../state
 import { S, setRackFinish, useStore, watchNode } from "../state/store";
 
 export function Overview() {
-  const s = useStore(), { tab, q } = useRoute(), { history, error } = useHistory(), nodes = realNodes(), sel = nodes.find((m) => m.id === q.sel), needs = fleetNeeds();
+  const s = useStore(), { tab, q } = useRoute(), { history, error } = useHistory(), nodes = realNodes(), sel = nodes.find((m) => m.id === q.sel), needs = fleetNeeds(), [allNeeds, setAllNeeds] = useState(false);
   const rough = nodes.filter((m) => stateTone(m) !== "ok"), side = useRef<HTMLElement>(null);
   const pick = (id: string): void => {
     const next = getRoute().q.sel === id ? "" : id;
@@ -31,15 +31,15 @@ export function Overview() {
                 <div className="bn-bar">
                   <span className="bn-h">
                     <h3>Needs attention</h3>
-                    <span className="bn-cnt">Showing 2 of {needs.length}</span>
+                    <span className="bn-cnt">{allNeeds ? `${plural(needs.length, "item")} needing attention` : `Showing 2 of ${needs.length}`}</span>
                   </span>
-                  <button type="button" className="bn-toggle" onClick={() => go("observe", { tab: "alerts" })}>
-                    View all {needs.length} issues<Icon n="ext" />
+                  <button type="button" className="bn-toggle" aria-expanded={allNeeds} onClick={() => setAllNeeds(!allNeeds)}>
+                    {allNeeds ? "Show top 2" : `View all ${needs.length} issues`}
                   </button>
                 </div>
               )}
               <div className="bn-grid">
-                {needs.slice(0, 2).map((n) => (
+                {(allNeeds ? needs : needs.slice(0, 2)).map((n) => (
                   <Callout key={n.title} tone={n.tone} icon={n.icon} title={n.title} text={n.text} action={n.action} onClick={n.run} />
                 ))}
               </div>
@@ -64,14 +64,14 @@ export function Overview() {
 
 /* The fleet in one line of figures. */
 function Kpis({ nodes }: { nodes: Machine[] }) {
-  const s = useStore(), c = capacity(nodes), alerts = s.obs?.open_alerts ?? 0, vms = s.vms.filter((v) => !v.isTemplate), up = vms.filter((v) => v.status === "running").length, pods = sum(nodes, (m) => m.containers.filter((x) => x.pod || x.namespace).length), plain = plainCtrs().length, crit = s.obs?.critical_alerts ?? 0;
+  const s = useStore(), c = capacity(nodes), flows = s.obs?.active_flows ?? 0, drops = s.obs?.dropped_packets ?? 0, vms = s.vms.filter((v) => !v.isTemplate), up = vms.filter((v) => v.status === "running").length, pods = sum(nodes, (m) => m.containers.filter((x) => x.pod || x.namespace).length), plain = plainCtrs().length;
   const pct = (v: number | null): string => (v === null ? "n/a" : `${Math.round(v)}%`);
   const items: [string, ReactNode, string, () => void, boolean?, string?][] = [
     ["Nodes up", <>{c.up}<small>/{nodes.length}</small></>, nodes.length === c.up ? "All reporting" : `${nodes.length - c.up} not reporting`, () => go("machines"), c.up < nodes.length],
     ["CPU", pct(c.cpu), `${Math.round(c.coresUsed)} of ${c.cores} cores`, () => go("home", { tab: "usage" })],
     ["Memory", pct(c.mem), `${fmtGb(c.memUsed / 1_048_576)} of ${fmtGb(c.memTotal / 1_048_576)}`, () => go("home", { tab: "usage" })],
     ["Workloads", String(pods + plain + up), pods ? `${pods} in Kubernetes` : `${plural(plain, "container")}, ${plural(up, "VM")}`, () => go("ctrs"), false, `${plural(pods, "pod")}, ${plural(plain, "container")}, ${plural(up, "running VM")}`],
-    ["Open alerts", String(alerts), alerts ? `${crit} critical` : "Nothing to review", () => go("observe", { tab: "alerts" }), alerts > 0],
+    ["Active flows", String(flows), drops ? `${drops.toLocaleString("en-US")} dropped` : "eBPF telemetry", () => go("observe", { tab: "flows" }), drops > 0],
   ];
   return <div className="kpis" role="group" aria-label="Fleet at a glance">{items.map(([k, v, note, run, hot, tip]) => <button type="button" key={k} title={tip} className={hot ? "hot" : ""} onClick={run}><span>{k}</span><b>{v}</b><small>{note}</small></button>)}</div>;
 }
@@ -212,7 +212,7 @@ const FinishDots = ({ at }: { at: RackFinish }) => (
 );
 function FleetPanel({ history, onPick }: { history: History | null; onPick: (id: string) => void }) {
   const s = useStore(), nodes = realNodes(), c = capacity(nodes), frames = rackFrames(nodes), [step, setStep] = useState(0), [tab, setTab] = useState<"mesh" | "k8s">("mesh");
-  const at = frames.length ? ((step % frames.length) + frames.length) % frames.length : 0, fr = frames[at], rate = meshRate(), q = controlPlane(), alerts = s.obs?.open_alerts ?? 0, latest = s.overview?.latest_image;
+  const at = frames.length ? ((step % frames.length) + frames.length) % frames.length : 0, fr = frames[at], rate = meshRate(), q = controlPlane(), gpus = s.obs?.total_gpus ?? 0, latest = s.overview?.latest_image;
   // The rack turns to the next view by itself, and stops once somebody uses the arrows.
   const [auto, setAuto] = useState(true);
   useEffect(() => { if (!auto || frames.length < 2) return; const t = setInterval(() => { if (!document.hidden) setStep((v) => v + 1); }, 9000); return () => clearInterval(t); }, [auto, frames.length]);
@@ -235,7 +235,7 @@ function FleetPanel({ history, onPick }: { history: History | null; onPick: (id:
         <FinishDots at={s.prefs.rackFinish} />
         {fr && frames.length > 1 && <div className="rack-nav"><button type="button" aria-label="Previous group" onClick={() => { setAuto(false); setStep(at - 1); }}><Icon n="left" /></button><span>{fr.rack ? <>Rack <b>{fr.rack}</b></> : <b>{fr.name || "All nodes"}</b>}{fr.total > 8 ? ` · ${fr.from + 1}-${fr.from + fr.nodes.length} of ${fr.total}` : `${fr.region ? ` · ${fr.region}` : ""} (${fr.total})`} · {at + 1}/{frames.length}</span><button type="button" aria-label="Next group" onClick={() => { setAuto(false); setStep(at + 1); }}><Icon n="right" /></button></div>}</div>
       <div className="up">{nodes.length ? <><span title="Longest-running node">Up <b>{fmtUptime(Math.max(0, ...nodes.filter(isUp).map((m) => m.uptime_secs)))}</b></span> · {c.up}/{nodes.length} online</> : "No nodes yet"}</div>
-      <div className="four"><button type="button" onClick={() => go("machines")}><b>{c.up}/{nodes.length}</b> nodes</button><button type="button" onClick={() => go("vms")}><b>{s.vms.length}</b> {s.vms.length === 1 ? "VM" : "VMs"}</button><button type="button" onClick={() => go("clusters")}><b>{s.clusters.length}</b> {s.clusters.length === 1 ? "cluster" : "clusters"}</button><button type="button" className={alerts ? "hot" : ""} onClick={() => go("observe", { tab: "alerts" })}><b>{alerts}</b> {alerts === 1 ? "alert" : "alerts"}</button></div>
+      <div className="four"><button type="button" onClick={() => go("machines")}><b>{c.up}/{nodes.length}</b> nodes</button><button type="button" onClick={() => go("vms")}><b>{s.vms.length}</b> {s.vms.length === 1 ? "VM" : "VMs"}</button><button type="button" onClick={() => go("clusters")}><b>{s.clusters.length}</b> {s.clusters.length === 1 ? "cluster" : "clusters"}</button><button type="button" onClick={() => go("observe", { tab: "gpus" })}><b>{gpus}</b> {gpus === 1 ? "GPU" : "GPUs"}</button></div>
       <Two at={tab} onPick={setTab} items={[{ id: "mesh", label: "Mesh and fleet" }, { id: "k8s", label: "Kubernetes" }]} />
       <div className="two-box">
       {tab === "mesh" ? <Spec rows={[
