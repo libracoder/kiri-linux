@@ -750,6 +750,69 @@ impl FleetDb {
         }
     }
 
+    /// Atomically reads, transforms, and writes a key in the `meta` table inside a serialized
+    /// SQLite `IMMEDIATE` transaction or PostgreSQL advisory-locked transaction.
+    pub fn update_meta<F, R>(&self, key: &str, f: F) -> Result<R, String>
+    where
+        F: FnOnce(Option<String>) -> Result<(Option<String>, R), String>,
+    {
+        match &self.backend {
+            DbBackend::Sqlite { conn, .. } => {
+                let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| format!("begin meta tx '{key}': {e}"))?;
+                let existing: Option<String> = tx
+                    .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |row| {
+                        row.get(0)
+                    })
+                    .optional()
+                    .map_err(|e| format!("read meta '{key}': {e}"))?;
+                let (next_val, out) = f(existing)?;
+                if let Some(val) = next_val {
+                    tx.execute(
+                        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![key, val],
+                    )
+                    .map_err(|e| format!("write meta '{key}': {e}"))?;
+                }
+                tx.commit()
+                    .map_err(|e| format!("commit meta tx '{key}': {e}"))?;
+                Ok(out)
+            }
+            DbBackend::Postgres { client, .. } => {
+                let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut f_opt = Some(f);
+                client.transaction(|tx| {
+                    tx.execute(
+                        "SELECT pg_advisory_xact_lock($1::bigint)",
+                        &[Some(PG_FLEET_LOCK_KEY)],
+                    )?;
+                    let rows = tx.query(
+                        "SELECT value FROM meta WHERE key = $1",
+                        &[Some(key)],
+                    )?;
+                    let existing = rows
+                        .into_iter()
+                        .next()
+                        .and_then(|r| r.into_iter().next())
+                        .flatten();
+                    let func = f_opt.take().ok_or_else(|| "meta closure consumed".to_string())?;
+                    let (next_val, out) = func(existing)?;
+                    if let Some(val) = next_val {
+                        tx.execute(
+                            "INSERT INTO meta (key, value) VALUES ($1, $2)
+                             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                            &[Some(key), Some(val.as_str())],
+                        )?;
+                    }
+                    Ok(out)
+                })
+            }
+        }
+    }
+
     /// Runs a closure with exclusive access to the underlying SQLite connection.
     pub(crate) fn with_sqlite<F, T>(&self, f: F) -> Result<T, String>
     where

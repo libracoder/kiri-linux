@@ -777,6 +777,18 @@ impl FleetStore {
         self.db.set_meta(&format!("ext:{key}"), value)
     }
 
+    /// Atomically reads, transforms, and persists an extension-scoped key (`ext:<key>`) inside a
+    /// serialized SQLite `IMMEDIATE` transaction or PostgreSQL advisory-locked transaction.
+    pub fn update_extension_meta<F, R>(&self, key: &str, f: F) -> Result<R, String>
+    where
+        F: FnOnce(Option<String>) -> Result<(Option<String>, R), String>,
+    {
+        if !is_safe_path_component(key) {
+            return Err(format!("invalid extension metadata key '{key}'"));
+        }
+        self.db.update_meta(&format!("ext:{key}"), f)
+    }
+
     /// Returns any pre-upgrade team user records preserved in `fleet_snapshot` for one-time
     /// migration by an external [`crate::http::FleetExtension`].
     pub fn legacy_users_json(&self) -> Vec<serde_json::Value> {
@@ -4484,20 +4496,18 @@ mod tests {
         let (dir, startup) = test_store("legacy-users-preserve");
         let store = &startup.store;
 
-        // Inject a pre-upgrade `users` entry directly into `fleet_snapshot` and reopen.
+        // Inject a pre-upgrade flat `TeamUserRecord` entry directly into `fleet_snapshot` and reopen.
         let mut raw_snap: serde_json::Value =
             serde_json::from_str(&store.db.load_snapshot_json().unwrap().unwrap()).unwrap();
         raw_snap["users"] = serde_json::json!([{
-            "summary": {
-                "id": "usr_legacy01",
-                "name": "legacy-admin",
-                "email": "admin@example.com",
-                "role": "admin",
-                "token_prefix": "kfu_1234",
-                "created_epoch_secs": 1700000000,
-                "revoked": false
-            },
-            "token_hash": "deadbeef"
+            "id": "usr_legacy01",
+            "name": "legacy-admin",
+            "email": "admin@example.com",
+            "role": "admin",
+            "token_hash": "deadbeef",
+            "token_prefix": "kfu_1234",
+            "created_epoch_secs": 1700000000,
+            "revoked": false
         }]);
         let patched = serde_json::to_string(&raw_snap).unwrap();
         store
@@ -4550,13 +4560,22 @@ mod tests {
 
         let preserved = reopened.store.legacy_users_json();
         assert_eq!(preserved.len(), 1);
-        assert_eq!(preserved[0]["summary"]["id"], "usr_legacy01");
+        assert_eq!(preserved[0]["id"], "usr_legacy01");
 
-        // Extension metadata KV works and blocks traversal/internal keys.
+        // Extension metadata KV works atomically and blocks traversal/internal keys.
         assert!(reopened.store.get_extension_meta("../admin_token_hash").is_err());
+        assert!(
+            reopened
+                .store
+                .update_extension_meta("../admin_token_hash", |_| Ok((None, ())))
+                .is_err()
+        );
         reopened
             .store
-            .set_extension_meta("ent_rbac_users", r#"{"users":[]}"#)
+            .update_extension_meta("ent_rbac_users", |prev| {
+                assert!(prev.is_none());
+                Ok((Some(r#"{"users":[]}"#.to_string()), ()))
+            })
             .unwrap();
         assert_eq!(
             reopened.store.get_extension_meta("ent_rbac_users").unwrap().as_deref(),
